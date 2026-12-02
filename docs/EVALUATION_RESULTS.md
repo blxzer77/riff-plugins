@@ -5,10 +5,11 @@
 > Baseline: same prompts without the skill
 > Runs: two repetitions per eval case
 >
-> Current policy (updated 2026-12-02): do not use the local CPA service
-> (`http://127.0.0.1:18445`, which served `deepseek-flash` and `grok-4.7-build-fast`)
-> for evaluations, at the user's request. Compare results only within one agent and
-> model, and never directly across models or with historical CPA / Pi runs.
+> Current policy (updated 2026-12-02): run new evaluations on `gemini-4-hydrogen`
+> (`thought_level: high` via Antigravity subagents) at the user's request, and do not
+> use the local CPA service (`http://127.0.0.1:18445`, which served `deepseek-flash`
+> and `grok-4.7-build-fast`) for evaluations. Compare results only within one agent
+> and model, and never directly across models or with historical CPA / Pi runs.
 >
 > Previous policy (2026-11-16, superseded 2026-12-02): run new evaluations on
 > `deepseek-flash` through a local agent inside a confining bwrap wrapper (cometix
@@ -95,11 +96,9 @@ routing (3 runs/query) and live sandboxed execution (all 19 skills installed in
   editing config files), reproducing the same config-change trigger seen in `grok`'s
   2026-11-25 1/18 own-negative.
 - **Decision**: `skills/verifying-changes/SKILL.md` is kept unchanged because
-  `gemini-4-hydrogen` (`high`) hits 100% on `current` and cannot discriminate whether
-  `cand_C` fixes the weaker-router gap. Per the user's 2026-12-02 policy, CPA is no
-  longer used for evaluations; if a weaker non-CPA model is used later, re-run
-  `current` vs `cand_C` (and the fixed `fanning-out-work` validation set) on it before
-  changing the description.
+  `gemini-4-hydrogen` (`high`)—now the repository's evaluation model per the user's
+  2026-12-02 policy—already hits 100% on `current` and shows no separation between
+  `current` and `cand_C`. CPA is retired from evaluations.
 - **Caveat**: Subagents in this environment inherit globally installed older plugin
   skills in their system prompt; every live run was instructed to ignore global skills
   and verified via activity logs to have read only `<work>/.riff-skill/*/SKILL.md`

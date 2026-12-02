@@ -407,8 +407,8 @@ docs/design.md           本文
 
 实现前逐项核实，结论写回本文：
 
-1. **宿主的命令输出上限与超时**：已核实（2026-11-19；Claude Code 以官方文档为准，Codex 与 pi 以本机版本对应的源码为准），
-   结论是 30,000 字节与 15 s 都不用按宿主改，Antigravity 的输出上限除外（仍待实测）。输出上限见 6.2 的表；其余：
+1. **宿主的命令输出上限与超时**：已核实（2026-11-19；Claude Code 以官方文档为准，Codex 与 pi 以本机版本对应的源码为准；Antigravity 输出上限于 2026-12-02 在 `agy 1.5.20` 实测），
+   结论是 30,000 字节与 15 s 都不用按宿主改，Antigravity 除外（实测输出上限约 10 KB，保留 `--max-bytes 8000`）。输出上限见 6.2 的表；其余：
    - **Claude Code**（code.claude.com/docs/en/tools-reference、env-vars、hooks）：成功结果 "Inline up to roughly 30,000
      characters by default; past that, the path of a file saved to the session directory … plus a preview of up to the
      first 2,000 characters"；失败结果只内联约 10,000 字符（riff 失败时 stdout 为空、stderr 一行，不受影响）。命令超时
@@ -421,8 +421,12 @@ docs/design.md           本文
      才有 10 s 默认超时（`DEFAULT_EXEC_COMMAND_TIMEOUT_MS`，模型可用 `timeout_ms` 覆盖）。所以 riff 的一次调用超过 10 s
      时，Codex 不会杀它，但模型要多一轮才拿到结果（"不会杀"是从 unified exec 的 `completion_timeout = None` 推出的，
      没有追到进程层）。
-   - **Antigravity**（antigravity.google/docs，`agy` 1.5.12）：文档没写 `run_command` 的输出上限与超时；hook 的
-     `timeout` 默认 30 s。输出上限的线索见 6.2 的表。
+   - **Antigravity**（antigravity.google/docs，`agy` 1.5.12；2026-12-02 在 `agy` 1.5.20 实测）：不带 `--max-bytes` 直接跑
+     `riff web fetch https://go.dev/ref/mem`（20,979 字节）时，`run_command` 在约 **10,229 字符**处做**中段截断**
+     （`<truncated 11079 of 20979 bytes from the middle of the output>`，完整输出落盘到 `output.txt`，且保留首尾头/页脚，
+     导致模型只看首尾时甚至察觉不到中段丢失）；hook 注入 `--max-bytes 8000` 可避免触发截断。`run_command` 的同步等待上限
+     `WaitMsBeforeAsync` 为 500–10,000 ms，超时后转后台继续执行、不杀进程（实测 9.06 s 的 `riff web search` 正常同步返回）；
+     hook 的 `timeout` 默认 30 s（本项目 `hooks.json` 设为 10 s）。
    - **pi**（本机 1.5.2 源码）：`pi.exec` 默认没有超时，`maxBuffer` 默认 256 MiB；扩展工具的返回文本原样进上下文
      （内置 bash 工具才有 2000 行 / 50 KB 的截断）。
 2. **会话 id 进入命令环境的方式**：已核实并实现（2.4）——Claude Code 用 SessionStart + `CLAUDE_ENV_FILE`，Codex 读宿主
@@ -430,9 +434,15 @@ docs/design.md           本文
 3. **Claude Code 插件 + 仓库根插件并存**：已定——根级 `riff` 插件逐个列出 `skills/`（含 `searching-the-web`），
    `riff-web` 是**纯 hook 插件**、不带 skill，所以不会重复加载。另：根级插件如果改成扫描默认 `skills/` 目录，就会把
    `plugins/riff-web` 也扫进去，保持逐项列出即可避免。
-4. **Antigravity**：文档没有子目录安装（因此插件根放在仓库根）；`hooks.json` 用命名组 + 正则 matcher 的写法已核实，
-   官方示例同形。仍待实测：`agy plugin install` 的实际效果、插件内 symlink 的处理、PreToolUse deny 后模型是否照理由改用
-   `riff web`、默认超时。
+4. **Antigravity**：已实测（2026-12-02，`agy 1.5.20`，独立 `HOME` 隔离测试）：
+   - `agy plugin install <repo-root>` 正常安装全部 19 个 skills 与 1 个 hook（`riff-web`）到 `~/.gemini/config/plugins/riff-web`；
+     `agy plugin validate .` 0 error（仅对仓库根 `AGENTS.md` 提示插件不会加载根级 `AGENTS.md`，属预期）。
+   - symlink 处理：指向插件根外的 symlink 被显式拒绝（`Error: failed to copy plugin: symlink ... points outside ...`），
+     悬空 symlink 报 `lstat ...: no such file or directory`，指向插件根内的 symlink 会解引用复制为普通文件；验证了插件根
+     必须放在仓库根而不能用子目录 symlink 指向上级 `skills/`。
+   - PreToolUse deny 与改用：已实测 `search_web` 在 75 ms 内被 `riff hook pretooluse --agent antigravity` 拦截，理由里自动带
+     `--session <conversation_id> --agent antigravity --max-bytes 8000`，模型随后按该命令执行 `riff web search`。
+     另注意：直接按 skill 调 `riff web fetch`（未经过 hook）不会自动加 `--max-bytes 8000`，20 KB 输出会被 `run_command` 中段截断。
 5. **跨平台**：Windows 上的文件锁与 0600 / 0700 权限的等价做法（nyan `docs/nyan/windows-audit.md` 可能已有结论）；macOS
    上 `pdftotext` 的来源。
 6. **PH 未核实项**（PH 第八节）与 ES 的 smoke 清单照旧，riff 不新增。
@@ -445,7 +455,8 @@ docs/design.md           本文
      参数 `Url`。
    - 实现：`riff hook pretooluse --agent <claude-code|antigravity>`（`cli/hook.rs`），本机实测单次 2 ms。
 
-   仍待核实：模型收到 deny 理由后是否照做（需要真实会话）。
+   已核实（2026-12-02，真实会话）：Claude Code（`2.1.332`）拦截 `WebSearch` 后与 Antigravity（`agy 1.5.20`）拦截
+   `search_web` 后，模型均按 deny 理由里的等价 `riff web search ...` 命令改用 `riff`。
 
    Codex 的配置项已核实（2026-11-20，本机 `codex-cli 0.170.0` 与 tag `rust-v0.170.0`）：`web_search` 只接受
    `disabled|cached|indexed|live`，默认 `cached`（`protocol/src/config_types.rs` 的 `WebSearchMode`；非法值被
@@ -491,4 +502,31 @@ ES 第八节、PH 第六节、DP 第十一节中 web 相关的条目全部照搬
 - pi 扩展用**本机真实安装的 pi 1.5.2 类型定义**做 `tsc --strict` 检查（`scripts/check-pi-extension.sh`），这一步查出了
   一个真实的类型错误（漏用 `ExecResult`）。CI 在有 pi 的环境跑，没有则跳过。
 - 生成的清单由 `scripts/gen-manifests.py --check` 把关，`tests/test_gen_manifests.py` 检查每种格式的必需形状。
-- 仍待实测（需要真实会话 / 真机安装）：验收 7，以及 Antigravity 的 `agy plugin install`、symlink 处理与默认超时。
+
+已完成的实机 smoke（2026-12-02，本机，非 CPA 服务）：
+
+- **单轮"搜索 → 抓取 → 续读"与 hook 拦截**（任务：在空目录 `/tmp/riff-smoke-empty` 查 `go.dev` 的 Go Memory Model 并逐字引用
+  `Conclusion` 末句；页面共 29,334 字符，首段 20,000 字符在 `### Finalizers` 处截段并提示 `--range 20000-`）：
+  - **Claude Code**（`2.1.332`，`claude-opus-5-5`）：自然请求直接跑 `riff web fetch`（20,266 字节未截断）→ `--range 20000-`
+    （9,555 字节未截断）答对，`SessionStart` 通过 `CLAUDE_ENV_FILE` 自动建立独立会话状态文件；显式触发内置 `WebSearch`
+    （带 `allowed_domains: ["go.dev"]`）时被 `PreToolUse:WebSearch` 拦截，理由保留 `--allow-domain go.dev --session ... --agent claude-code`，
+    模型随后直接执行该 `riff web search` 命令并正常返回。
+  - **Codex**（`codex-cli 0.172.0`，`web_search = "disabled"`）：自然请求先读 `searching-the-web/SKILL.md`，依次执行
+    `riff web search --allow-domain go.dev`（2,783 字节）→ `riff web fetch`（20,267 字节未截断）→ `--range 20000-`（9,556 字节未截断）
+    答对，0 次托管 web 工具调用，`CODEX_SESSION_ID` 自动映射为独立会话状态文件。
+  - **Antigravity**（`agy 1.5.20`）：自然请求（`claude-sonnet-5-5-medium`）直接走 `riff web fetch` + `--range 20000-29334` 答对；
+    显式触发 `search_web`（`gemini-4-hydrogen`）在 75 ms 内被 `PreToolUse` 拦截，模型按 deny 理由执行带
+    `--session <conversation_id> --agent antigravity --max-bytes 8000` 的 `riff web search`（9.06 s 完成，结果未截断），并建立
+    独立会话状态文件；不带 `--max-bytes` 直接跑 `riff web fetch`（20,979 字节）会在约 10,229 字符处被 `run_command` 中段截断。
+  - **pi**（`1.6.1`）：`pi/extensions/riff-web.ts` 针对本机 `@earendil-works/pi-coding-agent` 1.6.1 与 hoisted `typebox` 的
+    `tsc --strict` 检查通过；因本机 `pi` 仅配置了已停用的 CPA 服务（`18445`），未跑 `pi` 在线 LLM 会话。
+- **22 轮会话缓存命中率对比**（`/tmp/riff-cache-bench`，每组 22 轮独立 `--resume` 对话；`with_riff` 在第 5/10/15/19 轮分别调用
+  `riff web search`、`fetch`、`fetch --range 20000-`、重复 `fetch`，其余 18 轮与 `without_riff` 完全一致）：
+  - **Codex**（`tokenflowplus.ai`）：`without_riff`（44 次 API 请求）总命中率 **97.04%**（第 2..44 次预热后 **98.49%**）；
+    `with_riff`（45 次 API 请求，4 次 `riff` 均成功，含第 15 轮 10,544 字符原始 `fetch --range` 输出）总命中率 **94.58%**
+    （预热后 **95.35%**；若扣除第 5 轮停顿后单次上游 0% 冷未命中，预热后为 **97.32%**），且第 15 轮 10.5 KB 完整输出后的下一轮
+    命中率立回 **99.3%**，未见 `riff` 输出破坏前缀缓存。
+  - **Claude Code**（本机网关 `http://127.0.0.1:18746`）：`without_riff`（40 次带 `stop_reason` 请求）报告 **78.46%**，
+    `with_riff`（40 次）报告 **76.89%**，但该网关在全部 40 次请求（含首轮冷启动 req 0）上均返回 `cache_creation_input_tokens = 0`
+    与固定 `79.97%` 拆分，且期间出现 3 次网关空回（`上游未返回内容`），因此该组数据**不能作为真实 Anthropic 上游 prompt cache 命中率依据**。
+- **仍待实测**：`pi` 在非 CPA provider 下的在线会话 smoke，以及直连 Anthropic 上游（非本机模拟拆分网关）时的 Claude Code 20+ 轮真实缓存命中率。
