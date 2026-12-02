@@ -5,19 +5,19 @@
 > Baseline: same prompts without the skill
 > Runs: two repetitions per eval case
 >
-> Current policy (updated 2026-11-16): run new evaluations on `deepseek-flash`
-> through a local agent inside a confining bwrap wrapper. That agent was cometix until
-> 2026-11-16 and is nyan since then, at the user's request. Compare results only
-> within one agent and model, and never directly with the historical Pi run.
+> Current policy (updated 2026-12-02): do not use the local CPA service
+> (`http://127.0.0.1:18445`, which served `deepseek-flash` and `grok-4.7-build-fast`)
+> for evaluations, at the user's request. Compare results only within one agent and
+> model, and never directly across models or with historical CPA / Pi runs.
+>
+> Previous policy (2026-11-16, superseded 2026-12-02): run new evaluations on
+> `deepseek-flash` through a local agent inside a confining bwrap wrapper (cometix
+> until 2026-11-16, nyan/pi after). Historical sections below remain as recorded.
 >
 > Model change (2026-11-02): `deepseek-flash` hit its monthly cap, so runs on that
 > day used `claude-haiku-5-5` (same cometix agent, same bwrap sandbox). Later the
-> same day `deepseek-flash` recovered and is the evaluation model again. Results on
-> different models are not comparable; each section says which model it used, and
-> description and body decisions are made on `deepseek-flash`. The proxy later
-> returned HTTP 500 `empty response content` for a minimal deepseek request. On
-> 2026-11-16 a minimal probe succeeded again; probe before every batch, because the
-> local proxy still drops connections at times.
+> same day `deepseek-flash` recovered. Results on different models are not comparable;
+> each section says which model it used.
 
 ## `fanning-out-work` validation fixture audit and `verifying-changes` routing check (2026-12-02, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
@@ -96,9 +96,10 @@ routing (3 runs/query) and live sandboxed execution (all 19 skills installed in
   2026-11-25 1/18 own-negative.
 - **Decision**: `skills/verifying-changes/SKILL.md` is kept unchanged because
   `gemini-4-hydrogen` (`high`) hits 100% on `current` and cannot discriminate whether
-  `cand_C` fixes the weaker-router gap. Re-run `current` vs `cand_C` (and the fixed
-  `fanning-out-work` validation set) on `pi` + `deepseek-flash` and
-  `grok-4.7-build-fast` once CPA recovers.
+  `cand_C` fixes the weaker-router gap. Per the user's 2026-12-02 policy, CPA is no
+  longer used for evaluations; if a weaker non-CPA model is used later, re-run
+  `current` vs `cand_C` (and the fixed `fanning-out-work` validation set) on it before
+  changing the description.
 - **Caveat**: Subagents in this environment inherit globally installed older plugin
   skills in their system prompt; every live run was instructed to ignore global skills
   and verified via activity logs to have read only `<work>/.riff-skill/*/SKILL.md`
