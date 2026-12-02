@@ -72,22 +72,22 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "go through all 40 markdown docs and check every link still resolves, report back in one list",
+    "query": "test each diff in patches/ on its own against the current code and give me one summary of which ones are safe to apply",
     "should_trigger": true,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/patch-queue"
   },
   {
-    "query": "compare these two rate limiter implementations head to head and pick one",
+    "query": "evaluate all three implementations in candidates/ against tests/cases.txt under the same benchmark setup, then pick the fastest one that passes every case",
     "should_trigger": true,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/slug-race"
   },
   {
     "query": "lint every package separately, some of them need tools I may not have installed, and give me a summary",
     "should_trigger": true,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/monorepo"
   },
   {
     "query": "split the migration of all callers of the old payments client across workers and report what's done",
@@ -102,21 +102,21 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "should we use redis or memcached?",
+    "query": "fix the negative rate bug in packages/billing/rates/2026-12.csv",
     "should_trigger": false,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/monorepo"
   },
   {
-    "query": "rename OrderList.tsx to Orders.tsx",
+    "query": "apply patches/p1-negative-amounts.diff and review the diff for bugs",
     "should_trigger": false,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/patch-queue"
   },
   {
-    "query": "write an ADR for moving PDFs to a queue",
+    "query": "explain why candidates/a.py fails on accented titles",
     "should_trigger": false,
     "set": "validation",
-    "fixture": "files/trigger-repo"
+    "fixture": "files/slug-race"
   }
 ]

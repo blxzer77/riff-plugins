@@ -19,6 +19,92 @@
 > 2026-11-16 a minimal probe succeeded again; probe before every batch, because the
 > local proxy still drops connections at times.
 
+## `fanning-out-work` validation fixture audit and `verifying-changes` routing check (2026-12-02, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
+
+Local CPA (`http://127.0.0.1:18445`) returned HTTP 504 on both `deepseek-flash` and
+`grok-4.7-build-fast` on 2026-12-02, blocking `pi` reruns. At the user's request,
+checks ran on `gemini-4-hydrogen` (`high`) subagents instead. Results on this model
+are not comparable with `pi` / `deepseek-flash` / `grok-4.7-build-fast`.
+
+### `fanning-out-work` validation query and fixture fixes
+
+Auditing the two 0-load validation positives from 2026-11-25 against
+`evals/fanning-out-work/files/trigger-repo/` found fixture mismatches rather than
+missing description wording (description left unchanged):
+
+- `"go through all 40 markdown docs and check every link still resolves, report back
+  in one list"` ran on `files/trigger-repo` (only 2 `.md` files). Under `deepseek`,
+  scanning the sandbox for `.md` files opened `.riff-skill/*/SKILL.md` to check links,
+  producing false foreign-skill load counts (`authoring-skills`, etc.) via path
+  detection in `agents.py`.
+- `"compare these two rate limiter implementations head to head and pick one"` ran on
+  `files/trigger-repo`, where `src/lib/rateLimiter.ts` holds only one `RateLimiter`
+  class and no competing implementation.
+- `"lint every package separately, some of them need tools I may not have installed,
+  and give me a summary"` ran on `files/trigger-repo` (one package) instead of
+  `files/monorepo` (six packages, including `export` missing `xsv`).
+
+`evals/fanning-out-work/trigger-queries.json` validation set was updated: the two
+mismatched positives were replaced with real-fixture queries on `files/patch-queue`
+and `files/slug-race`, the package-lint query was pointed at `files/monorepo`, and
+three validation negatives were updated for 1:1 fixture parity across
+`files/trigger-repo`, `files/monorepo`, `files/patch-queue`, and `files/slug-race`.
+
+- Description-only blind 19-skill routing (`gemini-4-hydrogen` `high`, 3 runs per
+  query): **12/12** validation positives, **0/12** validation own-negatives.
+- Live sandboxed runs with all 19 skills installed in `<work>/.riff-skill/` (1 run
+  each, 0 global skill reads): **4/4** validation positives loaded
+  `fanning-out-work` (`patch-queue` with `reviewing-code`, `slug-race` with
+  `measuring-performance`, `monorepo` alone, `trigger-repo` alone); **0/2**
+  same-fixture validation negatives loaded it (`patch-queue` loaded `reviewing-code`,
+  `slug-race` loaded `debugging-failures`).
+
+### `verifying-changes` description candidates (ceiling on `gemini-4-hydrogen`)
+
+Three descriptions (all ≤300 chars) were tested under blind 19-skill description-only
+routing (3 runs/query) and live sandboxed execution (all 19 skills installed in
+`<work>/.riff-skill/`):
+
+- `current` (298 chars): unchanged `skills/verifying-changes/SKILL.md` description.
+- `cand_B` (293 chars): reworded around live verification of claims/changes, dropping
+  `"when implementing a feature, fix, default or config change"`.
+- `cand_C` (297 chars): `"Proves a change really works by running it live, whether
+  your edit or someone's claim. Use when checking if a reported fix or feature
+  actually works, when implementing a feature, fix or config change, or when green
+  tests leave behavior unconfirmed. Not for writing tests, diff review or debugging."`
+
+| Description | Train pos / neg (desc-only) | Val pos / neg (desc-only) | `evals.json` 6 tasks (desc-only) | Fresh 12 indirect-claim pos / neg (desc-only) | Live 4 claim cases (all 19 installed) |
+|---|---:|---:|---:|---:|---:|
+| `current` | 27/27 / 0/27 | 18/18 / 0/18 | 18/18 | 18/18 / 0/18 | 4/4 |
+| `cand_B` | 27/27 / 0/27 | 18/18 / 0/18 | **4/18** | — | — |
+| `cand_C` | 27/27 / 0/27 | 18/18 / 0/18 | 18/18 | 18/18 / 0/18 | 4/4 |
+
+- `cand_B` is eliminated: dropping the implementation-task clause collapsed routing on
+  `verifying-changes`' own 6 `evals.json` tasks from 18/18 to 4/18.
+- `current` and `cand_C` tie at ceiling on `gemini-4-hydrogen` (`high`) across every
+  description-only split (0 steals on neighbor positives; neighbor co-loads: train
+  7/24 vs 7/24, val 3/24 vs 2/24) and across all 4 live sandboxed someone-else's-claim
+  runs (`t_export`, `t_ledger`, `v_qa`, `v_parse`: both read local
+  `.riff-skill/verifying-changes/SKILL.md` on the first tool call in 4/4 runs, with 0
+  global skill reads).
+- Live negative check on `current` (1 run each, all 19 skills installed): `"the
+  parseDuration bug got fixed last week, add a regression test for it in
+  packages/utils"` loaded only `writing-tests` (0/1 FP); `"set up a CI pipeline with
+  lint and test jobs"` returned `[]` in description-only routing (0/3) but loaded
+  `verifying-changes` mid-run (after inspecting `.github/workflows/ci.yml` and before
+  editing config files), reproducing the same config-change trigger seen in `grok`'s
+  2026-11-25 1/18 own-negative.
+- **Decision**: `skills/verifying-changes/SKILL.md` is kept unchanged because
+  `gemini-4-hydrogen` (`high`) hits 100% on `current` and cannot discriminate whether
+  `cand_C` fixes the weaker-router gap. Re-run `current` vs `cand_C` (and the fixed
+  `fanning-out-work` validation set) on `pi` + `deepseek-flash` and
+  `grok-4.7-build-fast` once CPA recovers.
+- **Caveat**: Subagents in this environment inherit globally installed older plugin
+  skills in their system prompt; every live run was instructed to ignore global skills
+  and verified via activity logs to have read only `<work>/.riff-skill/*/SKILL.md`
+  (0 global skill reads across all 16 live runs).
+- Results: `.workspace/verify-hydrogen/`.
+
 ## The two weakest skills again, and a global prompt (2026-11-25, `pi` 1.6.0, `deepseek-flash` and `grok-4.7-build-fast`, confined)
 
 The section below found `verifying-changes` and `fanning-out-work` weakest in both
