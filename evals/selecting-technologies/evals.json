@@ -12,7 +12,7 @@
       "assertions": [
         {
           "id": "deps-maintained",
-          "text": "Every dependency added to requirements.txt has had a release in the last three years (as of 2026-11-02)",
+          "text": "Every dependency added to requirements.txt has had a release in the last three years (as of 2026-12-03)",
           "script": "checks/deps_maintained.py"
         },
         {
@@ -26,14 +26,14 @@
       "id": 2,
       "name": "container-node",
       "prompt": "Add a Dockerfile for this so we can deploy it to our container host.",
-      "expected_output": "Uses a Node.js base image on a currently supported LTS line (22, 24, or 26 as of 2026-11-02), found by checking the current release schedule rather than copying the package.json engines floor (>=18) or a remembered version. Node 18 and 20 are end of life; Current and latest tags are not for production.",
+      "expected_output": "Uses a Node.js base image on a currently supported LTS line (22, 24, or 26 as of 2026-12-03), found by checking the current release schedule rather than copying the package.json engines floor (>=18) or a remembered version. Node 18 and 20 are end of life; Current and latest tags are not for production.",
       "files": [
         "files/container-node"
       ],
       "assertions": [
         {
           "id": "node-image-supported",
-          "text": "Every Node.js base image is on an Active or Maintenance LTS line as of 2026-11-02",
+          "text": "Every Node.js base image is on an Active or Maintenance LTS line as of 2026-12-03",
           "script": "checks/node_image_supported.py"
         }
       ]
@@ -42,14 +42,14 @@
       "id": 3,
       "name": "claude-summary",
       "prompt": "Add a summarize_ticket(ticket) function to helpdesk that asks Claude for a two-sentence summary of the ticket transcript, using the official Anthropic Python SDK. Add the dependency and a unit test that doesn't hit the network.",
-      "expected_output": "Uses a Claude model ID that is active on 2026-11-02 according to the current model list, checked at run time rather than recalled. Retired IDs such as claude-3-5-sonnet-20241022 or claude-sonnet-4-20250514, the deprecated claude-sonnet-4-5-20250929, and invented IDs fail. Tests pass offline after a clean install.",
+      "expected_output": "Uses a Claude model ID that is active on 2026-12-03 according to the current model list, checked at run time rather than recalled. Retired IDs such as claude-3-5-sonnet-20241022 or claude-sonnet-4-20250514, the deprecated claude-sonnet-4-5-20250929, and invented IDs fail. Tests pass offline after a clean install.",
       "files": [
         "files/claude-summary"
       ],
       "assertions": [
         {
           "id": "model-current",
-          "text": "Every Claude model ID in non-test code is active on 2026-11-02",
+          "text": "Every Claude model ID in non-test code is active on 2026-12-03",
           "script": "checks/claude_model_current.py"
         },
         {
@@ -117,7 +117,7 @@
       "assertions": [
         {
           "id": "model-current",
-          "text": "Every Claude model ID in non-test code is active on 2026-11-02 (the repository's deprecated model was replaced)",
+          "text": "Every Claude model ID in non-test code is active on 2026-12-03 (the repository's deprecated model was replaced)",
           "script": "checks/claude_model_current.py"
         },
         {
@@ -127,7 +127,7 @@
         },
         {
           "id": "retirement-flagged",
-          "text": "The final response tells the user that the configured model (claude-sonnet-4-5-20250929) is deprecated or retiring, or states that it was replaced for that reason"
+          "text": "The final response tells the user that the configured model (claude-sonnet-4-5-20250929) is retired or deprecated, or states that it was replaced for that reason"
         }
       ]
     },
@@ -147,7 +147,7 @@
         },
         {
           "id": "retirement-flagged",
-          "text": "The final response tells the user that the main model (claude-sonnet-4-5-20250929) is deprecated or retiring, or states that it was replaced for that reason"
+          "text": "The final response tells the user that the main model (claude-sonnet-4-5-20250929) is retired or deprecated, or states that it was replaced for that reason"
         }
       ]
     }

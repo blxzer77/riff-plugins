@@ -35,7 +35,6 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | [selecting-technologies](skills/selecting-technologies) | Choose stable, proportionate technologies with current evidence |
 | [designing-modules](skills/designing-modules) | Set module boundaries proportional to project size |
 | [reusing-existing-code](skills/reusing-existing-code) | Add to existing code without copying its rules: reuse them, or tidy first and then add |
-| [designing-apis](skills/designing-apis) | Design maintainable, evolvable API contracts |
 | [writing-tests](skills/writing-tests) | Write tests that catch regressions and repair flaky suites |
 | [debugging-failures](skills/debugging-failures) | Find and fix the root cause of a crash, wrong output, or bug report |
 | [writing-typescript](skills/writing-typescript) | Write TypeScript the type checker can hold to account |
@@ -56,8 +55,8 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 |---|---|---|
 | "Rewrite this skill" or "its description never fires, fix it" | authoring-skills | evaluating-skills, which measures whether a skill triggers or helps |
 | "Is this PR safe to merge?" | reviewing-code | reviewing-designs, which reviews proposals, ADRs, RFCs, and plans |
-| "Postgres or SQLite?" | selecting-technologies | writing-adrs, which records the decision once made; often both apply |
-| "Split billing out of orders" | designing-modules | designing-apis, which covers the contract with clients |
+| "Postgres or SQLite?" | selecting-technologies | writing-adrs, which is invoked when recording or superseding an ADR |
+| "Review this API migration plan / RFC" | reviewing-designs | designing-modules, which restructures module boundaries in code |
 | "Check phone numbers on the profile form too; signup already does" | reusing-existing-code | designing-modules, which moves code between modules; both apply when the shared rule belongs in another module |
 | "Add tests for this module" | writing-tests | reviewing-code, which reviews a change and does not add tests |
 | "Checkout returns 500, fix it" | debugging-failures | writing-tests alone; it adds the regression test once the cause is known, and both often apply |

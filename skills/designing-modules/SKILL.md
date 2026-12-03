@@ -1,9 +1,9 @@
 ---
 name: designing-modules
-description: Draws and enforces module boundaries in existing code. Use when splitting or extracting a module, moving code across modules, fixing internal or cyclic imports, adding boundary checks, weighing packages vs services, or untangling hard-to-change code. Not for OO lessons, tech choice or API design.
+description: Draws and enforces module boundaries in existing code. Use when splitting or extracting a module, replacing an implementation behind a seam, fixing internal or cyclic imports, adding boundary checks, weighing packages vs services, or untangling coupled code. Not for rule reuse or tech choice.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-01"
+  verified-on: "2026-12-03"
 ---
 
 # Designing modules
@@ -56,7 +56,9 @@ Start with a monolith even when you expect it to grow; service boundaries are ha
 to get right early and much harder to move once drawn. Services do not fix a tangled
 codebase: if modules breach each other in one process, they will breach each other
 over the network, at higher cost. Read `references/scale.md` before proposing a new
-service or package.
+service or package. When extracting a service or changing a major module or
+data-ownership boundary in a repository that keeps ADRs, invoke `writing-adrs`
+to record the decision in the same change.
 
 ## Gotchas
 

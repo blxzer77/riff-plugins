@@ -30,10 +30,14 @@ you can cite, not an opinion.
 ## Contracts and migration
 
 - Which fields, endpoints, events, or file formats are seen outside the code that
-  produces them (API routes, templates, exports, partner integrations)?
-- Does the design change one of them? Is there a period when old and new both work
-  (expand, migrate, contract), and who moves the callers?
-- Can a partial rollout be undone without losing data?
+  produces them (API routes, mobile/partner clients, templates, exports)?
+- Does the design change response shapes, requiredness, nullability, enum values,
+  error codes, or sort/cursor semantics for existing callers? Is there a period
+  when old and new both work (expand, migrate, contract), and who moves callers?
+- For retryable commands, async jobs, or webhooks/streams: are idempotency-key
+  mismatches and expiry defined, is delivery treated as at-least-once with replay
+  protection and a reconciliation path, and can a partial rollout be undone
+  without losing data?
 
 ## Failure
 

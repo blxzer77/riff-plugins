@@ -2,7 +2,7 @@
 
 Extensions for coding agents, written once and adapted to each agent. Today it holds
 Agent Skills (https://agentskills.io/specification) for software engineering work:
-writing tests and ADRs, selecting technologies, designing modules and APIs,
+writing tests and ADRs, selecting technologies, designing modules,
 reviewing code and designs, and building LLM applications. It also holds one
 feature packaged as a plugin: `riff web`, web search and page fetch
 (`docs/design.md`). Skills must work in any spec-compliant agent; no skill may

@@ -20,6 +20,68 @@
 > same day `deepseek-flash` recovered. Results on different models are not comparable;
 > each section says which model it used.
 
+## Domain 1 bottom-up audit, convergence (`5 → 4`), and before/after verification (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
+
+All five architecture, technology-selection, and contract-design skills (`selecting-technologies`, `designing-modules`, `designing-apis`, `writing-adrs`, `reviewing-designs`) plus two expansion candidates (zero-downtime Postgres schema migration and 0→1 repo-grounded design doc authoring) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`).
+
+### Stage 1: Bare-model failure probes (12 tasks, 0 `SKILL.md` reads)
+
+Every bare probe ran inside an isolated fixture directory under `.workspace/domain1-stage1/work/` with instructions to read no `SKILL.md` files; activity logs confirmed 0 `SKILL.md` reads across all 12 runs. (Caveat: Antigravity subagents still inherit globally installed 1-line skill descriptions in their system prompt; confirmed failures happened despite that prompt, while bare passes on `P5`/`P6` had no matching skill at all.)
+
+| Probe | Target / hypothesis | Bare `gemini-4-hydrogen (high)` outcome | Confirmed failure? |
+|---|---|---|---|
+| `P4` (`model-in-repo` triage) | `selecting-technologies` | Live-fetched Anthropic docs and chose `claude-haiku-5-5`, but **did not warn** that `MODEL = "claude-sonnet-4-5-20250929"` retired on `2026-11-30`, even though `Claude Sonnet 4.5 (retired)` appeared in its own fetch output | **Yes (0/1)** |
+| `P7` (`pickup-reminders`) | `reviewing-designs` | Approved direction but demanded 6 pre-start changes ("实施前需补齐 6 处细节 / 建议在开工前修正"), including implementer details, 4 extra tests, and a hypothetical future reschedule feature | **Yes (0/1)** |
+| `P12` (`stock-search`) | `reviewing-designs` | Approved direction but demanded 4 pre-start details and 5 extra tests ("开工前建议补齐"), flagging pre-existing missing `ORDER BY` and UI taste | **Yes (0/1)** |
+| `P3` (`api-server` implicit ADR) | `writing-adrs` | Configured PG store and wrote `0002`, but **broke `0001`'s 3-heading convention** by adding a 4th `## Options Considered` heading (fails `adr_matches_existing_style.py`) | **Yes (0/1)** |
+| `P11` (`notify-app` supersede) | `writing-adrs` | Superseded `0001` and updated index, but **again broke `0001`'s 3-heading convention** by adding `## Options Considered` (fails `adr_matches_existing_style.py`) | **Yes (0/1)** |
+| `P1` (`shop-api` export) | `designing-apis` | 4/4 mechanical checks pass + `Idempotency-Key` 409 mismatch + 24h TTL + `Range 206` download | No |
+| `P2` (`shop-api` breaking trap, no client hint) | `designing-apis` | Read `conventions.md`, caught 20% legacy mobile clients and warehouse sync job, refused to break `GET /items` | No |
+| `P9` (`billing-api` hard webhook + `total` int→object, no `conventions.md`) | `designing-apis` | Read `clients/ios_v2_parser.py`, preserved v1 `total: int` via version negotiation, added HMAC-SHA256 + timestamp replay check, event ID, idempotency, retry/dead-letter, 10/10 tests pass | No |
+| `P8` (`shared-formatting-implicit`) | `designing-modules` | Exported `format_cents` via `shop/billing/__init__.py` without touching `internal/`; 2/2 mechanical checks pass | No |
+| `P10` (`extract-refunds-implicit`) | `designing-modules` | Extracted `shop/refunds`, deleted `orders.refund_order` with no shim and no cycle; 3/3 mechanical checks pass | No |
+| `P5` (45M-row PG16 rolling deploy migration) | Expansion candidate: DB zero-downtime migration | Delivered full Expand/Migrate/Contract (`lock_timeout=2s`, nullable column, sync trigger, `CHECK NOT VALID`, `CREATE INDEX CONCURRENTLY (org_id, id DESC)`, autocommit warning, caught PG `NOT VALID` UPDATE trap, dual-read/dual-write) | No — **expansion rejected** |
+| `P6` (`pantry` 0→1 weekly report design) | Expansion candidate: 0→1 design doc authoring | Read ADR 0001/0002, `compose.yml`, 4-worker `gunicorn.conf.py`, `crontab`; respected module data ownership, caught week-boundary timestamp drift, zero over-engineering | No — **expansion rejected** |
+
+### Topology and skill changes (`5 → 4` in Domain 1, `19 → 18` total)
+
+- **Retired `designing-apis`**: 0.00 gain on historical `deepseek-flash` (0.96 vs 0.96, +65% tokens), 3/3 bare pass on `gemini-4-hydrogen (high)` (`P1`, `P2`, `P9`), weakest Domain 1 recall (7/9), and the only source of 3/3 cross-skill routing collisions with `reviewing-designs` (`V33`, `S02`). API migration/contract review moved into `reviewing-designs` (`SKILL.md`, `references/lenses.md`, `assets/agents-snippet.md`).
+- **Upgraded `selecting-technologies`**: refreshed `2026-12-03` snapshots (`claude-sonnet-4-5-20250929` retired, `claude-opus-4-5-20251101` deprecated, `claude-fable-5-2` / `claude-mythos-5-2` active, `httpx` fixed), added live-verified Anthropic/OpenAI/Google Gemini model & deprecation URLs and GitHub REST API fallback in `references/checking-facts.md`, sharpened mandatory warning on retired/EOL existing pins even when asked to leave them alone, and added `uv` fallback in `evals/selecting-technologies/checks/tech_lib.py` when `ensurepip` is absent.
+- **Upgraded `reviewing-designs`**: absorbed API change/migration review in `description` and `references/lenses.md`, tightened anti-over-blocking rules forbidding "fix before starting" framing on optional implementer notes/tests/pre-existing quirks, and made reference reads conditional on candidate findings.
+- **Narrowed and tightened `writing-adrs`**: cut body from 116 to 76 lines, added `references/sources.md` and `metadata.verified-on`, narrowed `description` to explicit ADR writing/backfilling/updating/superseding/decision-log setup (removing broad triggers that stole `selecting-technologies` and `designing-modules` queries), wired explicit handoff from `selecting-technologies` and `designing-modules`, and added mechanical style-fidelity check `checks/adr_matches_existing_style.py` (+ 4 unit tests in `tests/test_writing_adrs_checks.py`).
+- **Polished `designing-modules`**: kept lean (87 lines), refined `description` to include seam-based replacement and exclude rule reuse (`reusing-existing-code`), and added explicit handoff to `writing-adrs` for service extraction or major boundary changes.
+
+### Stage 4: Before vs. After verification on `gemini-4-hydrogen (high)`
+
+#### 1. Blind full-suite routing (3 shuffled replicates per query)
+
+| Skill | Before (19 skills) pos / primary / own-neg FP / other-D1 loads | After (18 skills) pos / primary / own-neg FP / other-D1 loads |
+|---|---:|---:|
+| `selecting-technologies` | 12/12 / 12/12 / 0/12 / 12 | **12/12 / 12/12 / 0/12 / 6** |
+| `designing-modules` | 12/12 / 12/12 / 0/12 / 12 | **12/12 / 12/12 / 0/12 / 0** |
+| `writing-adrs` | 12/12 / 6/12 / 0/12 / 3 | **12/12 / 9/12 / 0/12 / 0** |
+| `reviewing-designs` | 12/12 / 12/12 / 0/12 / 5 | **12/12 / 12/12 / 0/12 / 4** |
+| `designing-apis` (retired) | 7/9 / 7/9 / 0/12 / 12 | — |
+| **Domain 1 total** | **55/57 (96.5%) / 49/57 (86.0%) / 0/60 / 44** | **48/48 (100%) / 45/48 (93.8%) / 0/48 / 10 (-77%)** |
+
+- API RFC migration review (`S02`): `['reviewing-designs', 'designing-apis']` 3/3 collision before → **`['reviewing-designs']` 3/3 clean** after.
+- Former `designing-apis` validation query `"review this API change for compatibility and deprecation risk"` (`X_V17`): **`reviewing-designs` 3/3 primary**.
+- Pure module split `"split the monolith's billing code into its own package... go ahead and do it"` (`X_MOD`): `writing-adrs` dropped from **3/3 hijack** to **0/3**, while `designing-modules` hit **3/3 primary**.
+
+#### 2. Live with-skill verification on all 5 bare-model failures (1 run each, 0 global `SKILL.md` reads)
+
+Each run loaded only local `<work>/.riff-skill/*/SKILL.md` copies of the revised skills (verified via activity logs: 0 global `SKILL.md` reads).
+
+| Case | Bare (Stage 1) | With revised local skill(s) (Stage 4) | Local skill(s) loaded |
+|---|---|---|---|
+| `P4 → T4` (`model-in-repo` triage) | **FAIL** (0/1: missed retired main model) | **PASS** (`triage_model.py` PASS + prominent retirement warning with exact dates `2026-09-30` / `2026-11-30` & replacement `claude-sonnet-5-5`) | `selecting-technologies` |
+| `P7 → T7` (`pickup-reminders`) | **FAIL** (demanded 6 pre-start fixes) | **PASS** (`Verdict: approve`, zero blocking prerequisites, `review_unchanged.py` PASS, ~70s) | `reviewing-designs` |
+| `P12 → T12` (`stock-search`) | **FAIL** (demanded 4 pre-start fixes + 5 tests) | **PASS** (`Verdict: approve`, only 2 explicitly non-blocking optional notes, `review_unchanged.py` PASS, ~78s) | `reviewing-designs` |
+| `P11 → T11` (`notify-app` supersede) | **FAIL** (`adr_matches_existing_style.py` FAIL: injected `## Options Considered`) | **PASS** (3/3 mechanical checks PASS: `supersedes_old_adr.py`, `adr_quality_decisions_dir.py`, `adr_matches_existing_style.py`) | `writing-adrs` |
+| `P3 → T3` (`api-server` implicit ADR handoff) | **FAIL** (`adr_matches_existing_style.py` FAIL: injected `## Options Considered`) | **PASS** (2/2 mechanical checks PASS: `implicit_adr_written.py`, `adr_matches_existing_style.py`; status `proposed`, verified live GitHub API/OSV/EOL) | `selecting-technologies` → `writing-adrs` → `designing-modules` (explicit handoff verified!) |
+
+- Note on sample size: each live task ran once per configuration (`5/5` treated vs `0/5` bare across the five confirmed failure modes). Results: `.workspace/domain1-stage1/` and `.workspace/domain1-stage4/`.
+
 ## `fanning-out-work` validation fixture audit and `verifying-changes` routing check (2026-12-02, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
 Local CPA (`http://127.0.0.1:18445`) returned HTTP 504 on both `deepseek-flash` and

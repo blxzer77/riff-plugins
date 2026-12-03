@@ -1,9 +1,9 @@
 ---
 name: reviewing-designs
-description: Reviews architecture proposals, ADRs, RFCs and plans against the actual project, surfacing high-confidence risks. Use when asked for a design, architecture, ADR or RFC review, or a sanity check before implementing, even if the design is only in chat. Not for code diffs (reviewing-code).
+description: Reviews architecture proposals, ADRs, RFCs, plans and API change designs against the actual project. Use when asked to review a design, architecture, ADR, RFC or API migration, or sanity-check a plan before building, even in chat. Not for code diffs (reviewing-code).
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-02"
+  verified-on: "2026-12-03"
 ---
 
 # Reviewing designs
@@ -28,14 +28,20 @@ Report; do not edit the proposal or the code unless asked.
 - [ ] **Check each load-bearing claim against those facts.** Proposals rest on
       statements like "we run a single process", "this field is internal", "this
       stays inside one module". Find the file that confirms or contradicts each.
-      Then trace one normal request and one failure through the design.
+      Then trace one normal request and one failure through the design. Read
+      `references/lenses.md` only for lenses the proposal crosses (such as
+      runtime, data ownership, or API/schema compatibility).
 - [ ] **Verify each candidate by trying to disprove it.** Look for the section of
       the proposal, the decision record, or the code that already handles it. Keep
-      a finding only if you can cite both sides: what the design says and the
-      project fact it collides with. See `references/verification.md`.
-- [ ] **Drop non-findings** listed in `references/false-positives.md`: taste,
-      a pattern you would have chosen, speculative scale, missing sections that
-      change nothing, and reopening an accepted decision without a new fact.
+      a finding only if you are confident (~80/100 or higher) and can cite both
+      sides: what the design says and the project fact it collides with. Read
+      `references/verification.md` and `references/false-positives.md` whenever
+      you have candidate findings to filter; when a small design checks out
+      cleanly against the repo, approve without burning extra passes.
+- [ ] **Drop non-findings:** taste, a pattern you would have chosen, speculative
+      scale, missing sections that change nothing, extra unit tests, pre-existing
+      issues the design neither causes nor depends on, hypothetical future
+      features, and reopening an accepted decision without a new fact.
 - [ ] **Decide and report** in the format below. One verdict, not a menu.
 
 ## What to report
@@ -45,17 +51,22 @@ Report a finding only when one of these holds and you can cite the evidence:
 - The design will not work as described in this project: a stated assumption is
   false (process model, scheduler, data location, runtime limit).
 - The design breaks a contract it does not acknowledge: a public field, endpoint,
-  file format, or a caller outside the proposal's stated scope.
+  response shape, nullability/enum semantics, file format, or a caller outside
+  the proposal's stated scope.
 - The design violates an accepted decision record without superseding it.
 - The design loses or corrupts data, or leaves no way back from a partial rollout.
 - The design opens a security or privacy exposure with a named attacker and gain.
 - The design misses one of its own stated goals.
 
-Missing tests, missing sections, other valid approaches, and future-scale worries
-are not findings unless they cause one of the above. Neither are details a
-competent implementer settles while building (an escape character, a time zone
-conversion the project already documents, a log line): put those, if anywhere, in
-a short "Notes for the implementer" list that does not affect the verdict.
+Missing tests, missing sections, other valid approaches, pre-existing repo quirks,
+hypothetical future features, and future-scale worries are not findings unless
+they cause one of the above. Neither are details a competent implementer settles
+while building (whitespace stripping, escape ordering, closing connections,
+stdout logging, UI polish, or a documented timezone conversion): put those, if
+at all, in a short explicitly non-blocking `Optional notes for the implementer
+(non-blocking)` list, and **never** frame them as prerequisites ("fix before
+starting" / "must resolve before building") or let them change an `approve`
+verdict.
 
 ## Output
 

@@ -3,7 +3,7 @@ name: selecting-technologies
 description: Chooses technology against the project and current release/EOL facts. Use when adding a dependency, picking a library, version, image, datastore, service or model, replacing a framework, or asked which to use, even if told only to add or set up something. Not for work with existing dependencies.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-02"
+  verified-on: "2026-12-03"
 ---
 
 # Selecting technologies
@@ -36,19 +36,23 @@ or model, check what the project already has and what is true today.
      deprecation page. Do not use an ID you cannot find there.
    - **Advisories**: no known unfixed vulnerability in the version you add.
    - **Works here**: it installs and runs on the project's runtime version.
-   Do not limit the lookup to the new choice. Audit every model ID, runtime,
-   base image, and dependency that the changed code touches. If one is
-   deprecated, end of life, or retiring soon, report it as a separate warning
-   with the date even when the user says to leave it alone; never silently leave
-   an aged fact unmentioned. Change it only if asked.
+   Do not limit the lookup to the new choice. Before finishing, audit every
+   existing model ID, runtime, base image, and dependency pinned in the files
+   your change touches. Even if the user explicitly says to keep or leave an
+   existing choice alone, check its current status and surface a prominent,
+   separate warning with the deprecation, retirement, or EOL date and official
+   replacement whenever it is deprecated, retired, or past EOL. Never silently
+   ignore a retired or EOL pin you saw in the repo or docs. Change it only if
+   asked.
    If you cannot reach the network, say which facts are unchecked and mark them
    in the code or the reply; do not present remembered versions as current.
 4. **Decide in proportion.** A small, reversible choice (one library behind a
    function, a patch-level version) needs one sentence of reasoning. A sticky
    choice (datastore, language, framework, hosted service, public protocol)
    needs 2–4 real candidates, the deciding constraint, the exit path, and an ADR
-   (use `writing-adrs` if available). If the user said "whatever is best" for a
-   sticky choice, recommend one and confirm before building on it.
+   (invoke `writing-adrs` when available, especially if the repo already has an
+   ADR directory). If the user said "whatever is best" for a sticky choice,
+   recommend one and confirm before building on it.
 5. **Verify the choice works.** Install it fresh from the manifest you edited and
    run the tests. Tests must not call live services; use a fake client.
 6. **Report briefly.** Name what you chose, the facts you checked and when, and
