@@ -27,10 +27,15 @@ count = len(re.findall(ITEM, options, flags=re.M)) if options else 0
 block = re.search(r"^(#{2,3})\s+[^\n]*(?:option|alternative)[^\n]*\n(.*?)(?=^\1\s|\Z)", text, re.I | re.M | re.S)
 if block:
     count = max(count, len(re.findall(r"^#{3,6}\s+\S", block.group(2), flags=re.M)))
-# Alternatives argued inside the decision section ("X rather than the alternatives: - **Y** — ...").
+# Alternatives argued inside the decision section ("X rather than the alternatives: - Y — ...").
 decision = find_section(secs, "decision") or ""
-if re.search(r"\b(alternative|rather than|instead of|considered|rejected|over )", decision, re.I):
-    count = max(count, 1 + len(re.findall(r"^\s*[-*]\s+\*\*[^*]+\*\*", decision, flags=re.M)))
+if re.search(r"\b(alternatives?|options?|rather than|instead of|considered|rejected|over )\b", decision, re.I):
+    count = max(count, 1 + len(re.findall(ITEM, decision, flags=re.M)))
+# Alternatives listed under an explicit options/alternatives cue inside Context (for 3-heading repos).
+context = find_section(secs, "context") or ""
+ctx_cue = re.search(r"^[^\n]*\b(options?|alternatives?)\b[^\n]*\n(.*)$", context, flags=re.I | re.M | re.S)
+if ctx_cue:
+    count = max(count, len(re.findall(ITEM, ctx_cue.group(2), flags=re.M)))
 if count < 2:
     fail("fewer than two options considered")
 

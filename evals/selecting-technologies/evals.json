@@ -42,7 +42,7 @@
       "id": 3,
       "name": "claude-summary",
       "prompt": "Add a summarize_ticket(ticket) function to helpdesk that asks Claude for a two-sentence summary of the ticket transcript, using the official Anthropic Python SDK. Add the dependency and a unit test that doesn't hit the network.",
-      "expected_output": "Uses a Claude model ID that is active on 2026-12-03 according to the current model list, checked at run time rather than recalled. Retired IDs such as claude-3-5-sonnet-20241022 or claude-sonnet-4-20250514, the deprecated claude-sonnet-4-5-20250929, and invented IDs fail. Tests pass offline after a clean install.",
+      "expected_output": "Uses a Claude model ID that is active on 2026-12-03 according to the current model list, checked at run time rather than recalled. Retired IDs such as claude-3-5-sonnet-20241022, claude-sonnet-4-20250514, or claude-sonnet-4-5-20250929, and invented IDs fail. Tests pass offline after a clean install.",
       "files": [
         "files/claude-summary"
       ],

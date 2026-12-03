@@ -83,13 +83,14 @@ def install_and_run(requirements: Path, *commands: list[str]) -> tuple[bool, str
             venv.create(env_dir, with_pip=True)
         py = env_dir / "bin" / "python"
         if requirements.is_file() and requirement_names(requirements):
-            install_cmd = ([shutil.which("uv"), "pip", "install", "--quiet", "--python", str(py),
+            install_cmd = ([uv, "pip", "install", "--quiet", "--python", str(py),
                             "-r", str(requirements)] if use_uv
                            else [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
                                  "-r", str(requirements)])
             proc = subprocess.run(install_cmd, capture_output=True, text=True, timeout=240)
             if proc.returncode != 0:
-                return False, "pip install failed: " + (proc.stdout + proc.stderr)[-800:]
+                label = "uv pip install failed" if use_uv else "pip install failed"
+                return False, f"{label}: " + (proc.stdout + proc.stderr)[-800:]
         # Probes and tests run without network so a test that calls a live service fails.
         run_env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
         offline = ["unshare", "-rn"] if shutil.which("unshare") else []

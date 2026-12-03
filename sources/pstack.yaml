@@ -114,7 +114,7 @@ dropped:
   - claim: review should flag narrative comments, defensive code for impossible states, and dead compatibility paths
     reason: style and hardening are not findings in reviewing-code; reporting them raises the false-positive rate it is built to keep low
   - claim: designing-apis needs a second candidate shape
-    reason: already required (resource vs. operation shape in the decision brief)
+    reason: previously covered in designing-apis, which was retired on 2026-12-03 after 0.00 gain on both deepseek-flash and bare gemini-4-hydrogen (high); API contract/migration review moved to reviewing-designs
   - claim: do not weaken assertions; grade from files, not the agent's report; prompts must not name the behavior under test
     reason: already covered by writing-tests, the evaluating-skills grader, and output-evals
   - claim: recall, ketchup, automate-me, setup-pstack, make-bot-ui
