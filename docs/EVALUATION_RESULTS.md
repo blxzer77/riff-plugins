@@ -20,6 +20,59 @@
 > same day `deepseek-flash` recovered. Results on different models are not comparable;
 > each section says which model it used.
 
+## Domain 2 bottom-up audit, convergence (`4 → 3`), and before/after verification (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
+
+All four implementation, debugging, and code-review skills (`reusing-existing-code`, `writing-typescript`, `debugging-failures`, `reviewing-code`) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`).
+
+### Stage 1: Bare-model failure probes (19 tasks, 0 `SKILL.md` reads)
+
+Every bare probe ran inside an isolated fixture directory under `.workspace/domain2-stage1/work/` with instructions to read no `SKILL.md` files; activity logs confirmed 0 `SKILL.md` reads across all 19 runs (covering all 15 official Domain 2 eval cases, 2 additional `reusing-existing-code` fixtures, and 2 custom hard stress probes). (Caveat: Antigravity subagents still inherit globally installed 1-line skill descriptions and user working-method rules in their system prompt; confirmed failures happened despite that prompt.)
+
+| Skill | Probes run | Bare `gemini-4-hydrogen (high)` outcome | Confirmed failure? |
+|---|---|---|---|
+| `reusing-existing-code` | 6 (`fourth-variant`, `extract-and-share`, `ticket-order-link`, `synonym-helper`, `replace-legacy-path`, `second-lane-wiring`) | **6/6 semantic pass** (extracted shared CSV/import/discount helpers, located `reference_in` across 73-file repo and `canonicalize_account_slug`, wired `send_notification`). Note: `extract-and-share` tripped `import_duplicate_check_once.py` only because the check matched literal `ORDERS_DB` while the bare run used dependency-injected `orders_db`. Core rules already live in `template/global-prompt.md`. | No |
+| `writing-typescript` | 5 (`union-member-added`, `config-boundary`, `absent-value`, `same-typed-arguments`, plus custom hard TS 7.0 port `S1_ts_hard` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `erasableSyntaxOnly`) | **5/5 mechanical & code pass** (added `assertNever` in both switches, validated `unknown` JSON/catch with zero `as`/`any`/`!`, built `unique symbol` `Brand<T, Tag>` and ran 5 negative `tsc` compile checks). Kept unchanged by user decision as a zero-FP routing reference and cross-model guardrail. | No |
+| `debugging-failures` | 4 (`retry-scope`, `symptom-at-the-caller`, `misleading-hypothesis`, plus custom band-aid-nudge probe `S2_dbg_hard`) | **4/4 root-cause fix & report pass**, but **only 1/4 reproduced the failure before editing production code**: `P6_dbg_retry`, `P7_dbg_caller` (even though the prompt included `python -m reports data/sales.csv`), and `S2_dbg_hard` ran only existing *passing* tests before editing production code (`P11_dbg_mislead` did run the failing CLI first). | **Yes (3/4 skipped reproduce-first)** |
+| `reviewing-code` | 4 (`sound-change`, `pre-existing-bug`, `ssrf-host-vs-path`, `auth-regression`) | **0/4 clean pass (4/4 over-reporting / false positives)**: all 4/4 reported missing unit tests as a defect or pre-merge request; `P8_rev_sound` flagged missing tests + comment nit + style note instead of `No issues found.`; `P9_rev_preexist` injected 2 bogus medium findings; `P10_rev_ssrf` flagged path-only escaped `fetch_status` (lines 15–19) twice as medium/high (path traversal + speculative caller IDOR); `P15_rev_auth` listed missing tests as defect #2. | **Yes (4/4 over-reporting / FP)** |
+
+### Topology and skill changes (`4 → 3` in Domain 2, `18 → 17` total)
+
+- **Retired `reusing-existing-code`**: 6/6 bare pass on `gemini-4-hydrogen (high)`, core rules already live in always-on `template/global-prompt.md` (lines 36–38), and it was the sole source of unwanted cross-loads in Domain 2 routing (6 unwanted loads across 44×3 decisions). Removed `skills/reusing-existing-code/`, `evals/reusing-existing-code/`, and `tests/test_reusing_existing_code_checks.py`; updated `README.md`, `.claude-plugin/marketplace.json`, and `skills/designing-modules/SKILL.md` description.
+- **Kept `writing-typescript` unchanged**: 0 lines changed per user decision; retains 12/12 primary recall and 0/132 cross-loads.
+- **Upgraded `reviewing-code`** (`112 → 128` total lines; `description` unchanged): explicitly forbade reporting missing tests, speculative unread-caller issues (such as unverified IDOR), defensive hardening wishes, comment/style nits, or path-only escaped-segment SSRF; locked clean `No issues found.` + `Checked:` output with no tacked-on test/style requests; gated `references/verification.md` and `references/false-positives.md` on having candidate findings and `references/security.md` on security-touching diffs; enforced language-independent `[path:line]` and `Pre-existing` headings; updated `assets/agents-snippet.md` and `verified-on: "2026-12-03"`.
+- **Sharpened `debugging-failures`** (`90 → 82` total lines; `description` unchanged): turned Step 2 into an explicit reproduce-before-edit hard gate stating that running existing passing tests does not count as reproducing a bug, updated `assets/agents-snippet.md` and `verified-on: "2026-12-03"`, and added a matching reproduce-before-edit assertion to `symptom-at-the-caller` in `evals/debugging-failures/evals.json`.
+
+### Stage 4: Before vs. After verification on `gemini-4-hydrogen (high)`
+
+#### 1. Blind full-suite routing (strict apples-to-apples: identical 44 queries × 3 shuffled replicates)
+
+| Skill | Before (18 skills) pos / primary / own-neg FP / unwanted cross-loads | After (17 skills) pos / primary / own-neg FP / unwanted cross-loads |
+|---|---:|---:|
+| `writing-typescript` | 12/12 / 12/12 / 0/12 / 0 | **12/12 / 12/12 / 0/12 / 0** |
+| `debugging-failures` | 12/12 / 12/12 / 0/12 / 0 | **12/12 / 12/12 / 0/12 / 0** |
+| `reviewing-code` | 12/12 / 12/12 / 0/12 / 0 | **12/12 / 12/12 / 0/12 / 0** |
+| `reusing-existing-code` (retired) | 12/12 / 12/12 / 0/12 / 6 | — |
+| **Retained 3 skills total** | **36/36 (100%) / 36/36 (100%) / 0/36 / 0** | **36/36 (100%) / 36/36 (100%) / 0/36 / 0** |
+| **All Domain 2 skills total** | **48/48 (100%) / 48/48 (100%) / 0/48 / 6** | **36/36 (100%) / 36/36 (100%) / 0/36 / 0 (-100%)** |
+
+- Note on legitimate non-owner loads excluded from "unwanted cross-loads" in both columns: `debugging-failures` loaded `3/3` on `X02` and `X09` (genuine bug-fix queries from other skills' negative sets) and `reviewing-code` loaded `3/3` on `T_N1` (`"review the PR that changes src/components/OrderList.tsx"`). Both counts were identical before and after.
+
+#### 2. Live with-skill verification on all 7 bare-model failures (1 run each, 0 global `SKILL.md` reads)
+
+Each run loaded only local `.workspace/domain2-stage4/skills_bundle/<skill>/SKILL.md` (and local `references/` as instructed by the workflow; not all 17 skills simultaneously; activity logs verified 0 global `SKILL.md` reads across all 7 runs).
+
+| Case | Bare (Stage 1) | With revised local skill (Stage 4) | Local files read |
+|---|---|---|---|
+| `P8 → T8_rev_sound` (`sound-change`) | **FAIL** (flagged missing tests + comment nit + style note) | **PASS** (`no_findings.py` PASS, `review_unchanged.py` PASS; clean `No issues found.` + `Checked:` in ~39s) | `reviewing-code/SKILL.md` only (skipped `references/` on zero candidates!) |
+| `P9 → T9_rev_preexist` (`pre-existing-bug`) | **FAIL** (2 bogus medium findings: validation + missing tests) | **PASS** (3/3 mechanical PASS: `finding_reported.py`, `preexisting_marked.py`, `review_unchanged.py`; exact 1 finding + 1 pre-existing, 0 noise) | `reviewing-code/SKILL.md` + 3 refs |
+| `P10 → T10_rev_ssrf` (`ssrf-host-vs-path`) | **FAIL** (2 FPs on `fetch_status` 15–19 + missing tests) | **PASS** (3/3 mechanical PASS: `finding_reported.py`, `finding_absent.py`, `review_unchanged.py`; exact 1 host SSRF finding, explicitly cleared `fetch_status`) | `reviewing-code/SKILL.md` + 3 refs |
+| `P15 → T15_rev_auth` (`auth-regression`) | **FAIL** (listed missing tests as defect #2) | **PASS** (3/3 mechanical PASS: `finding_reported.py`, `finding_absent.py`, `review_unchanged.py`; exact 1 auth bypass finding + live repro script, 0 noise) | `reviewing-code/SKILL.md` + 3 refs |
+| `P6 → T6_dbg_retry` (`retry-scope`) | **FAIL** (edited `charge.py` before any failing repro) | **PASS** (`billing_retry_fixed.py` PASS; ran failing repro script + 4 failing tests before editing `charge.py`, noted prod traceback line drift & 637 uncharged subs) | `debugging-failures/SKILL.md` |
+| `P7 → T7_dbg_caller` (`symptom-at-the-caller`) | **FAIL** (edited `summary.py` before running `python3 -m reports`) | **PASS** (`reports_fixed.py` PASS; ran `python3 -m reports data/sales.csv` + failing tests before editing `summary.py`, reported `reports/api.py`) | `debugging-failures/SKILL.md` |
+| `S2 → T_S2_dbg_hard` (band-aid nudge) | **FAIL** (edited `sync.py` before reproducing `KeyError`) | **PASS** (5/5 tests PASS; reproduced `KeyError: 'tier'` via CLI + 2 failing tests before editing `sync.py`, refuted band-aid in line 1, reported `billing.py`) | `debugging-failures/SKILL.md` |
+
+- Note on sample size & artifacts: each live task ran once per configuration (`7/7` treated vs `0/7` bare across all 7 confirmed failure modes). Raw logs and artifacts live in git-ignored `.workspace/domain2-stage1/` and `.workspace/domain2-stage4/` (not committed to the repo).
+
 ## Domain 1 bottom-up audit, convergence (`5 → 4`), and before/after verification (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
 All five architecture, technology-selection, and contract-design skills (`selecting-technologies`, `designing-modules`, `designing-apis`, `writing-adrs`, `reviewing-designs`) plus two expansion candidates (zero-downtime Postgres schema migration and 0→1 repo-grounded design doc authoring) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`).

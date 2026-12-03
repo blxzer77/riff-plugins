@@ -1,6 +1,6 @@
 ---
 name: designing-modules
-description: Draws and enforces module boundaries in existing code. Use when splitting or extracting a module, replacing an implementation behind a seam, fixing internal or cyclic imports, adding boundary checks, weighing packages vs services, or untangling coupled code. Not for rule reuse or tech choice.
+description: Draws and enforces module boundaries in existing code. Use when splitting or extracting a module, replacing an implementation behind a seam, fixing internal or cyclic imports, adding boundary checks, weighing packages vs services, or untangling coupled code. Not for small local edits or tech choice.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-03"

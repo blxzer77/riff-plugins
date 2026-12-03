@@ -3,86 +3,78 @@ name: debugging-failures
 description: Finds and fixes the root cause of a failure. Use when something crashes, gives wrong output, fails a test or a job, or a user reports a bug whose cause is not known yet, even if they offer a guess. Not for adding features, performance tuning, flaky-test cleanup or reviewing a diff.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-16"
+  verified-on: "2026-12-03"
 ---
 
 # Debugging failures
 
-A fix is only as good as the explanation behind it. Bad fixes make the symptom go
-away without anyone being able to say why it appeared: a broader `catch`, a retry,
-a default value, a patch in the caller that displayed the wrong number. Find the
-first place the program did something wrong, show it with evidence, fix it there,
-and show that the original failure is gone.
+A fix is only as good as the observed failure it removes. Never edit production code
+on a static hunch alone, and never hide a symptom with a broader `catch`, a blind
+retry, a fallback default, or a patch in the display layer. Observe the failure
+first, trace it to the first wrong decision, fix it there, and prove the original
+failure now passes.
 
 ## Workflow
 
-- [ ] **Restate the failure.** Write down what happened and what should have
-      happened, the exact error and where it was raised, the input, and the
-      command. The reporter's guess about the cause ("probably encoding") is a
-      hypothesis to test, not a fact; when the evidence contradicts it, say so.
-- [ ] **Reproduce it before changing code.** Run the user's command or the real
-      entry point and see the reported error. If it needs conditions you lack
-      (production data, a dropped connection), build the smallest case that
-      triggers the same mechanism: one fixture row, a fake dependency that raises
-      exactly what the log shows. Put it in a test when a test can hold it, run it,
-      and see it fail for the reported reason before you edit the code.
-- [ ] **Find the cause.** Work back from the symptom to where the wrong value or
-      decision first appears. Treat each idea as a hypothesis and rule it in or out
-      by running code and reading the actual state, changing one thing at a time.
-      When a known good version exists, bisect. Stop at a decision in the code that
-      is wrong in itself, not one that only passes on an earlier mistake.
-- [ ] **Fix it at the origin.** Ask whether the state that broke the code is
-      legitimate. If it is, handle it where it broke. If it should never exist, fix
-      what produced it; a guard at the crash site only hides it.
-- [ ] **Look for the same fault elsewhere.** Search the other callers of the broken
-      code and other copies of the pattern. Name who else was affected: another
-      endpoint or job, data already written wrong, a long-running process that
-      keeps the bad state until restarted.
-- [ ] **Verify with the original reproduction.** The command or test that failed now
-      passes, for the reason you fixed, and the rest of the suite passes. If you
-      cannot rerun the original, say what you ran instead.
-
-## Do not hide the failure
-
-- Keep error handling as narrow as the problem. Retry, catch or fall back only for
-  the condition that is legitimately expected (the error the dependency marks as
-  transient), never for everything it can raise. Widening a narrow condition
-  retries declines, re-sends payments, or hides the next bug.
-- Do not get past bad input by dropping it (skipping rows, `errors="ignore"`, a
-  default value) unless the user asked for lossy behavior. A malformed record that
-  used to fail loudly must still fail.
-- Do not correct the value where it is displayed when the code producing it is
-  wrong; every other caller still gets the wrong value.
-- When evidence refutes a hypothesis, revert what it motivated. Ship only changes
-  the evidence supports.
-- If you cannot reproduce the failure, say so. Report what you tried, the leading
-  hypothesis, and what evidence would confirm it; add a diagnostic if it helps. Do
-  not present a speculative change as the fix.
+- [ ] **Restate the failure and separate guess from fact.** Record what happened vs.
+      what should have happened, the exact error and location, the input, and the
+      command. Treat the reporter's guess ("probably encoding", "just default X in
+      render.py") as an untested hypothesis; refute it explicitly in line 1 of your
+      report when evidence contradicts it.
+- [ ] **Reproduce the failure *before* editing production code (hard gate).**
+      - Running the existing passing test suite does **not** count as reproducing
+        the bug.
+      - If the report includes a failing command or entry point (for example
+        `python -m reports data/sales.csv`), run it and observe the wrong output or
+        traceback *before* touching any source file.
+      - If the failure comes from a log or external fault (dropped connection, bad
+        webhook payload), write and run a minimal failing test or script that
+        triggers the exact logged mechanism, and watch it fail for the reported
+        reason *before* editing production code.
+      - If you genuinely cannot reproduce the failure, stop and report what you
+        tried, the leading hypothesis, and what evidence is missing; do not ship a
+        speculative edit as a fix.
+- [ ] **Trace back to the origin.** Follow the bad value or decision backward from
+      the crash site to where it was first produced. Test competing hypotheses by
+      running code and inspecting real state, changing one variable at a time (or
+      bisecting when a known good commit exists). Revert any edit motivated by a
+      refuted hypothesis.
+- [ ] **Fix at the origin, not the symptom.** Ask whether the triggering state is
+      legitimate. If it is, handle it narrowly where it failed; if it should never
+      exist, fix what created it. Keep retry/catch conditions as narrow as the fault
+      (for example, retry only errors marked `transient=True`, never declines or
+      programming bugs), and do not drop bad input or add lossy defaults unless
+      explicitly asked.
+- [ ] **Check sibling callers and blast radius.** Search other callers of the faulty
+      code and copies of the pattern. Report who else was affected (other endpoints,
+      jobs, persisted bad data, or long-lived state).
+- [ ] **Verify with the exact same reproduction.** Re-run the command or test that
+      failed before your edit, confirm it now passes for the right reason, and run
+      the rest of the relevant test suite. Show before and after output.
 
 ## Report
 
 ```text
 Cause: <the wrong decision, file:line, and how the reported input reaches it>
-Evidence: <the reproduction failing before and passing after: commands and output>
-Fix: <what changed, and why there>
+Evidence: <reproduction failing before the edit, then passing after: commands and output>
+Fix: <what changed, and why there (note explicitly what stays unretried/failing if relevant)>
 Also affected: <other callers, data, processes; or "none found" and how you searched>
 Not verified: <what you could not reproduce or run>
 ```
 
-When the user's guess was wrong, say so in the first lines of the report.
+When the reporter's guess or suggested band-aid was wrong, say so in the opening line.
 
 ## Gotchas
 
-- The line in a traceback is where the failure surfaced, not where it started. An
-  unpacking error at a `split` can be a quoting rule the parser never handled.
-- A failure that appears only after a restart points at persisted state first:
-  configuration, caches, lock files, serialized data.
-- A failure that comes and goes has a condition you have not found yet: input
-  order, time, concurrency, state shared between calls or tests. Find what makes it
-  happen every time before fixing. For flaky tests, use writing-tests.
-- Line numbers in a production traceback that do not match the repository mean the
-  deployed code differs. Say so; the fix may not reach what failed.
-- A regression test that was never seen failing proves nothing about the fix.
+- A regression test that was never seen failing before the edit proves nothing about
+  the fix.
+- The traceback line is where the failure surfaced, not where it started; check the
+  parser, producer, or shared mutable state upstream.
+- Intermittent failures depend on an unisolated variable (order, time, concurrency,
+  shared state between calls); isolate a deterministic repro before fixing. For
+  flaky tests in test code, use `writing-tests`.
+- Production traceback line numbers that do not match the repository mean deployed
+  code differs; say so before claiming a fix.
 
 ## References
 
