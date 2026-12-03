@@ -37,13 +37,13 @@ impl Agent {
     }
 
     /// The `--max-bytes` to suggest, for a host that keeps less command
-    /// output than riff prints by default (design 6.2). Antigravity's limit
-    /// is undocumented; `run_command` was reported to keep 8,192 bytes
-    /// (agy 1.2.16), so stay under that until a real session says otherwise.
+    /// output than riff prints by default (design 6.2). Antigravity's
+    /// `run_command` middle-truncates around 10 KB (observed on agy 1.5.20),
+    /// so stay under that.
     fn max_output_bytes(self) -> Option<usize> {
         match self {
             Self::ClaudeCode => None,
-            Self::Antigravity => Some(8_000),
+            Self::Antigravity => Some(super::web::ANTIGRAVITY_MAX_OUTPUT_BYTES),
         }
     }
 }
@@ -701,7 +701,9 @@ mod tests {
         );
         let capped = riff_command(&fetch, Agent::Antigravity, None);
         match super::super::web::parse(&shell_words(&capped)[2..]).unwrap() {
-            super::super::web::Parsed::Run(invocation) => assert_eq!(invocation.max_bytes, 8_000),
+            super::super::web::Parsed::Run(invocation) => {
+                assert_eq!(invocation.max_bytes, Some(8_000))
+            }
             other => panic!("{other:?}"),
         }
     }

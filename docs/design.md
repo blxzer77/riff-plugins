@@ -294,10 +294,11 @@ riff 的输出进入宿主上下文后会被逐字重放，所以：
   写明省略数；抓取正文缩短，续读从截断处接着读。同一组参数下输出仍逐字节稳定。头部、`<web_content>` 包裹与续读命令各带
   一遍 URL，URL 很长而 N 很小时可能一个字的正文都放不下：这时报 `max_bytes_too_small`（退出码 2），不输出空段——空段的
   续读命令指向同一位置，照着执行会原地打转。
-- 谁来传：Claude Code 与 Codex 的默认值够用，不传。Antigravity 的上限没有核实，按那份 8,192 字节的报告保守处理（用户
-  2026-11-19 定）：`riff hook pretooluse --agent antigravity` 给出的命令带 `--max-bytes 8000`。代价是长页面多几次续读；
-  在真实会话里确认了实际上限后再调（`cli/hook.rs` 的 `max_output_bytes`）。没走拦截、模型直接敲的 `riff web` 不带这个
-  参数。
+- 谁来传：Claude Code 与 Codex 的默认值够用，不传。Antigravity 实测在 ~10 KB 处中段截断（第十节第 1 条），因此
+  `riff hook pretooluse --agent antigravity` 给出的命令带 `--max-bytes 8000`；同时 `riff web` 在未显式传 `--max-bytes`
+  且处于 Antigravity 进程环境（`ANTIGRAVITY_AGENT` 非空、且未同时出现 `CLAUDECODE` / `CODEX_SESSION_ID` / `RIFF_SESSION`）
+  或显式传 `--agent antigravity` 时，自动默认上限为 `8000` 字节（并在续读命令中延续 `--max-bytes 8000`），避免模型直接按
+  skill 敲 `riff web fetch` 时被宿主中段截断。
 
 ## 七、各 agent 的适配
 
@@ -306,7 +307,7 @@ riff 的输出进入宿主上下文后会被逐字重放，所以：
 | **pi** | TS 扩展（pi package）注册 `web_search` / `web_fetch` 两个工具，参数与 nyan 的 WebSearch / WebFetch 相同，执行时 `pi.exec("riff", [...])`（不经 shell）；附带 skill | pi 没有内置 web 工具（pi `settings.md`），riff 就是它的 web 工具 | `ctx` 里的会话标识 |
 | **Claude Code** | 插件：skill + hooks（插件只写命令，不用 `bin/` 带二进制）；SessionStart hook 传递 `session_id`（2.4）；PreToolUse hook 拦截内置 web 工具 | **拦截**（7.1）：`WebSearch` / `WebFetch` | hook 输入的 `session_id` |
 | **Codex** | 不需要插件：skill + `config.toml` 一行关闭内置 web 搜索（7.1，步骤在 `plugins/riff-web/codex.md`） | **关闭**：托管 WebSearch 不经 hook（Codex hooks 文档），拦不到，只能用配置关掉 | 宿主注入每条命令环境的 `CODEX_SESSION_ID`（2.4） |
-| **Antigravity** | 插件：skill + `hooks.json`；PreToolUse hook 拦截内置 web 工具 | **拦截**（7.1）：`search_web` / `read_url_content` | hook 输入的 `conversationId` |
+| **Antigravity** | 插件：skill + `hooks.json`；PreToolUse hook 拦截内置 web 工具 | **拦截**（7.1）：`search_web` / `read_url_content` | hook 输入的 `conversationId` 及命令环境中的 `ANTIGRAVITY_CONVERSATION_ID`（2.4） |
 
 ### 7.1 拦截宿主内置 web 工具
 
@@ -442,7 +443,8 @@ docs/design.md           本文
      必须放在仓库根而不能用子目录 symlink 指向上级 `skills/`。
    - PreToolUse deny 与改用：已实测 `search_web` 在 75 ms 内被 `riff hook pretooluse --agent antigravity` 拦截，理由里自动带
      `--session <conversation_id> --agent antigravity --max-bytes 8000`，模型随后按该命令执行 `riff web search`。
-     另注意：直接按 skill 调 `riff web fetch`（未经过 hook）不会自动加 `--max-bytes 8000`，20 KB 输出会被 `run_command` 中段截断。
+     2026-12-03 已核实 `agy 1.5.20` 会在每条 `run_command` 中注入 `ANTIGRAVITY_AGENT=1` 与 `ANTIGRAVITY_CONVERSATION_ID`；
+     `riff web` 现已据此在直调时也自动上限 8,000 字节并复用同一会话 id，不再触发 ~10 KB 中段截断。
 5. **跨平台**：Windows 上的文件锁与 0600 / 0700 权限的等价做法（nyan `docs/nyan/windows-audit.md` 可能已有结论）；macOS
    上 `pdftotext` 的来源。
 6. **PH 未核实项**（PH 第八节）与 ES 的 smoke 清单照旧，riff 不新增。

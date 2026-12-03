@@ -19,6 +19,10 @@ use crate::web::snapshot::RangeSpec;
 /// One stdout write stays under this many bytes; `--max-bytes` lowers it for
 /// a host that cuts command output shorter (design 6.2).
 pub(crate) const MAX_OUTPUT_BYTES: usize = 30_000;
+/// Antigravity's `run_command` middle-truncates around 10 KB (observed on
+/// agy 1.5.20), so cap stdout to stay inline even when `riff web` is called
+/// directly without the PreToolUse hook (design 6.2, 10.1).
+pub(crate) const ANTIGRAVITY_MAX_OUTPUT_BYTES: usize = 8_000;
 /// A floor that leaves room for page text after the header, the
 /// `<web_content>` wrapper and the continuation command of an ordinary URL.
 /// Those grow with the URL, so a long one can still need more: `render_fetch`
@@ -51,8 +55,8 @@ Commands:
 Options:
       --json             Print JSON instead of Markdown
       --timeout <secs>   Total time limit in seconds (default 15)
-      --max-bytes <n>    Keep stdout under n bytes, 2000-30000 (default 30000);
-                         for a host that cuts command output shorter
+      --max-bytes <n>    Keep stdout under n bytes, 2000-30000 (default 30000;
+                         8000 in Antigravity), for hosts that cut output shorter
       --limit <n>        search: maximum results, 1-20 (default 8)
       --allow-domain <d> search: only results from this domain (repeatable)
       --block-domain <d> search: never results from this domain (repeatable)
@@ -92,7 +96,7 @@ pub(crate) struct Invocation {
     pub command: Command,
     pub json: bool,
     pub timeout: Duration,
-    pub max_bytes: usize,
+    pub max_bytes: Option<usize>,
     pub session: Option<String>,
     pub agent: Option<String>,
 }
@@ -245,10 +249,39 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
         command,
         json,
         timeout,
-        max_bytes: max_bytes.unwrap_or(MAX_OUTPUT_BYTES),
+        max_bytes,
         session,
         agent,
     }))
+}
+
+/// Effective stdout byte cap: explicit `--max-bytes`, then `--agent`
+/// (`antigravity` caps at 8,000 bytes), then `ANTIGRAVITY_AGENT` when no other
+/// host marker is set (a nested Claude Code or Codex process inherits the
+/// parent environment), otherwise `MAX_OUTPUT_BYTES`.
+pub(crate) fn resolve_max_bytes(explicit: Option<usize>, agent: Option<&str>) -> usize {
+    if let Some(bytes) = explicit {
+        return bytes;
+    }
+    match agent {
+        Some("antigravity") => ANTIGRAVITY_MAX_OUTPUT_BYTES,
+        Some(_) => MAX_OUTPUT_BYTES,
+        None if in_antigravity_env() => ANTIGRAVITY_MAX_OUTPUT_BYTES,
+        None => MAX_OUTPUT_BYTES,
+    }
+}
+
+fn in_antigravity_env() -> bool {
+    env_non_empty("ANTIGRAVITY_AGENT")
+        && !env_non_empty("CLAUDECODE")
+        && !env_non_empty("CODEX_SESSION_ID")
+        && !env_non_empty("RIFF_SESSION")
+}
+
+fn env_non_empty(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 fn non_empty(flag: &str, value: String) -> Result<String, String> {
@@ -329,7 +362,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("decisions") {
         return super::decisions::run(&args[1..]);
     }
-    let invocation = match parse(args) {
+    let mut invocation = match parse(args) {
         Ok(Parsed::Help) => {
             print!("{HELP}");
             return 0;
@@ -340,6 +373,10 @@ pub fn run(args: &[String]) -> i32 {
             return exit::USAGE;
         }
     };
+    invocation.max_bytes = Some(resolve_max_bytes(
+        invocation.max_bytes,
+        invocation.agent.as_deref(),
+    ));
     crate::net::install_crypto_provider();
     let config = match crate::home::load_config(None) {
         Ok(config) => config,
@@ -439,7 +476,7 @@ pub(crate) async fn execute(
     let abort = AbortController::default();
     let format = Format {
         json: invocation.json,
-        max_bytes: invocation.max_bytes,
+        max_bytes: invocation.max_bytes.unwrap_or(MAX_OUTPUT_BYTES),
     };
     let work = async {
         match &invocation.command {
@@ -898,7 +935,7 @@ mod tests {
                 },
                 json: false,
                 timeout: Duration::from_secs(15),
-                max_bytes: MAX_OUTPUT_BYTES,
+                max_bytes: None,
                 session: None,
                 agent: None,
             }
@@ -909,21 +946,64 @@ mod tests {
     fn max_bytes_lowers_the_cap_and_never_raises_it() {
         assert_eq!(
             run_of(&["search", "q", "--max-bytes", "8000"]).max_bytes,
-            8_000
+            Some(8_000)
         );
         assert_eq!(
             run_of(&["fetch", "https://e.com/", "--max-bytes=2000"]).max_bytes,
-            2_000
+            Some(2_000)
         );
         assert_eq!(
             run_of(&["search", "q", "--max-bytes", "64000"]).max_bytes,
-            MAX_OUTPUT_BYTES
+            Some(MAX_OUTPUT_BYTES)
         );
         for bad in ["1999", "0", "-1", "8k", ""] {
             let error = parse(&args(&["search", "q", "--max-bytes", bad])).unwrap_err();
             assert!(error.contains("expected 2000-30000"), "{bad}: {error}");
         }
         assert!(parse(&args(&["reset", "--max-bytes", "8000"])).is_err());
+    }
+
+    #[test]
+    fn resolve_max_bytes_caps_antigravity_without_affecting_nested_hosts() {
+        use crate::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_AGENT");
+        let _claude = EnvVarGuard::unset("CLAUDECODE");
+        let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _riff = EnvVarGuard::unset("RIFF_SESSION");
+
+        assert_eq!(resolve_max_bytes(None, None), MAX_OUTPUT_BYTES);
+        assert_eq!(
+            resolve_max_bytes(None, Some("antigravity")),
+            ANTIGRAVITY_MAX_OUTPUT_BYTES
+        );
+        assert_eq!(
+            resolve_max_bytes(None, Some("claude-code")),
+            MAX_OUTPUT_BYTES
+        );
+        assert_eq!(resolve_max_bytes(Some(12_000), Some("antigravity")), 12_000);
+
+        {
+            let _agy = EnvVarGuard::set("ANTIGRAVITY_AGENT", "1");
+            assert_eq!(resolve_max_bytes(None, None), ANTIGRAVITY_MAX_OUTPUT_BYTES);
+            // Explicit flag or explicit other agent wins.
+            assert_eq!(resolve_max_bytes(Some(20_000), None), 20_000);
+            assert_eq!(resolve_max_bytes(None, Some("pi")), MAX_OUTPUT_BYTES);
+            // Nested Claude Code or Codex keeps the full 30 KB default.
+            {
+                let _claude = EnvVarGuard::set("CLAUDECODE", "1");
+                assert_eq!(resolve_max_bytes(None, None), MAX_OUTPUT_BYTES);
+            }
+            {
+                let _codex = EnvVarGuard::set("CODEX_SESSION_ID", "t-1");
+                assert_eq!(resolve_max_bytes(None, None), MAX_OUTPUT_BYTES);
+            }
+            {
+                let _riff = EnvVarGuard::set("RIFF_SESSION", "s-1");
+                assert_eq!(resolve_max_bytes(None, None), MAX_OUTPUT_BYTES);
+            }
+        }
+        assert_eq!(resolve_max_bytes(None, None), MAX_OUTPUT_BYTES);
     }
 
     #[test]

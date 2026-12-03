@@ -115,7 +115,10 @@ fn riff(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .current_dir(cwd)
         .env("RIFF_HOME", home)
         .env_remove("RIFF_SESSION")
-        .env_remove("CODEX_SESSION_ID");
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("CLAUDECODE");
     for name in [
         "https_proxy",
         "HTTPS_PROXY",
@@ -274,6 +277,9 @@ fn concurrent_processes_in_one_session_never_overspend() {
                 .env("RIFF_HOME", &home)
                 .env_remove("RIFF_SESSION")
                 .env_remove("CODEX_SESSION_ID")
+                .env_remove("ANTIGRAVITY_AGENT")
+                .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+                .env_remove("CLAUDECODE")
                 .env_remove("https_proxy")
                 .env_remove("HTTPS_PROXY")
                 .env_remove("http_proxy")
@@ -315,6 +321,9 @@ fn staggered_processes_in_one_session_never_overspend() {
             .env("RIFF_HOME", &home)
             .env_remove("RIFF_SESSION")
             .env_remove("CODEX_SESSION_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("CLAUDECODE")
             .env_remove("https_proxy")
             .env_remove("HTTPS_PROXY")
             .env_remove("http_proxy")
@@ -467,4 +476,94 @@ fn state_files_are_private() {
             assert_eq!(mode & 0o077, 0);
         }
     }
+}
+
+#[test]
+fn antigravity_env_caps_stdout_and_shares_conversation_session() {
+    let title_pad = "documentation-reference ".repeat(6);
+    let items = (0..20)
+        .map(|i| {
+            format!(
+                r#"{{"title":"Result {i:02} {title_pad}","url":"https://site-{i:02}.example/docs/reference/page-{i:02}","text":"{}"}}"#,
+                "segment content words ".repeat(40)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let body: &'static str = Box::leak(format!(r#"{{"results":[{items}]}}"#).into_boxed_str());
+    let mock = mock(body);
+    let home = home("antigravity-env");
+    configure(&home, &mock, "");
+
+    let base_cmd = |extra_args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_riff"));
+        cmd.args(extra_args)
+            .current_dir(&home)
+            .env("RIFF_HOME", &home)
+            .env_remove("RIFF_SESSION")
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("CLAUDECODE")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY");
+        cmd
+    };
+
+    // Under ANTIGRAVITY_AGENT, direct `riff web search` (no --max-bytes) caps at 8,000 bytes
+    // and picks up ANTIGRAVITY_CONVERSATION_ID as its session id.
+    let capped = base_cmd(&["web", "search", "q", "--limit", "20"])
+        .env("ANTIGRAVITY_AGENT", "1")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-42")
+        .output()
+        .unwrap();
+    assert!(capped.status.success(), "{}", stderr(&capped));
+    assert!(
+        capped.stdout.len() <= 8_000,
+        "got {} bytes",
+        capped.stdout.len()
+    );
+    let capped_text = stdout(&capped);
+    assert!(
+        capped_text.contains("to stay under 8000 bytes"),
+        "{capped_text}"
+    );
+
+    // An explicit --max-bytes overrides the Antigravity default, and `--session agy-conv-42`
+    // (as the PreToolUse hook emits) shares the exact same 2-call session budget.
+    let uncapped = base_cmd(&[
+        "web",
+        "search",
+        "q",
+        "--limit",
+        "20",
+        "--max-bytes",
+        "20000",
+        "--session",
+        "agy-conv-42",
+    ])
+    .env("ANTIGRAVITY_AGENT", "1")
+    .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+    .output()
+    .unwrap();
+    assert!(uncapped.status.success(), "{}", stderr(&uncapped));
+    assert!(
+        uncapped.stdout.len() > 8_000,
+        "expected >8000 bytes, got {}",
+        uncapped.stdout.len()
+    );
+
+    // Third call in the same Antigravity conversation hits the 2-call provider budget.
+    let third = base_cmd(&["web", "search", "q"])
+        .env("ANTIGRAVITY_AGENT", "1")
+        .env("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-42")
+        .output()
+        .unwrap();
+    assert!(!third.status.success());
+    assert!(
+        stderr(&third).contains("budget_exhausted"),
+        "{}",
+        stderr(&third)
+    );
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
 }

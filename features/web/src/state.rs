@@ -32,8 +32,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub const CWD_WINDOW: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Session ids hosts export to every shell command they run. Codex sets
-/// `CODEX_SESSION_ID` (codex-rs/core/src/exec_env.rs, rust-v0.170.0).
-pub const HOST_SESSION_VARS: [&str; 1] = ["CODEX_SESSION_ID"];
+/// `CODEX_SESSION_ID` (codex-rs/core/src/exec_env.rs, rust-v0.170.0) and
+/// Antigravity sets `ANTIGRAVITY_CONVERSATION_ID` (observed in agy 1.5.20).
+/// `CODEX_SESSION_ID` comes first so a Codex process launched inside an
+/// Antigravity session still uses its own session id.
+pub const HOST_SESSION_VARS: [&str; 2] = ["CODEX_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"];
 
 /// Session files untouched for this long are deleted on the next store.
 const SESSION_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -493,9 +496,16 @@ mod tests {
         let now = SystemTime::now();
         let _riff = EnvVarGuard::unset("RIFF_SESSION");
         let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_CONVERSATION_ID");
         let window = SessionId::resolve(None, cwd, now);
         assert!(window.as_str().starts_with("cwd-"));
         {
+            let _agy = EnvVarGuard::set("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-1");
+            assert_eq!(
+                SessionId::resolve(None, cwd, now),
+                SessionId::resolve(Some("agy-conv-1"), cwd, now)
+            );
+            // CODEX_SESSION_ID outranks ANTIGRAVITY_CONVERSATION_ID (nested Codex).
             let _codex = EnvVarGuard::set("CODEX_SESSION_ID", "019a-thread");
             assert_eq!(
                 SessionId::resolve(None, cwd, now),

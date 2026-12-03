@@ -15,9 +15,20 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 pi_pkg=${1:-}
 
 if [[ -z "$pi_pkg" ]]; then
-  for candidate in \
-    "$(dirname "$(command -v node 2>/dev/null || echo /nonexistent)")/../lib/node_modules/@earendil-works/pi-coding-agent" \
-    "$HOME/.nvm/versions/node/"*/lib/node_modules/@earendil-works/pi-coding-agent; do
+  pi_bin=$(command -v pi 2>/dev/null || true)
+  pi_real=$([[ -n "$pi_bin" ]] && readlink -f "$pi_bin" 2>/dev/null || true)
+  pi_managed_base=$([[ -n "$pi_real" ]] && dirname "$(dirname "$pi_real")" || true)
+  candidates=(
+    "$(dirname "$(command -v node 2>/dev/null || echo /nonexistent)")/../lib/node_modules/@earendil-works/pi-coding-agent"
+    "$HOME/.nvm/versions/node/"*/lib/node_modules/@earendil-works/pi-coding-agent
+  )
+  for base in "$pi_managed_base" "$HOME/.local/share/pi-coding-agent"; do
+    if [[ -n "$base" && -f "$base/install/current-version" ]]; then
+      ver=$(tr -d '[:space:]' < "$base/install/current-version")
+      candidates+=("$base/install/releases/$ver/node_modules/@earendil-works/pi-coding-agent")
+    fi
+  done
+  for candidate in "${candidates[@]}"; do
     if [[ -d "$candidate" ]]; then
       pi_pkg=$candidate
       break
@@ -30,10 +41,28 @@ if [[ -z "$pi_pkg" || ! -d "$pi_pkg" ]]; then
   exit 0
 fi
 
-for file in dist/index.d.ts node_modules/typebox/build/index.d.mts; do
-  [[ -f "$pi_pkg/$file" ]] || { echo "skip: $pi_pkg lacks $file" >&2; exit 0; }
-done
+if [[ ! -f "$pi_pkg/dist/index.d.ts" ]]; then
+  echo "skip: $pi_pkg lacks dist/index.d.ts" >&2
+  exit 0
+fi
 
+# pi 1.5.x nests typebox under pi-coding-agent/node_modules/; pi 1.6.x hoists it
+# to the sibling node_modules/ directory.
+typebox_dts=""
+for candidate in \
+  "$pi_pkg/node_modules/typebox/build/index.d.mts" \
+  "$pi_pkg/../../typebox/build/index.d.mts"; do
+  if [[ -f "$candidate" ]]; then
+    typebox_dts=$candidate
+    break
+  fi
+done
+if [[ -z "$typebox_dts" ]]; then
+  echo "skip: $pi_pkg lacks typebox/build/index.d.mts (nested or hoisted)" >&2
+  exit 0
+fi
+
+mkdir -p "$repo/target/test-tmp"
 work=$(mktemp -d "$repo/target/test-tmp/pi-tscheck.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -50,7 +79,7 @@ cat > "$work/tsconfig.json" <<EOF
     "baseUrl": ".",
     "paths": {
       "@earendil-works/pi-coding-agent": ["$pi_pkg/dist/index.d.ts"],
-      "typebox": ["$pi_pkg/node_modules/typebox/build/index.d.mts"]
+      "typebox": ["$typebox_dts"]
     }
   },
   "files": ["$repo/pi/extensions/riff-web.ts"]
