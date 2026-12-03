@@ -1,1 +1,0 @@
-STOCK: dict[str, int] = {}
