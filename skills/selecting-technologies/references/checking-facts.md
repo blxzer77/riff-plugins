@@ -1,7 +1,7 @@
 # Checking facts that age
 
 Look these up at the time of the decision and note the date. Commands and endpoints
-below were verified on 2026-11-02; if one fails, find the registry's current
+below were verified on 2026-12-03; if one fails, find the registry's current
 documentation instead of falling back to memory.
 
 ## Contents
@@ -29,8 +29,9 @@ no release for years is a problem, especially when its dependencies keep moving.
 | Go | `GET https://proxy.golang.org/<module>/@v/list`, then `.../@v/<version>.info` | `// Deprecated:` in go.mod |
 | RubyGems | `GET https://rubygems.org/api/v1/versions/<name>.json` | yanked versions |
 
-Also check whether the source repository is archived (for GitHub:
-`gh repo view <owner>/<repo> --json isArchived,pushedAt`).
+Also check whether the source repository is archived (via its host page,
+`GET https://api.github.com/repos/<owner>/<repo>` checking `archived` and
+`pushed_at`, or the host's CLI if installed).
 
 ## Package identity
 
@@ -57,13 +58,19 @@ recommendation.
 
 ## Model IDs
 
-Use the provider's own pages, checked now:
+Check the provider's official model and deprecation pages (or `GET /v1/models`
+with a key) at decision time — never pick or trust a model ID from memory.
+A model listed as deprecated already has a shutdown schedule; do not start new
+code on it, and warn the user with the date if existing code pins one. Cloud
+hosts (Bedrock, Vertex AI, Microsoft Foundry) keep their own IDs and retirement
+dates; check that platform's table.
 
-- Anthropic: models overview (`https://platform.claude.com/docs/en/models/overview`),
-  model deprecations (`https://platform.claude.com/docs/en/about-claude/model-deprecations`),
-  or the Models API (`GET /v1/models`) with a key. A model listed as deprecated
-  already has a retirement date; do not start new code on it. On Bedrock or
-  Vertex AI, use that platform's IDs and lifecycle, which differ.
+- **Anthropic**: `https://platform.claude.com/docs/en/models/overview` and
+  `https://platform.claude.com/docs/en/about-claude/model-deprecations`
+- **OpenAI**: `https://developers.openai.com/api/docs/models` and
+  `https://developers.openai.com/api/docs/deprecations`
+- **Google Gemini API**: `https://aistudio.google.com/docs/models` and
+  `https://aistudio.google.com/docs/deprecations`
 - Other providers publish equivalent model and deprecation pages; use theirs.
 
 If the page cannot be reached, leave the model ID in one configurable place and

@@ -70,7 +70,7 @@ target one client.
 
 ```yaml
 ---
-name: designing-apis            # = directory name; lowercase, digits, single hyphens; ≤ 64
+name: designing-modules         # = directory name; lowercase, digits, single hyphens; ≤ 64
 description: <see below>        # ≤ 1024 characters by spec, aim for ≤ 300; no angle brackets
 license: Apache-2.0             # optional
 compatibility: Requires git.    # optional, only for real environment requirements

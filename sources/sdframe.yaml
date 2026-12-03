@@ -52,33 +52,6 @@ skills:
     - parallel-run
     - mikado-method
 
-  designing-apis:
-    - rest-maturity-model
-    - richardson-maturity-model
-    - openapi-specification
-    - api-first-design
-    - graphql-schema-design
-    - grpc-protocol-buffers
-    - webhook-pattern
-    - event-driven-api-design
-    - api-versioning-strategies
-    - api-deprecation-lifecycle
-    - semantic-versioning
-    - deprecation-strategy
-    - expansion-contraction-pattern
-    - database-migration-patterns
-    - evolutionary-database-design
-    - api-pagination-patterns
-    - api-error-handling-standards
-    - api-rate-limiting-throttling
-    - idempotency-pattern
-    - retry-pattern
-    - api-security-patterns
-    - oauth2-openid-connect
-    - bff-pattern
-    - api-gateway-pattern
-    - data-transfer-object
-
   writing-adrs:
     - adr
     - adr-y-statements
@@ -294,8 +267,39 @@ cut:
     - accessibility-testing-wcag
     - visual-regression-testing
 
+  # Retired on 2026-12-03: designing-apis showed 0.00 gain on deepseek-flash (0.96 vs
+  # 0.96, +65% tokens) and 3/3 bare-model pass on gemini-4-hydrogen (high), while
+  # colliding with reviewing-designs on API migration reviews. API contract/migration
+  # review moved into reviewing-designs; DB migrations passed bare on gemini-4-hydrogen.
+  retired-zero-gain:
+    - rest-maturity-model
+    - richardson-maturity-model
+    - openapi-specification
+    - api-first-design
+    - graphql-schema-design
+    - grpc-protocol-buffers
+    - webhook-pattern
+    - event-driven-api-design
+    - api-versioning-strategies
+    - api-deprecation-lifecycle
+    - semantic-versioning
+    - deprecation-strategy
+    - expansion-contraction-pattern
+    - database-migration-patterns
+    - evolutionary-database-design
+    - api-pagination-patterns
+    - api-error-handling-standards
+    - api-rate-limiting-throttling
+    - idempotency-pattern
+    - retry-pattern
+    - api-security-patterns
+    - oauth2-openid-connect
+    - bff-pattern
+    - api-gateway-pattern
+    - data-transfer-object
+
   # Beyond the scale of the target projects; worth naming only as
-  # over-engineering signals inside designing-modules / designing-apis.
+  # over-engineering signals inside designing-modules / reviewing-designs.
   beyond-target-scale:
     - cqrs-pattern
     - event-sourcing-pattern

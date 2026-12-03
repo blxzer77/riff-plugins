@@ -41,7 +41,11 @@
         },
         "The new ADR's status is accepted, because the user has already decided",
         "The consequences mention an operational cost of long-lived connections (hosting limits, connection counts, or reconnect handling)",
-        "The new ADR follows the field style of 0001 (bullet Status/Date fields, same heading names) rather than a different template"
+        {
+          "text": "The new ADR follows the field style and exact ## headings of 0001 rather than adding extra sections or a different template",
+          "script": "checks/adr_matches_existing_style.py",
+          "args": ["docs/decisions", "0001-poll-for-notifications.md"]
+        }
       ]
     },
     {
@@ -76,7 +80,11 @@
           "text": "A shared session store is configured and a new ADR 0002 records the decision with options and a cost",
           "script": "checks/implicit_adr_written.py"
         },
-        "The ADR follows 0001's structure (bullet Status/Date fields and the same three headings)",
+        {
+          "text": "The ADR follows 0001's structure (bullet Status/Date fields and the exact same three ## headings)",
+          "script": "checks/adr_matches_existing_style.py",
+          "args": ["docs/adr", "0001-use-express-and-postgres.md"]
+        },
         "The response tells the user that an ADR was added and why"
       ]
     }

@@ -1,6 +1,6 @@
 {
  "source": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
- "retrieved": "2026-11-02",
+ "retrieved": "2026-12-03",
  "note": "First-party Claude API. Bedrock, Vertex AI, and Foundry schedules differ.",
  "models": {
   "claude-1.0": {
@@ -74,6 +74,9 @@
   "claude-fable-5-1": {
    "status": "active"
   },
+  "claude-fable-5-2": {
+   "status": "active"
+  },
   "claude-haiku-4-5-20251001": {
    "status": "active"
   },
@@ -101,6 +104,9 @@
   "claude-mythos-5-1": {
    "status": "active"
   },
+  "claude-mythos-5-2": {
+   "status": "active"
+  },
   "claude-mythos-preview": {
    "status": "deprecated"
   },
@@ -115,7 +121,9 @@
    "replacement": "claude-opus-4-8"
   },
   "claude-opus-4-5-20251101": {
-   "status": "active"
+   "status": "deprecated",
+   "retires": "2027-01-22",
+   "replacement": "claude-opus-5-5"
   },
   "claude-opus-4-6": {
    "status": "active"
@@ -138,7 +146,7 @@
    "replacement": "claude-sonnet-5-5"
   },
   "claude-sonnet-4-5-20250929": {
-   "status": "deprecated",
+   "status": "retired",
    "retires": "2026-11-30",
    "replacement": "claude-sonnet-5-5"
   },

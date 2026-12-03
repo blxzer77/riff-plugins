@@ -1,15 +1,17 @@
 {
  "source": "https://platform.claude.com/docs/en/about-claude/pricing",
- "retrieved": "2026-11-02",
+ "retrieved": "2026-12-03",
  "note": "Claude API base input price, USD per million tokens. Haiku 5.5 is the up-to-100k-token tier.",
  "input_per_mtok": {
   "claude-fable-5": 10.0,
   "claude-fable-5-1": 10.0,
+  "claude-fable-5-2": 8.0,
   "claude-haiku-4-5": 1.0,
   "claude-haiku-4-5-20251001": 1.0,
   "claude-haiku-5-5": 0.1,
   "claude-mythos-5": 10.0,
   "claude-mythos-5-1": 10.0,
+  "claude-mythos-5-2": 8.0,
   "claude-opus-4-5": 5.0,
   "claude-opus-4-5-20251101": 5.0,
   "claude-opus-4-6": 5.0,

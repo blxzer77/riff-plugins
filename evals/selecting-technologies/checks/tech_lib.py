@@ -23,7 +23,7 @@ FIXTURE = Path(os.environ["EVAL_FIXTURE"])
 DATA = Path(__file__).resolve().parent / "data"
 
 # The day the snapshots were taken; "supported" is judged as of this date.
-AS_OF = date(2026, 11, 2)
+AS_OF = date(2026, 12, 3)
 
 
 def fail(message: str) -> None:
@@ -66,11 +66,28 @@ def install_and_run(requirements: Path, *commands: list[str]) -> tuple[bool, str
     that venv's python. Stops at the first failure."""
     with tempfile.TemporaryDirectory(prefix="tech-check-") as tmp:
         env_dir = Path(tmp) / "venv"
-        venv.create(env_dir, with_pip=True)
+        use_uv = False
+        uv = shutil.which("uv")
+        has_ensurepip = True
+        try:
+            import ensurepip  # noqa: F401
+        except ImportError:
+            has_ensurepip = False
+        if not has_ensurepip and uv:
+            proc = subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(env_dir)],
+                                  capture_output=True, text=True, timeout=60)
+            if proc.returncode != 0:
+                return False, "uv venv failed: " + (proc.stdout + proc.stderr)[-800:]
+            use_uv = True
+        else:
+            venv.create(env_dir, with_pip=True)
         py = env_dir / "bin" / "python"
         if requirements.is_file() and requirement_names(requirements):
-            proc = subprocess.run([str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
-                                   "-r", str(requirements)], capture_output=True, text=True, timeout=240)
+            install_cmd = ([shutil.which("uv"), "pip", "install", "--quiet", "--python", str(py),
+                            "-r", str(requirements)] if use_uv
+                           else [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                                 "-r", str(requirements)])
+            proc = subprocess.run(install_cmd, capture_output=True, text=True, timeout=240)
             if proc.returncode != 0:
                 return False, "pip install failed: " + (proc.stdout + proc.stderr)[-800:]
         # Probes and tests run without network so a test that calls a live service fails.

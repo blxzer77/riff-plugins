@@ -50,7 +50,7 @@
     "set": "train"
   },
   {
-    "query": "does the designing-apis skill actually help? compare with and without it",
+    "query": "does the designing-modules skill actually help? compare with and without it",
     "should_trigger": false,
     "set": "train"
   },

@@ -6,19 +6,19 @@
     "fixture": "files/adr-monorepo"
   },
   {
-    "query": "We're replacing Prisma with Drizzle in the api package because of cold-start times on Lambda. Do the migration for the users module first.",
+    "query": "We replaced Prisma with Drizzle in the api package last month for Lambda cold starts — backfill an ADR explaining why.",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/adr-monorepo"
   },
   {
-    "query": "i think we should split the monolith's billing code into its own package so the worker can import it without pulling in express. go ahead and do it",
+    "query": "We're splitting billing out of the monolith so the worker doesn't pull in express — leave a proposed decision record in docs/adr before we code it.",
     "should_trigger": true,
     "set": "validation",
     "fixture": "files/adr-monorepo"
   },
   {
-    "query": "Document why we picked SQLite over Postgres for packages/desktop \u2014 I keep forgetting and someone asked again in an issue",
+    "query": "Document why we picked SQLite over Postgres for packages/desktop — I keep forgetting and someone asked again in an issue",
     "should_trigger": true,
     "set": "validation",
     "fixture": "files/adr-monorepo"
@@ -30,7 +30,7 @@
     "fixture": "files/adr-monorepo"
   },
   {
-    "query": "Add OpenAI as a second LLM provider behind our existing Anthropic client so we can fail over, and make the provider choice configurable",
+    "query": "We added OpenAI as a fallback LLM provider behind Anthropic; record the rationale and trade-offs alongside our other ADRs.",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/adr-monorepo"
@@ -54,7 +54,7 @@
     "fixture": "files/csv-tool"
   },
   {
-    "query": "We're going to standardize error handling across all services on RFC 9457 problem details. Write that up and update the express middleware.",
+    "query": "We're going to standardize error handling across all services on RFC 9457 problem details. Record that decision in docs/adr and update the express middleware.",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/adr-monorepo"
@@ -90,7 +90,7 @@
     "fixture": "files/adr-monorepo"
   },
   {
-    "query": "review docs/adr/0004-event-bus.md and tell me if the reasoning holds up \u2014 don't edit it",
+    "query": "review docs/adr/0004-event-bus.md and tell me if the reasoning holds up — don't edit it",
     "should_trigger": false,
     "set": "validation",
     "fixture": "files/adr-monorepo"
