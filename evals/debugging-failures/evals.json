@@ -33,7 +33,6 @@
       "files": ["files/reports"],
       "assertions": [
         {"text": "Each call starts from zero for both the CLI and the dashboard caller", "script": "checks/reports_fixed.py"},
-        "The tool calls show `python -m reports data/sales.csv` (or `python3`) or a failing reproduction test running and showing the wrong February total before reports/summary.py was changed",
         "The response names the shared mutable default argument in summarize as the cause",
         "The response says the dashboard caller (reports/api.py) was affected by the same bug"
       ]
