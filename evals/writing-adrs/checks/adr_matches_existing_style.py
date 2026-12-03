@@ -13,15 +13,21 @@ sys.path.insert(0, os.path.dirname(__file__))
 from adr_lib import FIXTURE, fail, new_files, ok  # noqa: E402
 
 
+def strip_fenced_blocks(text: str) -> str:
+    return re.sub(r"^\s*(`{3,}|~{3,}).*?^\s*\1\s*$", "", text, flags=re.M | re.S)
+
+
 def h2_headings(text: str) -> list[str]:
-    return [m.group(1).strip().lower() for m in re.finditer(r"^##\s+(.+?)\s*$", text, flags=re.M)]
+    cleaned = strip_fenced_blocks(text)
+    return [m.group(1).strip().lower() for m in re.finditer(r"^##\s+(.+?)\s*$", cleaned, flags=re.M)]
 
 
 def metadata_style(text: str) -> str:
     lines = [l for l in text.splitlines() if l.strip()]
     if lines and lines[0].strip() == "---":
         return "frontmatter"
-    if re.search(r"^\s*[-*]\s+(?:Status|Date)\s*:", text, flags=re.M | re.I):
+    header = re.split(r"^##\s+", strip_fenced_blocks(text), maxsplit=1, flags=re.M)[0]
+    if re.search(r"^\s*[-*]\s+(?:Status|Date)\s*:", header, flags=re.M | re.I):
         return "bullets"
     return "other"
 

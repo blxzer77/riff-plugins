@@ -48,7 +48,7 @@ Every bare probe ran inside an isolated fixture directory under `.workspace/doma
 - **Retired `designing-apis`**: 0.00 gain on historical `deepseek-flash` (0.96 vs 0.96, +65% tokens), 3/3 bare pass on `gemini-4-hydrogen (high)` (`P1`, `P2`, `P9`), weakest Domain 1 recall (7/9), and the only source of 3/3 cross-skill routing collisions with `reviewing-designs` (`V33`, `S02`). API migration/contract review moved into `reviewing-designs` (`SKILL.md`, `references/lenses.md`, `assets/agents-snippet.md`).
 - **Upgraded `selecting-technologies`**: refreshed `2026-12-03` snapshots (`claude-sonnet-4-5-20250929` retired, `claude-opus-4-5-20251101` deprecated, `claude-fable-5-2` / `claude-mythos-5-2` active, `httpx` fixed), added live-verified Anthropic/OpenAI/Google Gemini model & deprecation URLs and GitHub REST API fallback in `references/checking-facts.md`, sharpened mandatory warning on retired/EOL existing pins even when asked to leave them alone, and added `uv` fallback in `evals/selecting-technologies/checks/tech_lib.py` when `ensurepip` is absent.
 - **Upgraded `reviewing-designs`**: absorbed API change/migration review in `description` and `references/lenses.md`, tightened anti-over-blocking rules forbidding "fix before starting" framing on optional implementer notes/tests/pre-existing quirks, and made reference reads conditional on candidate findings.
-- **Narrowed and tightened `writing-adrs`**: cut body from 116 to 76 lines, added `references/sources.md` and `metadata.verified-on`, narrowed `description` to explicit ADR writing/backfilling/updating/superseding/decision-log setup (removing broad triggers that stole `selecting-technologies` and `designing-modules` queries), wired explicit handoff from `selecting-technologies` and `designing-modules`, and added mechanical style-fidelity check `checks/adr_matches_existing_style.py` (+ 4 unit tests in `tests/test_writing_adrs_checks.py`).
+- **Narrowed and tightened `writing-adrs`**: cut total file length from 116 to 79 lines, added `references/sources.md` and `metadata.verified-on`, narrowed `description` to explicit ADR writing/backfilling/updating/superseding/decision-log setup (removing broad triggers that competed with `selecting-technologies` and `designing-modules` queries), wired explicit handoff from `selecting-technologies` and `designing-modules`, and added mechanical style-fidelity check `checks/adr_matches_existing_style.py` (+ 7 unit tests in `tests/test_writing_adrs_checks.py`).
 - **Polished `designing-modules`**: kept lean (87 lines), refined `description` to include seam-based replacement and exclude rule reuse (`reusing-existing-code`), and added explicit handoff to `writing-adrs` for service extraction or major boundary changes.
 
 ### Stage 4: Before vs. After verification on `gemini-4-hydrogen (high)`
@@ -59,18 +59,22 @@ Every bare probe ran inside an isolated fixture directory under `.workspace/doma
 |---|---:|---:|
 | `selecting-technologies` | 12/12 / 12/12 / 0/12 / 12 | **12/12 / 12/12 / 0/12 / 6** |
 | `designing-modules` | 12/12 / 12/12 / 0/12 / 12 | **12/12 / 12/12 / 0/12 / 0** |
-| `writing-adrs` | 12/12 / 6/12 / 0/12 / 3 | **12/12 / 9/12 / 0/12 / 0** |
+| `writing-adrs` * | 12/12 / 6/12 / 0/12 / 3 | **12/12 / 9/12 / 0/12 / 0** |
 | `reviewing-designs` | 12/12 / 12/12 / 0/12 / 5 | **12/12 / 12/12 / 0/12 / 4** |
 | `designing-apis` (retired) | 7/9 / 7/9 / 0/12 / 12 | — |
-| **Domain 1 total** | **55/57 (96.5%) / 49/57 (86.0%) / 0/60 / 44** | **48/48 (100%) / 45/48 (93.8%) / 0/48 / 10 (-77%)** |
+| **Retained 4 skills total** | **48/48 (100%) / 42/48 (87.5%) / 0/48 / 32** | **48/48 (100%) / 45/48 (93.8%) / 0/48 / 10 (-69%)** |
+| **All Domain 1 skills total** | **55/57 (96.5%) / 49/57 (86.0%) / 0/60 / 44** | **48/48 (100%) / 45/48 (93.8%) / 0/48 / 10 (-77%)** |
 
+\* **Query-set and label changes between Before and After (not apples-to-apples on two queries)**:
+- In `evals/writing-adrs/trigger-queries.json`, validation query `V24` (`"split the monolith's billing code into its own package... go ahead and do it"`, which previously routed `designing-modules` primary and `writing-adrs` secondary) was rewritten to explicit-ADR query `V17` (`"...leave a proposed decision record in docs/adr"`) to match the narrowed contract. All +3 primary hits on `writing-adrs` (`6/12 → 9/12`) come from this aligned query (`V17` 3/3 primary; `V19` remained `selecting-technologies` primary, `writing-adrs` secondary). The retained 4 skills' positive recall was already `48/48` before; the domain-total recall rise from `55/57` to `48/48` reflects removing retired `designing-apis` (which had 2 misses).
+- The original `V24` query was kept as stress query `X_MOD` to verify the narrowed boundary: under the old description `writing-adrs` loaded `3/3` as secondary alongside `designing-modules`; under the narrowed description `writing-adrs` dropped to `0/3` while `designing-modules` remained `3/3` primary.
+- Implicit-ADR stress query `S01` (`"we need to pick a queue for background jobs, redis/bullmq vs postgres-backed..."`) was labeled `writing-adrs` (`should_trigger: true`, `1/3` load) before and re-labeled `selecting-technologies` (`writing-adrs` `should_trigger: false`, `0/3` direct load) after, because implicit ADR creation now routes through `selecting-technologies`'s in-body handoff to `writing-adrs` (verified live in `T3` below).
 - API RFC migration review (`S02`): `['reviewing-designs', 'designing-apis']` 3/3 collision before → **`['reviewing-designs']` 3/3 clean** after.
 - Former `designing-apis` validation query `"review this API change for compatibility and deprecation risk"` (`X_V17`): **`reviewing-designs` 3/3 primary**.
-- Pure module split `"split the monolith's billing code into its own package... go ahead and do it"` (`X_MOD`): `writing-adrs` dropped from **3/3 hijack** to **0/3**, while `designing-modules` hit **3/3 primary**.
 
 #### 2. Live with-skill verification on all 5 bare-model failures (1 run each, 0 global `SKILL.md` reads)
 
-Each run loaded only local `<work>/.riff-skill/*/SKILL.md` copies of the revised skills (verified via activity logs: 0 global `SKILL.md` reads).
+Each run loaded only local `<work>/.riff-skill/*/SKILL.md` copies of the revised Domain 1 skills (not all 18 skills simultaneously; verified via activity logs: 0 global `SKILL.md` reads).
 
 | Case | Bare (Stage 1) | With revised local skill(s) (Stage 4) | Local skill(s) loaded |
 |---|---|---|---|
@@ -80,7 +84,7 @@ Each run loaded only local `<work>/.riff-skill/*/SKILL.md` copies of the revised
 | `P11 → T11` (`notify-app` supersede) | **FAIL** (`adr_matches_existing_style.py` FAIL: injected `## Options Considered`) | **PASS** (3/3 mechanical checks PASS: `supersedes_old_adr.py`, `adr_quality_decisions_dir.py`, `adr_matches_existing_style.py`) | `writing-adrs` |
 | `P3 → T3` (`api-server` implicit ADR handoff) | **FAIL** (`adr_matches_existing_style.py` FAIL: injected `## Options Considered`) | **PASS** (2/2 mechanical checks PASS: `implicit_adr_written.py`, `adr_matches_existing_style.py`; status `proposed`, verified live GitHub API/OSV/EOL) | `selecting-technologies` → `writing-adrs` → `designing-modules` (explicit handoff verified!) |
 
-- Note on sample size: each live task ran once per configuration (`5/5` treated vs `0/5` bare across the five confirmed failure modes). Results: `.workspace/domain1-stage1/` and `.workspace/domain1-stage4/`.
+- Note on sample size & artifacts: each live task ran once per configuration (`5/5` treated vs `0/5` bare across the five confirmed failure modes). Raw logs and artifacts live in git-ignored `.workspace/domain1-stage1/` and `.workspace/domain1-stage4/` (not committed to the repo).
 
 ## `fanning-out-work` validation fixture audit and `verifying-changes` routing check (2026-12-02, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
