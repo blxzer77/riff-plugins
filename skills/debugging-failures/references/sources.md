@@ -1,7 +1,8 @@
 # Sources
 
 pstack (`cursor/plugins`, MIT) prompted the skill; the practices are rewritten here
-and checked against the published sources below. Read on 2026-11-16.
+and checked against the published sources below. Originally read on 2026-11-16;
+`git-bisect` documentation and all URLs below were re-verified on 2026-12-04.
 
 | Source | What this skill takes from it |
 |---|---|

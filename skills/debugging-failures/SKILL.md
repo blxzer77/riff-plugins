@@ -3,7 +3,7 @@ name: debugging-failures
 description: Finds and fixes the root cause of a failure. Use when something crashes, gives wrong output, fails a test or a job, or a user reports a bug whose cause is not known yet, even if they offer a guess. Not for adding features, performance tuning, flaky-test cleanup or reviewing a diff.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-16"
+  verified-on: "2026-12-04"
 ---
 
 # Debugging failures
@@ -30,7 +30,11 @@ and show that the original failure is gone.
       decision first appears. Treat each idea as a hypothesis and rule it in or out
       by running code and reading the actual state, changing one thing at a time.
       When a known good version exists, bisect. Stop at a decision in the code that
-      is wrong in itself, not one that only passes on an earlier mistake.
+      is wrong in itself, not one that only passes on an earlier mistake. Read
+      `references/isolation-and-bisect.md` when the cause is not obvious from the
+      traceback—such as regressions across many commits, large failing inputs,
+      intermittent or concurrency bugs, or failures that appear only in CI or after
+      a restart; skip for small single-file bugs with a clear reproduction.
 - [ ] **Fix it at the origin.** Ask whether the state that broke the code is
       legitimate. If it is, handle it where it broke. If it should never exist, fix
       what produced it; a guard at the crash site only hides it.
@@ -86,5 +90,6 @@ When the user's guess was wrong, say so in the first lines of the report.
 
 ## References
 
-- `references/sources.md` — the debugging literature this skill follows.
+- `references/isolation-and-bisect.md` — read when hunting regressions across many commits (`git bisect run`), shrinking large failing inputs, isolating non-obvious persisted/environment state, or diagnosing concurrency and production-only bugs; skip for small single-file bugs with a clear reproduction.
+- `references/sources.md` — the debugging literature this skill follows; read only when auditing citations.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on debugging defaults.
