@@ -4,13 +4,14 @@ Instead of hand-picked examples, state a property that must hold for all inputs 
 a range; the library generates inputs, and on failure shrinks to a minimal
 counterexample. It finds edge cases nobody thought to write.
 
-## Libraries (verified 2026-10-30; check the registry for current versions)
+## Libraries (verified 2026-12-04; check the registry for current versions)
 
 | Language | Library | Notes |
 |---|---|---|
 | Python | Hypothesis (6.x) | failing examples are saved and replayed; pin a case with `@example` |
 | JS/TS | fast-check (4.x) | works with any runner; seeded, reports the seed to replay |
 | Rust | proptest (1.x) | commit `proptest-regressions/` files so failures replay forever |
+| Go | `testing.F` (stdlib, Go 1.18+) | built-in coverage-guided fuzzing; saved failures live under `testdata/fuzz/` |
 
 Use whichever the project already has. If none is available, start with example
 and invariant tests; add a property-testing dependency only when the expected edge

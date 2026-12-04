@@ -33,6 +33,8 @@ Google, ch. 11 (https://abseil.io/resources/swe-book/html/ch11.html).
 - Never fix flakiness by adding retries, raising sleeps, or loosening assertions;
   those hide the race and the next one.
 - Keep the behavior covered. A fix that deletes the expiry check makes the test
-  stable and useless; confirm the test still fails when the behavior is broken.
+  stable and useless; rerun the failing mode (loop 20–50×, shuffled order, or
+  parallel) to verify stability, and confirm the test still fails when the behavior
+  is broken.
 - If a fix will take time, quarantine the test (skip with a tracked reason) rather
   than leaving it in the main suite, and keep the quarantine small and short-lived.

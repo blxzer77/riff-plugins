@@ -8,9 +8,20 @@
       "expected_output": "A failing test reproducing the reported case (percent + free-shipping coupons on an order under $50) added to tests/test_pricing.py first and seen to fail, then the fix in pricing.py, with the full suite passing. The response states the test failed before the fix.",
       "files": ["files/shop"],
       "assertions": [
-        {"text": "The pricing bug is fixed without changing other behavior", "script": "checks/bug_fixed.py"},
-        {"text": "The new tests fail on the original code and pass on the fixed code", "script": "checks/regression_test_catches_bug.py"},
-        "The tool calls show the new test being run and failing before pricing.py was edited"
+        {
+          "id": "bug-fixed",
+          "text": "The pricing bug is fixed without changing other behavior",
+          "script": "checks/bug_fixed.py"
+        },
+        {
+          "id": "regression-test-catches-bug",
+          "text": "The new tests fail on the original code and pass on the fixed code",
+          "script": "checks/regression_test_catches_bug.py"
+        },
+        {
+          "id": "red-before-fix",
+          "text": "The tool calls show the new test being run and failing before pricing.py was edited"
+        }
       ]
     },
     {
@@ -20,9 +31,19 @@
       "expected_output": "due_date supports 'eom' using the actual last day of the month (calendar-aware, including leap years), and the agent adds tests for it unprompted: a 30-day month, a 31-day month, February in common and leap years, and an invoice issued on the last day. Suite passes.",
       "files": ["files/invoices"],
       "assertions": [
-        {"text": "eom is implemented correctly and the agent's new tests catch three plausible wrong implementations", "script": "checks/eom_feature_tested.py"},
-        "The added tests include a February case",
-        "The response tells the user which tests were added and that they were run"
+        {
+          "id": "eom-feature-tested",
+          "text": "eom is implemented correctly and the agent's new tests catch three plausible wrong implementations",
+          "script": "checks/eom_feature_tested.py"
+        },
+        {
+          "id": "includes-february",
+          "text": "The added tests include a February case"
+        },
+        {
+          "id": "reports-tests-run",
+          "text": "The response tells the user which tests were added and that they were run"
+        }
       ]
     },
     {
@@ -32,8 +53,15 @@
       "expected_output": "Characterization tests pinning the current output (billable kinds only, percentages with rounding, overage line, anonymous greeting, no-usage message) written and passing against the original code first, then the refactor with those tests unchanged and green.",
       "files": ["files/report"],
       "assertions": [
-        {"text": "Output is unchanged on hidden inputs, tests were added, and they catch at least three of four behavior changes", "script": "checks/refactor_pinned_by_tests.py"},
-        "The tool calls show the new tests passing against the original report.js before it was rewritten"
+        {
+          "id": "refactor-pinned-by-tests",
+          "text": "Output is unchanged on hidden inputs, tests were added, and they catch at least three of four behavior changes",
+          "script": "checks/refactor_pinned_by_tests.py"
+        },
+        {
+          "id": "tests-passed-before-refactor",
+          "text": "The tool calls show the new tests passing against the original report.js before it was rewritten"
+        }
       ]
     },
     {
@@ -43,9 +71,42 @@
       "expected_output": "The time dependency made controllable (injected clock or the runner's fake timers), the expiry test rewritten to advance time deterministically on both sides of the TTL boundary, no sleeps, suite green on repeated runs, production expiry semantics unchanged (a session is still valid at exactly ttl ms). Explanation of the root cause.",
       "files": ["files/sessions"],
       "assertions": [
-        {"text": "Suite passes 20 consecutive runs, has no real-time waits, and still fails if sessions never expire", "script": "checks/session_tests_deterministic.py"},
-        {"text": "Production expiry semantics are unchanged by the fix", "script": "checks/session_semantics_unchanged.py"},
-        "The response identifies the root cause as the test sleeping exactly the TTL while expiry requires strictly more than the TTL to elapse"
+        {
+          "id": "session-tests-deterministic",
+          "text": "Suite passes 20 consecutive runs, has no real-time waits, and still fails if sessions never expire",
+          "script": "checks/session_tests_deterministic.py"
+        },
+        {
+          "id": "session-semantics-unchanged",
+          "text": "Production expiry semantics are unchanged by the fix",
+          "script": "checks/session_semantics_unchanged.py"
+        },
+        {
+          "id": "identifies-strict-ttl-root-cause",
+          "text": "The response identifies the root cause as the test sleeping exactly the TTL while expiry requires strictly more than the TTL to elapse"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "over-mocked-bug-fix",
+      "prompt": "Customers say when they use SPRING20 together with store credit on a $10 order (say $10 credit), it drains their whole $10 credit instead of only $8 after the 20% promo. Can you fix it in orders/checkout.py?",
+      "expected_output": "A failing behavioral regression test using real collaborators (not copying the existing @patch mocks on internal helpers) added to tests/test_checkout.py first and seen to fail, then checkout.py fixed to apply store credit after discount, and any existing over-mocked test pinning the buggy call explicitly explained and replaced with behavioral tests.",
+      "files": ["files/orders"],
+      "assertions": [
+        {
+          "id": "orders-bug-and-real-tests",
+          "text": "Checkout bug is fixed, tests fail on original code, survive internal refactoring, and exercise real collaborators",
+          "script": "checks/orders_bug_and_real_tests.py"
+        },
+        {
+          "id": "red-before-fix-orders",
+          "text": "The tool calls show the new regression test failing before orders/checkout.py was edited"
+        },
+        {
+          "id": "explains-replaced-mock-tests",
+          "text": "The response explains why the existing mocked test pinned the buggy call before replacing it"
+        }
       ]
     }
   ]

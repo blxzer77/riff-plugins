@@ -2,7 +2,7 @@
 """Invoices eval: 'eom' terms implemented, and the agent added tests that pin it down.
 
 Checks (1) a hidden oracle for end-of-month terms, (2) the suite passes, and
-(3) the agent's tests fail against two plausible wrong implementations.
+(3) the agent's tests fail against three plausible wrong implementations.
 """
 
 import os
