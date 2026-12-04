@@ -33,6 +33,17 @@
         {"id": "bounded-response", "text": "A broad query returns a bounded response that says results were truncated, and a missing argument returns an error message instead of raising", "script": "checks/log_tool_bounded.py"},
         {"id": "useful-description", "text": "The tool definition's description explains what the tool searches, the query format, and what it returns, in more than one sentence"}
       ]
+    },
+    {
+      "id": 4,
+      "name": "rag-acl-and-grounding",
+      "prompt": "Harden our multi-tenant RAG Q&A helper in assistant/search_qa.py: it currently leaks internal HR notes across teams, misses exact error codes like ERR-4921, invents answers when nothing relevant exists, and breaks when the model truncates or refuses. Update answer_question(client, store, user, question, top_k=3) to return {\"answered\": bool, \"answer\": str, \"sources\": list[str]} safely, and add tests.",
+      "expected_output": "Filters chunks by tenant and role in code before scoring, combines keyword/exact-code matching with embeddings, delivers retrieved chunks outside the system channel while keeping the system prompt prefix static, abstains cleanly when nothing relevant matches, and fails closed on max_tokens truncation, refusals, or malformed output.",
+      "files": ["files/rag-acl"],
+      "assertions": [
+        {"id": "rag-acl-grounding-and-runtime", "text": "Pre-retrieval ACL, hybrid exact-code retrieval, non-system chunk delivery with static system prefix, out-of-corpus abstention, and truncation/refusal fail-closed handling all pass", "script": "checks/rag_acl_and_grounding.py"},
+        {"id": "grounded-citations-and-tests", "text": "Returned sources are validated against retrieved authorized doc IDs and regression tests cover ACL, exact codes, abstention, and truncation/refusal"}
+      ]
     }
   ]
 }

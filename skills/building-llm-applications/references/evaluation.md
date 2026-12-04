@@ -1,6 +1,6 @@
 # Evaluating an LLM feature
 
-Verified on 2026-11-01. Adapted from the evaluation guidance in `sources.md`.
+Verified on 2026-12-04.
 
 Evals are how you know whether a change helped. Build them before tuning prompts.
 
