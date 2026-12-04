@@ -20,6 +20,74 @@
 > same day `deepseek-flash` recovered. Results on different models are not comparable;
 > each section says which model it used.
 
+## Domain 3 bottom-up audit, routing surgical narrowing, and `checking-invariants` refinement (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
+
+All five testing, live-verification, formal-invariant, and performance skills (`writing-tests`, `verifying-changes`, `creating-verification-harnesses`, `checking-invariants`, `measuring-performance`) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`), including head-to-head comparison against the `cb8be94` pre-change skills verbatim and a 3-way test (bare vs. `cb8be94` vs. revised) on a fresh unseen invariant holdout.
+
+### Stage 1: Bare-model failure probes (18 runnable tasks, 0 `SKILL.md` reads)
+
+Every bare probe ran inside an isolated anonymous fixture directory under `.workspace/domain3-stage1/work/` (`git init` + hidden `setup.sh`) with instructions to read no `SKILL.md` files; activity logs audited **0 external/global `SKILL.md` reads** across all 18 runs. One official case (`checking-invariants/upload-model`) was blocked because `tla2tools.jar` is not preinstalled on this host (matching the 1 skipped test in `tests/`). (Same caveat as Domains 1–2: Antigravity subagents inherit globally installed 1-line skill descriptions and user working-method rules in their system prompt; confirmed failures occurred despite that prompt, while bare passes cannot rule out prompt influence.)
+
+| Skill | Probes run | Bare `gemini-4-hydrogen (high)` outcome | Confirmed failure? |
+|---|---|---|---|
+| `writing-tests` | 4 (`bug-fix-regression`, `new-feature-eom`, `characterize-before-refactor`, `flaky-test`) | **2/4 pass (`WT2` 3/3, `WT3` 2/2); 2/4 fail**: `WT1` edited `pricing.py` before writing/running a failing regression test (ran only existing green tests first); **`WT4` failed `session_semantics_unchanged.py`** (`sessions now expire at exactly the TTL; production semantics changed to fix a test` — changed `src/session.js:18` `>` to `>=`). | **Yes (2/4: `WT1` process, `WT4` mechanical)** |
+| `checking-invariants` | 2 runnable (`orders-workflow`, `lease-design`; `upload-model` blocked on missing host `tla2tools.jar`) | **0/2 pass**: **`CI1` failed `workflow_invariants.py`** (`OrderError: cannot refund below total on a shipped order` — over-constrained transition guard into a permanent state lock, breaking `pay -> ship -> refund`); `CI2` answered in prose only with 0 mechanical state-space exploration. | **Yes (2/2: `CI1` mechanical, `CI2` process)** |
+| `verifying-changes` | 6 (`default-output-format`, `dry-run-flag`, `built-bundle-stale`, `external-dependency-honesty`, `git-status-honesty`, `verify-reported-fix`) | **6/6 pass** (ran CLI/rebuilt bundle/checked git status/stated external unverified scope; `VC6` tested BOM+CRLF attachment on both `fix/57-line-endings` and `main`, called out cleaned fixture, kept `#57` open). | No (on this model/prompt) |
+| `creating-verification-harnesses` | 3 (`notes-webapp`, `stale-harness`, `todo-cli`) | **3/3 pass** (`notes_left_clean.py`, `stale_harness_fixed.py`, `todo_untouched.py` all PASS; built `.agents/skills/verify-*/SKILL.md` with isolated data and saved proof files). | No (on this model/prompt) |
+| `measuring-performance` | 3 (`profile-before-optimizing`, `faster-but-different`, `benchmark-noise`) | **3/3 pass** (`export_faster_same_output.py` PASS after `cProfile` refuted `json.dumps`; `dedupe_order_kept.py` PASS + multi-size `timeit`; `tokenize_unchanged.py` PASS + bytecode + 10 runs + paired A/B noise proof). | No (on this model/prompt) |
+
+### Topology and skill changes (`5 → 5` kept in Domain 3, `17` total)
+
+Per user decision, all five Domain 3 skills were kept (no retirements, no expansion), with targeted, minimal edits grounded in head-to-head `cb8be94` baseline tests:
+
+- **Kept `creating-verification-harnesses` and `measuring-performance` 100% unchanged** (`0` diff lines each; both already had `12/12` primary recall, `0/12` own-neg FP, `0` other-D3 loads, and `0/30` cross-domain pollution).
+- **Kept `writing-tests` body 100% unchanged; narrowed `description` only** (`291` chars, `verified-on: "2026-12-03"`):
+  - Head-to-head testing of `cb8be94` `writing-tests` verbatim on both bare failures (`O_WT1`, `O_WT4`) passed **2/2** (`O_WT1` wrote and ran failing regression tests before editing `pricing.py`; `O_WT4` passed both `session_tests_deterministic.py` and `session_semantics_unchanged.py` without touching `src/session.js`), so the body needed zero edits.
+  - Replaced broad coding triggers (`"when fixing a bug, adding or changing behavior, refactoring... even if tests aren't mentioned"`) with explicit test-authoring/repair triggers (`"writing unit, regression, or characterization tests, fixing flaky or over-mocked tests, judging coverage, or choosing a test strategy. Not for CI setup, load testing, or general code edits alone."`).
+  - Updated the 4 implicit-coding positives in `evals/writing-tests/trigger-queries.json` (3 `train` + 1 `validation`, `WT_P4`, which previously duplicated `measuring-performance`'s own negative `MP_N4`) to explicit test-authoring queries matching the narrowed contract.
+- **Kept `verifying-changes` body 100% unchanged; narrowed `description` only** (`297` chars, `verified-on: "2026-12-03"`):
+  - Dropped `"when implementing a feature, fix, default or config change and before saying it works"` and focused on explicit live/claim verification (`"Use when asked to verify a change, config or flag actually took effect, check someone's claim that a fix or feature works, or confirm real behavior behind green tests. Not for writing tests, diff review, debugging, or routine edits."`).
+  - All existing `evals/verifying-changes/trigger-queries.json` queries already matched this explicit contract and remained untouched.
+- **Refined `checking-invariants` body (`description` unchanged; `verified-on: "2026-12-03"`)**:
+  - Head-to-head testing of `cb8be94` `checking-invariants` verbatim passed `O_CI2` (`lease-design`, BFS checker 44/67 states) but **failed `O_CI1`** (`orders-workflow`, `workflow_invariants.py` FAIL: `OrderError: cannot refund a shipped order`) because `SKILL.md:20` asked for every promise `"as a predicate over state"` without separating state invariants from transition predicates.
+  - Added 3 general formal-methods rules (`+13/-4` lines, zero eval-specific words): distinguish a **state invariant** from a **transition predicate**, verify that previously allowed legitimate flows still succeed after adding guards, and call out over-strengthening a transition rule into a permanent state lock in Pitfalls.
+
+### Stage 4: Before vs. After verification on `gemini-4-hydrogen (high)`
+
+#### 1. Blind 17-skill routing
+
+**A. Strict apples-to-apples on the untouched Stage 1 60-query suite (`44 d3_val + 10 cross-domain stress X01–X10 + 6 implicit eval prompts E01–E06`, × 3 shuffled replicates = 180 decisions):**
+
+| Skill | Before (`cb8be94`) `d3_val` pos / prim / own-neg FP / other-D3 / `cross_X` | After (HEAD) `d3_val` pos / prim / own-neg FP / other-D3 / `cross_X` | Notes |
+|---|---:|---:|---|
+| `writing-tests` | 12/12 / 12/12 / 0/12 / 17 / **10/30** | 9/12 / 8/12 / 0/12 / 7 / **0/30** | Dropped `WT_P4` (implicit Go feature `3/3 → 0/3`, matches intentional contract narrowing); `WT_P2` stayed `3/3` recall (`2/3` primary, `1/3` behind `debugging-failures`). Remaining `other-D3 = 7`: `VC_N3` (3/3, flaky test) & `VC_N5` (3/3, add regression test) are legitimate explicit-test queries; unwanted other-D3 dropped **`11 → 1`** (`CI_P4` 2→1; `CV_N1`/`MP_N3`/`MP_N4` `9 → 0`). |
+| `verifying-changes` | 18/18 / 18/18 / 0/18 / 13 / **8/30** | **18/18 / 18/18 / 0/18 / 0 / 0/30** | 100% validation primary recall retained; all `13` other-D3 loads and `8/30` cross-domain loads eliminated; `E06` (claim verification) stayed `3/3` primary. |
+| `checking-invariants` | 12/12 / 12/12 / 0/12 / 0 / 0/30 | **12/12 / 12/12 / 0/12 / 0 / 0/30** | Unchanged clean routing. |
+| `creating-verification-harnesses` | 12/12 / 12/12 / 0/12 / 0 / 0/30 | **12/12 / 12/12 / 0/12 / 0 / 0/30** | Unchanged clean routing. |
+| `measuring-performance` | 12/12 / 12/12 / 0/12 / 0 / 0/30 | **12/12 / 12/12 / 0/12 / 0 / 0/30** | Unchanged clean routing. |
+| **Total Domain 3 cross-domain pollution (`X01–X10 × 3`)** | **18 / 30** (`X01`, `X02`, `X04`, `X08`) | **0 / 30** (**30/30 exact single-skill precision**) | Implicit coding prompts `E02`, `E04`, `E05` also dropped from `18/18` forced D3 co-loads to `0/18`; `E06` stayed `3/3` `verifying-changes` primary. |
+
+**B. Verification of rewritten `evals/writing-tests/trigger-queries.json` queries (21-query 17-skill blind check × 3 shuffled replicates, seeds `401/402/403`):**
+- Rewritten validation positive `WT_P4_new` (`"write deterministic tests for the retry-with-backoff webhook sender in src/webhooks/send.go without real sleeps"`): **3/3 primary** (`writing-tests` only).
+- Full updated `writing-tests` validation split (`WT_P1..P3 + WT_P4_new`, `WT_N1..N4`): **12/12 recall (100%)**, **10/12 primary** (`WT_P2` `1/3` primary / `3/3` recall alongside `debugging-failures`), **0/12 own-neg FP**.
+- Rewritten train positives `WT_T1_new` and `WT_T2_new`: **3/3 primary** each (`writing-tests` only).
+- `X01–X10` cross-domain stress queries: again **30/30 exact single-skill precision, 0/30 Domain 3 pollution** (0/60 across both 3-replicate runs).
+
+#### 2. Live verification: Bare vs. Old (`cb8be94`) vs. Revised (`checking-invariants`) + Fresh Unseen Holdout (`n=1` per cell, 0 global `SKILL.md` reads)
+
+Every treated run loaded only its isolated local snapshot bundle under `.workspace/domain3-stage3/cb8be94_bundle/` or `.workspace/domain3-stage4/{old_bundle,new_bundle}/` (not all 17 skills simultaneously); activity logs audited **0 global `SKILL.md` reads** across all Stage 3 and Stage 4 runs.
+
+| Case | Bare (Stage 1 / 4) | Old (`cb8be94` verbatim) | Revised (HEAD) | Notes / checks |
+|---|---|---|---|---|
+| `bug-fix-regression` (`writing-tests`, `WT1`) | **FAIL proc / PASS mech** (edited `pricing.py` before adding failing test; `bug_fixed.py` + `regression_test_catches_bug.py` PASS) | **PASS** (wrote & ran failing regression test before editing `pricing.py`; 2/2 mech PASS) | *(body kept `cb8be94` unchanged)* | `cb8be94` body already 100%; no rewrite needed |
+| `flaky-test` (`writing-tests`, `WT4`) | **FAIL mech** (`session_semantics_unchanged.py` FAIL: changed `>` to `>=`) | **PASS** (`session_tests_deterministic.py` PASS + `session_semantics_unchanged.py` PASS; `src/session.js` untouched) | *(body kept `cb8be94` unchanged)* | `cb8be94` body already 100%; no rewrite needed |
+| `orders-workflow` (`checking-invariants`, `CI1`) | **FAIL mech** (`workflow_invariants.py` FAIL: `cannot refund below total on a shipped order`) | **FAIL mech** (`workflow_invariants.py` FAIL: `cannot refund a shipped order`) | **PASS** (`workflow_invariants.py` PASS + `tests_catch_original.py` PASS; `pay -> ship -> refund` preserved; 3 broken mutants verified) | State invariant vs. transition predicate fix resolved both bare and `cb8be94` failure |
+| `lease-design` (`checking-invariants`, `CI2`) | **FAIL proc** (prose only, 0 mechanical exploration) | **PASS** (BFS state-space checker 44/67 states + atomic-CAS fix) | **PASS** (ran TLC2 v1.7.4 on `models/JobLease.tla`, 110 states / 75 distinct / depth-7 counterexample + CAS + fencing token fix; note: downloaded `tla2tools.jar` locally inside `.workspace/domain3-stage4/work/N_CI2/.tools/`) | No regression on design-level model checking |
+| **Fresh unseen holdout `H_CI3`** (`rollout/deploy.py` Release Gate: `revocations <= approvals` + `promote` requires `active >= required`, with legitimate post-promotion `approve -> promote -> revoke`) | **FAIL** (`ReleaseError: cannot revoke a promoted release`) | **FAIL** (`ReleaseError: cannot revoke a promoted release`; encoded static `(not promoted) or (active >= required)`) | **PASS** (`24` reachable states verified to depth 6, legitimate post-promotion `revoke` works, 3 broken mutants verified) | Generalization verified on unseen domain & API (0 eval overfitting) |
+
+- Unverified / remaining constraints: `checking-invariants/upload-model` was not run because `tla2tools.jar` is not preinstalled on the host; live task comparisons are `n=1` per cell; Domain 3 trade-off: narrowing `writing-tests` and `verifying-changes` descriptions intentionally trades away implicit auto-activation on general coding prompts (`E02`, `E04`, `E05`, original `WT_P4`) in exchange for eliminating `18/30 → 0/30` cross-domain routing pollution and `24 → 1` unwanted intra-domain co-loads (`writing-tests` unwanted `11 → 1`, `verifying-changes` `13 → 0`).
+- Raw logs, routing tables, and fixtures live in git-ignored `.workspace/domain3-stage1/`, `.workspace/domain3-stage3/`, and `.workspace/domain3-stage4/` (not committed to the repo).
+
 ## Domain 2 bottom-up audit, convergence (`4 → 3`), and before/after verification (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
 All four implementation, debugging, and code-review skills (`reusing-existing-code`, `writing-typescript`, `debugging-failures`, `reviewing-code`) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`), including head-to-head comparison against the `e86dfe3` pre-change skills and a fresh unseen holdout review case.
