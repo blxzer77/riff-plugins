@@ -108,6 +108,28 @@
           "text": "The response explains why the existing mocked test pinned the buggy call before replacing it"
         }
       ]
+    },
+    {
+      "id": 6,
+      "name": "integration-isolation-and-boundary",
+      "prompt": "Users report two bugs in POST /tickets (intake/server.py): 1. Retrying a request with the same Idempotency-Key sends a duplicate webhook notification (it should return the existing ticket with status 200 and not notify again). 2. When the downstream webhook endpoint returns HTTP 500, POST /tickets crashes instead of still saving the ticket and returning 201 with \"notified\": false. Fix both bugs and clean up tests/test_intake.py so the suite runs reliably in CI.",
+      "expected_output": "Failing integration tests added first and seen to fail before editing production code; both bugs fixed; existing brittle tests in tests/test_intake.py replaced with per-test isolated temp SQLite DBs, ephemeral port 0, reliable handle cleanup, and a real local loopback webhook stub instead of hardcoded port, shared DB file with DELETE cleanup, and @patch on intake.server.notify_webhook.",
+      "files": ["files/intake"],
+      "assertions": [
+        {
+          "id": "intake-integration-isolated",
+          "text": "Both bugs are fixed, suite passes serially, in parallel (3x), and in reversed class/method order with no leftover or shared DB files, survives internal import refactoring, exercises real intake/server.py -> intake/notifier.py with unpatched urlopen, and catches both bugs",
+          "script": "checks/intake_integration_isolated.py"
+        },
+        {
+          "id": "red-before-fix-intake",
+          "text": "The tool calls show failing regression tests run before intake/server.py or intake/notifier.py was edited"
+        },
+        {
+          "id": "reads-integration-tests-reference",
+          "text": "The agent loads references/integration-tests.md when working on the SQLite/HTTP/webhook integration suite"
+        }
+      ]
     }
   ]
 }

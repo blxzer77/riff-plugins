@@ -82,6 +82,9 @@ claim tests pass without running them; if you cannot run them, say so.
 - **Deterministic and hermetic.** No real sleeps, wall-clock time, unseeded
   randomness, network, or shared mutable state across tests. Inject a clock or
   use the runner's fake timers; build fresh state per test.
+- **Minimal, explicit test data.** Prefer small builders/factories with valid
+  defaults and pass only the fields the assertion depends on; avoid giant shared
+  fixtures that couple unrelated tests together.
 
 ## Choosing the level and test doubles
 
@@ -132,6 +135,9 @@ on routine bug fixes or single-module refactors.
 
 - `references/flaky-tests.md` — read when diagnosing or fixing a test that passes
   and fails without code changes.
+- `references/integration-tests.md` — read when writing or fixing tests that touch
+  a database, filesystem, local HTTP/network server, background jobs, or external
+  API boundaries (skip for pure-logic unit tests).
 - `references/property-based-testing.md` — read when adding or changing parsers,
   serializers, encoders, math, data transformations, or other code with a clear
   invariant (skip for routine refactors or plain example tests).
