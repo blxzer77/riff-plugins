@@ -92,4 +92,6 @@ and prints a matrix of owner skill against the skills actually loaded, then list
 positive queries another skill also or instead took, and negative queries their
 owner took. Read those rows before changing a description: a query two skills both
 serve is not a failure, and the fix for a real overlap is usually a "Not for" clause
-on both sides, not a longer description.
+on both sides, not a longer description. When reporting suite co-loading, separate
+the count of polluted routing decisions from total extra skill loads—never divide
+load counts by a decision denominator.

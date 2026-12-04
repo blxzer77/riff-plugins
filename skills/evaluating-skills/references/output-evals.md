@@ -40,6 +40,9 @@ python3 scripts/run_evals.py --skill <skill-dir> --agent <agent> [--model <m>]
 
 - Baseline is `without_skill` for a new skill. When revising, snapshot first
   (`cp -r <skill-dir> <workspace>/skill-snapshot`) and pass `--baseline old_skill`.
+- Before rewriting an existing skill's body to fix `without_skill` failures, run
+  the current version verbatim on those cases; if it already passes them, do not
+  edit the body for those failures.
 - Each run gets a fresh sandbox and a clean agent context; the user's global
   instructions and other skills must not load. Read the Agent adapters reference
   before choosing an adapter or interpreting its logs.
@@ -127,7 +130,8 @@ Revise using three signals together: failed assertions, human feedback, and
 transcripts (they show *why*: ignored instructions, wasted steps, missed references).
 
 - Generalize. The skill will see thousands of prompts; a patch for one case that
-  reads like the eval prompt is overfitting.
+  reads like the eval prompt is overfitting. Check body edits on at least one
+  structurally distinct holdout case, not just a renamed copy of a training fixture.
 - Remove before adding. If transcripts show wasted work, cut the instruction causing
   it. If pass rate plateaus while rules grow, the skill is over-constrained.
 - Explain the reason behind each rule rather than escalating emphasis.

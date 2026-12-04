@@ -97,6 +97,11 @@ situations, including ones where the user never names the domain>. Not for
 - Describe intents and situations, not internal mechanics or file formats.
 - Be explicit about indirect triggers ("…or when a bug fix is about to ship
   without a test"). Agents under-load skills more often than they over-load them.
+- Balance indirect triggers against suite-wide co-loading: avoid blanket verbs
+  ("when changing any code") that fire alongside unrelated skills. If you narrow a
+  companion skill to explicit requests, have the main workflow skill name it at the
+  handoff step (with a fallback when it is not installed) and keep the narrowed
+  skill's body and evals aligned.
 - Do not list eval queries or keyword dumps; generalize to the category.
 
 ## Body

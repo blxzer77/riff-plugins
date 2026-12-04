@@ -1,6 +1,6 @@
 # riff-plugins 项目交接（原 riff-skills）
 
-> 最后更新：2026-11-16
+> 最后更新：2026-11-16（历史交接快照，下方目录与技能清单已过时；当前现役 17 个技能请以 [README.md](../README.md) 为准，最新 6 域评测记录见 [EVALUATION_RESULTS.md](EVALUATION_RESULTS.md)）
 > 当前分支：`main`
 > 用途：个人项目，不属于公司/BayDeer 工程规范仓库。
 

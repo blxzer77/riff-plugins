@@ -72,11 +72,11 @@ Write: both clients read 100 before either writes, and 140 is paid out.
   state but not the shared store, and a `Retry` path from where the code retries.
 - **Messages.** Keep a set (or a bag) of messages in flight; delivery is an action
   that may pick any message, so reordering and duplicates come for free.
-- **End states.** Add a `Done` action that leaves `vars` unchanged, or pass `-deadlock`.
-- **Bounds.** Keep constants small; use `CONSTRAINT` (e.g. `retries <= 3`) for unbounded counters.
-- **Transition predicates.** `INVARIANT` checks state predicates only (no primed
-  vars). Check step rules with `PROPERTY` (`[][Act => Guard]_vars`) or pre/post
-  comparison in a code enumerator.
+- **End states.** Add a guarded `Done` action (as above), or pass `-deadlock`.
+- **Bounds.** Keep constants small; bound counters with `CONSTRAINT` (`retries <= 3`).
+- **Transition predicates.** `INVARIANT` checks state predicates only (no primes).
+  Check step rules with `PROPERTY` over state change (`[][(~x /\ x') => Guard]_vars`,
+  not `Act => Guard` if `Act` embeds `Guard`) or pre/post checks in an enumerator.
 
 ## Config file
 
@@ -84,7 +84,7 @@ Write: both clients read 100 before either writes, and 140 is paid out.
 CONSTANTS Workers = {w1, w2}     \* model values: bare names
 SPECIFICATION Spec               \* or INIT Init and NEXT Next
 INVARIANT TypeOK Safe            \* state predicates
-PROPERTY StepRule                \* optional: action property, e.g. [][Act => Guard]_vars
+PROPERTY StepRule                \* optional: e.g. [][(~x /\ x') => Guard]_vars
 CONSTRAINT Bound                 \* optional: do not explore past this predicate
 ```
 
