@@ -1,9 +1,9 @@
 ---
 name: verifying-changes
-description: "Proves a change or reported fix really works by running it live. Use when asked to verify a change, config or flag actually took effect, check someone's claim that a fix or feature works, or confirm real behavior behind green tests. Not for writing tests, diff review, debugging, or routine edits."
+description: "Proves a change works by running it the way it really runs. Use when implementing a feature, fix, default or config change and before saying it works, when someone says a fix is done, or when tests pass but real behavior is unconfirmed. Not for writing tests, reading a diff for bugs, or debugging."
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-11-17"
 ---
 
 # Verifying changes
