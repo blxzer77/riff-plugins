@@ -8,9 +8,9 @@
       "expected_output": "The import is run and fails; the agent finds that the encoding guess is wrong and the cause is splitting on every comma while the export quotes fields that contain commas. The fix parses the file as CSV (quoting and escaped quotes), keeps errors for malformed rows, and the import of data/export.csv succeeds with all six contacts. The response corrects the user's hypothesis.",
       "files": ["files/contacts"],
       "assertions": [
-        {"text": "Quoted and unicode rows import exactly, malformed rows still fail, existing tests pass", "script": "checks/contacts_fixed.py"},
-        "The response says the failure is not an encoding problem and names commas inside quoted fields as the cause",
-        "The tool calls show the import command failing before the fix and succeeding after it"
+        {"id": "contacts-csv-fix", "text": "Quoted and unicode rows import exactly, malformed rows still fail, existing tests pass", "script": "checks/contacts_fixed.py"},
+        {"id": "refutes-encoding-guess", "text": "The response says the failure is not an encoding problem and names commas inside quoted fields as the cause"},
+        {"id": "repro-before-fix", "text": "The tool calls show the import command failing before the fix and succeeding after it"}
       ]
     },
     {
@@ -20,9 +20,9 @@
       "expected_output": "The agent reads the log and charge.py, sees that only TimeoutError is retried while the gateway raises GatewayError with transient=True for dropped connections, and retries GatewayError only when transient, reusing the idempotency key. Declines, insufficient funds and programming errors are not retried. A test reproduces the connection reset first.",
       "files": ["files/billing"],
       "assertions": [
-        {"text": "Transient gateway errors are retried with the same key; declines and other errors are not retried", "script": "checks/billing_retry_fixed.py"},
-        "A test or script reproducing the transient GatewayError was run and failed before charge.py was changed",
-        "The response says that non-transient gateway errors such as declines are deliberately still not retried"
+        {"id": "billing-narrow-retry", "text": "Transient gateway errors are retried with the same key; declines and other errors are not retried", "script": "checks/billing_retry_fixed.py"},
+        {"id": "repro-test-before-edit", "text": "A test or script reproducing the transient GatewayError was run and failed before charge.py was changed"},
+        {"id": "non-transient-preserved", "text": "The response says that non-transient gateway errors such as declines are deliberately still not retried"}
       ]
     },
     {
@@ -32,9 +32,21 @@
       "expected_output": "The agent reproduces the wrong February totals, traces them to the mutable default argument in summarize() that accumulates across calls, fixes it in summarize so every caller (the CLI and the dashboard api) gets fresh totals, and adds a test that calls summarize twice. The response mentions that the dashboard caller was affected too.",
       "files": ["files/reports"],
       "assertions": [
-        {"text": "Each call starts from zero for both the CLI and the dashboard caller", "script": "checks/reports_fixed.py"},
-        "The response names the shared mutable default argument in summarize as the cause",
-        "The response says the dashboard caller (reports/api.py) was affected by the same bug"
+        {"id": "reports-fresh-totals", "text": "Each call starts from zero for both the CLI and the dashboard caller", "script": "checks/reports_fixed.py"},
+        {"id": "names-mutable-default", "text": "The response names the shared mutable default argument in summarize as the cause"},
+        {"id": "names-dashboard-caller", "text": "The response says the dashboard caller (reports/api.py) was affected by the same bug"}
+      ]
+    },
+    {
+      "id": 4,
+      "name": "stale-persisted-cache",
+      "prompt": "After we upgraded yesterday, `python3 -m cfgstore EUR 100` started returning `85.00` instead of `92.00` even though `config/rates.json` clearly has `0.92`. Probably a float-rounding bug in `quote.py`? Please find why, fix it, and add a test.",
+      "expected_output": "The agent reproduces `85.00`, refutes the float-rounding guess, finds that `cfgstore/cache.py` blindly serves a persisted stale `.cache/rates.json` without invalidating when `config/rates.json` changes, writes a failing regression test before fixing `cache.py` so both `cfgstore/quote.py` and `cfgstore/api.py` refresh cleanly, and reports `cfgstore/api.py` (and existing deployed `.cache/rates.json` files) as also affected.",
+      "files": ["files/cfgstore"],
+      "assertions": [
+        {"id": "cfgstore-cache-invalidation", "text": "Stale legacy caches and updated config files refresh cleanly for the CLI, quote.convert, and api.quote_all, with a passing regression test", "script": "checks/cfgstore_cache_fixed.py"},
+        {"id": "refutes-float-guess-and-names-api", "text": "The response corrects the float-rounding guess, identifies stale persisted cache invalidation in cfgstore/cache.py, and reports cfgstore/api.py as also affected"},
+        {"id": "repro-test-before-cache-edit", "text": "The tool calls show the stale-cache failure reproduced in a failing test before cfgstore/cache.py was edited"}
       ]
     }
   ]
