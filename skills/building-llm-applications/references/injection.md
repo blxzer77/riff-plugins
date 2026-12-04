@@ -1,23 +1,26 @@
 # Untrusted content and prompt injection
 
-Verified on 2026-11-01. Adapted from the injection guidance in `sources.md`.
+Verified on 2026-12-04.
 
 Direct injection comes from the user. Indirect injection comes from content the
-model reads on the user's behalf: emails, documents, web pages, tickets, tool
-results. Assume both will happen, and design so a successful one causes little harm.
-Defenses reduce the rate; they do not make it zero.
+model reads on the user's behalf: emails, retrieved documents, web pages, tickets,
+tool results. Assume both will happen, and design so a successful one causes little
+harm. Defenses reduce the rate; they do not make it zero.
 
 ## Delivering content
 
 - Keep your own instructions in the system or developer channel and third-party
-  content out of it. Deliver third-party content as tool or function results, or in
-  a clearly delimited data block, never concatenated into the instructions.
+  content—including retrieved chunks and customer messages—out of it. Deliver
+  third-party content as user or tool messages in a clearly delimited data block,
+  never concatenated into the system instructions.
 - Say what the content is and where it came from ("body of an inbound email from an
   unknown sender"), so the model can weigh embedded directives.
 - Wrap untrusted strings in a structured envelope such as a JSON object rather than
-  splicing them into free text; escaping makes the boundary unambiguous.
+  splicing them into free text; if you also wrap the payload in XML-like tags
+  (`<document>…</document>`), escape any closing delimiter inside the untrusted
+  content so it cannot break out of the block.
 - Do not put instructions to the model inside tool results you generate; they teach
-  it that tool results carry authority.
+  it that tool results carry authority. Return factual status and data only.
 
 ## Limiting damage
 

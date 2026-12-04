@@ -1,6 +1,6 @@
 # Designing tools for a model
 
-Verified on 2026-11-01. Adapted from the tool-design guidance in `sources.md`.
+Verified on 2026-12-04.
 
 A tool is an interface for a non-deterministic caller. Design it the way you would
 for a capable new colleague who reads only the description.
@@ -25,7 +25,9 @@ for a capable new colleague who reads only the description.
 - Name parameters unambiguously (`user_id`, not `user`; `start_date_iso`, not
   `date`). Make wrong calls hard: absolute paths instead of relative, enums instead
   of free text, required fields for anything the tool cannot guess.
-- Validate arguments in code before executing, and authorize the action there.
+- Validate arguments in code before executing, authorize the action there, and guard
+  mutating tools with an idempotency key or duplicate-action check so retries or
+  repeated model calls do not apply the same side effect twice.
 
 ## Responses
 
