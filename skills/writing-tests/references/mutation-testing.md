@@ -5,13 +5,13 @@ return a constant) and runs the tests against each. If the tests still pass, tha
 mutant **survived**: there is behavior no test checks. It is the honest answer to
 "are these tests good enough?", which coverage cannot give.
 
-## Tools (verified 2026-10-30; check the registry for current versions)
+## Tools (verified 2026-12-04; check the registry for current versions)
 
 | Language | Tool | Scope to a change |
 |---|---|---|
 | JS/TS | StrykerJS (`@stryker-mutator/core`) | `npx stryker run --incremental` reuses previous results and tests only changed code |
 | Rust | cargo-mutants | `cargo mutants --in-diff <diff-file>` tests only mutants in the diff |
-| Python | mutmut | `mutmut run "<module pattern>"`; no diff mode, scope by module |
+| Python | mutmut | `mutmut run "<module pattern>"` (no diff mode, scope by module; defaults to `pytest`, writes to `mutants/`, commit before `mutmut apply`) |
 | Python | cosmic-ray | configure modules in the session config |
 
 ## How to use it

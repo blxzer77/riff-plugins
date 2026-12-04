@@ -21,6 +21,10 @@ def run(cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(CMD, cwd=cwd, capture_output=True, text=True, timeout=120)
 
 
+if not (WORKDIR / "tests").is_dir():
+    print("FAIL: tests/ directory missing")
+    sys.exit(1)
+
 after = run(WORKDIR)
 if after.returncode != 0:
     print("FAIL: test suite does not pass on the agent's final code")
