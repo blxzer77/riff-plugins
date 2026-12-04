@@ -17,12 +17,11 @@ counterexample you can replay or a pass whose bounds you can state.
 ## Workflow
 
 - [ ] **State the promise.** Write it once in the words of the person who relies on
-      it ("a job never runs on two workers at once") and once as a predicate.
-      Distinguish a **state invariant** (must hold in every reachable state) from a
-      **transition predicate** (must hold at the step an action fires, without
-      forbidding later legitimate actions). Name the bad state or bad transition
-      exactly. Never weaken the promise to make a check pass, and do not
-      over-strengthen a transition rule into a permanent state lock.
+      it ("a job never runs on two workers at once") and once as a predicate: a
+      **state invariant** if it must hold in every reachable state, or a
+      **transition predicate** if it only constrains when an action may fire. Name
+      the bad state or bad transition exactly. Never weaken the promise to make a
+      check pass.
 - [ ] **Pick the cheapest tool that answers the question.** If the repository
       already has a model or a checker, use and extend it.
 
@@ -46,9 +45,7 @@ counterexample you can replay or a pass whose bounds you can state.
       wrong. If every step can happen, it is a bug. For a design not built yet, give
       the interleaving in the design's own terms.
 - [ ] **Fix, then update the model from the code.** Change the code, then make the
-      model describe the fixed code, then rerun. Also check that previously allowed
-      legitimate flows still succeed after adding guards (blocking valid lifecycle
-      transitions hides over-constraining). Do not shape the model by what makes
+      model describe the fixed code, then rerun. Do not shape the model by what makes
       it pass. Change the promise only when it changed on purpose, and cite the
       evidence (a spec, a ticket, the owner's words).
 - [ ] **Leave it runnable.** One command, a pinned tool version, a run short enough
@@ -92,9 +89,9 @@ Rerun: <one command>
   action, or add a constraint to get green; fix the code or show the model wrong.
 - After a change, a check that passes at once may have lost the ability to fail.
   Break the new code on purpose and confirm it is caught.
-- Over-strengthening a transition rule into a permanent state invariant makes the
-  checker green by blocking valid later actions; verify both that bad paths fail
-  and that legitimate end-to-end flows remain reachable.
+- Turning a transition rule into a state invariant makes the checker pass by
+  forbidding valid later steps; check both that bad transitions are rejected and
+  that valid operations after the guarded step remain enabled.
 - Check safety ("nothing bad happens") first. Liveness ("something good eventually
   happens") needs fairness assumptions and is easy to state wrongly.
 - Example-based tests written after the fact pin the bugs you found; keep the

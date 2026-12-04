@@ -72,17 +72,19 @@ Write: both clients read 100 before either writes, and 140 is paid out.
   state but not the shared store, and a `Retry` path from where the code retries.
 - **Messages.** Keep a set (or a bag) of messages in flight; delivery is an action
   that may pick any message, so reordering and duplicates come for free.
-- **End states.** Add a `Done` action that changes nothing, as above, or run TLC with
-  `-deadlock`.
-- **Bounds.** Keep constants small. For counters that could grow forever, add
-  `CONSTRAINT` with a predicate such as `retries <= 3` to the config.
+- **End states.** Add a `Done` action that leaves `vars` unchanged, or pass `-deadlock`.
+- **Bounds.** Keep constants small; use `CONSTRAINT` (e.g. `retries <= 3`) for unbounded counters.
+- **Transition predicates.** `INVARIANT` checks state predicates only (no primed
+  vars). Check step rules with `PROPERTY` (`[][Act => Guard]_vars`) or pre/post
+  comparison in a code enumerator.
 
 ## Config file
 
 ```text
 CONSTANTS Workers = {w1, w2}     \* model values: bare names
 SPECIFICATION Spec               \* or INIT Init and NEXT Next
-INVARIANT TypeOK Safe            \* one or more state predicates
+INVARIANT TypeOK Safe            \* state predicates
+PROPERTY StepRule                \* optional: action property, e.g. [][Act => Guard]_vars
 CONSTRAINT Bound                 \* optional: do not explore past this predicate
 ```
 

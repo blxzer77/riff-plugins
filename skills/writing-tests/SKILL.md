@@ -1,9 +1,9 @@
 ---
 name: writing-tests
-description: Writes and repairs tests that catch regressions without altering production semantics. Use when writing unit, regression, or characterization tests, fixing flaky or over-mocked tests, judging coverage, or choosing a test strategy. Not for CI setup, load testing, or general code edits alone.
+description: Writes tests that catch regressions and preserve behavior. Use when fixing a bug, adding or changing behavior, refactoring (especially untested code), judging coverage, choosing a test strategy, or fixing flaky or over-mocked tests, even if tests aren't mentioned. Not for CI setup or load testing.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-10-30"
 ---
 
 # Writing tests
