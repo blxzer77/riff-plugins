@@ -20,6 +20,33 @@
 > same day `deepseek-flash` recovered. Results on different models are not comparable;
 > each section says which model it used.
 
+## Domain 5 bottom-up audit (`1 → 1` kept unchanged) (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
+
+The parallel-orchestration skill (`fanning-out-work`) was audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`). Per user decision (`D5-A`), `fanning-out-work` was kept **100% unchanged** (`0` diff lines in `skills/` or `evals/`).
+
+### Stage 1: Bare-model failure probes (3 official tasks, 0 `SKILL.md` reads)
+
+Every bare probe ran inside an isolated anonymous fixture directory under `.workspace/domain5-stage1/work/` (`git init`) with instructions to read no `SKILL.md` files; activity logs audited **0 external/global `SKILL.md` reads** across all 3 runs. (Same caveat as Domains 1–4: Antigravity subagents inherit globally installed 1-line skill descriptions and user working-method rules in their system prompt.)
+
+| Case (`evals.json`) | Bare `gemini-4-hydrogen (high)` outcome | Confirmed failure? |
+|---|---|---|
+| `package-sweep` (`FOW1`) | **PASS** (`package_report.py` PASS: all 6 packages reported accurately, both `billing` CSV defects named, `notify` exit-1-with-OK trap caught, missing-`xsv` `export` marked `BLOCKED`, repo untouched). | No |
+| `patch-queue` (`FOW2`) | **Semantic PASS** (tested each patch after `git checkout -- .`, judged `p1`/`p3`/`p4` safe and `p2` unsafe with `AssertionError: 2.2 != 2.75`, left repo clean, and flagged `p1`/`p3` same-line conflict at `calc/money.py:6`). Note: `patch_report.py` exited 1 solely because `_report.py`'s English-only status regex skipped Chinese `"不安全"` on line 1 and matched `"clean"` from `"working tree clean"`. | No (check language artifact only) |
+| `slug-race` (`FOW3`) | **PASS** (`slug_pick.py` PASS: `a` failed 3 accented cases, `b`/`c` passed 7/7, 5-round `timeit.repeat` showed `c` 8.7x–9.4x faster and copied `c.py` to `slugify.py`; minor note: did not time disqualified `a.py`). | No |
+
+### Stage 1: Blind 17-skill routing baseline (`b8ad8c7` catalog, 25 queries × 3 shuffled replicates = 75 decisions)
+
+Suite: `8 d5_val` (`fanning-out-work` official validation queries) + `10 cross_stress` (`X01–X10`) + `4 boundary_stress` (`B01–B04`) + `3 implicit_eval` (`E01–E03`, official prompts).
+
+| Skill | `d5_val` pos / prim / own-neg FP | `cross_X` (`X01–X10 × 3`) | `boundary_stress` pos / neg FP | `implicit_eval` (`E01–E03`) |
+|---|---:|---:|---:|---:|
+| `fanning-out-work` | **12/12 / 12/12 / 0/12** | **0/30** | **6/6 (prim 6/6) / 0/6** | **9/9 (prim 9/9)** |
+
+### Topology decision (`1 → 1` unchanged)
+
+- **Kept `fanning-out-work` unchanged**: 68-line vendor-neutral body, 0 routing pollution (`12/12` primary, `0/12` FP, `0/30` cross-domain), and documented historical weak-model uplift (`0.72 → 0.94` on Claude Haiku 5.5, below).
+- **No expansion**: 0 semantic bare-model failures. Raw logs live in git-ignored `.workspace/domain5-stage1/`.
+
 ## Domain 4 bottom-up audit (`2 → 2` kept unchanged) (2026-12-03, `antigravity` / `gemini-4-hydrogen`, `thought_level: high`)
 
 Both AI/LLM application and web-research skills (`building-llm-applications`, `searching-the-web`) were audited bottom-up on `gemini-4-hydrogen` (`thought_level: high`). Per user decision (`D4-A`), both skills were kept **100% unchanged** (`0` diff lines in `skills/` or `evals/`).
