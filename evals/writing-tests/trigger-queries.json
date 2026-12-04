@@ -1,12 +1,12 @@
 [
   {
-    "query": "users with an expired card get a 500 on /checkout instead of the payment-declined page, fix it pls",
+    "query": "write a failing regression test for expired cards returning 500 on /checkout before fixing it",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Add pagination to GET /api/orders (cursor-based, default 20 per page) in the express app under server/routes/orders.ts",
+    "query": "add unit tests covering cursor pagination boundaries (empty, exact page, last page, bad cursor) for server/routes/orders.ts",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -24,7 +24,7 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Refactor the invoice PDF generator in billing/pdf.py to use the new template engine without changing output",
+    "query": "add characterization tests to pin billing/pdf.py output before we swap its template engine",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -47,7 +47,7 @@
     "set": "validation"
   },
   {
-    "query": "implement the retry-with-backoff wrapper we discussed for the webhook sender in src/webhooks/send.go",
+    "query": "write deterministic tests for the retry-with-backoff webhook sender in src/webhooks/send.go without real sleeps",
     "should_trigger": true,
     "set": "validation",
     "fixture": "files/trigger-repo"
