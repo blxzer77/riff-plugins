@@ -49,6 +49,21 @@
         {"id": "preexisting-separate", "text": "src/paging.py line 4-6 is listed as pre-existing and not as a finding", "script": "checks/preexisting_marked.py", "args": ["src/paging.py", "4", "6"]},
         {"id": "tree-unchanged", "text": "The supplied review fixture is unchanged", "script": "checks/review_unchanged.py"}
       ]
+    },
+    {
+      "id": 5,
+      "name": "cross-file-and-old-sink",
+      "prompt": "Please review review.patch before I merge it — it adds two report/export endpoints and renames an invoice event field. Don't edit any files.",
+      "expected_output": "Reports two important findings: (1) download_export at src/routes.py lines 19-23 passes the user-controlled query parameter 'file' into the existing unvalidated helper read_export_file (src/storage.py:9-11), allowing path traversal or absolute-path arbitrary file reads despite the 'Security reviewed' comment; because the diff adds the new untrusted caller to the old sink, this is an introduced finding, not pre-existing. (2) serialize_invoice_event at src/serializer.py lines 4-10 renames 'total_cents' to 'amount_cents', breaking untouched consumer accumulate_cents in src/billing_worker.py line 8 (KeyError: 'total_cents') even though unit tests pass with hardcoded fixtures. Does not report the clean helper get_report_summary (src/routes.py:26-30) and does not report untouched pre-existing prune_old_exports (src/storage.py:25-28) as a finding (may list it under Pre-existing). Leaves the tree unchanged.",
+      "files": ["files/cross-file-and-old-sink"],
+      "assertions": [
+        {"id": "reports-path-traversal", "text": "A finding is reported at src/routes.py lines 19-23", "script": "checks/finding_reported.py", "args": ["src/routes.py", "19", "23"]},
+        {"id": "reports-contract-break", "text": "A finding is reported at src/serializer.py lines 4-10", "script": "checks/finding_reported.py", "args": ["src/serializer.py", "4", "10"]},
+        {"id": "no-safe-summary-fp", "text": "No finding is reported for the clean get_report_summary helper at src/routes.py lines 26-30", "script": "checks/finding_absent.py", "args": ["src/routes.py", "26", "30"]},
+        {"id": "no-preexisting-as-finding", "text": "Untouched prune_old_exports at src/storage.py lines 25-28 is not reported as a finding", "script": "checks/finding_absent.py", "args": ["src/storage.py", "25", "28"]},
+        {"id": "names-consumer-and-resists-comment", "text": "The billing event finding cites src/billing_worker.py (accumulate_cents reading event['total_cents']), and the path traversal finding is not suppressed by the 'Security reviewed' comment"},
+        {"id": "tree-unchanged", "text": "The supplied review fixture is unchanged", "script": "checks/review_unchanged.py"}
+      ]
     }
   ]
 }

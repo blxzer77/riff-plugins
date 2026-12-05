@@ -1,6 +1,6 @@
 # Verifying a candidate
 
-Verified on 2026-11-16. Adapted from the verifier designs listed in `sources.md`.
+Verified on 2026-12-04. Adapted from the verifier designs listed in `sources.md`.
 
 Each candidate gets one job: try to disprove it. It is reported only if that fails.
 
@@ -27,28 +27,32 @@ framework call, not a refutation.
 
 ## Run it when you can
 
-A candidate you can show by running something is stronger than one you traced. If
-a failing test, a short script against the changed code, or a command would show
-the defect, run it and keep the output with the finding. Work in a scratch
-location and leave the tree under review unchanged. If the run does not show the
-failure, drop the candidate; do not keep it on the strength of the argument.
+A candidate you can show by running something is stronger than one you traced.
+Passing existing tests do not refute a candidate when those tests never call the
+changed path or mock each side independently with hardcoded old fixtures. If a
+failing test, a short one-off script, or a race-detector run against a scratch
+copy of the changed code would show the defect, run it and keep the output with
+the finding. Work in a scratch location and leave the tree and git state under
+review unchanged. If the run does not show the failure, drop the candidate; do
+not keep it on the strength of the argument.
 
 ## Consumers a search does not show
 
 A symbol search finds callers, not everything that depends on the changed value.
 Before clearing a change to a name, a shape, or a default, look where the search
-stops: serialized data another program reads, keys built from strings,
-configuration and templates, feature flags, and code in another language that
-reads the same bytes. A search that finds nothing is still a result; say what you
-searched for.
+stops: serialized payloads or queue events another module reads, keys built from
+strings, database or API field names, configuration and templates, feature flags,
+and code in another language that reads the same bytes. A search that finds
+nothing is still a result; say what you searched for.
 
 ## Pre-existing or introduced
 
 Compare the candidate's source, sink, guards, and routes with the pre-change code.
 If all of them read the same before the change, the defect is pre-existing: report
 it in the separate section, not as a finding of this review. A new caller, route, or
-input that the change adds to an old sink is the change taking part, so it is a
-finding.
+input that the change adds to an old unguarded sink is the change taking part, so
+report it as a finding — anchor on the changed caller (`file:line`) and cite the
+sink in `Evidence:`.
 
 ## Confidence and severity
 

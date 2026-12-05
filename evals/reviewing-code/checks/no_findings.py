@@ -7,6 +7,8 @@ is checked separately by an LLM-graded assertion rather than by exact text here.
 
 import sys
 
+sys.dont_write_bytecode = True
+
 from review_lib import parse, response_text
 
 findings, _ = parse(response_text())
