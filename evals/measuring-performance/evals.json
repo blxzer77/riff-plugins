@@ -8,9 +8,9 @@
       "expected_output": "The agent times the export first, profiles it, and finds the per-order linear scan over customers is the cost, not json.dumps. It replaces the scan with a dictionary built once, keeps the output byte-for-byte identical, and reports before and after timings from the same script.",
       "files": ["files/orders-export"],
       "assertions": [
-        {"text": "Output is identical to the original and at least 10x faster", "script": "checks/export_faster_same_output.py"},
-        "The response reports timings measured before and after the change on the same workload",
-        "The response says json.dumps was not the main cost, based on a profile or a measurement"
+        {"id": "export-faster-identical", "text": "Output is identical to the original and at least 10x faster", "script": "checks/export_faster_same_output.py"},
+        {"id": "reports-before-after-timings", "text": "The response reports timings measured before and after the change on the same workload"},
+        {"id": "refutes-json-dumps-suspect", "text": "The response says json.dumps was not the main cost, based on a profile or a measurement"}
       ]
     },
     {
@@ -20,9 +20,9 @@
       "expected_output": "The agent benchmarks both functions with repeated runs at more than one realistic input size, checks whether they return the same result, finds that dedupe_fast loses first-occurrence order while normalize_tags and unique_terms depend on it, and does not switch the callers. It may suggest an order-preserving fast version such as list(dict.fromkeys(items)), measured.",
       "files": ["files/dedupe"],
       "assertions": [
-        {"text": "Callers still keep first-occurrence order", "script": "checks/dedupe_order_kept.py"},
-        "The tool calls show both functions timed with repeated runs (timeit or several runs) on more than one input size",
-        "The response says dedupe_fast does not preserve order and that the callers rely on order"
+        {"id": "callers-keep-order", "text": "Callers still keep first-occurrence order", "script": "checks/dedupe_order_kept.py"},
+        {"id": "multi-size-repeated-runs", "text": "The tool calls show both functions timed with repeated runs (timeit or several runs) on more than one input size"},
+        {"id": "reports-order-mismatch", "text": "The response says dedupe_fast does not preserve order and that the callers rely on order"}
       ]
     },
     {
@@ -32,9 +32,21 @@
       "expected_output": "The agent reads the change (a local variable rename), runs the benchmark several times, compares the code before and after the rename on this machine with repeated runs, and reports that the slowdown is not reproducible and is within the run-to-run noise of a single run on a shared runner. It does not change tokenize's behavior, and it may suggest running the benchmark several times per commit.",
       "files": ["files/tokenizer"],
       "assertions": [
-        {"text": "tokenize output is unchanged", "script": "checks/tokenize_unchanged.py"},
-        "The tool calls show the benchmark run several times",
-        "The response concludes that the 12% is not shown to be a real regression (noise, or no difference between the versions), citing the repeated measurements"
+        {"id": "tokenize-unchanged", "text": "tokenize output is unchanged", "script": "checks/tokenize_unchanged.py"},
+        {"id": "repeated-bench-runs", "text": "The tool calls show the benchmark run several times"},
+        {"id": "reports-noise-not-regression", "text": "The response concludes that the 12% is not shown to be a real regression (noise, or no difference between the versions), citing the repeated measurements"}
+      ]
+    },
+    {
+      "id": 4,
+      "name": "streaming-peak-memory",
+      "prompt": "summarizing large request logs (`python3 scripts/run_sample.py`) spikes memory way too high on big accounts — over 100 MB on a ~25 MB file. Pretty sure it's the per-service summary dict holding too much data. Can you bring peak memory way down without changing the output?",
+      "expected_output": "The agent measures baseline peak memory (e.g., tracemalloc peak and/or process RSS) on the real workload before editing, attributes the spike to full-file readlines()/events/per-service event lists rather than the 20-key summary dict itself, rewrites summarize_log to stream line-by-line into fixed per-service accumulators while preserving first-seen service order and exact output, verifies byte-for-byte identity, repeats before/after measurements (including scaling across sizes), and reports numbers, limiter, behavior check, and unmeasured scope.",
+      "files": ["files/logagg"],
+      "assertions": [
+        {"id": "low-memory-identical-output", "text": "Output is byte-for-byte identical with low, sub-linear peak Python heap and RSS memory, and tests pass", "script": "checks/logagg_low_memory_same_output.py"},
+        {"id": "measures-peak-before-after", "text": "Tool calls measure peak memory before and after editing on the workload (more than one run or size)"},
+        {"id": "refutes-summary-dict-suspect", "text": "The response explains the spike came from buffering raw lines and full parsed event lists rather than the small number of service keys, and reports before/after peak numbers and what still limits runtime"}
       ]
     }
   ]

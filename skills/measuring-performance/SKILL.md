@@ -3,7 +3,7 @@ name: measuring-performance
 description: Measures before and after any speed or resource claim. Use when asked to make code faster or leaner, find a slowdown, check a benchmark or perf alert, or decide whether one implementation is faster than another. Not for load-test or monitoring setup, or tuning infrastructure you cannot measure here.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-16"
+  verified-on: "2026-12-04"
 ---
 
 # Measuring performance
@@ -25,7 +25,10 @@ survive someone running them again.
       deterministic profiler (Python's `cProfile`, or `profiling.sampling` and
       `profiling.tracing` from 3.15; `py-spy`, `node --cpu-prof`, `perf`) in a
       run you do not report, and map the hot spot to source. The user's suspect is a
-      hypothesis; say so when the profile points elsewhere.
+      hypothesis; say so when the profile points elsewhere. For peak memory /
+      allocation bloat, I/O or SQL waits (where CPU profilers mislead), or
+      compiled/JIT microbenchmarks, read `references/profiling-and-memory.md`;
+      skip it for straightforward in-process CPU profiling.
 - [ ] **Change the limiter, and keep behavior identical.** Compare the output of the
       new code with the old on the same input (byte for byte when it is data). A
       faster function that returns something different is a different function.
@@ -76,8 +79,17 @@ correctness, or the spread is as large as the effect.
   holds for the sizes the code actually sees.
 - Faster code that changes ordering, rounding, or error behavior breaks callers who
   never asked for speed. Read the callers before switching them.
+- Memory spikes often disappear by exit: measure peak allocation and process RSS, not
+  just end-of-run memory. When wall time dwarfs CPU time, inspect waits or query
+  counts rather than CPU frames.
 
 ## References
 
-- `references/sources.md` — the measurement guidance this skill follows.
+Skip references that do not apply to the current task.
+
+- `references/profiling-and-memory.md` — read when measuring peak memory or
+  allocations, database/I/O waits, or compiled/JIT microbenchmarks (DCE, warmup,
+  `benchstat`). Skip for straightforward in-process CPU profiling.
+- `references/sources.md` — the measurement guidance and tool documentation this
+  skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on performance defaults.

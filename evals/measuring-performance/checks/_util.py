@@ -6,9 +6,10 @@ import sys
 
 
 def run_probe(probe: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-c", probe, *args],
-                          cwd=os.environ["EVAL_WORKDIR"], capture_output=True, text=True,
-                          timeout=timeout)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run([sys.executable, "-B", "-c", probe, *args],
+                          cwd=os.environ["EVAL_WORKDIR"], env=env,
+                          capture_output=True, text=True, timeout=timeout)
 
 
 def finish(result: subprocess.CompletedProcess, ok: str, bad: str) -> None:
