@@ -27,8 +27,9 @@ skip it for trivial, easily reversible changes or routine minor upgrades.
       `docs/adr/` and `assets/adr-template.md` only when the repo has no ADRs.
 - [ ] **Read related ADRs.** If this replaces an older accepted decision, leave
       the old ADR's decision text intact, update its status to `superseded by
-      NNNN` with a link, link back from the new ADR, and update the directory
-      index (`README.md`) if one exists.
+      NNNN` with a link, link back from the new ADR, and update both the new
+      entry and the superseded ADR's status in the directory index (`README.md`)
+      if one exists.
 - [ ] **Ground options in real facts.** List at least two real options (not
       strawmen; "do nothing" counts only when viable) and why each loser lost.
       For options depending on current versions, EOL dates, or maintenance
@@ -63,9 +64,11 @@ skip it for trivial, easily reversible changes or routine minor upgrades.
   links are fine; changed decisions get a new ADR so history stays intact.
 - **No sales pitches.** An ADR without concrete downsides loses credibility the
   first time a cost appears. Every claim should survive "how do you know?".
-- **Backfilling past decisions:** date it today, state that it records an
-  existing choice, reconstruct rationale from code/commits/issues, and mark
-  uncertain reasons explicitly rather than inventing them.
+- **Backfilling past decisions:** date it today, set status to `accepted` (since
+  the system already runs on it) while stating explicitly that it backfills an
+  existing choice rather than a new decision made today, reconstruct rationale
+  from code/commits/issues, and mark uncertain reasons explicitly rather than
+  inventing them.
 - **Making ADRs habitual:** when a project has no ADRs yet and wants ongoing
   implicit capture during architecture work, offer `assets/agents-snippet.md`
   for the project's agent instructions file.
