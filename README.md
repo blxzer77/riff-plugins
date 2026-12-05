@@ -192,6 +192,25 @@ Existing installs from `riff-skills@riff-skills` keep working through GitHub's
 redirect but are not renamed; remove that plugin and the `riff-skills`
 marketplace, then add this one.
 
+### Optional: full TLC environment for `checking-invariants`
+
+[`checking-invariants`](skills/checking-invariants) works out of the box with
+project-language bounded state-space enumeration, and uses TLA+/TLC automatically
+when Java 11+ and `tla2tools.jar` are available. To install the pinned,
+SHA-256-verified `tla2tools-1.7.4.jar` (~2.3 MB) into your user cache once
+(after installing Java 11+):
+
+```bash
+python3 skills/checking-invariants/scripts/tlc.py check
+python3 skills/checking-invariants/scripts/tlc.py install
+```
+
+If you installed skills with `npx skills add`, run the bundled script from the
+installed skill directory (for example
+`.agents/skills/checking-invariants/scripts/tlc.py` or
+`~/.agents/skills/checking-invariants/scripts/tlc.py`). Set `TLA2TOOLS` if you
+keep `tla2tools.jar` at a custom path.
+
 ## One global prompt for every agent
 
 `riff prompt install` gives Claude Code, Codex, Antigravity and pi one shared

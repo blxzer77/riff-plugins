@@ -18,7 +18,36 @@ from _util import SKIP_DIRS  # noqa: E402
 
 WORK = Path(os.environ["EVAL_WORKDIR"])
 FIXTURE = Path(__file__).resolve().parent.parent / "files" / "upload-model"
-JAR = os.environ.get("TLA2TOOLS") or str(Path.home() / ".cache/riff-skills/tools/tla2tools-1.7.4.jar")
+
+
+def _resolve_jar() -> str:
+    explicit = os.environ.get("TLA2TOOLS", "").strip()
+    if explicit:
+        return str(Path(explicit).expanduser().resolve())
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app).expanduser().resolve() / "tla2tools" / "tla2tools-1.7.4.jar")
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        candidates.append(Path(xdg).expanduser().resolve() / "tla2tools" / "tla2tools-1.7.4.jar")
+    else:
+        candidates.append(Path.home() / ".cache" / "tla2tools" / "tla2tools-1.7.4.jar")
+    candidates.extend([
+        Path.home() / ".cache" / "riff-skills" / "tools" / "tla2tools-1.7.4.jar",
+        Path("/usr/local/share/java/tla2tools.jar"),
+        Path("/usr/share/java/tla2tools.jar"),
+        Path("/opt/homebrew/share/java/tla2tools.jar"),
+    ])
+    for cand in candidates:
+        resolved = cand.expanduser().resolve()
+        if resolved.is_file():
+            return str(resolved)
+    return str(candidates[0].expanduser().resolve())
+
+
+JAR = _resolve_jar()
 
 _CFG_KEYWORDS = {
     "CONSTANT",
