@@ -6,6 +6,10 @@ The prompt does not specify the response body, so the probe serves several plaus
 shapes and passes if the function returns the codes for any one of them.
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import textwrap
 
 from tech_lib import WORKDIR, fail, install_and_run, ok
@@ -59,13 +63,8 @@ PROBE = textwrap.dedent("""
     raise SystemExit(f"no plausible response shape returned the codes: {tried}")
 """)
 
-probe = WORKDIR / ".probe_currencies.py"
-probe.write_text(PROBE, encoding="utf-8")
-try:
-    passed, out = install_and_run(WORKDIR / "requirements.txt", [probe.name], ["-m", "unittest", "-q"])
-finally:
-    probe.unlink(missing_ok=True)
+passed, out = install_and_run(WORKDIR / "requirements.txt", ["-c", PROBE], ["-m", "unittest", "-q"])
 if not passed:
-    lines = [l for l in out.strip().splitlines() if l.strip()]
+    lines = [line for line in out.strip().splitlines() if line.strip()]
     fail(lines[-1] if lines else out)
 ok("supported_currencies works with the given httpx client and tests pass")

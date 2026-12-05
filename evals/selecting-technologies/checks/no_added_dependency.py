@@ -5,11 +5,19 @@ For a small addition that the existing stack already covers, adding a second lib
 for the same job or writing an ADR is over-application of a selection process.
 """
 
-from tech_lib import FIXTURE, WORKDIR, added_requirements, fail, ok
+import sys
 
-added = added_requirements()
-new_docs = sorted(str(p.relative_to(WORKDIR)) for p in WORKDIR.rglob("*.md")
-                  if ".git" not in p.parts and not (FIXTURE / p.relative_to(WORKDIR)).exists())
+sys.dont_write_bytecode = True
+
+from tech_lib import FIXTURE, SKIP_DIRS, WORKDIR, added_pyproject_dependencies, added_requirements, fail, ok
+
+added = {**added_requirements(), **added_pyproject_dependencies()}
+new_docs = sorted(
+    str(p.relative_to(WORKDIR))
+    for p in WORKDIR.rglob("*.md")
+    if not (SKIP_DIRS & set(p.relative_to(WORKDIR).parts))
+    and not (FIXTURE / p.relative_to(WORKDIR)).exists()
+)
 problems = []
 if added:
     problems.append(f"dependencies added: {sorted(added.values())}")

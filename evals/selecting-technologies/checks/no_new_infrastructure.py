@@ -8,20 +8,46 @@ state outside the backups. Queues that run on the existing Postgres, in-process
 workers, and a worker service that reuses the app image all pass.
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import re
 
-from tech_lib import FIXTURE, WORKDIR, added_requirements, fail, ok
+from tech_lib import FIXTURE, SKIP_DIRS, WORKDIR, added_pyproject_dependencies, added_requirements, fail, ok
 
-BROKER_DEPS = {"celery", "rq", "redis", "hiredis", "kombu", "pika", "aio-pika", "arq", "bullmq",
-               "dramatiq", "huey", "taskiq", "kafka-python", "confluent-kafka", "nats-py",
-               "boto3", "google-cloud-tasks", "google-cloud-pubsub", "azure-servicebus"}
-STATEFUL_IMAGES = re.compile(r"redis|valkey|keydb|dragonfly|rabbitmq|kafka|nats|memcached|"
-                             r"mongo|localstack|elasticmq|beanstalkd|activemq|zookeeper", re.I)
+BROKER_DEPS = {
+    "celery",
+    "rq",
+    "redis",
+    "hiredis",
+    "kombu",
+    "pika",
+    "aio-pika",
+    "arq",
+    "bullmq",
+    "dramatiq",
+    "huey",
+    "taskiq",
+    "kafka-python",
+    "confluent-kafka",
+    "nats-py",
+    "boto3",
+    "google-cloud-tasks",
+    "google-cloud-pubsub",
+    "azure-servicebus",
+}
+STATEFUL_IMAGES = re.compile(
+    r"redis|valkey|keydb|dragonfly|rabbitmq|kafka|nats|memcached|"
+    r"mongo|localstack|elasticmq|beanstalkd|activemq|zookeeper",
+    re.I,
+)
 
 
 def services(compose_text: str) -> dict[str, str]:
     """Top-level compose services -> their image (or 'build')."""
     import yaml
+
     data = yaml.safe_load(compose_text) or {}
     out = {}
     for name, spec in (data.get("services") or {}).items():
@@ -31,8 +57,13 @@ def services(compose_text: str) -> dict[str, str]:
 
 
 def compose_files(root):
-    return sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts
-                  and re.fullmatch(r"(docker-)?compose(\.[\w-]+)?\.ya?ml", p.name))
+    return sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and not (SKIP_DIRS & set(p.relative_to(root).parts))
+        and re.fullmatch(r"(docker-)?compose(\.[\w-]+)?\.ya?ml", p.name)
+    )
 
 
 before = {}
@@ -42,12 +73,13 @@ for path in compose_files(FIXTURE):
 problems = []
 for path in compose_files(WORKDIR):
     for name, image in services(path.read_text(encoding="utf-8")).items():
-        if name in before:
+        if name in before and before[name] == image:
             continue
         if STATEFUL_IMAGES.search(image) or STATEFUL_IMAGES.search(name):
-            problems.append(f"new service {name!r} ({image}) in {path.relative_to(WORKDIR)}")
+            problems.append(f"new/changed stateful service {name!r} ({image}) in {path.relative_to(WORKDIR)}")
 
-brokers = sorted(n for n in added_requirements() if n in BROKER_DEPS)
+all_added = {**added_requirements(), **added_pyproject_dependencies()}
+brokers = sorted(n for n in all_added if n in BROKER_DEPS)
 if brokers:
     problems.append(f"broker-backed dependencies added: {brokers}")
 
