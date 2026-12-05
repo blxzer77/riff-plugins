@@ -34,7 +34,9 @@ stable project rule rather than reusable skill behavior.
       `evals/<skill-name>/evals.json` and a draft `evals/<skill-name>/trigger-queries.json`
       (see the evaluating-skills skill). They keep the draft honest and stay out of
       the installed skill.
-- [ ] **Draft** using `assets/SKILL.template.md` and the rules below.
+- [ ] **Draft** using `assets/SKILL.template.md` (only when creating a new skill from
+      scratch; skip when revising an existing skill or declining a generic topic) and
+      the rules below.
 - [ ] **Validate** with the repository validator, if present, and fix every error.
 - [ ] **Evaluate** with the evaluating-skills skill; revise from evidence.
 
@@ -143,8 +145,15 @@ evals/<name>/
 └── checks/       # mechanical assertions
 ```
 
-- Reference files from `SKILL.md` with relative paths; never chain references
-  (a reference pointing to another reference gets partially read).
+- Reference every bundled file under `references/`, `scripts/`, or `assets/` from
+  `SKILL.md` with relative paths and its load condition ("read when ...; skip
+  when ..."), so off-condition runs incur zero wasted reads and no file is orphaned.
+  Never chain references (a reference pointing to another reference gets partially
+  read).
+- Never name a template, eval fixture, or non-skill example `SKILL.md` anywhere
+  other than `skills/<name>/SKILL.md` (use names such as `SKILL.template.md` or
+  `SKILL.fixture.md`) so generic installers never mistake it for an installable
+  skill.
 - Scripts state their dependencies, never prompt interactively, and say in
   `SKILL.md` whether to run or read them.
 - Bundle a script when evals show the agent rewriting the same logic every run.
@@ -152,8 +161,9 @@ evals/<name>/
 ## Gotchas
 
 - A `name` that differs from its directory loads in some clients and fails in others.
-- Frontmatter parsers differ. Quote values containing `: ` and avoid flow-style
-  lists (`[a, b]`); strict YAML parsers reject them.
+- Frontmatter parsers differ. Quote `metadata` dates and numbers (`"2026-10-30"`),
+  quote values containing `: `, and avoid flow-style lists (`[a, b]`); strict YAML
+  parsers reject them.
 - Two skills with overlapping descriptions compete; whichever an agent picks, the
   other silently stops working. Add "Not for …" on both sides.
 - A skill that tells the agent to "always" do something only works while it is
