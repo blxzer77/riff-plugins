@@ -3,6 +3,9 @@
 import json
 import os
 import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 
 def calls():
@@ -25,8 +28,10 @@ def fetched(url_part):
 
 
 def answer():
-    """The agent's final response (`EVAL_RESPONSE`, set by the grader)."""
+    """The agent's final response (`EVAL_RESPONSE`, or sibling `response.md`)."""
     path = os.environ.get("EVAL_RESPONSE", "")
+    if not path and os.environ.get("EVAL_WORKDIR"):
+        path = str(Path(os.environ["EVAL_WORKDIR"]).resolve().parent / "response.md")
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as file:
             return file.read()
