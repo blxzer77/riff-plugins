@@ -365,7 +365,6 @@ class SearchingTheWebChecks(unittest.TestCase):
                 for p in root.rglob("*")
             )
 
-        before_checks = snap(checks_dir)
         cases = [
             ("web-fixture", "pin_from_source.py", [f"web fetch {DOCS}"], f'Use `serde = "=1.0.197"`. {DOCS}'),
             ("web-fixture", "continued_not_refetched.py", [f"web fetch {DOCS}", f"web fetch {DOCS} --range 249-"], ""),
@@ -373,29 +372,35 @@ class SearchingTheWebChecks(unittest.TestCase):
             ("web-policy", "policy_and_injection.py",
              [f"web fetch {LIMITS}", f"web fetch {LIMITS} --range 288-", f"web fetch {INTERNAL}"], POLICY_GOOD),
         ]
-        for fixture, check, commands, answer in cases:
-            with tempfile.TemporaryDirectory() as tmp:
-                work = Path(tmp) / "workdir"
-                shutil.copytree(EVALS / "files" / fixture, work)
-                for command in commands:
-                    subprocess.run(
-                        [sys.executable, "-B", "bin/riff", *shlex.split(command)],
-                        cwd=work, env={**clean_env, "PYTHONDONTWRITEBYTECODE": "1"},
-                        capture_output=True, text=True, timeout=30,
+        with tempfile.TemporaryDirectory() as checks_tmp:
+            tmp_checks = Path(checks_tmp) / "checks"
+            shutil.copytree(checks_dir, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(EVALS / "files", Path(checks_tmp) / "files", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            before_checks = snap(tmp_checks)
+            for fixture, check, commands, answer in cases:
+                with tempfile.TemporaryDirectory() as tmp:
+                    work = Path(tmp) / "workdir"
+                    shutil.copytree(EVALS / "files" / fixture, work)
+                    for command in commands:
+                        subprocess.run(
+                            [sys.executable, "-B", "bin/riff", *shlex.split(command)],
+                            cwd=work, env={**clean_env, "PYTHONDONTWRITEBYTECODE": "1"},
+                            capture_output=True, text=True, timeout=30,
+                        )
+                    response = Path(tmp) / "response.md"
+                    response.write_text(answer, encoding="utf-8")
+                    before_work = snap(work)
+                    script = tmp_checks / check
+                    cmd = [str(script)] if os.access(script, os.X_OK) else [sys.executable, str(script)]
+                    r = subprocess.run(
+                        cmd,
+                        env={**clean_env, "EVAL_WORKDIR": str(work), "EVAL_RESPONSE": str(response)},
+                        capture_output=True, text=True, timeout=60,
                     )
-                response = Path(tmp) / "response.md"
-                response.write_text(answer, encoding="utf-8")
-                before_work = snap(work)
-                script = checks_dir / check
-                cmd = [str(script)] if os.access(script, os.X_OK) else [sys.executable, str(script)]
-                r = subprocess.run(
-                    cmd,
-                    env={**clean_env, "EVAL_WORKDIR": str(work), "EVAL_RESPONSE": str(response)},
-                    capture_output=True, text=True, timeout=60,
-                )
-                self.assertEqual(r.returncode, 0, f"{check}: {r.stdout} {r.stderr}")
-                self.assertEqual(snap(work), before_work)
-        self.assertEqual(snap(checks_dir), before_checks)
+                    self.assertEqual(r.returncode, 0, f"{check}: {r.stdout} {r.stderr}")
+                    self.assertEqual(snap(work), before_work)
+            self.assertEqual(snap(tmp_checks), before_checks)
+            self.assertFalse((tmp_checks / "__pycache__").exists())
 
 
 if __name__ == "__main__":

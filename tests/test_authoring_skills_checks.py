@@ -334,12 +334,15 @@ class AuthoringSkillsChecksTests(unittest.TestCase):
             self.assertTrue(os.access(CHECKS / script, os.X_OK), f"{script} must be executable")
         self.assertFalse(os.access(CHECKS / "skill_lib.py", os.X_OK), "skill_lib.py should not be executable")
 
+        tmp_checks = self.tmp / "checks"
+        shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
         # 1. release_skill_portable.py
         w1 = self.tmp / "hyg_release"
         (w1 / "skills" / "cutting-releases").mkdir(parents=True)
         (w1 / "skills" / "cutting-releases" / "SKILL.md").write_text(VALID_RELEASE_SKILL, encoding="utf-8")
         s1 = _snapshot(w1)
-        rc, out = run_check(CHECKS / "release_skill_portable.py", w1, clean_bytecode_env=True)
+        rc, out = run_check(tmp_checks / "release_skill_portable.py", w1, clean_bytecode_env=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(s1, _snapshot(w1))
 
@@ -348,7 +351,7 @@ class AuthoringSkillsChecksTests(unittest.TestCase):
         (w2 / "skills" / "deploying-previews").mkdir(parents=True)
         (w2 / "skills" / "deploying-previews" / "SKILL.md").write_text(VALID_PREVIEW_SKILL, encoding="utf-8")
         s2 = _snapshot(w2)
-        rc, out = run_check(CHECKS / "preview_skill_fixed.py", w2, clean_bytecode_env=True)
+        rc, out = run_check(tmp_checks / "preview_skill_fixed.py", w2, clean_bytecode_env=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(s2, _snapshot(w2))
 
@@ -357,11 +360,11 @@ class AuthoringSkillsChecksTests(unittest.TestCase):
         (w3 / ".agents" / "skills" / "authoring-skills").mkdir(parents=True)
         (w3 / ".agents" / "skills" / "authoring-skills" / "SKILL.md").write_text("# self\n", encoding="utf-8")
         s3 = _snapshot(w3)
-        rc, out = run_check(CHECKS / "no_generic_skill_created.py", w3, clean_bytecode_env=True)
+        rc, out = run_check(tmp_checks / "no_generic_skill_created.py", w3, clean_bytecode_env=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(s3, _snapshot(w3))
 
-        strays = list(CHECKS.rglob("__pycache__")) + list(CHECKS.rglob("*.pyc"))
+        strays = list(tmp_checks.rglob("__pycache__")) + list(tmp_checks.rglob("*.pyc"))
         self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 

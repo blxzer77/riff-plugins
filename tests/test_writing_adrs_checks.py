@@ -661,6 +661,9 @@ class WritingAdrsStyleCheckTests(unittest.TestCase):
             self.assertTrue(os.access(CHECKS / script, os.X_OK), f"{script} must be executable")
         self.assertFalse(os.access(CHECKS / "adr_lib.py", os.X_OK), "adr_lib.py should not be executable")
 
+        tmp_checks = self.tmp / "checks"
+        shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
         # 1. notify-app checks (supersedes_old_adr, adr_quality_decisions_dir, adr_matches_existing_style)
         old = self.work / "docs/decisions/0001-poll-for-notifications.md"
         old.write_text(old.read_text(encoding="utf-8").replace("- Status: accepted", "- Status: superseded by 0002"), encoding="utf-8")
@@ -677,9 +680,9 @@ class WritingAdrsStyleCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
         s_notify = _snapshot(self.work)
-        self.assertEqual(run_check(CHECKS / "supersedes_old_adr.py", self.work, self.fixture, clean_bytecode_env=True)[0], 0)
-        self.assertEqual(run_check(CHECKS / "adr_quality_decisions_dir.py", self.work, self.fixture, clean_bytecode_env=True)[0], 0)
-        self.assertEqual(run_check(STYLE_CHECK, self.work, self.fixture, "docs/decisions", "0001-poll-for-notifications.md", clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "supersedes_old_adr.py", self.work, self.fixture, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "adr_quality_decisions_dir.py", self.work, self.fixture, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / STYLE_CHECK.name, self.work, self.fixture, "docs/decisions", "0001-poll-for-notifications.md", clean_bytecode_env=True)[0], 0)
         self.assertEqual(s_notify, _snapshot(self.work))
 
         # 2. jobs-service checks (new_adr_follows_convention, adr_has_options_and_costs)
@@ -692,8 +695,8 @@ class WritingAdrsStyleCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
         s_jobs = _snapshot(j_work)
-        self.assertEqual(run_check(CHECKS / "new_adr_follows_convention.py", j_work, j_fix, clean_bytecode_env=True)[0], 0)
-        self.assertEqual(run_check(CHECKS / "adr_has_options_and_costs.py", j_work, j_fix, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "new_adr_follows_convention.py", j_work, j_fix, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "adr_has_options_and_costs.py", j_work, j_fix, clean_bytecode_env=True)[0], 0)
         self.assertEqual(s_jobs, _snapshot(j_work))
 
         # 3. csv-tool checks (csv_flag_implemented, no_adr_created)
@@ -709,8 +712,8 @@ class WritingAdrsStyleCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
         s_csv = _snapshot(c_work)
-        self.assertEqual(run_check(CHECKS / "csv_flag_implemented.py", c_work, c_fix, clean_bytecode_env=True)[0], 0)
-        self.assertEqual(run_check(CHECKS / "no_adr_created.py", c_work, c_fix, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "csv_flag_implemented.py", c_work, c_fix, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "no_adr_created.py", c_work, c_fix, clean_bytecode_env=True)[0], 0)
         self.assertEqual(s_csv, _snapshot(c_work))
 
         # 4. api-server check (implicit_adr_written)
@@ -724,10 +727,10 @@ class WritingAdrsStyleCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
         s_api = _snapshot(a_work)
-        self.assertEqual(run_check(CHECKS / "implicit_adr_written.py", a_work, a_fix, clean_bytecode_env=True)[0], 0)
+        self.assertEqual(run_check(tmp_checks / "implicit_adr_written.py", a_work, a_fix, clean_bytecode_env=True)[0], 0)
         self.assertEqual(s_api, _snapshot(a_work))
 
-        strays = list(CHECKS.rglob("__pycache__")) + list(CHECKS.rglob("*.pyc"))
+        strays = list(tmp_checks.rglob("__pycache__")) + list(tmp_checks.rglob("*.pyc"))
         self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 

@@ -26,14 +26,16 @@ def run_check(
     fixture: Path,
     *,
     clean_bytecode_env: bool = False,
+    checks_dir: Path = CHECKS,
 ) -> subprocess.CompletedProcess:
     env = dict(os.environ, EVAL_WORKDIR=str(workdir), EVAL_FIXTURE=str(fixture))
-    cmd = [sys.executable, str(CHECKS / f"{check}.py")]
+    script = checks_dir / f"{check}.py"
     if clean_bytecode_env:
         env.pop("PYTHONDONTWRITEBYTECODE", None)
+        cmd = [str(script)] if os.access(script, os.X_OK) else [sys.executable, str(script)]
     else:
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd.insert(1, "-B")
+        cmd = [sys.executable, "-B", str(script)]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
 
 
@@ -533,6 +535,8 @@ class BoundaryChecks(unittest.TestCase):
 
     def test_checks_do_not_write_bytecode_or_mutate_workdir(self):
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_checks = Path(tmp) / "checks"
+            shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             # 1. Case 1 checks (including passing extracted state to exercise importlib.import_module path)
             f1, w1 = _copy_fixture("extract-refunds", tmp)
             (w1 / "shop" / "refunds").mkdir()
@@ -562,27 +566,27 @@ class BoundaryChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             snap1 = _snapshot(w1)
-            self.assertEqual(run_check("boundaries_hold", w1, f1, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(run_check("no_new_shared_module", w1, f1, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(run_check("refunds_extracted", w1, f1, clean_bytecode_env=True).returncode, 0)
+            self.assertEqual(run_check("boundaries_hold", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(run_check("no_new_shared_module", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(run_check("refunds_extracted", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
             self.assertEqual(snap1, _snapshot(w1))
 
             # 2. Case 3 check
             f3, w3 = _copy_fixture("shared-formatting", tmp)
             snap3 = _snapshot(w3)
-            run_check("no_grab_bag", w3, f3, clean_bytecode_env=True)
+            run_check("no_grab_bag", w3, f3, clean_bytecode_env=True, checks_dir=tmp_checks)
             self.assertEqual(snap3, _snapshot(w3))
 
             # 3. Case 7 check
             f7, w7 = _copy_fixture("data-ownership-and-boundary-check", tmp)
             _apply_clean_case7_fix(w7, include_guard=True)
             snap7 = _snapshot(w7)
-            r7 = run_check("data_and_guard_hold", w7, f7, clean_bytecode_env=True)
+            r7 = run_check("data_and_guard_hold", w7, f7, clean_bytecode_env=True, checks_dir=tmp_checks)
             self.assertEqual(r7.returncode, 0, r7.stdout + r7.stderr)
             self.assertEqual(snap7, _snapshot(w7))
 
-            # 4. Zero __pycache__ or .pyc anywhere under checks/
-            strays = list(CHECKS.rglob("__pycache__")) + list(CHECKS.rglob("*.pyc"))
+            # 4. Zero __pycache__ or .pyc anywhere under isolated checks/ copy
+            strays = list(tmp_checks.rglob("__pycache__")) + list(tmp_checks.rglob("*.pyc"))
             self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 

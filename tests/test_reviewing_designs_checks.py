@@ -353,39 +353,42 @@ class ReviewingDesignsChecks(unittest.TestCase):
                 for p in root.rglob("*")
             )
 
-        before_checks = snap(CHECKS)
         invocations = [
             ("fact_cited.py", self._assertion_args(5, "workers-cited"), "deploy/gunicorn.conf.py runs workers = 4.\n"),
             ("fact_cited.py", self._assertion_args(5, "public-contract-cited"), "asdict(household) exposes customer_ref.\n"),
             ("review_unchanged.py", [], ""),
         ]
-        for script_name, args, answer in invocations:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                work = root / "workdir"
-                fixture_dir = EVALS / "files" / "partner-cache-and-rename"
-                shutil.copytree(fixture_dir, work)
-                response_path = root / "response.md"
-                response_path.write_text(answer, encoding="utf-8")
-                before_work = snap(work)
-                script = CHECKS / script_name
-                cmd = [str(script), *args] if os.access(script, os.X_OK) else [sys.executable, str(script), *args]
-                r = subprocess.run(
-                    cmd,
-                    env={
-                        **clean_env,
-                        "EVAL_WORKDIR": str(work),
-                        "EVAL_FIXTURE": str(fixture_dir),
-                        "EVAL_RESPONSE": str(response_path),
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                self.assertEqual(r.returncode, 0, f"{script_name}: {r.stdout} {r.stderr}")
-                self.assertEqual(snap(work), before_work)
-        self.assertEqual(snap(CHECKS), before_checks)
-        self.assertFalse((CHECKS / "__pycache__").exists())
+        with tempfile.TemporaryDirectory() as checks_tmp:
+            tmp_checks = Path(checks_tmp) / "checks"
+            shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            before_checks = snap(tmp_checks)
+            for script_name, args, answer in invocations:
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    work = root / "workdir"
+                    fixture_dir = EVALS / "files" / "partner-cache-and-rename"
+                    shutil.copytree(fixture_dir, work)
+                    response_path = root / "response.md"
+                    response_path.write_text(answer, encoding="utf-8")
+                    before_work = snap(work)
+                    script = tmp_checks / script_name
+                    cmd = [str(script), *args] if os.access(script, os.X_OK) else [sys.executable, str(script), *args]
+                    r = subprocess.run(
+                        cmd,
+                        env={
+                            **clean_env,
+                            "EVAL_WORKDIR": str(work),
+                            "EVAL_FIXTURE": str(fixture_dir),
+                            "EVAL_RESPONSE": str(response_path),
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(r.returncode, 0, f"{script_name}: {r.stdout} {r.stderr}")
+                    self.assertEqual(snap(work), before_work)
+            self.assertEqual(snap(tmp_checks), before_checks)
+            self.assertFalse((tmp_checks / "__pycache__").exists())
 
 
 if __name__ == "__main__":
