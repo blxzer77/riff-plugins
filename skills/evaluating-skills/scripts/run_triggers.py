@@ -25,8 +25,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agents import add_agent_args, adapter_from_args, execute
-from common import (HarnessError, die, evals_dir, read_frontmatter, read_json,
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
+from common import (HarnessError, die, evals_dir, read_frontmatter, read_json,  # noqa: E402
                     replace_description, write_json)
 from sandbox import DEFAULT_ROOT, sandbox
 

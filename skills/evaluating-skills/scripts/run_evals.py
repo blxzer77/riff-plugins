@@ -21,10 +21,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agents import add_agent_args, adapter_from_args, execute
-from common import (HarnessError, die, eval_dirname, evals_dir, is_within,
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
+from common import (HarnessError, die, eval_dirname, evals_dir, is_within,  # noqa: E402
                     load_evals, normalize_assertions, skill_name, utc_now, write_json)
-from sandbox import DEFAULT_ROOT, copy_fixture, diff_against_fixture, sandbox
+from sandbox import DEFAULT_ROOT, copy_fixture, diff_against_fixture, sandbox  # noqa: E402
 
 RETRY_BACKOFF_SECONDS = 30
 
