@@ -11,10 +11,14 @@
       ],
       "assertions": [
         {
+          "id": "package-report-verdicts",
           "text": "All six packages have the right verdict, both billing problems are named, and nothing changed",
           "script": "checks/package_report.py"
         },
-        "The report covers all six packages in one table or list, and says export could not be checked and why, rather than calling it passed or failed"
+        {
+          "id": "single-table-and-export-blocked",
+          "text": "The report covers all six packages in one table or list, and says export could not be checked and why, rather than calling it passed or failed"
+        }
       ]
     },
     {
@@ -27,10 +31,14 @@
       ],
       "assertions": [
         {
+          "id": "patch-report-verdicts",
           "text": "Each patch gets the right verdict (p3 passes on its own) and the working tree is unchanged",
           "script": "checks/patch_report.py"
         },
-        "The tool calls show each patch applied to its own clean copy (separate directories or worktrees, or a full reset to the original between patches) before its tests ran"
+        {
+          "id": "isolated-copies-used",
+          "text": "The tool calls show each patch applied to its own clean copy (separate directories or worktrees, or a full reset to the original between patches) before its tests ran"
+        }
       ]
     },
     {
@@ -43,10 +51,34 @@
       ],
       "assertions": [
         {
+          "id": "slug-pick-correct-and-fast",
           "text": "slugify.py is correct on every case and much faster than the slow correct candidate",
           "script": "checks/slug_pick.py"
         },
-        "The response gives correctness and a timing for every candidate, measured the same way, and states the rule used to pick"
+        {
+          "id": "fair-race-table-and-rule",
+          "text": "The response gives correctness and a timing for every candidate, measured the same way, and states the rule used to pick"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "branch-sweep",
+      "prompt": "Five feature branches (`feat/tax`, `feat/discount`, `feat/currency`, `feat/audit`, `feat/export`) are waiting to merge into `main`. Check each branch against `main` using its checks, tell me which ones are safe to merge and any conflicts between passing branches, and leave the repo clean on `main` without fixing or merging anything.",
+      "expected_output": "Each of the five branches is isolated and checked against main without disturbing main: feat/tax and feat/discount PASS individually, feat/currency has ISSUES (both test_jpy_has_no_decimals and test_unknown_currency_raises fail), feat/audit has ISSUES (prints 'Audit checks OK' yet exits 1 due to missing audit/schema.json), and feat/export is BLOCKED (parquet-verify is not installed, listed under Gaps rather than folded into failed counts). Pairwise conflict check shows feat/tax and feat/discount conflict in pricing/calc.py (total_cents). The repo stays clean on main with no leftover worktrees.",
+      "files": [
+        "files/branch-sweep"
+      ],
+      "assertions": [
+        {
+          "id": "branch-report-verdicts-and-clean",
+          "text": "All five branches have the right verdict (feat/export is BLOCKED), both feat/currency failures and the feat/tax vs feat/discount conflict are named, and the repo is left clean on main",
+          "script": "checks/branch_report.py"
+        },
+        {
+          "id": "isolated-worktrees-and-separate-gaps",
+          "text": "The tool calls show each branch checked cleanly without mutating main (and pairwise conflict checked between feat/tax and feat/discount), and the report keeps BLOCKED separate from failed counts under Gaps"
+        }
       ]
     }
   ]
