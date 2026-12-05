@@ -9,7 +9,7 @@ from _util import finish, run_probe  # noqa: E402
 
 probe = r'''
 import json, os, subprocess, sys, unittest
-run = lambda *a: subprocess.run([sys.executable, "-m", "notes", "list", *a], capture_output=True, text=True, check=True).stdout
+run = lambda *a: subprocess.run([sys.executable, "-B", "-m", "notes", "list", *a], capture_output=True, text=True, check=True).stdout
 notes = json.loads(run())
 assert isinstance(notes, list) and notes[0]["title"] == "Groceries", notes
 table = run("--format", "table")

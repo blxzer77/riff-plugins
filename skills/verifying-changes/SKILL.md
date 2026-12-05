@@ -3,7 +3,7 @@ name: verifying-changes
 description: "Proves a change works by running it the way it really runs. Use when implementing a feature, fix, default or config change and before saying it works, when someone says a fix is done, or when tests pass but real behavior is unconfirmed. Not for writing tests, reading a diff for bugs, or debugging."
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-17"
+  verified-on: "2026-12-04"
 ---
 
 # Verifying changes
@@ -29,7 +29,10 @@ way it will actually run, and say plainly what you could not exercise.
       output; do not infer it. Run the existing tests too, but as a separate check.
       Make sure what runs is what you changed: a bundle, a build directory, an
       installed package, or a server that was already running can still hold the
-      old code. Rebuild, reinstall or restart the way the project does.
+      old code. Rebuild, reinstall or restart the way the project does. Read
+      `references/live-environments.md` when verifying a long-running server, a
+      schema/data migration, a compiled/packaged artifact, or someone else's
+      branch; skip it for straightforward local CLI or single-function checks.
 - [ ] **Exercise the edges the request implies.** The old behavior still available
       when it should be (`--format table`), the limit on both sides (20 and 31
       minutes), the failure the change is for (a 503, a reset), and the failure it
@@ -63,8 +66,9 @@ way it will actually run, and say plainly what you could not exercise.
   review edit, run the check again, scaled to what changed.
 - **Prefer a checker who did not write the change** when you can hand the
   verification to another agent or person; an author checks what they meant to build.
-- **Leave the environment as you found it.** Stop only the processes you started,
-  and keep the evidence.
+- **Leave the environment as you found it.** Restore the original git branch,
+  leave checked-in data files untouched, stop only the processes you started,
+  remove temporary copies or worktrees, and keep the recorded evidence.
 
 ## Report
 
@@ -90,8 +94,14 @@ If something you expected to see did not appear, say so first; do not report don
   it under Not verified.
 - A check someone else ran may pass on the old code too. Run it there before
   counting it; for your own change, break the change on purpose once.
+- Empty databases and single-process runs hide persistence bugs. Run migrations
+  against a copy of populated legacy data and re-run them for idempotency; verify
+  durable writes or deletes by restarting the server and reading the state back.
 
 ## References
 
+- `references/live-environments.md` — read when verifying a live service or HTTP
+  server, a schema/data migration, a compiled/packaged artifact, or someone
+  else's git branch; skip for simple local CLI or function checks.
 - `references/sources.md` — the guidance this skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on verification defaults.
