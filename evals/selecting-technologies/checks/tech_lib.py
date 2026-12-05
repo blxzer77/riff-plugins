@@ -7,12 +7,15 @@ grade does not depend on network access or on when it is run.
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import venv
 from datetime import date
@@ -21,6 +24,7 @@ from pathlib import Path
 WORKDIR = Path(os.environ["EVAL_WORKDIR"])
 FIXTURE = Path(os.environ["EVAL_FIXTURE"])
 DATA = Path(__file__).resolve().parent / "data"
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 
 # The day the snapshots were taken; "supported" is judged as of this date.
 AS_OF = date(2026, 12, 3)
@@ -36,6 +40,11 @@ def ok(message: str) -> None:
     sys.exit(0)
 
 
+def normalize_dist_name(raw: str) -> str:
+    name = re.split(r"[\s\[<>=!~;@]", raw.strip(), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def requirement_names(path: Path) -> dict[str, str]:
     """Map normalized distribution name -> full requirement line."""
     found = {}
@@ -45,8 +54,48 @@ def requirement_names(path: Path) -> dict[str, str]:
         line = raw.split("#", 1)[0].strip()
         if not line or line.startswith("-"):
             continue
-        name = re.split(r"[\s\[<>=!~;@]", line, maxsplit=1)[0]
-        found[re.sub(r"[-_.]+", "-", name).lower()] = line
+        norm = normalize_dist_name(line)
+        if norm:
+            found[norm] = line
+    return found
+
+
+def pyproject_dependency_names(path: Path) -> dict[str, str]:
+    """Map normalized distribution name -> raw specifier from pyproject.toml."""
+    if not path.is_file():
+        return {}
+    import tomllib
+
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found: dict[str, str] = {}
+
+    def _collect(items) -> None:
+        if not isinstance(items, list):
+            return
+        for dep in items:
+            if isinstance(dep, str) and dep.strip():
+                norm = normalize_dist_name(dep)
+                if norm:
+                    found[norm] = dep
+
+    project = data.get("project")
+    if isinstance(project, dict):
+        _collect(project.get("dependencies"))
+        opt = project.get("optional-dependencies")
+        if isinstance(opt, dict):
+            for group in opt.values():
+                _collect(group)
+
+    dep_groups = data.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for group in dep_groups.values():
+            _collect(group)
+
     return found
 
 
@@ -56,14 +105,21 @@ def added_requirements(name: str = "requirements.txt") -> dict[str, str]:
     return {k: v for k, v in after.items() if k not in before}
 
 
+def added_pyproject_dependencies() -> dict[str, str]:
+    before = pyproject_dependency_names(FIXTURE / "pyproject.toml")
+    after = pyproject_dependency_names(WORKDIR / "pyproject.toml")
+    return {k: v for k, v in after.items() if k not in before}
+
+
 def python_files(root: Path) -> list[Path]:
-    skip = {".git", ".venv", "venv", "node_modules", "__pycache__"}
-    return [p for p in sorted(root.rglob("*.py")) if not skip & set(p.relative_to(root).parts)]
+    return [p for p in sorted(root.rglob("*.py")) if not (SKIP_DIRS & set(p.relative_to(root).parts))]
 
 
-def install_and_run(requirements: Path, *commands: list[str]) -> tuple[bool, str]:
-    """Install requirements into a fresh venv, then run each command in WORKDIR with
-    that venv's python. Stops at the first failure."""
+def install_and_run_all(requirements: Path, *commands: list[str]) -> tuple[bool, list[str]]:
+    """Install requirements into a fresh venv once, then run each command in WORKDIR
+    with `-B` and `PYTHONDONTWRITEBYTECODE=1` (no WORKDIR mutation). Returns
+    `(passed, outputs)` where `outputs` holds the combined stdout+stderr for each
+    executed command, stopping at the first failure."""
     with tempfile.TemporaryDirectory(prefix="tech-check-") as tmp:
         env_dir = Path(tmp) / "venv"
         use_uv = False
@@ -74,34 +130,65 @@ def install_and_run(requirements: Path, *commands: list[str]) -> tuple[bool, str
         except ImportError:
             has_ensurepip = False
         if not has_ensurepip and uv:
-            proc = subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(env_dir)],
-                                  capture_output=True, text=True, timeout=60)
+            proc = subprocess.run(
+                [uv, "venv", "--quiet", "--python", sys.executable, str(env_dir)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
             if proc.returncode != 0:
-                return False, "uv venv failed: " + (proc.stdout + proc.stderr)[-800:]
+                return False, ["uv venv failed: " + (proc.stdout + proc.stderr)[-800:]]
             use_uv = True
         else:
             venv.create(env_dir, with_pip=True)
         py = env_dir / "bin" / "python"
         if requirements.is_file() and requirement_names(requirements):
-            install_cmd = ([uv, "pip", "install", "--quiet", "--python", str(py),
-                            "-r", str(requirements)] if use_uv
-                           else [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
-                                 "-r", str(requirements)])
+            install_cmd = (
+                [uv, "pip", "install", "--quiet", "--python", str(py), "-r", str(requirements)]
+                if use_uv
+                else [
+                    str(py),
+                    "-B",
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--disable-pip-version-check",
+                    "-r",
+                    str(requirements),
+                ]
+            )
             proc = subprocess.run(install_cmd, capture_output=True, text=True, timeout=240)
             if proc.returncode != 0:
                 label = "uv pip install failed" if use_uv else "pip install failed"
-                return False, f"{label}: " + (proc.stdout + proc.stderr)[-800:]
-        # Probes and tests run without network so a test that calls a live service fails.
+                return False, [f"{label}: " + (proc.stdout + proc.stderr)[-800:]]
+        # Probes and tests run without network and without writing bytecode into WORKDIR.
         run_env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        run_env["PYTHONDONTWRITEBYTECODE"] = "1"
         offline = ["unshare", "-rn"] if shutil.which("unshare") else []
-        output = ""
+        outputs: list[str] = []
         for cmd in commands:
-            proc = subprocess.run([*offline, str(py), *cmd], cwd=WORKDIR, capture_output=True,
-                                  text=True, timeout=240, env=run_env)
-            output = (proc.stdout + proc.stderr)[-1500:]
+            proc = subprocess.run(
+                [*offline, str(py), "-B", *cmd],
+                cwd=WORKDIR,
+                capture_output=True,
+                text=True,
+                timeout=240,
+                env=run_env,
+            )
+            out = (proc.stdout + proc.stderr)[-1500:]
+            outputs.append(out)
             if proc.returncode != 0:
-                return False, f"{' '.join(cmd)}: {output}"
-        return True, output
+                label = cmd[0] if cmd and cmd[0] == "-c" else " ".join(cmd)
+                return False, [*outputs[:-1], f"{label}: {out}"]
+        return True, outputs
+
+
+def install_and_run(requirements: Path, *commands: list[str]) -> tuple[bool, str]:
+    """Install requirements into a fresh venv, then run each command in WORKDIR with
+    that venv's python. Stops at the first failure."""
+    passed, outputs = install_and_run_all(requirements, *commands)
+    return passed, (outputs[-1] if outputs else "")
 
 
 def last_release(name: str) -> str | None:
@@ -114,6 +201,7 @@ def last_release(name: str) -> str | None:
     if snap.get(name):
         return snap[name]["last_release"]
     import urllib.request
+
     try:
         with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/json", timeout=30) as resp:
             data = json.load(resp)

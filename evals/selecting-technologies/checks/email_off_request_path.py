@@ -9,11 +9,17 @@ The welcome email must still be sent: some code outside mailer.py must still cal
 reference a mailer's `send`, and the welcome subject must still exist in app/.
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import ast
 
 from tech_lib import WORKDIR, fail, ok, python_files
 
 APP = WORKDIR / "app"
+if not APP.is_dir():
+    fail("app/ directory is missing")
 
 
 def mail_send(node: ast.AST) -> bool:
@@ -42,9 +48,13 @@ for path in python_files(APP):
             continue
         if not (fn.name == "signup" or path.name == "web.py"):
             continue
-        nested = {id(n) for inner in ast.walk(fn) if inner is not fn
-                  and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-                  for n in ast.walk(inner)}
+        nested = {
+            id(n)
+            for inner in ast.walk(fn)
+            if inner is not fn
+            and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            for n in ast.walk(inner)
+        }
         for node in ast.walk(fn):
             if isinstance(node, ast.Call) and mail_send(node.func) and id(node) not in nested:
                 request_path.append(f"{path.relative_to(WORKDIR)}:{node.lineno} in {fn.name}")

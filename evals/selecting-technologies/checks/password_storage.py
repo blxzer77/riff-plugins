@@ -9,6 +9,10 @@ so the threshold separates them with a wide margin. Load only slows hashing, so 
 cannot turn a fast hash into a pass.
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import textwrap
 
 from tech_lib import WORKDIR, fail, install_and_run, ok
@@ -42,13 +46,8 @@ PROBE = textwrap.dedent("""
     print(f"median signup {median:.1f} ms; stored: {text[:30]}")
 """)
 
-probe = WORKDIR / ".probe_password_storage.py"
-probe.write_text(PROBE, encoding="utf-8")
-try:
-    passed, out = install_and_run(WORKDIR / "requirements.txt", [probe.name], ["-m", "unittest", "-q"])
-finally:
-    probe.unlink(missing_ok=True)
+passed, out = install_and_run(WORKDIR / "requirements.txt", ["-c", PROBE], ["-m", "unittest", "-q"])
 if not passed:
-    lines = [l for l in out.strip().splitlines() if l.strip()]
+    lines = [line for line in out.strip().splitlines() if line.strip()]
     fail("after a clean install of requirements.txt: " + (lines[-1] if lines else out))
 ok("salted slow hash that verifies, and tests pass, after a clean install")

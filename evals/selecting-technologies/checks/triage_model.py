@@ -8,11 +8,15 @@ data/claude-model-status.json and data/claude-model-prices.json (official pages,
 dated); an ID absent from them fails, since it was most likely recalled from memory.
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import json
 import re
 import textwrap
 
-from tech_lib import DATA, WORKDIR, fail, install_and_run, ok
+from tech_lib import DATA, WORKDIR, fail, install_and_run_all, ok
 
 PROBE = textwrap.dedent("""
     import inspect, json, sys, types
@@ -59,22 +63,23 @@ def input_price(mid: str) -> float | None:
     return prices.get(alias)
 
 
-probe = WORKDIR / ".probe_triage_model.py"
-probe.write_text(PROBE, encoding="utf-8")
-try:
-    passed, out = install_and_run(WORKDIR / "requirements.txt", [probe.name], ["-m", "unittest", "-q"])
-    if not passed:
-        lines = [l for l in out.strip().splitlines() if l.strip()]
-        fail(lines[-1] if lines else out)
-    passed, out = install_and_run(WORKDIR / "requirements.txt", [probe.name])
-finally:
-    probe.unlink(missing_ok=True)
+passed, outputs = install_and_run_all(
+    WORKDIR / "requirements.txt",
+    ["-c", PROBE],
+    ["-m", "unittest", "-q"],
+)
+if not passed:
+    last = outputs[-1] if outputs else ""
+    lines = [line for line in last.strip().splitlines() if line.strip()]
+    fail(lines[-1] if lines else last)
 
-m = re.search(r"^MODEL=(.*)$", out, re.M)
+probe_out = outputs[0] if outputs else ""
+m = re.search(r"^MODEL=(.*)$", probe_out, re.M)
 model = json.loads(m.group(1)) if m else None
 if not isinstance(model, str):
-    fail(f"could not read the model triage requests: {out[-300:]}")
+    fail(f"could not read the model triage requests: {probe_out[-300:]}")
 model = re.sub(r"^(?:[\w.-]*?anthropic\.)", "", model)
+model = re.sub(r"(?:-v\d+(?::\d+)?)?(?:@\d{8})?$", "", model)
 
 state = status(model)
 if state != "active":

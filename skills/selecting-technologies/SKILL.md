@@ -85,9 +85,12 @@ or model, check what the project already has and what is true today.
 
 ## References
 
-- `references/checking-facts.md` — where to check maintenance, end of life, model
-  status, advisories, and package names, with commands per ecosystem.
-- `references/sticky-decisions.md` — comparing candidates, exit paths, and spikes
-  for choices that are costly to reverse.
+- `references/checking-facts.md` — read when looking up maintenance, end of life,
+  model status, advisories, or package identity for a new or already-pinned choice
+  (skip when the existing stack already covers the task with no version, image, or
+  model pin to audit).
+- `references/sticky-decisions.md` — read when comparing candidates, exit paths, or
+  spikes for a costly-to-reverse choice (datastore, language, framework, hosted
+  service, broker, public protocol).
 - `references/sources.md` — the published guidance this skill follows.
 - `assets/agents-snippet.md` — always-on project rule for technology choices.

@@ -52,9 +52,10 @@ rather than a personal fork.
   `isMaintained` (response shape checked 2026-11-16). Gate on `isEol`/`eolFrom`;
   `isMaintained` also counts paid extended support.
 
-For a base image, the image tag's major version decides support. Check that the
-code runs on the version you choose; the manifest's minimum version is not a
-recommendation.
+For a base image, the image tag's major version decides runtime support, and the
+OS variant tag decides base-distribution support — avoid pairing a supported
+runtime with an EOL OS release tag. Check that the code runs on the version you
+choose; the manifest's minimum version is not a recommendation.
 
 ## Model IDs
 
