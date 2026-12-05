@@ -3,7 +3,7 @@ name: writing-typescript
 description: "Writes TypeScript the type checker can hold to account. Use when writing or changing TypeScript types: typing JSON or API data, removing any or casts, adding a status or union member, maybe-missing values, look-alike IDs, or porting JavaScript to TypeScript. Not for tests, build or lint setup."
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-16"
+  verified-on: "2026-12-04"
 ---
 
 # Writing TypeScript
@@ -16,11 +16,15 @@ fails to compile, and check at runtime whatever the compiler cannot see.
 ## Workflow
 
 - [ ] **Read the project's setup first.** Check `tsconfig.json` (`strict`,
-      `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `include`), the
-      TypeScript version in the lockfile before using newer syntax, and what the
-      code already uses: a schema library (zod, valibot, ajv, io-ts), an
-      `assertNever` helper, branded ID types. Follow those. Do not change compiler
-      options as part of a feature; propose it separately.
+      `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`,
+      `erasableSyntaxOnly`, `verbatimModuleSyntax`, `include`), the TypeScript
+      version in the lockfile before using newer syntax, and what the code already
+      uses: a schema library (zod, valibot, ajv, io-ts), an `assertNever` helper,
+      branded ID types. Follow those. Do not change compiler options as part of a
+      feature; propose it separately. When working under those strict flags,
+      TypeScript 6/7 migrations, or non-trivial boundary decoders / type guards,
+      read `references/strict-flags-and-boundaries.md`; skip it for routine local
+      union or parameter edits.
 - [ ] **Make the change with the rules below.** Ask of each change: what is the next
       mistake here, and will tsc catch it?
 - [ ] **Run the type checker and the tests.** Use the project's script or
@@ -75,9 +79,11 @@ fails to compile, and check at runtime whatever the compiler cannot see.
 
 - `tsc` checks only the files its `include` covers. If tests sit outside it, a
   test that passes the wrong type still runs; it does not prove the API rejects it.
-- Defaults moved: TypeScript 6.0 and later default `strict` to `true` and `types`
-  to `[]`, so a project without explicit settings can behave differently after an
-  upgrade. Read the version and the config rather than assuming.
+- Defaults moved: TypeScript 6.0 and 7.0 default `strict` to `true`, `types` to
+  `[]`, and `rootDir` to `./`; TypeScript 7.0 also turns 6.0 deprecations (such as
+  `baseUrl`, `moduleResolution: node/node10/classic`, `target: es5`, and passing
+  file paths next to `tsconfig.json` without `--ignoreConfig`) into hard errors.
+  Read the installed version and config rather than assuming.
 - An exhaustive `switch` still needs a runtime answer for data from outside: parse
   unknown discriminants at the boundary, so `never` in the switch stays true.
 - Lint rules back most of these (typescript-eslint has rules for explicit `any`,
@@ -87,5 +93,11 @@ fails to compile, and check at runtime whatever the compiler cannot see.
 
 ## References
 
+Skip references that do not apply to the current task.
+
+- `references/strict-flags-and-boundaries.md` — read when working with
+  `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `erasableSyntaxOnly`,
+  `verbatimModuleSyntax`, TypeScript 6/7 config changes, or hand-rolled boundary
+  decoders / type predicates. Skip for routine local union or parameter edits.
 - `references/sources.md` — the TypeScript and typescript-eslint documentation these rules follow, with versions.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on TypeScript defaults.

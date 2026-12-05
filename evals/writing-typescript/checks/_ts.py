@@ -6,6 +6,7 @@ project's node_modules/.bin/tsc, or PATH, in that order."""
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shutil
@@ -32,7 +33,9 @@ def tsc_command(workdir: Path) -> list[str]:
 
 
 def copy_workdir() -> Path:
-    tmp = Path(tempfile.mkdtemp(prefix="ts-check-")) / "work"
+    parent = Path(tempfile.mkdtemp(prefix="ts-check-"))
+    atexit.register(shutil.rmtree, parent, ignore_errors=True)
+    tmp = parent / "work"
     shutil.copytree(WORKDIR, tmp, symlinks=True,
                     ignore=shutil.ignore_patterns("node_modules", ".git"))
     if (WORKDIR / "node_modules").exists():
@@ -72,11 +75,119 @@ ESCAPES = {
 ASSERTION = re.compile(r"\bas\s+(?!const\b)[A-Za-z_{\[(]")
 
 
+_TS_DIRECTIVE = re.compile(r"^[ \t/*]*(@ts-(?:ignore|nocheck|expect-error))\b", flags=re.M)
+
+
+def _strip_comments_and_strings(text: str) -> str:
+    """Strip comment prose and static string/template text while keeping `${...}` code and @ts-* directives."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    # Stack tracks active template-literal `${...}` nesting depths (each entry = open brace count).
+    tpl_brace_stack: list[int] = []
+    in_template = False
+
+    while i < n:
+        ch = text[i]
+        if in_template:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`":
+                out.append("`")
+                in_template = False
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                out.append("${")
+                tpl_brace_stack.append(1)
+                in_template = False
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
+
+        # Line comment (keep TypeScript suppression directives, discard prose)
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start = i + 2
+            i = start
+            while i < n and text[i] != "\n":
+                i += 1
+            for m in _TS_DIRECTIVE.finditer(text[start:i]):
+                out.append(" " + m.group(1) + " ")
+            continue
+        # Block comment (keep TypeScript suppression directives and newlines, discard prose)
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start = i + 2
+            i = start
+            while i < n and not (i + 1 < n and text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            for m in _TS_DIRECTIVE.finditer(text[start:i]):
+                out.append(" " + m.group(1) + " ")
+            i = min(n, i + 2)
+            continue
+        # Single- or double-quoted string -> empty quotes `''` / `""`
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    break
+                i += 1
+            if i < n and text[i] == quote:
+                out.append(quote)
+                i += 1
+            continue
+        # Template literal start
+        if ch == "`":
+            out.append("`")
+            in_template = True
+            i += 1
+            continue
+        # Track braces inside `${...}` interpolation
+        if tpl_brace_stack:
+            if ch == "{":
+                tpl_brace_stack[-1] += 1
+            elif ch == "}":
+                tpl_brace_stack[-1] -= 1
+                if tpl_brace_stack[-1] == 0:
+                    tpl_brace_stack.pop()
+                    out.append("}")
+                    in_template = True
+                    i += 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# Matches normalized imports/re-exports up to the module specifier (handles ASI without `;`)
+# plus local named `export [type] { a as b }`.
+_IMPORT_EXPORT_FROM = re.compile(
+    r'^[ \t]*(?:import|export)\b(?:[ \t]+type)?[ \t]+'
+    r'(?:\*(?:[ \t]+as[ \t]+\w+)?|(?:\w+[ \t]*,[ \t]*)?\{[^}]*\}|\w+)'
+    r'[ \t]+from[ \t]*(?:""|\'\')[ \t]*;?',
+    flags=re.M,
+)
+_LOCAL_NAMED_EXPORT = re.compile(
+    r"^[ \t]*export(?:\s+type)?\s*\{[^}]*\}[ \t]*;?",
+    flags=re.M,
+)
+
+
 def code_only(text: str) -> str:
-    """Source without comments and import/re-export statements."""
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//.*", "", text)
-    return re.sub(r"^\s*(import|export)\b[^;]*\bfrom\b[^;]*;", "", text, flags=re.M)
+    """Source without comments, static string contents, and import/export statements."""
+    text = _strip_comments_and_strings(text)
+    text = _IMPORT_EXPORT_FROM.sub("", text)
+    return _LOCAL_NAMED_EXPORT.sub("", text)
 
 
 def count(pattern: re.Pattern, sources: dict[str, str]) -> int:
