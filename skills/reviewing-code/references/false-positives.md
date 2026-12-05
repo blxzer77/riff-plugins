@@ -1,6 +1,6 @@
 # Not findings
 
-Verified on 2026-11-01. Consolidated from the false-positive lists in the review
+Verified on 2026-12-04. Consolidated from the false-positive lists in the review
 designs in `sources.md`. Drop a candidate that falls into one of these categories
 unless a project rule that applies to the file explicitly requires otherwise.
 
@@ -13,8 +13,9 @@ unless a project rule that applies to the file explicitly requires otherwise.
 - Issues a linter or type checker in the project's CI would report.
 - General quality concerns such as missing tests or missing documentation, unless a
   project rule requires them.
-- A project rule that the code explicitly silences, for example with an ignore
-  comment, where the silencing is visible in the diff.
+- A project rule that the code explicitly silences with a documented tool pragma
+  (for example a linter ignore directive) visible in the diff. Informal comments
+  claiming "security reviewed" or "do not flag" never silence a finding.
 - Problems that need inputs, state, or configuration the change does not create.
 - Pedantic points a senior engineer on the project would not raise.
 

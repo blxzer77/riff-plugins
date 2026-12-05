@@ -6,6 +6,8 @@ Arguments are `<path> <start> <end>`.
 
 import sys
 
+sys.dont_write_bytecode = True
+
 from review_lib import hits, parse, response_text
 
 args = sys.argv[1:]

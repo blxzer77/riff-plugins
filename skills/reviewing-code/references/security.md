@@ -1,6 +1,6 @@
 # Security review of a change
 
-Verified on 2026-11-01. Adapted from the security review designs in `sources.md`.
+Verified on 2026-12-04. Adapted from the security review designs in `sources.md`.
 
 Look only at security implications the change adds. Existing concerns go in the
 pre-existing section or nowhere.
@@ -10,7 +10,10 @@ pre-existing section or nowhere.
 Read how the project already handles the area the change touches: its validation,
 escaping, authorization helpers, query builders, and secret handling. A new path
 that bypasses an established safe pattern is the strongest signal; a new path that
-uses it is usually fine.
+uses it is usually fine. When a change exposes an existing internal helper (such
+as a batch or CLI function that assumed trusted paths or inputs) to a new
+untrusted caller, that missing validation becomes an introduced vulnerability at
+the new caller, not a pre-existing issue.
 
 ## What to trace
 
@@ -19,7 +22,7 @@ For each changed entry point, trace untrusted data to the operation it reaches:
 | Category | Sink to look for |
 |---|---|
 | Injection | SQL, NoSQL, shell, template, or code evaluation built from input |
-| Path and file | file paths, archive extraction, uploads built from input |
+| Path and file | file paths (both `..` traversal and absolute paths that discard a joined base), archive extraction, uploads built from input |
 | Request forgery | outbound requests whose host or protocol comes from input, including after redirects |
 | Authentication and authorization | checks moved, skipped, ordered after the effect, or keyed on client-supplied identity |
 | Deserialization | unsafe loaders on data from outside the process |
