@@ -222,6 +222,7 @@ class UploadModelOfflineChecks(unittest.TestCase):
         *,
         tlc_succeeds=True,
         clean_bytecode_env=False,
+        checks_dir: Path = CHECKS,
     ) -> tuple[int, str, bool]:
         with tempfile.TemporaryDirectory(prefix="upload-offline-") as td:
             root = Path(td)
@@ -245,10 +246,10 @@ class UploadModelOfflineChecks(unittest.TestCase):
             env["EVAL_WORKDIR"] = str(work)
             if clean_bytecode_env:
                 env.pop("PYTHONDONTWRITEBYTECODE", None)
-                cmd = [str(CHECKS / "model_kept_and_code_fixed.py")]
+                cmd = [str(checks_dir / "model_kept_and_code_fixed.py")]
             else:
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
-                cmd = [sys.executable, "-B", str(CHECKS / "model_kept_and_code_fixed.py")]
+                cmd = [sys.executable, "-B", str(checks_dir / "model_kept_and_code_fixed.py")]
             before = _snapshot(work)
             r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
             unchanged = before == _snapshot(work)
@@ -408,8 +409,11 @@ class UploadModelOfflineChecks(unittest.TestCase):
             self.assertTrue(os.access(CHECKS / script, os.X_OK), f"{script} must be executable")
         self.assertFalse(os.access(CHECKS / "_util.py", os.X_OK), "_util.py should not be executable")
 
-        # 1. Direct shebang on orders-workflow checks (no -B, PYTHONDONTWRITEBYTECODE unset)
+        # 1. Direct shebang on isolated copy of checks/ (no -B, PYTHONDONTWRITEBYTECODE unset)
         with tempfile.TemporaryDirectory(prefix="ci-hyg-") as td:
+            tmp_checks = Path(td) / "checks"
+            shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(EVALS / "files", Path(td) / "files", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             work = Path(td) / "orders-workflow"
             shutil.copytree(EVALS / "files" / "orders-workflow", work)
             text = WORKFLOW.read_text(encoding="utf-8")
@@ -421,17 +425,19 @@ class UploadModelOfflineChecks(unittest.TestCase):
             env.pop("PYTHONDONTWRITEBYTECODE", None)
             before = _snapshot(work)
             for script in ("workflow_invariants.py", "tests_catch_original.py"):
-                r = subprocess.run([str(CHECKS / script)], env=env, capture_output=True, text=True, timeout=300)
+                r = subprocess.run([str(tmp_checks / script)], env=env, capture_output=True, text=True, timeout=300)
                 self.assertEqual(r.returncode, 0, f"{script}: {r.stdout}{r.stderr}")
             self.assertEqual(before, _snapshot(work), "orders-workflow checks mutated EVAL_WORKDIR")
 
-        # 2. Direct shebang on model_kept_and_code_fixed.py (no -B, PYTHONDONTWRITEBYTECODE unset)
-        rc, out, unchanged = self._run_offline(MODEL_FIX, CODE_FIX, clean_bytecode_env=True)
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(unchanged, "model_kept_and_code_fixed.py mutated EVAL_WORKDIR")
+            # 2. Direct shebang on model_kept_and_code_fixed.py (no -B, PYTHONDONTWRITEBYTECODE unset)
+            rc, out, unchanged = self._run_offline(
+                MODEL_FIX, CODE_FIX, clean_bytecode_env=True, checks_dir=tmp_checks
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(unchanged, "model_kept_and_code_fixed.py mutated EVAL_WORKDIR")
 
-        strays = list(CHECKS.rglob("__pycache__")) + list(CHECKS.rglob("*.pyc"))
-        self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
+            strays = list(tmp_checks.rglob("__pycache__")) + list(tmp_checks.rglob("*.pyc"))
+            self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 
 @unittest.skipUnless(JAVA and Path(JAR).exists(), "needs java and tla2tools.jar (set TLA2TOOLS)")

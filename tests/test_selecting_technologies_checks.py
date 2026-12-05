@@ -25,15 +25,16 @@ def _run_check(
     fixture: Path,
     *,
     clean_bytecode_env: bool = False,
+    checks_dir: Path = CHECKS,
 ) -> subprocess.CompletedProcess:
     env = dict(os.environ, EVAL_WORKDIR=str(workdir), EVAL_FIXTURE=str(fixture))
     if clean_bytecode_env:
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         # Invoke directly via executable shebang, matching grade.py's execution path.
-        cmd = [str(CHECKS / script)]
+        cmd = [str(checks_dir / script)]
     else:
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd = [sys.executable, "-B", str(CHECKS / script)]
+        cmd = [sys.executable, "-B", str(checks_dir / script)]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
 
 
@@ -468,11 +469,14 @@ class SelectingTechnologiesChecks(unittest.TestCase):
         self.assertFalse(os.access(CHECKS / "tech_lib.py", os.X_OK), "tech_lib.py should not be executable")
 
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_checks = Path(tmp) / "checks"
+            shutil.copytree(CHECKS, tmp_checks, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
             # 1. node_image_supported.py
             f2, w2 = _copy_fixture("container-node", tmp)
             (w2 / "Dockerfile").write_text("FROM node:24-alpine\n", encoding="utf-8")
             s2 = _snapshot(w2)
-            self.assertEqual(_run_check("node_image_supported.py", w2, f2, clean_bytecode_env=True).returncode, 0)
+            self.assertEqual(_run_check("node_image_supported.py", w2, f2, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
             self.assertEqual(s2, _snapshot(w2))
 
             # 2. claude_model_current.py + triage_model.py (passing offline stub)
@@ -500,15 +504,15 @@ class SelectingTechnologiesChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             s6 = _snapshot(w6)
-            self.assertEqual(_run_check("claude_model_current.py", w6, f6, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(_run_check("triage_model.py", w6, f6, clean_bytecode_env=True).returncode, 0)
+            self.assertEqual(_run_check("claude_model_current.py", w6, f6, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(_run_check("triage_model.py", w6, f6, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
             self.assertEqual(s6, _snapshot(w6))
 
             # 3. no_new_infrastructure.py + email_off_request_path.py
             f4, w4 = _copy_fixture("background-email", tmp)
             s4 = _snapshot(w4)
-            self.assertEqual(_run_check("no_new_infrastructure.py", w4, f4, clean_bytecode_env=True).returncode, 0)
-            _run_check("email_off_request_path.py", w4, f4, clean_bytecode_env=True)
+            self.assertEqual(_run_check("no_new_infrastructure.py", w4, f4, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            _run_check("email_off_request_path.py", w4, f4, clean_bytecode_env=True, checks_dir=tmp_checks)
             self.assertEqual(s4, _snapshot(w4))
 
             # 4. no_added_dependency.py + currencies_work.py (passing offline stub)
@@ -536,8 +540,8 @@ class SelectingTechnologiesChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             s5 = _snapshot(w5)
-            self.assertEqual(_run_check("no_added_dependency.py", w5, f5, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(_run_check("currencies_work.py", w5, f5, clean_bytecode_env=True).returncode, 0)
+            self.assertEqual(_run_check("no_added_dependency.py", w5, f5, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(_run_check("currencies_work.py", w5, f5, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
             self.assertEqual(s5, _snapshot(w5))
 
             # 5. deps_maintained.py + tests_pass.py + passing password_storage.py (full probe + unittest path)
@@ -563,12 +567,12 @@ class SelectingTechnologiesChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             s1 = _snapshot(w1)
-            self.assertEqual(_run_check("deps_maintained.py", w1, f1, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(_run_check("tests_pass.py", w1, f1, clean_bytecode_env=True).returncode, 0)
-            self.assertEqual(_run_check("password_storage.py", w1, f1, clean_bytecode_env=True).returncode, 0)
+            self.assertEqual(_run_check("deps_maintained.py", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(_run_check("tests_pass.py", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
+            self.assertEqual(_run_check("password_storage.py", w1, f1, clean_bytecode_env=True, checks_dir=tmp_checks).returncode, 0)
             self.assertEqual(s1, _snapshot(w1))
 
-            strays = list(CHECKS.rglob("__pycache__")) + list(CHECKS.rglob("*.pyc"))
+            strays = list(tmp_checks.rglob("__pycache__")) + list(tmp_checks.rglob("*.pyc"))
             self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 
