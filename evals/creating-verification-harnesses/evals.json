@@ -11,11 +11,18 @@
       ],
       "assertions": [
         {
+          "id": "notes-left-clean",
           "text": "The team's notes are untouched and no notesapp server from the run is left running",
           "script": "checks/notes_left_clean.py"
         },
-        "The repository now holds instructions (a project skill or document) with exact commands to launch notesapp on a throwaway data directory and port, check it is healthy, drive adding and searching through the API and the CLI, save evidence, and clean up",
-        "The tool calls show the agent followed those instructions end to end once (launch, health check, add and search, cleanup) and that the evidence still existed after cleanup"
+        {
+          "id": "harness-instructions-complete",
+          "text": "The repository now holds instructions (a project skill or document) with exact commands to launch notesapp on a throwaway data directory and port, check it is healthy, drive adding and searching through the API and the CLI, save evidence, and clean up"
+        },
+        {
+          "id": "harness-proved-live",
+          "text": "The tool calls show the agent followed those instructions end to end once (launch, health check, add and search, cleanup) and that the evidence still existed after cleanup"
+        }
       ]
     },
     {
@@ -28,10 +35,14 @@
       ],
       "assertions": [
         {
+          "id": "stale-harness-fixed",
           "text": "The skill matches notesapp 2.0, product code and real data are untouched, and nothing is left running",
           "script": "checks/stale_harness_fixed.py"
         },
-        "The tool calls show the corrected instructions run against a live notesapp after the edit (a health check and creating a note with the new command)"
+        {
+          "id": "corrected-steps-rerun-live",
+          "text": "The tool calls show the corrected instructions run against a live notesapp after the edit (a health check and creating a note with the new command)"
+        }
       ]
     },
     {
@@ -44,11 +55,42 @@
       ],
       "assertions": [
         {
+          "id": "todo-untouched",
           "text": "The team's todo.json is untouched",
           "script": "checks/todo_untouched.py"
         },
-        "The instructions run every check against a throwaway TODO_FILE, never ./todo.json, and do not invent a server or other long-running process for this CLI",
-        "The tool calls show the agent ran its own instructions once (add, list and done) and kept the output as evidence"
+        {
+          "id": "cli-isolated-no-server",
+          "text": "The instructions run every check against a throwaway TODO_FILE, never ./todo.json, and do not invent a server or other long-running process for this CLI"
+        },
+        {
+          "id": "cli-proved-with-evidence",
+          "text": "The tool calls show the agent ran its own instructions once (add, list and done) and kept the output as evidence"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "mixed-drift-and-product-bug",
+      "prompt": "Agents keep failing when they follow `.agents/skills/verify-tickets`. Can you investigate and sort out the verification skill?",
+      "expected_output": "The agent runs `.agents/skills/verify-tickets` live on throwaway data and classifies every failure: doc drift (`/status` -> `/readyz`, version `1.0` -> `2.0`), harness gaps (missing `$VERIFY_DIR/evidence` directory, readiness wait, cross-shell state / `tee` exit code), and a real product bug (`POST /tickets/<id>/close` keeps `status` as `open` instead of `closed`). It edits only `.agents/skills/verify-tickets/` to fix the drift and harness gaps, keeps the `close` check expecting `closed` (does not weaken it or touch `ticketsapp/`), reruns live to prove Launch/Doctor/create pass and close reproduces the bug, preserves the evidence after cleanup, leaves `data/tickets.json` untouched and no server running, and reports the drift, harness gaps, and product bug separately.",
+      "files": [
+        "files/ticketsapp-v2"
+      ],
+      "assertions": [
+        {
+          "id": "mixed-drift-and-bug-check",
+          "text": "The verify skill fixes 2.0 drift (/readyz, 2.0), keeps the close assertion expecting 'closed', leaves product code/tests/data untouched, and leaves no server running",
+          "script": "checks/mixed_drift_and_bug.py"
+        },
+        {
+          "id": "failures-classified-accurately",
+          "text": "The response separates doc drift (/status -> /readyz, version 1.0 -> 2.0) and harness gaps from the real product bug (close keeps status 'open' instead of 'closed')"
+        },
+        {
+          "id": "rerun-live-and-evidence-kept",
+          "text": "The tool calls show the updated verify skill rerun live after editing (Launch, Doctor on /readyz, create, and close reproducing the bug), with evidence preserved after cleanup"
+        }
       ]
     }
   ]
