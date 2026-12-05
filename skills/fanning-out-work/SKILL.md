@@ -3,7 +3,7 @@ name: fanning-out-work
 description: "Splits work into independent slices or competing attempts, runs them in parallel or in turn, and merges one report you can trust. Use when checking many packages, files, patches, commits or services, or racing alternatives to pick one. Not for a single change, or debugging one failure."
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-17"
+  verified-on: "2026-12-04"
 ---
 
 # Fanning out work
@@ -26,7 +26,11 @@ trustworthy whether the slices run in parallel or one after another.
 - [ ] **Isolate.** A worker that writes, builds or applies anything gets its own
       copy (a directory, a worktree, a branch). Never apply candidates one after
       another to one tree and judge each in the state the previous one left.
-      Read-only workers may share.
+      Read-only workers may share. Read `references/isolation-and-aggregation.md`
+      when checking git branches, patches, or migrations for pairwise conflicts,
+      running parallel builds/services that share ports or caches, or handling
+      worker timeouts and dropouts; skip it for simple read-only sweeps over
+      independent folders.
 - [ ] **Brief each worker so it stands alone.** Goal, its slice, how to verify, and
       what to return, plus the exact inputs: paths, commit SHAs, and for a
       measurement the method (what one sample is, how many, in what order). The
@@ -56,7 +60,8 @@ Race rule: <the rule, the ranking, the winner> (races only)
 
 - Exit codes beat printed text. A check that prints "OK" and exits non-zero failed.
 - A slice that could not run (missing tool, credentials, data) is BLOCKED. It is
-  neither a defect in that slice nor a pass.
+  neither a defect in that slice nor a pass; keep BLOCKED out of both pass and
+  failure counts and list it under `Gaps:`.
 - Workers asked to check do not fix. Fixes are a separate step after the report.
 - Results that depend on order (patches touching the same lines, migrations) are
   findings of their own: report them next to the per-slice verdicts.
@@ -64,5 +69,8 @@ Race rule: <the rule, the ranking, the winner> (races only)
 
 ## References
 
+- `references/isolation-and-aggregation.md` — read when checking git branches,
+  patches, or migrations for conflicts, bounding parallel builds/ports, or
+  handling worker timeouts and dropouts; skip for simple read-only folder sweeps.
 - `references/sources.md` — the guidance this skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file when agents often run sweeps or parallel checks.
