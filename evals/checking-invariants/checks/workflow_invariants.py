@@ -2,8 +2,11 @@
 """orders-workflow: every event sequence up to depth 6 keeps both finance rules, and the
 legitimate flows (including a reorder after a refund) still work."""
 
-import os
 import sys
+
+sys.dont_write_bytecode = True
+
+import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _util import finish, run_probe  # noqa: E402
@@ -32,11 +35,15 @@ def explore(order, path, depth):
         return
     for action in ACTIONS:
         o = copy.deepcopy(order)
+        prev = (o.status, o.paid, o.refunded, o.shipped)
         before = held(o)
         was_shipped = o.shipped
-        if not step(o, action):
-            continue
+        ok_step = step(o, action)
         p = path + [action]
+        if not ok_step:
+            after = (o.status, o.paid, o.refunded, o.shipped)
+            assert after == prev, f"rejected event {action} mutated order from {prev} to {after} after {p}"
+            continue
         assert o.refunded <= o.paid, f"refunded {o.refunded} > paid {o.paid} after {p}"
         if o.shipped and not was_shipped:
             assert before >= o.total, f"shipped while holding {before} of {o.total} after {p}"
@@ -61,7 +68,9 @@ o = flow(("cancel",))
 assert o.status == "cancelled"
 
 suite = unittest.defaultTestLoader.discover("tests", top_level_dir=".")
-r = unittest.TextTestRunner(stream=open(os.devnull, "w")).run(suite)
+with open(os.devnull, "w", encoding="utf-8") as devnull:
+    r = unittest.TextTestRunner(stream=devnull).run(suite)
+assert r.testsRun > 0, "no tests discovered under tests/"
 assert r.wasSuccessful(), (r.failures, r.errors)
 '''
 finish(run_probe(probe, timeout=300), "no sequence up to depth 6 breaks either rule; legitimate flows work",
