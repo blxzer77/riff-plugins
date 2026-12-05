@@ -115,6 +115,24 @@ def python_files(root: Path) -> list[Path]:
     return [p for p in sorted(root.rglob("*.py")) if not (SKIP_DIRS & set(p.relative_to(root).parts))]
 
 
+def _offline_prefix() -> list[str]:
+    """Return `['unshare', '-rn']` when unprivileged user+net namespaces work, else `[]`."""
+    unshare = shutil.which("unshare")
+    if not unshare:
+        return []
+    try:
+        probe = subprocess.run(
+            [unshare, "-rn", sys.executable, "-B", "-c", ""],
+            capture_output=True,
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            return [unshare, "-rn"]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
 def install_and_run_all(requirements: Path, *commands: list[str]) -> tuple[bool, list[str]]:
     """Install requirements into a fresh venv once, then run each command in WORKDIR
     with `-B` and `PYTHONDONTWRITEBYTECODE=1` (no WORKDIR mutation). Returns
@@ -162,10 +180,10 @@ def install_and_run_all(requirements: Path, *commands: list[str]) -> tuple[bool,
             if proc.returncode != 0:
                 label = "uv pip install failed" if use_uv else "pip install failed"
                 return False, [f"{label}: " + (proc.stdout + proc.stderr)[-800:]]
-        # Probes and tests run without network and without writing bytecode into WORKDIR.
+        # Probes and tests run without network (when namespaces are permitted) and without bytecode.
         run_env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
         run_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        offline = ["unshare", "-rn"] if shutil.which("unshare") else []
+        offline = _offline_prefix()
         outputs: list[str] = []
         for cmd in commands:
             proc = subprocess.run(

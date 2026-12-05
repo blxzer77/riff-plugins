@@ -325,6 +325,32 @@ class SelectingTechnologiesChecks(unittest.TestCase):
             self.assertEqual(r_tp.returncode, 0, r_tp.stdout + r_tp.stderr)
             self.assertEqual(before, _snapshot(work))
 
+            # Restricted unshare (e.g. Ubuntu 24.04 AppArmor unprivileged userns) must fall back cleanly
+            fake_bin = Path(tmp) / "fake_bin"
+            fake_bin.mkdir()
+            bad_unshare = fake_bin / "unshare"
+            bad_unshare.write_text(
+                "#!/bin/sh\necho 'unshare: write failed /proc/self/uid_map: Operation not permitted' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            bad_unshare.chmod(0o755)
+            restricted_env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                EVAL_WORKDIR=str(work),
+                EVAL_FIXTURE=str(fixture),
+                PYTHONDONTWRITEBYTECODE="1",
+            )
+            r_restricted = subprocess.run(
+                [sys.executable, "-B", str(CHECKS / "password_storage.py")],
+                env=restricted_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(r_restricted.returncode, 0, r_restricted.stdout + r_restricted.stderr)
+            self.assertEqual(before, _snapshot(work))
+
     def test_triage_model_and_currencies_work_offline_stubs(self):
         # 1. Exercise triage_model.py (single-venv install_and_run_all + Bedrock/Vertex suffix stripping)
         with tempfile.TemporaryDirectory() as tmp:
