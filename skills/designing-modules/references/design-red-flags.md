@@ -1,6 +1,6 @@
 # Design red flags
 
-Verified on 2026-11-16. Adapted from the sources in `sources.md`.
+Verified on 2026-12-05. Adapted from the sources in `sources.md`.
 
 Check a proposed split, a new interface, or a module that is hard to change against
 these. Each is a reason to change the shape, not a point of style.
@@ -32,6 +32,10 @@ habit into defects:
 - **Split ownership.** Two modules write the same state, or each keeps its own copy.
   Whoever edits one writer does not see the other, and their rules drift apart.
   Give the state one owner; others read it or ask the owner to change it.
+- **Leaked mutable internals.** A module returns a live reference to its internal
+  store, mutable record, or pointer, or relies on callers to re-check its domain
+  invariants. Return values or read-only views and keep state transitions and
+  validation inside the owning module.
 - **Two ways to do one task.** Whichever way is found first gains another caller, so
   both keep growing. Keep one, move the callers of the other, and delete it in the
   same change.

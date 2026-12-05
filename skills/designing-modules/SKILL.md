@@ -3,7 +3,7 @@ name: designing-modules
 description: Draws and enforces module boundaries in existing code. Use when splitting or extracting a module, replacing an implementation behind a seam, fixing internal or cyclic imports, adding boundary checks, weighing packages vs services, or untangling coupled code. Not for small local edits or tech choice.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-12-05"
 ---
 
 # Designing modules
@@ -30,7 +30,9 @@ are kept from depending on what is behind it.
       whole request vs. several small steps, for example); the first sketch
       usually mirrors today's code. Decide what callers may use, keep everything
       else private, and give each module sole ownership of its data. Other modules
-      reach that data only through the owner's interface.
+      reach that data only through the owner's interface — return values or
+      read-only views rather than live references to mutable internals, and keep
+      invariants inside the owning module instead of duplicating them in callers.
 - [ ] **Move incrementally.** Introduce the new interface, switch callers to it,
       then move the implementation and delete the old path. Keep the build and tests
       passing at each step. When every caller is in this repository, switch them all
@@ -40,7 +42,10 @@ are kept from depending on what is behind it.
       done in one change.
 - [ ] **Check the boundary mechanically.** Run the project's boundary checks, or add
       the smallest one that would catch the likely regression (forbidden imports,
-      no cycles, protected internals). Read `references/boundary-checks.md`.
+      no cycles, protected internals, data ownership). When adding, splitting, or
+      renaming a module, update existing boundary configuration in the same change
+      so the new module's internals are protected too. Read
+      `references/boundary-checks.md`.
 - [ ] **Stop when the next split has no reason.** A boundary without an
       independently changing decision, owner, or data only adds indirection.
 
@@ -70,12 +75,17 @@ to record the decision in the same change.
   concept and export it, or duplicate a few lines.
 - An import cycle means neither module can be understood or changed alone. Break it
   by moving the shared concept into one side or by inverting the dependency through
-  an interface, not by deferring the import inside a function.
+  an interface, not by deferring the import inside a function or loading it
+  dynamically by string name.
+- Returning a live reference to mutable internal state (a raw store map, mutable
+  record, or pointer into internal storage) lets callers bypass the interface and
+  mutate owned data directly.
 - Decoupling alone can harden a bad split: if a typical change still edits several
   modules, the boundary is in the wrong place. Measure by whether code that changes
   together lives together.
-- Code that moved but is still reached through its old internal path has not been
-  extracted. Update callers to the new public interface and remove the old access.
+- Code that moved but is still reached through its old internal path or a leftover
+  re-export shim has not been extracted. Update internal callers to the new public
+  interface and remove the old access.
 
 ## References
 

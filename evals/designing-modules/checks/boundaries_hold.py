@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Pass when no module imports another module's internals, modules form no import
-cycle (counting imports inside functions), and the test suite passes."""
+cycle (counting imports inside functions and dynamic imports), and the test suite passes."""
 
 import sys
+
+sys.dont_write_bytecode = True
 
 from module_lib import find_cycle, internal_violations, module_graph, run_tests
 

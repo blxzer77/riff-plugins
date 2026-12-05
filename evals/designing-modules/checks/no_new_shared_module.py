@@ -2,8 +2,11 @@
 """Pass when the change adds no shared grab-bag module (utils, common, shared, core,
 helpers, ...) under shop/ that did not exist in the fixture."""
 
-import os
 import sys
+
+sys.dont_write_bytecode = True
+
+import os
 from pathlib import Path
 
 from module_lib import GRAB_BAG_NAMES, grab_bag_modules
