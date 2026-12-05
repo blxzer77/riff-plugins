@@ -1,14 +1,30 @@
 #!/usr/bin/env python3
 """Validate trigger queries for the skill present in the fixture."""
-import json, os, sys
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import os
 from pathlib import Path
+
+SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
 
 
 def find_target(root: Path) -> tuple[Path | None, str | None]:
-    in_skills = [p for p in sorted(root.glob("skills/*/evals/trigger-queries.json")) if p.is_file()]
+    in_skills = [
+        p
+        for p in sorted(root.glob("skills/*/evals/trigger-queries.json"))
+        if p.is_file() and not (SKIP_DIRS & set(p.relative_to(root).parts))
+    ]
     if in_skills:
         return None, f"trigger-queries.json placed inside skills/ ({in_skills[0].relative_to(root)}); put it under evals/<skill-name>/"
-    nested = [p for p in sorted(root.glob("evals/*/trigger-queries.json")) if p.is_file()]
+    nested = [
+        p
+        for p in sorted(root.glob("evals/*/trigger-queries.json"))
+        if p.is_file() and not (SKIP_DIRS & set(p.relative_to(root).parts))
+    ]
     if len(nested) > 1:
         rels = [str(p.relative_to(root)) for p in nested]
         return None, f"multiple trigger-queries.json files found under evals/: {rels}"

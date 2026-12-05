@@ -20,8 +20,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agents import add_agent_args, adapter_from_args, get_adapter
-from common import (HarnessError, die, eval_dirname, evals_dir, load_evals,
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from agents import add_agent_args, adapter_from_args, get_adapter  # noqa: E402
+from common import (HarnessError, die, eval_dirname, evals_dir, load_evals,  # noqa: E402
                     normalize_assertions, read_json, truncate, write_json)
 
 LIMIT = 60_000
@@ -43,7 +46,7 @@ def run_script(spec: dict, skill_dir: Path, run_dir: Path, fixture: Path) -> dic
     if os.access(script, os.X_OK):
         argv = [str(script)]
     elif script.suffix == ".py":
-        argv = [sys.executable, str(script)]
+        argv = [sys.executable, "-B", str(script)]
     elif script.suffix == ".sh":
         argv = ["bash", str(script)]
     else:
@@ -55,7 +58,7 @@ def run_script(spec: dict, skill_dir: Path, run_dir: Path, fixture: Path) -> dic
     argv = argv + [str(a) for a in extra]
     outputs = run_dir / "outputs"
     env = dict(os.environ, EVAL_WORKDIR=str(outputs / "workdir"), EVAL_FIXTURE=str(fixture),
-               EVAL_RESPONSE=str(outputs / "response.md"))
+               EVAL_RESPONSE=str(outputs / "response.md"), PYTHONDONTWRITEBYTECODE="1")
     try:
         proc = subprocess.run(argv, cwd=run_dir, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=SCRIPT_TIMEOUT)

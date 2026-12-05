@@ -17,7 +17,10 @@ import random
 import sys
 from pathlib import Path
 
-from common import die, read_json
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from common import die, read_json  # noqa: E402
 
 
 def main() -> int:

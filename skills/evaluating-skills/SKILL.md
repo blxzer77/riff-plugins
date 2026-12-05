@@ -81,6 +81,8 @@ The supporting modules `scripts/agents.py`, `scripts/common.py`, and
 
 ## References
 
+Read only the reference(s) matching the active layer or question; skip the others.
+
 - `references/static-review.md` — read for the static-review rubric.
 - `references/trigger-evals.md` — read for trigger-query design and description tuning.
 - `references/output-evals.md` — read for output benchmark design and iteration.

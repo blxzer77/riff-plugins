@@ -16,7 +16,10 @@ import statistics
 import sys
 from pathlib import Path
 
-from common import die, read_json, utc_now, write_json
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+from common import die, read_json, utc_now, write_json  # noqa: E402
 
 PRIMARY = "with_skill"
 BASELINES = ("without_skill", "old_skill")

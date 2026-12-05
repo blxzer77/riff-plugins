@@ -35,6 +35,7 @@ will underperform), or **minor** (polish). Report file and line for each.
 ## References and scripts
 
 - One level deep from `SKILL.md`; every file is referenced and every reference exists.
+- No file anywhere other than `skills/<name>/SKILL.md` is named `SKILL.md` (templates, fixtures, and examples use names like `SKILL.template.md` or `SKILL.fixture.md` so generic installers ignore them).
 - Files over 100 lines open with a short contents list.
 - Scripts are non-interactive, have `--help`, print structured output, fail with
   actionable messages, and state their dependencies. `SKILL.md` says whether to run
