@@ -3,7 +3,7 @@ name: creating-verification-harnesses
 description: Builds a project-local skill that lets any agent launch the app, drive it like a user and capture proof, and keeps it current. Use when a project has no scripted way to verify behavior end to end, or a verify skill or runbook fails or has drifted. Not for unit tests or CI setup.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-17"
+  verified-on: "2026-12-04"
 ---
 
 # Creating verification harnesses
@@ -28,7 +28,9 @@ app and reads it mid-task.
       isolated, say so in the skill and refuse to drive a shared instance.
 - [ ] **Write the skill** where the project's agents load skills (for example
       `.agents/skills/verify-<app>/SKILL.md`), with frontmatter naming the app and
-      when to use it, and these sections, using real commands from this repository:
+      when to use it, and these sections, using real commands from this repository
+      (read `references/harness-patterns.md` when the app runs a background server
+      or uses auth/seeded state; skip it for a simple short-lived CLI):
   - **Launch:** the exact command, and how to tell it is ready to use, not merely
     running. For a short-lived CLI there is nothing to launch: build or install once
     and give each check its own isolated state.
@@ -63,7 +65,9 @@ When a verify skill fails, or the app changed since it was written:
 - [ ] For each failure, decide which it is: **drift** (the app changed on purpose;
       fix the skill or its feature map), **harness gap** (working behavior the
       recipe cannot drive; fix the recipe), or **product bug** (the app is broken;
-      report it, do not paper over it in the docs).
+      report it, do not paper over it in the docs). Read
+      `references/harness-patterns.md` when failures mix drift, tooling gaps, and
+      suspected product bugs.
 - [ ] Edit only the skill's own folder. Never change product code to match the
       skill.
 - [ ] Rerun every corrected step live before calling it fixed, then clean up.
@@ -87,8 +91,14 @@ Not covered: <features, platforms or real targets not exercised>
 - Killing by process name stops other people's servers and agents. Record the PID.
 - Recipes that drive internal setters or test-only endpoints prove the internals,
   not what users get.
+- `export VAR=...` does not survive across fresh shell invocations, and
+  `cmd | tee ...` hides non-zero exit codes unless `pipefail` is set. Persist run
+  state in a file or helper script and capture output without masking failures.
 
 ## References
 
+- `references/harness-patterns.md` — read when the app runs a background server,
+  uses auth or seeded state, or when maintaining a verify skill with mixed drift
+  and suspected product bugs; skip for a simple short-lived CLI.
 - `references/sources.md` — the guidance this skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file so agents use the verify skill.
