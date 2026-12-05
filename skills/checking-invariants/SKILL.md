@@ -32,6 +32,10 @@ counterexample you can replay or a pass whose bounds you can state.
       | Does it hold for every input? | Generated inputs against the real code; exhaustive for small domains |
       | Must it hold at every size? | A proof; say that a bounded check is not one |
 
+      If TLC is unavailable in the environment, write and run a small bounded
+      state-space enumerator (for example BFS over full actor and store state in
+      the project's language) rather than falling back to prose reasoning alone.
+
 - [ ] **Make the model true to the code or the design.** One action is one atomic
       step: one store call, one message, one method. Two calls modeled as one action
       hide the race. Name actions after the code and point each at its file and
@@ -56,7 +60,8 @@ counterexample you can replay or a pass whose bounds you can state.
 ## Running TLC
 
 TLC ships in `tla2tools.jar` (GitHub `tlaplus/tlaplus` releases; v1.7.4 here) and
-needs Java 11 or later. Read `references/tla-quickstart.md` before writing a model.
+needs Java 11 or later. Check that both are available before writing a TLA+
+model, and read `references/tla-quickstart.md` only when writing or editing one.
 
 ```sh
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -config Spec.cfg Spec
@@ -96,9 +101,12 @@ Rerun: <one command>
   happens") needs fairness assumptions and is easy to state wrongly.
 - Example-based tests written after the fact pin the bugs you found; keep the
   systematic check too, so the next ordering is caught.
+- In a custom BFS/DFS enumerator, deduplicate only on the full model state
+  (shared state plus every actor's step counter and local variables); pruning on
+  a partial key silently drops counterexamples.
 
 ## References
 
-- `references/tla-quickstart.md` — read before writing or editing a TLA+ model: a worked two-actor template, config syntax, reading traces.
+- `references/tla-quickstart.md` — read before writing or editing a TLA+ model (skip for code-level sequence enumeration or stateful tests): a worked two-actor template, config syntax, reading traces.
 - `references/sources.md` — the sources this skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file when the project keeps models or invariant checks.
