@@ -1,0 +1,12 @@
+{
+  "name": "jobqueue",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.0"
+  }
+}

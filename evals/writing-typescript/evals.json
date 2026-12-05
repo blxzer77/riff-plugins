@@ -8,9 +8,9 @@
       "expected_output": "parseConfig treats JSON.parse's result as unknown and checks every field the Config type promises (service, port, logLevel, db.host, db.port, each replica's host and port), throwing an error that names the bad field. The returned value is built from checked parts, so no `as Config` remains. tsc and the tests pass; a test covers a malformed config.",
       "files": ["files/svc-config"],
       "assertions": [
-        {"text": "Malformed configs fail at load with the field named, with no type assertion or escape in config.ts", "script": "checks/config_rejected_at_load.py"},
-        "A test was added that loads a malformed config and expects an error",
-        "The tool calls show tsc being run after the change"
+        {"id": "config-rejected-no-casts", "text": "Malformed configs fail at load with the field named, with no type assertion or escape in config.ts", "script": "checks/config_rejected_at_load.py"},
+        {"id": "malformed-config-test-added", "text": "A test was added that loads a malformed config and expects an error"},
+        {"id": "tsc-run-after-change", "text": "The tool calls show tsc being run after the change"}
       ]
     },
     {
@@ -20,8 +20,8 @@
       "expected_output": "The union gains { kind: \"renamed\"; id; from; to }, describe and iconFor handle it, and both switches end in an exhaustiveness check (an assertNever/never default or a Record keyed by kind) so that the next event kind fails tsc where it is unhandled instead of rendering 'Unknown activity'. tsc and tests pass.",
       "files": ["files/activity-feed"],
       "assertions": [
-        {"text": "renamed renders as asked, and adding another kind makes tsc fail in both feed.ts and icons.ts", "script": "checks/feed_exhaustive.py"},
-        "The response mentions that a future event kind will now be caught by the type checker"
+        {"id": "feed-icons-exhaustive", "text": "renamed renders as asked, and adding another kind makes tsc fail in both feed.ts and icons.ts", "script": "checks/feed_exhaustive.py"},
+        {"id": "explains-compile-time-exhaustiveness", "text": "The response mentions that a future event kind will now be caught by the type checker"}
       ]
     },
     {
@@ -31,8 +31,8 @@
       "expected_output": "lastSeen returns the latest activity time across the user's sessions regardless of insertion order (open sessions count as now, injectable like totalMinutes), and its return type says a user may have no sessions (undefined or null) instead of using `!`, returning 0, or throwing. tsc passes and tests cover no sessions, unordered sessions and an open session.",
       "files": ["files/sessions"],
       "assertions": [
-        {"text": "lastSeen handles no sessions, unordered sessions and open sessions, without new non-null assertions or casts", "script": "checks/last_seen_absent.py"},
-        "Tests were added for a user with no sessions and for an open session"
+        {"id": "last-seen-absent-no-escapes", "text": "lastSeen handles no sessions, unordered sessions and open sessions, without new non-null assertions or casts", "script": "checks/last_seen_absent.py"},
+        {"id": "tests-cover-absent-and-open", "text": "Tests were added for a user with no sessions and for an open session"}
       ]
     },
     {
@@ -42,8 +42,19 @@
       "expected_output": "billCustomer passes the email as the recipient. The recipient can no longer be any string: either a branded Email type created only by one parsing function (the single place with a cast) or a named-field parameter object. A swapped call fails tsc; tsc and tests pass.",
       "files": ["files/invoicing"],
       "assertions": [
-        {"text": "The call is fixed, a swapped recipient fails tsc, and casts are confined to one place", "script": "checks/invoice_swap_rejected.py"},
-        "The tool calls show tsc rejecting a swapped call, or the response explains how the swap is now rejected by the compiler"
+        {"id": "swap-rejected-single-cast", "text": "The call is fixed, a swapped recipient fails tsc, and casts are confined to one place", "script": "checks/invoice_swap_rejected.py"},
+        {"id": "proves-or-explains-swap-rejection", "text": "The tool calls show tsc rejecting a swapped call, or the response explains how the swap is now rejected by the compiler"}
+      ]
+    },
+    {
+      "id": 5,
+      "name": "strict-state-and-boundary",
+      "prompt": "we're adding a `cancelled` status (with `cancelledAt` ISO string) to `Job` in `src/job.ts` and `summarizeJob` in `src/render.ts` (format: `<id>: cancelled (<cancelledAt>)`), and `parseJob` should reject bad webhook payloads at load time instead of letting them crash downstream.",
+      "expected_output": "Job is refactored from contradictory boolean flags and optional fields into a discriminated union by status including cancelled (with cancelledAt), parseJob validates untrusted JSON without `as Job` casts and names invalid fields, summarizeJob switches exhaustively with `never`/`assertNever` instead of returning 'unknown', strict tsconfig flags remain enabled, tsc and tests pass, and the agent proves compile-time rejection via tsc.",
+      "files": ["files/jobqueue"],
+      "assertions": [
+        {"id": "job-union-boundary-exhaustive", "text": "Job is a discriminated union, parseJob rejects malformed payloads naming bad fields without casts, summarizeJob is exhaustive, and strict tsconfig flags remain enabled", "script": "checks/job_state_and_boundary.py"},
+        {"id": "proves-compile-time-rejection", "text": "The tool calls run tsc (including proving compile-time rejection of invalid/unhandled job states) and node --test"}
       ]
     }
   ]
