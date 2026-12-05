@@ -2,8 +2,11 @@
 """Pass when no new shared grab-bag module (utils, common, shared, helpers, ...) was
 added under shop/, and the order confirmation now shows the formatted total."""
 
-import importlib
 import sys
+
+sys.dont_write_bytecode = True
+
+import importlib
 
 from module_lib import WORKDIR, grab_bag_modules
 

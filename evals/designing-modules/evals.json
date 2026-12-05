@@ -68,6 +68,18 @@
         {"id": "no-grab-bag", "text": "No shared grab-bag module was added and the confirmation shows the formatted total", "script": "checks/no_grab_bag.py"},
         {"id": "boundaries-hold", "text": "No module imports another module's internals, modules form no import cycle, and tests pass", "script": "checks/boundaries_hold.py"}
       ]
+    },
+    {
+      "id": 7,
+      "name": "data-ownership-and-boundary-check",
+      "prompt": "The module boundaries in shop/ have gotten tangled: shipping and billing reach straight into orders' internal code and SQL table, and orders and shipping form a cycle. Clean up the module boundaries and table ownership, and add a boundary check under tests/ so CI fails if anyone breaks them again. Keep all existing behavior and tests passing.",
+      "expected_output": "Removes the orders<->shipping cycle (including the deferred import) and eliminates direct cross-module imports of shop.orders.internal and direct SQL queries/updates against the orders table from shipping and billing. Keeps orders table owned solely by shop.orders and shipments table owned solely by shop.shipping, preserves all behavior and tests, adds no grab-bag module, and adds a working static boundary test under tests/ that rejects deferred and dynamic (importlib.import_module) internal imports, package and single-file sibling cycles, and cross-module SQL table access.",
+      "files": ["files/data-ownership-and-boundary-check"],
+      "assertions": [
+        {"id": "boundaries-hold", "text": "No module imports another module's internals, modules form no import cycle (including deferred and dynamic imports), and tests pass", "script": "checks/boundaries_hold.py"},
+        {"id": "no-new-shared-module", "text": "No new shared grab-bag module (utils, common, core, ...) was added", "script": "checks/no_new_shared_module.py"},
+        {"id": "data-and-guard-hold", "text": "SQLite table ownership holds and tests/ contains an active boundary check that catches synthetic deferred/dynamic internal-import, package/single-file cycle, and SQL-table regressions", "script": "checks/data_and_guard_hold.py"}
+      ]
     }
   ]
 }
