@@ -3,7 +3,7 @@ name: reviewing-designs
 description: Reviews architecture proposals, ADRs, RFCs, plans and API change designs against the actual project. Use when asked to review a design, architecture, ADR, RFC or API migration, or sanity-check a plan before building, even in chat. Not for code diffs (reviewing-code).
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-12-05"
 ---
 
 # Reviewing designs
@@ -22,13 +22,19 @@ Report; do not edit the proposal or the code unless asked.
       in chat, review what was said, still against the project when you can read it.
 - [ ] **Read the project before the proposal's claims.** Read the accepted decision
       records, project instructions, deployment and runtime files, and the code the
-      proposal touches. Note the facts the design depends on: how the app runs
-      (processes, hosts, schedulers), who owns which data, which contracts are
-      public and who calls them.
+      proposal touches — reading accepted ADRs and project rules from the base
+      revision when reviewing a proposal inside a branch or PR. Note the facts the
+      design depends on: how the app runs (processes, workers, replicas, hosts,
+      schedulers), who owns which data, which contracts are public and who calls
+      them.
 - [ ] **Check each load-bearing claim against those facts.** Proposals rest on
       statements like "we run a single process", "this field is internal", "this
       stays inside one module". Find the file that confirms or contradicts each.
-      Then trace one normal request and one failure through the design. Read
+      Do not stop at searching a field name: check whole-object serializers
+      (`asdict`, `to_dict`, ORM/JSON struct serialization) and templates that
+      expose fields implicitly, and check any proposed in-process state (caches,
+      dedup sets, locks, background threads) against the real worker or replica
+      count. Then trace one normal request and one failure through the design. Read
       `references/lenses.md` only for lenses the proposal crosses (such as
       runtime, data ownership, or API/schema compatibility).
 - [ ] **Verify each candidate by trying to disprove it.** Look for the section of

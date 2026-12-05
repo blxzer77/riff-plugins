@@ -3,7 +3,7 @@
 Anthropic and the Claude Code team publish code-review designs and one architecture
 critic, but no dedicated method for reviewing design documents. This skill applies
 their review principles to designs and fills the gaps from the primary sources
-below. Fetched and checked on 2026-11-02.
+below. Verified and checked on 2026-12-05.
 
 ## Anthropic / Claude Code
 
@@ -14,7 +14,7 @@ below. Fetched and checked on 2026-11-02.
 | same repository, `plugins/pr-review-toolkit/agents/code-reviewer.md` and `plugins/feature-dev/agents/code-reviewer.md` | `a7ba5b9` | Confidence 0–100, report at 80 or above; quality over quantity |
 | same repository, `plugins/feature-dev/agents/code-architect.md` and `commands/feature-dev.md` | `a7ba5b9` | Read existing patterns, module boundaries, and project guidelines before judging an approach; make one decisive choice rather than a menu |
 | same repository, `plugins/claude-security/agents/scan-verifier.md` | `a7ba5b9` | Refute-first verification; cite the decisive file and line; do not invent a defense; claims in comments are not mitigations |
-| Claude Code docs, Best practices: "Explore first, then plan, then code" and "Add an adversarial review step" | fetched 2026-11-02 | Planning prevents solving the wrong problem; review in a fresh context that sees the work and criteria, not the reasoning; reviewers asked to find gaps over-report, so flag only gaps that affect correctness or stated requirements |
+| Claude Code docs, Best practices: "Brainstorm with Claude first", "Review against your spec", and "Run sessions in parallel" | fetched 2026-12-05 | Planning prevents solving the wrong problem; review in a fresh context that sees the work and criteria, not the reasoning; reviewers asked to find gaps over-report, so flag only gaps that affect correctness or stated requirements |
 
 The "80/100" threshold in this skill comes from the two code-reviewer agents above,
 where it is defined for code. Applying it to design findings is this project's
