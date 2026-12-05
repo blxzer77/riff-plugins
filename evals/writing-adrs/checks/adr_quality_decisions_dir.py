@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Options-and-costs check for ADRs kept in docs/decisions/."""
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import os
 import runpy
 

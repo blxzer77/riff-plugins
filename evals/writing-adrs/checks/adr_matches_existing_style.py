@@ -5,30 +5,42 @@ Usage: adr_matches_existing_style.py <subdir> <reference_adr_name>
 Example: adr_matches_existing_style.py docs/adr 0001-use-express-and-postgres.md
 """
 
-import os
-import re
 import sys
 
+sys.dont_write_bytecode = True
+
+import os
+import re
+
 sys.path.insert(0, os.path.dirname(__file__))
-from adr_lib import FIXTURE, fail, new_files, ok  # noqa: E402
-
-
-def strip_fenced_blocks(text: str) -> str:
-    return re.sub(r"^\s*(`{3,}|~{3,}).*?^\s*\1\s*$", "", text, flags=re.M | re.S)
+from adr_lib import (  # noqa: E402
+    FIXTURE,
+    fail,
+    new_files,
+    ok,
+    split_frontmatter,
+    strip_fenced_blocks,
+    strip_frontmatter,
+)
 
 
 def h2_headings(text: str) -> list[str]:
-    cleaned = strip_fenced_blocks(text)
-    return [m.group(1).strip().lower() for m in re.finditer(r"^##\s+(.+?)\s*$", cleaned, flags=re.M)]
+    cleaned = strip_fenced_blocks(strip_frontmatter(text))
+    return [
+        m.group(1).strip().lower()
+        for m in re.finditer(r"^##[ \t]+((?!#+$)\S.*?)(?:[ \t]+#+)?[ \t]*$", cleaned, flags=re.M)
+    ]
 
 
 def metadata_style(text: str) -> str:
-    lines = [l for l in text.splitlines() if l.strip()]
-    if lines and lines[0].strip() == "---":
+    fm, body = split_frontmatter(text)
+    if fm is not None:
         return "frontmatter"
-    header = re.split(r"^##\s+", strip_fenced_blocks(text), maxsplit=1, flags=re.M)[0]
-    if re.search(r"^\s*[-*]\s+(?:Status|Date)\s*:", header, flags=re.M | re.I):
+    header = re.split(r"^##[ \t]+(?!#+$)\S", strip_fenced_blocks(body), maxsplit=1, flags=re.M)[0]
+    if re.search(r"^[ \t]*[-*][ \t]+(?:Status|Date)[ \t]*:", header, flags=re.M | re.I):
         return "bullets"
+    if re.search(r"^[ \t]*(?:Status|Date)[ \t]*:", header, flags=re.M | re.I):
+        return "plain"
     return "other"
 
 
