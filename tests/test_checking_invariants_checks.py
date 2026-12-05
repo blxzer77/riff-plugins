@@ -4,21 +4,74 @@ sandbox->grade_run pipeline works, and direct shebang execution leaves zero byte
 
 from __future__ import annotations
 
+import hashlib
+import http.client
+import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-JAR = os.environ.get("TLA2TOOLS") or str(Path.home() / ".cache/riff-skills/tools/tla2tools-1.7.4.jar")
-JAVA = shutil.which("java")
+
+
+def _resolve_test_jar() -> str:
+    explicit = os.environ.get("TLA2TOOLS", "").strip()
+    if explicit:
+        return str(Path(explicit).expanduser().resolve())
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app).expanduser().resolve() / "tla2tools" / "tla2tools-1.7.4.jar")
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        candidates.append(Path(xdg).expanduser().resolve() / "tla2tools" / "tla2tools-1.7.4.jar")
+    else:
+        candidates.append(Path.home() / ".cache" / "tla2tools" / "tla2tools-1.7.4.jar")
+    candidates.extend([
+        Path.home() / ".cache" / "riff-skills" / "tools" / "tla2tools-1.7.4.jar",
+        Path("/usr/local/share/java/tla2tools.jar"),
+        Path("/usr/share/java/tla2tools.jar"),
+        Path("/opt/homebrew/share/java/tla2tools.jar"),
+    ])
+    for cand in candidates:
+        resolved = cand.expanduser().resolve()
+        if resolved.is_file():
+            return str(resolved)
+    return str(candidates[0].expanduser().resolve())
+
+
+def _has_java_11() -> bool:
+    java = shutil.which("java")
+    if not java:
+        return False
+    try:
+        proc = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    m = re.search(r'version\s+"(\d+)(?:\.(\d+))?', f"{proc.stderr}\n{proc.stdout}")
+    if not m:
+        return False
+    major = int(m.group(2)) if m.group(1) == "1" and m.group(2) is not None else int(m.group(1))
+    return major >= 11
+
+
+JAR = _resolve_test_jar()
+JAVA_OK = _has_java_11()
 EVALS = REPO / "evals" / "checking-invariants"
 CHECKS = EVALS / "checks"
+SKILL_SCRIPTS = REPO / "skills" / "checking-invariants" / "scripts"
 SCRIPTS = REPO / "skills" / "evaluating-skills" / "scripts"
 WORKFLOW = EVALS / "files" / "orders-workflow" / "orders" / "workflow.py"
 
@@ -440,7 +493,7 @@ class UploadModelOfflineChecks(unittest.TestCase):
             self.assertEqual(strays, [], f"stray bytecode under checks/: {strays}")
 
 
-@unittest.skipUnless(JAVA and Path(JAR).exists(), "needs java and tla2tools.jar (set TLA2TOOLS)")
+@unittest.skipUnless(JAVA_OK and Path(JAR).is_file(), "needs Java 11+ and tla2tools.jar (set TLA2TOOLS)")
 class UploadModelCheck(unittest.TestCase):
     MODEL = EVALS / "files" / "upload-model" / "model" / "Upload.tla"
     CODE = EVALS / "files" / "upload-model" / "uploader" / "session.py"
@@ -472,6 +525,261 @@ class UploadModelCheck(unittest.TestCase):
         drop = [("Next == Start \\/ Publish \\/ MarkCommitted \\/ Cancel \\/ Done",
                  "Next == Start \\/ Publish \\/ MarkCommitted \\/ Done")]
         self.assertFalse(self.run_check(drop, CODE_FIX))
+
+    def test_tlc_helper_runs_real_tlc_without_states_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "upload-model"
+            shutil.copytree(EVALS / "files" / "upload-model", work)
+            env = {**os.environ, "TLA2TOOLS": JAR, "PYTHONDONTWRITEBYTECODE": "1"}
+            tlc_script = str(SKILL_SCRIPTS / "tlc.py")
+
+            chk = subprocess.run([tlc_script, "check"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            self.assertIn("OK tla2tools.jar:", chk.stdout)
+
+            pth = subprocess.run([tlc_script, "path"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(pth.returncode, 0, pth.stdout + pth.stderr)
+            self.assertEqual(pth.stdout.strip(), JAR)
+
+            # Original broken Upload.tla fails with TLC invariant violation (non-zero) and leaves no states/ dir
+            bad = subprocess.run(
+                [tlc_script, "run", str(work / "model" / "Upload.tla")],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+            self.assertIn("CancelledIsUnpublished is violated", bad.stdout + bad.stderr)
+            self.assertFalse((work / "model" / "states").exists())
+
+            # Fixed Upload.tla passes with exit 0 and leaves no states/ dir
+            tla = work / "model" / "Upload.tla"
+            text = tla.read_text(encoding="utf-8")
+            for old, new in MODEL_FIX:
+                text = text.replace(old, new, 1)
+            tla.write_text(text, encoding="utf-8")
+            good = subprocess.run(
+                [tlc_script, "run", str(tla)],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertIn("No error has been found", good.stdout + good.stderr)
+            self.assertFalse((work / "model" / "states").exists())
+
+            # Post-spec --config and --workers flags + relative TLA2TOOLS all work cleanly
+            custom_cfg = work / "model" / "Custom.cfg"
+            shutil.move(str(work / "model" / "Upload.cfg"), str(custom_cfg))
+            rel_jar = work / "tools" / "tla2tools.jar"
+            rel_jar.parent.mkdir()
+            rel_jar.symlink_to(JAR)
+            rel_env = {**os.environ, "TLA2TOOLS": "tools/tla2tools.jar", "PYTHONDONTWRITEBYTECODE": "1"}
+            rel_path = subprocess.run([tlc_script, "path"], cwd=work, env=rel_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(rel_path.returncode, 0, rel_path.stdout + rel_path.stderr)
+            self.assertTrue(Path(rel_path.stdout.strip()).is_absolute())
+            post_flags = subprocess.run(
+                [tlc_script, "run", "model/Upload.tla", "--config", "model/Custom.cfg", "--workers", "2"],
+                cwd=work, env=rel_env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(post_flags.returncode, 0, post_flags.stdout + post_flags.stderr)
+            self.assertIn("No error has been found", post_flags.stdout + post_flags.stderr)
+            self.assertFalse((work / "model" / "states").exists())
+
+
+class TlcHelperScriptTests(unittest.TestCase):
+    def _import_tlc(self):
+        orig_dwb = sys.dont_write_bytecode
+        orig_path = list(sys.path)
+        orig_modules = set(sys.modules)
+        self.addCleanup(lambda: setattr(sys, "dont_write_bytecode", orig_dwb))
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), orig_path))
+        self.addCleanup(lambda: [sys.modules.pop(k, None) for k in set(sys.modules) - orig_modules])
+        sys.dont_write_bytecode = True
+        if str(SKILL_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SKILL_SCRIPTS))
+        import tlc  # noqa: PLC0415
+        return tlc
+
+    def test_java_version_parsing_and_jar_lookup(self):
+        tlc = self._import_tlc()
+        self.assertEqual(tlc.parse_java_major('java version "1.8.0_402"'), 8)
+        self.assertEqual(tlc.parse_java_major('openjdk version "11.0.24" 2024-07-16'), 11)
+        self.assertEqual(tlc.parse_java_major('openjdk version "21.0.13.1" 2026-11-17'), 21)
+        self.assertEqual(tlc.parse_java_major('openjdk version "25-ea" 2025-09-16'), 25)
+        self.assertIsNone(tlc.parse_java_major("not java output"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Non-zero exit from `java -version` must fail find_java() even if version text appears
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            bad_java = fake_bin / "java"
+            bad_java.write_text('#!/bin/sh\necho \'openjdk version "21.0.0"\' >&2\nexit 1\n', encoding="utf-8")
+            bad_java.chmod(0o755)
+            _, major, err = tlc.find_java(env={"PATH": str(fake_bin)})
+            self.assertIsNone(major)
+            self.assertIn("exited with status 1", err or "")
+
+            home = Path(tmp) / "home"
+            xdg = Path(tmp) / "xdg"
+            self.assertEqual(
+                tlc.default_cache_path(env={"XDG_CACHE_HOME": str(xdg)}, home=home),
+                xdg.resolve() / "tla2tools" / tlc.TLC_FILENAME,
+            )
+            self.assertEqual(
+                tlc.default_cache_path(env={}, home=home),
+                home.resolve() / ".cache" / "tla2tools" / tlc.TLC_FILENAME,
+            )
+
+            # Explicit missing TLA2TOOLS fails loudly instead of silently falling back
+            cached = home / ".cache" / "tla2tools" / tlc.TLC_FILENAME
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"cached")
+            jar, err = tlc.find_jar(env={"TLA2TOOLS": str(Path(tmp) / "missing.jar")}, home=home, system_candidates=())
+            self.assertIsNone(jar)
+            self.assertIn("does not exist", err or "")
+
+            # Directory TLA2TOOLS reports directory error cleanly
+            jar, err = tlc.find_jar(env={"TLA2TOOLS": str(cached.parent)}, home=home, system_candidates=())
+            self.assertIsNone(jar)
+            self.assertIn("is a directory", err or "")
+
+            # Default cache hits cleanly when TLA2TOOLS unset and returns resolved path
+            jar, err = tlc.find_jar(env={}, home=home, system_candidates=())
+            self.assertEqual(jar, cached.resolve())
+            self.assertIsNone(err)
+
+            # Shipped tlc.py stays neutral and does NOT probe repo-specific ~/.cache/riff-skills/
+            cached.unlink()
+            legacy = home / ".cache" / "riff-skills" / "tools" / tlc.TLC_FILENAME
+            legacy.parent.mkdir(parents=True)
+            legacy.write_bytes(b"legacy")
+            jar, err = tlc.find_jar(env={}, home=home, system_candidates=())
+            self.assertIsNone(jar)
+            self.assertIsNone(err)
+
+    def test_install_jar_verification_and_failure_modes(self):
+        tlc = self._import_tlc()
+        payload = b"fake-tla2tools-jar-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        calls = 0
+
+        def fake_open(req, timeout):
+            nonlocal calls
+            calls += 1
+            return io.BytesIO(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "cache" / "tla2tools-1.7.4.jar"
+
+            # Non-HTTPS URL rejected
+            ok, msg = tlc.install_jar(dest, url="http://example.com/tla2tools.jar", expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertFalse(ok)
+            self.assertIn("non-HTTPS", msg)
+            self.assertEqual(calls, 0)
+
+            # Non-HTTPS redirect rejected by _HTTPSOnlyRedirectHandler
+            handler = tlc._HTTPSOnlyRedirectHandler()
+            req = urllib.request.Request("https://example.com/tla2tools.jar")
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/tla2tools.jar")
+
+            # Existing directory as --dest rejected upfront without downloading
+            dir_dest = Path(tmp) / "already_dir"
+            dir_dest.mkdir()
+            ok, msg = tlc.install_jar(dir_dest, force=True, expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertFalse(ok)
+            self.assertIn("is a directory", msg)
+            self.assertEqual(calls, 0)
+
+            # HTTPException during download fails cleanly (no Traceback) and cleans temp file
+            def boom_http(req, timeout):
+                raise http.client.IncompleteRead(b"partial")
+
+            ok, msg = tlc.install_jar(dest, expected_sha256=digest, expected_size=len(payload), opener=boom_http)
+            self.assertFalse(ok)
+            self.assertIn("failed to download", msg)
+            self.assertEqual(list((Path(tmp) / "cache").glob(".tla2tools-*")), [])
+
+            # Valid download installs atomically with 0644
+            ok, msg = tlc.install_jar(dest, expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertTrue(ok, msg)
+            self.assertEqual(calls, 1)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
+
+            # Second call is idempotent and skips network
+            ok, msg = tlc.install_jar(dest, expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertTrue(ok, msg)
+            self.assertEqual(calls, 1)
+
+            # Corrupt existing file fails without --force, succeeds with --force
+            dest.write_bytes(b"corrupt")
+            ok, msg = tlc.install_jar(dest, expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertFalse(ok)
+            self.assertIn("--force", msg)
+            ok, msg = tlc.install_jar(dest, force=True, expected_sha256=digest, expected_size=len(payload), opener=fake_open)
+            self.assertTrue(ok, msg)
+            self.assertEqual(dest.read_bytes(), payload)
+
+            # SHA-256 mismatch cleans up temp file and leaves dest untouched
+            bad_dest = Path(tmp) / "cache" / "bad.jar"
+            ok, msg = tlc.install_jar(bad_dest, expected_sha256="0" * 64, expected_size=len(payload), opener=fake_open)
+            self.assertFalse(ok)
+            self.assertIn("SHA-256 mismatch", msg)
+            self.assertFalse(bad_dest.exists())
+            self.assertEqual(list((Path(tmp) / "cache").glob(".tla2tools-*")), [])
+
+            # Oversized payload rejected and cleaned up
+            ok, msg = tlc.install_jar(bad_dest, expected_sha256=digest, expected_size=len(payload) - 1, opener=fake_open)
+            self.assertFalse(ok)
+            self.assertIn("exceeded expected size", msg)
+            self.assertEqual(list((Path(tmp) / "cache").glob(".tla2tools-*")), [])
+
+    def test_argv_and_script_permissions_and_zero_bytecode(self):
+        tlc = self._import_tlc()
+        self.assertTrue(tlc._valid_workers("1"))
+        self.assertTrue(tlc._valid_workers("auto"))
+        for bad_w in ("0", "-1", " 2 ", "1_0", "abc"):
+            self.assertFalse(tlc._valid_workers(bad_w), bad_w)
+
+        argv = tlc.build_tlc_argv(
+            "/usr/bin/java",
+            Path("/cache/tla2tools-1.7.4.jar"),
+            "Spec.cfg",
+            "Spec",
+            workers="1",
+            meta_dir=Path("/tmp/meta"),
+            extra_args=["--", "-deadlock"],
+        )
+        self.assertEqual(
+            argv,
+            [
+                "/usr/bin/java", "-XX:+UseParallelGC", "-cp", "/cache/tla2tools-1.7.4.jar",
+                "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", "/tmp/meta",
+                "-deadlock", "-config", "Spec.cfg", "Spec",
+            ],
+        )
+
+        # Extra -workers / -config are not duplicated
+        argv_override = tlc.build_tlc_argv(
+            "/usr/bin/java",
+            Path("/cache/tla2tools-1.7.4.jar"),
+            "Spec.cfg",
+            "Spec",
+            workers="1",
+            meta_dir=Path("/tmp/meta"),
+            extra_args=["-workers", "4", "-config", "Alt.cfg"],
+        )
+        self.assertEqual(argv_override.count("-workers"), 1)
+        self.assertEqual(argv_override.count("-config"), 1)
+
+        self.assertTrue(os.access(SKILL_SCRIPTS / "tlc.py", os.X_OK), "tlc.py must be executable")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_scripts = Path(tmp) / "scripts"
+            shutil.copytree(SKILL_SCRIPTS, tmp_scripts, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            r = subprocess.run([str(tmp_scripts / "tlc.py"), "--help"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            strays = list(tmp_scripts.rglob("__pycache__")) + list(tmp_scripts.rglob("*.pyc"))
+            self.assertEqual(strays, [], f"stray bytecode under scripts/: {strays}")
 
 
 if __name__ == "__main__":

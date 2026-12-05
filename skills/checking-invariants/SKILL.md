@@ -3,7 +3,7 @@ name: checking-invariants
 description: "Checks promises tests rarely reach by exploring every case in a bound, with a TLA+ model checker or by enumerating states. Use when races, retries, leases, event orderings, state machines or protocols must never fail, when asked if X can ever happen, or a model check fails. Not for routine tests."
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-12-05"
 ---
 
 # Checking invariants
@@ -27,14 +27,22 @@ counterexample you can replay or a pass whose bounds you can state.
 
       | Question | Tool |
       |---|---|
-      | Can the steps of several actors (workers, retries, UI and background) interleave badly? Is a design safe before it is built? | A model checker on a small model; TLA+ with TLC is the default in any language |
+      | Can the steps of several actors (workers, retries, UI and background) interleave badly? Is a design safe before it is built? | A small state-space check: TLA+ with TLC when Java 11+ and `tla2tools.jar` are available (or installable), or a bounded BFS enumerator in the project's language |
       | Can some sequence of events or calls break the real code? | Enumerate every sequence up to a depth against the code, or a stateful property-based test |
       | Does it hold for every input? | Generated inputs against the real code; exhaustive for small domains |
       | Must it hold at every size? | A proof; say that a bounded check is not one |
 
-      If TLC is unavailable in the environment, write and run a small bounded
-      state-space enumerator (for example BFS over full actor and store state in
-      the project's language) rather than falling back to prose reasoning alone.
+      When considering TLC, run `scripts/tlc.py` from this skill's directory
+      (`<skill-dir>/scripts/tlc.py check`) first. If Java 11+ is present and
+      only `tla2tools.jar` is missing, install the pinned SHA-256 verified jar
+      with `python3 <skill-dir>/scripts/tlc.py install` (ask first if network
+      downloads require confirmation). If Java 11+ or network access is
+      unavailable—or when checking real-code sequences directly—use a bounded
+      state-space enumerator in the project's language (`references/state-enumeration.md`)
+      rather than falling back to prose reasoning alone. If the repository already
+      keeps a `.tla` model and TLC cannot run locally, report that clearly, give
+      the setup command, and still check the code and core interleavings
+      mechanically.
 
 - [ ] **Make the model true to the code or the design.** One action is one atomic
       step: one store call, one message, one method. Two calls modeled as one action
@@ -59,19 +67,30 @@ counterexample you can replay or a pass whose bounds you can state.
 
 ## Running TLC
 
-TLC ships in `tla2tools.jar` (GitHub `tlaplus/tlaplus` releases; v1.7.4 here) and
-needs Java 11 or later. Check that both are available before writing a TLA+
-model, and read `references/tla-quickstart.md` only when writing or editing one.
+TLC ships in `tla2tools.jar` (GitHub `tlaplus/tlaplus` releases; pinned v1.7.4
+here) and needs Java 11 or later. Run `scripts/tlc.py` from this skill's
+directory (`<skill-dir>`) to check availability before writing a TLA+ model, and
+read `references/tla-quickstart.md` only when writing or editing one.
 
 ```sh
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -config Spec.cfg Spec
+python3 <skill-dir>/scripts/tlc.py check                    # check Java 11+ and tla2tools.jar
+python3 <skill-dir>/scripts/tlc.py install                  # download & SHA-256 verify v1.7.4 into user cache
+python3 <skill-dir>/scripts/tlc.py run path/to/Spec.tla     # runs TLC in a temp -metadir (no stray states/)
+TLA2TOOLS="$(python3 <skill-dir>/scripts/tlc.py path)" ...  # feed existing repo check scripts
+```
+
+Direct invocation (for CI or project scripts):
+
+```sh
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -cleanup -config Spec.cfg Spec
 ```
 
 - TLC stops at the first broken invariant. To learn about the others, remove it
   from the config and run again.
 - A state with no next step is reported as a deadlock. For legitimate end states,
-  add an action that leaves everything unchanged there, or pass `-deadlock` to skip
-  the deadlock check.
+  add an action that leaves everything unchanged there, or pass `-deadlock`
+  (via `-- -deadlock` with `<skill-dir>/scripts/tlc.py run`) to skip the
+  deadlock check.
 - Write `Next` as a disjunction of named actions, so the trace names each step.
 - `-workers 1` keeps runs and traces repeatable.
 
@@ -104,9 +123,14 @@ Rerun: <one command>
 - In a custom BFS/DFS enumerator, deduplicate only on the full model state
   (shared state plus every actor's step counter and local variables); pruning on
   a partial key silently drops counterexamples.
+- Run fault-free interleavings before turning on pauses, crashes, or lease
+  expiry: BFS stops at the shortest counterexample, so a short expiry trace can
+  hide a pure concurrency / TOCTOU race that fails even with no faults.
 
 ## References
 
-- `references/tla-quickstart.md` — read before writing or editing a TLA+ model (skip for code-level sequence enumeration or stateful tests): a worked two-actor template, config syntax, reading traces.
+- `references/tla-quickstart.md` — read before writing or editing a TLA+ model (skip when using code-level enumeration or stateful tests): a worked two-actor template, config syntax, reading traces.
+- `references/state-enumeration.md` — read when writing a bounded BFS/DFS state-space enumerator or stateful sequence check without TLC (skip when running an existing TLA+/TLC model): worked BFS template, fault layering, negative controls, and full-state deduplication.
+- `scripts/tlc.py` — run (do not read) from `<skill-dir>` when checking, installing, or running TLC; skip when enumerating states in code (Python 3 standard library; takes `--help`).
 - `references/sources.md` — the sources this skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file when the project keeps models or invariant checks.
