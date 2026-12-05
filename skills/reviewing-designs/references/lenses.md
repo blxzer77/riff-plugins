@@ -13,11 +13,15 @@ you can cite, not an opinion.
 
 ## Runtime and operations
 
-- How many processes, workers, and hosts run this code? Where is that configured?
+- How many processes, workers, replicas, and hosts run this code? Where is that
+  configured? Does any proposed in-process state (cache, rate limiter, dedup set,
+  lock, background thread) lose consistency or duplicate work across workers or
+  replicas?
 - What schedules background work today (cron, a worker, a timer)? Does the design
   use it or assume something else?
 - Where does state live, and is it backed up? Does the design add state outside it?
-- What happens on restart or deploy while the new code is mid-operation?
+- What happens on restart or rolling deploy while the new code is mid-operation
+  (including old instances still serving while a schema change runs)?
 
 ## Boundaries and data ownership
 
@@ -30,10 +34,14 @@ you can cite, not an opinion.
 ## Contracts and migration
 
 - Which fields, endpoints, events, or file formats are seen outside the code that
-  produces them (API routes, mobile/partner clients, templates, exports)?
+  produces them (API routes, mobile/partner clients, templates, exports)? Check
+  whole-object serializers (`asdict`, `to_dict`, ORM/JSON struct tags) as well as
+  direct field references.
 - Does the design change response shapes, requiredness, nullability, enum values,
   error codes, or sort/cursor semantics for existing callers? Is there a period
   when old and new both work (expand, migrate, contract), and who moves callers?
+- Does the rollout rename or drop a column, table, or field in the same deploy as
+  running old instances, leaving rolling upgrades or rollback broken?
 - For retryable commands, async jobs, or webhooks/streams: are idempotency-key
   mismatches and expiry defined, is delivery treated as at-least-once with replay
   protection and a reconciliation path, and can a partial rollout be undone

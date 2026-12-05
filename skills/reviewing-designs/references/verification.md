@@ -1,6 +1,6 @@
 # Verifying a design finding
 
-Adapted from the refute-first verifier designs listed in `sources.md`.
+Verified on 2026-12-05. Adapted from the refute-first verifier designs listed in `sources.md`.
 
 Each candidate gets one job: try to disprove it. Report it only if that fails.
 
