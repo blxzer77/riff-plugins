@@ -1,15 +1,15 @@
 [workspace]
-resolver = "3"
-members = ["features/web", "crates/riff"]
+resolver = "2"
+members = ["crates/riff-core", "features/web", "features/verify", "crates/riff"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/blxzer77/riff-plugins"
 publish = false
 
 [profile.release]
-strip = true
+strip = "symbols"
 lto = "thin"
