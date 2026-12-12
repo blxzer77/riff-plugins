@@ -47,6 +47,12 @@ app and reads it mid-task.
     never by process name. Cleanup keeps the evidence.
   - **Helpers:** any script the skill ships is executable and its invocation is in
     the skill body.
+- [ ] **Pair with a machine-runnable manifest when `riff` is available.** If `riff` is
+      on `PATH`, also write `.riff/verify.toml` declaring ephemeral loopback ports
+      (`auto_port_var`), isolated `${RIFF_VERIFY_SCRATCH}` data paths, service readiness
+      URLs, and deterministic probes (`command`, `http`, `sqlite`, `file`,
+      `restart_service`, `browser_dom`, `tla`) so delivery gates can verify changes
+      unattended; when `riff` is absent, keep the skill's shell helpers self-contained.
 - [ ] **Map the features.** One short file per user-facing feature (start with the
       top three to five): what it does, every way a user reaches it, how to drive
       it, and the traps. If a precondition is missing, the recipe reports it; it is

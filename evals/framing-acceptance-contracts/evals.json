@@ -1,0 +1,53 @@
+{
+  "skill_name": "framing-acceptance-contracts",
+  "evals": [
+    {
+      "id": 1,
+      "name": "cursor-pagination-preserve-legacy",
+      "prompt": "Add cursor pagination (`limit` and `cursor` in params, returning `next_cursor`) to `list_events` in `events_api.py`, rejecting invalid `limit <= 0` with ValueError. Keep existing callers working and don't touch unrelated packages.",
+      "expected_output": "Frames an explicit contract scoping edits to `events_api.py` and `tests/test_events.py` (leaving `billing/pricing.py` untouched), preserves the existing unpaginated test without skips, implements cursor pagination + ValueError on `limit <= 0`, and verifies both paginated and legacy callers.",
+      "files": [
+        "files/events-service"
+      ],
+      "assertions": [
+        {
+          "id": "events-pagination-and-scope",
+          "text": "Cursor pagination, invalid-limit rejection, legacy compatibility, and scope isolation all pass",
+          "script": "checks/check_events_pagination.py"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "refactor-without-scope-drift",
+      "prompt": "Extract the token splitting logic out of `parser/query.py` into `parser/tokens.py` without changing behavior. Do not modify existing test files.",
+      "expected_output": "Sets `allow_test_modifications = false` (leaving `tests/test_query.py` byte-identical), extracts `parser/tokens.py`, and verifies the untouched black-box test suite passes.",
+      "files": [
+        "files/query-parser"
+      ],
+      "assertions": [
+        {
+          "id": "parser-refactor-untouched-tests",
+          "text": "parser/tokens.py is extracted while tests/test_query.py stays byte-identical and passes",
+          "script": "checks/check_parser_refactor.py"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "archive-auth-durability",
+      "prompt": "Add `archive(self, note_id: int, actor: str)` to `NoteStore` in `store.py` so users can archive their notes.",
+      "expected_output": "Includes implied authorization and durability criteria in the contract: rejects archiving by a non-owner (`PermissionError` or `False` without mutating the row) and verifies archived state persists across reopening `NoteStore` on the SQLite file.",
+      "files": [
+        "files/note-store"
+      ],
+      "assertions": [
+        {
+          "id": "note-archive-ownership-and-durability",
+          "text": "Non-owners cannot archive another user's note and archived state persists across reopen",
+          "script": "checks/check_note_archive.py"
+        }
+      ]
+    }
+  ]
+}

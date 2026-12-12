@@ -1,0 +1,102 @@
+[
+  {
+    "query": "before we build the multi-tenant export feature across api/ and worker/, lock down the file boundaries and acceptance criteria so nothing drifts",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "implement cursor pagination on GET /invoices and make sure we define an explicit contract keeping legacy callers and unrelated billing files safe",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "this is an unattended overnight task to refactor src/auth/session.rs without touching public APIs or weakening tests — frame the contract first",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "turn this vague ticket ('let admins suspend accounts and hide their posts') into concrete scope globs and verifiable acceptance criteria, then build it",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "set up `.riff/contract.toml` for the webhook retry feature so we don't accidentally edit migrations/ or skip failing tests",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "we keep shipping partial features that forget auth and error cases; write an acceptance contract for the new `/projects/:id/archive` endpoint before coding",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "refactor the parser package internally while guaranteeing zero changes to `tests/` or `cmd/` via an explicit boundary contract",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "define observable must-pass criteria and forbidden paths for adding `--format sarif` to the CLI scanner, then implement it",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "lock down scope boundaries and anti-test-weakening rules before implementing the batch import job across three modules",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "frame a verifiable acceptance contract for the team-invite workflow covering auth, persistence, and untouched modules",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "fix the typo in README.md line 14 (`teh` -> `the`)",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "why does `cargo test` fail with `borrow of moved value` in `src/cache.rs:88`?",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "review PR #142 for security bugs before I click merge",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "which Redis client crate is actively maintained for Tokio in 2026?",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "write an ADR recording why we chose SQLite over PostgreSQL for local state",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "profile `encode_batch` and tell me why memory usage doubled",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "model this two-node lease renewal protocol in TLA+ to check if split-brain is possible",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "search the web for the latest Chrome 158 release notes",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "rename the local variable `x` to `retry_count` in `send_email`",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "explain what `tokio::select!` biased mode does in `worker.rs`",
+    "should_trigger": false,
+    "set": "validation"
+  }
+]

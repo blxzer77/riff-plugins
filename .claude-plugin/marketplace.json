@@ -26,7 +26,9 @@
         "./skills/reviewing-code",
         "./skills/reviewing-designs",
         "./skills/building-llm-applications",
-        "./skills/searching-the-web"
+        "./skills/searching-the-web",
+        "./skills/framing-acceptance-contracts",
+        "./skills/evolving-data-schemas"
       ]
     },
     {
