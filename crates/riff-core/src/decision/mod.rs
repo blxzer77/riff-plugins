@@ -57,6 +57,7 @@ pub enum DecisionPoint {
     WebFetchFallback,
     WebQueryKind,
     WebPrune,
+    VerifyRiskTier,
 }
 
 impl DecisionPoint {
@@ -66,6 +67,7 @@ impl DecisionPoint {
         DecisionPoint::WebFetchFallback,
         DecisionPoint::WebQueryKind,
         DecisionPoint::WebPrune,
+        DecisionPoint::VerifyRiskTier,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -75,6 +77,7 @@ impl DecisionPoint {
             DecisionPoint::WebFetchFallback => "web.fetch_fallback",
             DecisionPoint::WebQueryKind => "web.query_kind",
             DecisionPoint::WebPrune => "web.prune",
+            DecisionPoint::VerifyRiskTier => "verify.risk_tier",
         }
     }
 

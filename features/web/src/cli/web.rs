@@ -459,6 +459,53 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+/// Executes a `riff web search|fetch` invocation in-process and returns its
+/// rendered output without writing to `stdout` (used by `riff mcp`).
+pub fn run_capture(args: &[String]) -> Result<String, (i32, String)> {
+    let mut invocation = match parse(args) {
+        Ok(Parsed::Help) => return Ok(HELP.to_string()),
+        Ok(Parsed::Run(inv)) => inv,
+        Err(msg) => return Err((exit::USAGE, msg)),
+    };
+    invocation.max_bytes = Some(resolve_max_bytes(
+        invocation.max_bytes,
+        invocation.agent.as_deref(),
+    ));
+    crate::net::install_crypto_provider();
+    let config = crate::home::load_config(None).map_err(|e| (exit::CONFIG, e.to_string()))?;
+    let Some(web) = config.web.clone() else {
+        return Err((
+            exit::CONFIG,
+            format!(
+                "no `web` section in {}",
+                crate::home::config_path().display()
+            ),
+        ));
+    };
+    crate::runtime::set_config(Some(config));
+    crate::service_health::set_inline_probes(true);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let id = crate::state::SessionId::resolve(
+        invocation.session.as_deref(),
+        &cwd,
+        std::time::SystemTime::now(),
+    );
+    crate::decision::log::set_context(invocation.agent.as_deref(), Some(id.as_str()));
+    let session = crate::state::Session::load(id).map_err(|e| (exit::OTHER, e.to_string()))?;
+    if invocation.command == Command::Reset {
+        session.reset().map_err(|e| (exit::OTHER, e.to_string()))?;
+        return Ok(String::new());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| (exit::OTHER, format!("cannot start async runtime: {e}")))?;
+    let result = runtime.block_on(execute(&invocation, &web, None));
+    runtime.shutdown_background();
+    let _ = session.store();
+    result.map_err(|f| (f.code, f.message))
+}
+
 /// How a result is printed.
 #[derive(Clone, Copy)]
 struct Format {

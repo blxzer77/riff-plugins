@@ -1,0 +1,39 @@
+{
+  "name": "riff-verify",
+  "version": "0.3.0",
+  "description": "Deterministic end-to-end verification runtime, acceptance contract checker, `riff mcp` stdio server, and Stop/AfterAgent delivery gates for coding agents.",
+  "min_riff": "0.3.0",
+  "claude_code": {
+    "hooks": {
+      "Stop": {
+        "matcher": "",
+        "command": "riff hook stop --agent claude-code",
+        "timeout": 15
+      }
+    },
+    "mcp": {
+      "riff": {
+        "command": "riff",
+        "args": [
+          "mcp"
+        ]
+      }
+    },
+    "manifest": {
+      "hooks": "./hooks/hooks.json",
+      "mcpServers": "./.mcp.json"
+    }
+  },
+  "antigravity": {
+    "hooks": {
+      "AfterAgent": {
+        "matcher": "",
+        "command": "riff hook afteragent --agent antigravity",
+        "timeout": 15
+      }
+    }
+  },
+  "pi": {
+    "extension": "./pi/extensions/riff-verify.ts"
+  }
+}

@@ -12,5 +12,19 @@
         ]
       }
     ]
+  },
+  "riff-verify": {
+    "AfterAgent": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "riff hook afteragent --agent antigravity",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
   }
 }

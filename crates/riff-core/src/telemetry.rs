@@ -1,0 +1,177 @@
+//! Privacy-safe local telemetry under `$RIFF_HOME/state/telemetry/events.jsonl`.
+//!
+//! Records structured verification, delivery-gate, contract, and doctor events
+//! locally on disk without source code egress. Every string field passes
+//! through [`crate::decision::egress::redact_text`] before disk persistence.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::decision::egress::redact_text;
+use crate::state::{lock_file, lock_path, set_private, state_dir, unix_now};
+
+pub fn telemetry_dir() -> PathBuf {
+    state_dir().join("telemetry")
+}
+
+pub fn events_log_path() -> PathBuf {
+    telemetry_dir().join("events.jsonl")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    VerifyRun,
+    GateCheck,
+    ContractCheck,
+    DoctorRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryEvent {
+    pub timestamp_unix: u64,
+    pub kind: EventKind,
+    pub workspace_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl TelemetryEvent {
+    pub fn redacted(mut self) -> Self {
+        self.verdict = redact_text(&self.verdict);
+        self.failed_items = self.failed_items.iter().map(|s| redact_text(s)).collect();
+        self.tags = self.tags.iter().map(|s| redact_text(s)).collect();
+        self.note = self.note.map(|s| redact_text(&s));
+        self
+    }
+}
+
+pub fn workspace_id(workspace_root: &Path) -> String {
+    let canonical =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    format!(
+        "ws-{}",
+        crate::state::short_hash(canonical.to_string_lossy().as_bytes())
+    )
+}
+
+/// Appends one redacted JSONL telemetry record under an exclusive sidecar lock.
+/// Best-effort: telemetry failure never aborts a user command.
+pub fn record_event(event: TelemetryEvent) {
+    let _ = try_record_event(event);
+}
+
+pub fn try_record_event(event: TelemetryEvent) -> std::io::Result<()> {
+    let dir = telemetry_dir();
+    crate::home::ensure_private_dir(&dir)?;
+    let path = events_log_path();
+    let _lock = lock_file(&lock_path(&path))?;
+    let clean = event.redacted();
+    let mut line = serde_json::to_vec(&clean).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    set_private(&path);
+    file.write_all(&line)?;
+
+    // Compact oversized logs (> 4 MiB) keeping records within retention window.
+    if let Ok(meta) = file.metadata()
+        && meta.len() > 4 * 1024 * 1024
+    {
+        let retention_days = crate::runtime::config()
+            .and_then(|c| c.verify.as_ref().map(|v| v.telemetry_retention_days()))
+            .unwrap_or(30);
+        let cutoff = unix_now().saturating_sub(u64::from(retention_days) * 86_400);
+        let _ = compact_events(&path, cutoff);
+    }
+    Ok(())
+}
+
+pub fn read_events(workspace_filter: Option<&str>) -> Vec<TelemetryEvent> {
+    let path = events_log_path();
+    let Ok(file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<TelemetryEvent>(&line) {
+            if let Some(ws) = workspace_filter
+                && ev.workspace_hash != ws
+            {
+                continue;
+            }
+            out.push(ev);
+        }
+    }
+    out
+}
+
+fn compact_events(path: &Path, cutoff_unix: u64) -> std::io::Result<()> {
+    let kept: Vec<TelemetryEvent> = read_events(None)
+        .into_iter()
+        .filter(|e| e.timestamp_unix >= cutoff_unix)
+        .collect();
+    let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    {
+        let mut out = std::fs::File::create(&temp)?;
+        set_private(&temp);
+        for ev in kept {
+            let mut line = serde_json::to_vec(&ev).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            out.write_all(&line)?;
+        }
+    }
+    std::fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_env::{TEST_ENV_LOCK, TempHome};
+
+    #[test]
+    fn telemetry_redacts_credentials_and_round_trips() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("telemetry");
+        try_record_event(TelemetryEvent {
+            timestamp_unix: unix_now(),
+            kind: EventKind::VerifyRun,
+            workspace_hash: "ws-1234".into(),
+            workspace_digest: Some("ws-sha256:abcd".into()),
+            session_id: Some("s-1".into()),
+            verdict: "FAIL".into(),
+            failed_items: vec!["probe-auth".into()],
+            tags: vec!["stale_evidence".into()],
+            duration_ms: Some(42),
+            note: Some("Authorization: Bearer secret_live_token_1234567890".into()),
+        })
+        .unwrap();
+
+        let events = read_events(Some("ws-1234"));
+        assert_eq!(events.len(), 1);
+        let note = events[0].note.as_deref().unwrap();
+        assert!(!note.contains("secret_live_token_1234567890"), "{note}");
+        assert!(note.contains("<redacted>"), "{note}");
+    }
+}

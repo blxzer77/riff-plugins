@@ -70,6 +70,27 @@ class GeneratedManifests(unittest.TestCase):
         # Codex has no manifest on purpose; its wiring is documented instead.
         self.assertTrue((REPO / "plugins" / "riff-web" / "codex.md").is_file())
 
+    def test_riff_verify_plugin_exports_mcp_stop_hook_and_pi_extension(self):
+        sources = {s["name"]: s for s in gen_manifests.load_all()}
+        self.assertIn("riff-verify", sources)
+        verify = sources["riff-verify"]
+
+        cc_hooks = json.loads(gen_manifests.claude_hooks(verify))["hooks"]
+        self.assertIn("Stop", cc_hooks)
+        self.assertIn("riff hook stop --agent claude-code", cc_hooks["Stop"][0]["hooks"][0]["command"])
+
+        mcp = json.loads(gen_manifests.claude_mcp(verify))["mcpServers"]
+        self.assertEqual(mcp["riff"], {"command": "riff", "args": ["mcp"]})
+
+        merged_ag = json.loads(gen_manifests.antigravity_hooks(gen_manifests.load_all()))
+        self.assertEqual(set(merged_ag), {"riff-web", "riff-verify"})
+        self.assertIn("AfterAgent", merged_ag["riff-verify"])
+
+        merged_pkg = json.loads(gen_manifests.package_json(gen_manifests.load_all()))
+        self.assertEqual(
+            merged_pkg["pi"]["extensions"],
+            ["./pi/extensions/riff-web.ts", "./pi/extensions/riff-verify.ts"],
+        )
 
 if __name__ == "__main__":
     unittest.main()

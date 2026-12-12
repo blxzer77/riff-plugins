@@ -62,6 +62,7 @@ pub fn provider() -> Option<std::sync::Arc<DecisionProvider>> {
 /// tests cannot reach the real backend (no key, no network), so tool
 /// tests install a scripted provider here. Production builds have no such hook.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod test_override {
     use std::sync::{Mutex, OnceLock};
 

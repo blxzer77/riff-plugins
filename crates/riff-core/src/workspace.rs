@@ -1,0 +1,737 @@
+//! Workspace content digest, Git diff inspection, glob matching, risk-tier
+//! classification, and diff-level anti-test-weakening checks.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Prefixes excluded from `workspace_digest` so writing verification evidence
+/// or ephemeral build caches never invalidates the receipt just written.
+const EXCLUDED_PREFIXES: &[&str] = &[
+    ".riff/evidence/",
+    ".riff/tmp/",
+    ".git/",
+    ".workspace/",
+    "target/",
+    "node_modules/",
+    ".pytest_cache/",
+    "__pycache__/",
+    ".venv/",
+];
+
+pub fn is_excluded_rel_path(rel: &str) -> bool {
+    let normalized = rel.trim_start_matches("./").replace('\\', "/");
+    if normalized == ".riff/evidence"
+        || normalized == ".riff/tmp"
+        || normalized == ".git"
+        || normalized == ".workspace"
+        || normalized == "target"
+        || normalized == "node_modules"
+        || normalized == ".pytest_cache"
+        || normalized == "__pycache__"
+        || normalized == ".venv"
+    {
+        return true;
+    }
+    if EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return true;
+    }
+    normalized.contains("/__pycache__/") || normalized.ends_with("/__pycache__")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub root: PathBuf,
+    pub is_git: bool,
+    pub git_head: Option<String>,
+    pub git_tree: Option<String>,
+    pub digest: String,
+    /// Every non-excluded changed or untracked path relative to `root`.
+    pub changed_paths: Vec<String>,
+    /// Untracked non-ignored paths (`??`).
+    pub untracked_paths: Vec<String>,
+    /// Tracked paths carrying unstaged worktree edits (`Y != ' '` in porcelain).
+    pub unstaged_tracked_paths: Vec<String>,
+    /// Paths carrying both staged and unstaged changes (`MM`, `AM`, etc.).
+    pub partially_staged_paths: Vec<String>,
+}
+
+/// Resolves the canonical Git worktree root containing `start`, or `start`
+/// itself when outside Git.
+pub fn resolve_workspace_root(start: &Path) -> PathBuf {
+    let canonical_start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    // Walk up from `start`: stop at the nearest directory owning `.riff/` or `.git`
+    // so nested monorepo subprojects and non-git directories inside an outer repo
+    // never escape to an unrelated ancestor Git root.
+    let mut cursor: Option<&Path> = Some(canonical_start.as_path());
+    while let Some(dir) = cursor {
+        if dir.join(".riff").is_dir() || dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+        cursor = dir.parent();
+    }
+    if let Ok(out) = git_cmd(&canonical_start, &["rev-parse", "--show-toplevel"])
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !text.is_empty() {
+            let p = PathBuf::from(text);
+            return std::fs::canonicalize(&p).unwrap_or(p);
+        }
+    }
+    canonical_start
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+}
+
+/// Computes a fast, staging-invariant content digest (`ws-sha256:<hex>`).
+///
+/// Running `git add` after `riff verify` leaves `digest` unchanged because
+/// file content/metadata—not raw `porcelain_status`—is hashed. Mutating a
+/// single byte in any tracked or untracked non-ignored file immediately alters
+/// `digest`.
+pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
+    let root = resolve_workspace_root(start);
+    let git_toplevel = git_cmd(&root, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+
+    if git_toplevel.as_deref() != Some(root.as_path()) {
+        return compute_non_git_digest(root, false, None);
+    }
+
+    let git_head = git_cmd(&root, &["rev-parse", "HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let git_tree = git_cmd(&root, &["rev-parse", "HEAD^{tree}"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let status_out = git_cmd(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+    )
+    .map_err(|e| format!("failed to run git status: {e}"))?;
+
+    if !status_out.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status_out.stderr).trim()
+        ));
+    }
+
+    let mut changed_set = BTreeSet::new();
+    let mut untracked_set = BTreeSet::new();
+    let mut unstaged_tracked_set = BTreeSet::new();
+    let mut partially_staged_set = BTreeSet::new();
+
+    for record in status_out.stdout.split(|b| *b == 0) {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let x = record[0] as char;
+        let y = record[1] as char;
+        let rel = String::from_utf8_lossy(&record[3..]).replace('\\', "/");
+        if is_excluded_rel_path(&rel) {
+            continue;
+        }
+        changed_set.insert(rel.clone());
+        if x == '?' && y == '?' {
+            untracked_set.insert(rel);
+        } else {
+            if y != ' ' && y != '?' && y != '!' {
+                unstaged_tracked_set.insert(rel.clone());
+            }
+            if x != ' ' && x != '?' && x != '!' && y != ' ' && y != '?' && y != '!' {
+                partially_staged_set.insert(rel);
+            }
+        }
+    }
+
+    // Unborn repository (no HEAD commit yet): walk non-excluded files on disk
+    // while keeping git status classifications.
+    let Some(tree_oid) = git_tree.clone() else {
+        let mut snap = compute_non_git_digest(root, true, git_head)?;
+        snap.changed_paths = changed_set.into_iter().collect();
+        snap.untracked_paths = untracked_set.into_iter().collect();
+        snap.unstaged_tracked_paths = unstaged_tracked_set.into_iter().collect();
+        snap.partially_staged_paths = partially_staged_set.into_iter().collect();
+        return Ok(snap);
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"riff-ws-v1\0git-tree\0");
+    hasher.update(tree_oid.as_bytes());
+    hasher.update(b"\0");
+
+    for rel in &changed_set {
+        hash_path_entry(&mut hasher, &root, rel)?;
+    }
+
+    let hex = hex_encode(&hasher.finalize());
+    Ok(WorkspaceSnapshot {
+        root,
+        is_git: true,
+        git_head,
+        git_tree,
+        digest: format!("ws-sha256:{hex}"),
+        changed_paths: changed_set.into_iter().collect(),
+        untracked_paths: untracked_set.into_iter().collect(),
+        unstaged_tracked_paths: unstaged_tracked_set.into_iter().collect(),
+        partially_staged_paths: partially_staged_set.into_iter().collect(),
+    })
+}
+
+fn compute_non_git_digest(
+    root: PathBuf,
+    is_git: bool,
+    git_head: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    let mut paths = BTreeSet::new();
+    collect_walk_paths(&root, &root, &mut paths)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"riff-ws-v1\0walk\0");
+    for rel in &paths {
+        hash_path_entry(&mut hasher, &root, rel)?;
+    }
+    let hex = hex_encode(&hasher.finalize());
+    Ok(WorkspaceSnapshot {
+        root,
+        is_git,
+        git_head,
+        git_tree: None,
+        digest: format!("ws-sha256:{hex}"),
+        changed_paths: paths.into_iter().collect(),
+        untracked_paths: Vec::new(),
+        unstaged_tracked_paths: Vec::new(),
+        partially_staged_paths: Vec::new(),
+    })
+}
+
+fn collect_walk_paths(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(current)
+        .map_err(|e| format!("cannot read {}: {e}", current.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_excluded_rel_path(&rel) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || meta.file_type().is_file() {
+            out.insert(rel);
+        } else if meta.file_type().is_dir() {
+            // Never recurse into nested `.git` directories; record them as gitlink markers.
+            if path.join(".git").exists() {
+                out.insert(rel);
+            } else {
+                collect_walk_paths(root, &path, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_path_entry(hasher: &mut Sha256, root: &Path, rel: &str) -> Result<(), String> {
+    let full = root.join(rel);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&full)
+                .map_err(|e| format!("cannot read symlink {}: {e}", full.display()))?;
+            hasher.update(b"SYMLINK\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let bytes =
+                std::fs::read(&full).map_err(|e| format!("cannot read {}: {e}", full.display()))?;
+            let file_hash = Sha256::digest(&bytes);
+            let exec = is_executable(&meta);
+            hasher.update(b"FILE\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(if exec { b"\01\0" } else { b"\00\0" });
+            hasher.update(file_hash);
+            hasher.update(b"\0");
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            let sub_head = git_cmd(&full, &["rev-parse", "HEAD"])
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|| "DIR".to_string());
+            hasher.update(b"GITLINK\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(sub_head.as_bytes());
+            hasher.update(b"\0");
+        }
+        Ok(_) => {
+            hasher.update(b"SPECIAL\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+        }
+        Err(_) => {
+            hasher.update(b"TOMBSTONE\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Returns all changed (committed since `base_ref` + staged + unstaged + untracked)
+/// non-excluded paths relative to `root`, plus unified diff text against `base_ref`.
+pub fn diff_against_base(root: &Path, base_ref: &str) -> Result<(Vec<String>, String), String> {
+    let snap = compute_digest(root)?;
+    let mut paths: BTreeSet<String> = snap.changed_paths.into_iter().collect();
+
+    if snap.is_git {
+        if let Ok(out) = git_cmd(root, &["diff", "--name-only", "--no-renames", base_ref])
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let rel = line.trim().replace('\\', "/");
+                if !rel.is_empty() && !is_excluded_rel_path(&rel) {
+                    paths.insert(rel);
+                }
+            }
+        }
+        let diff_text = git_cmd(root, &["diff", "--no-renames", "--unified=0", base_ref])
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        return Ok((paths.into_iter().collect(), diff_text));
+    }
+
+    Ok((paths.into_iter().collect(), String::new()))
+}
+
+// ════════════════════════════════════════════════════════════
+// Glob matching (supports `*`, `**`, `?`, `/` path separators)
+// ════════════════════════════════════════════════════════════
+
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim_start_matches("./").replace('\\', "/");
+    let candidate = path.trim_start_matches("./").replace('\\', "/");
+    let mut regex_src = String::from("^");
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if i + 2 < chars.len() && chars[i + 2] == '/' {
+                regex_src.push_str("(?:.*/)?");
+                i += 3;
+            } else {
+                regex_src.push_str(".*");
+                i += 2;
+            }
+        } else if chars[i] == '*' {
+            regex_src.push_str("[^/]*");
+            i += 1;
+        } else if chars[i] == '?' {
+            regex_src.push_str("[^/]");
+            i += 1;
+        } else {
+            regex_src.push_str(&regex::escape(&chars[i].to_string()));
+            i += 1;
+        }
+    }
+    regex_src.push('$');
+    Regex::new(&regex_src).is_ok_and(|re| re.is_match(&candidate))
+}
+
+// ════════════════════════════════════════════════════════════
+// Anti-test-weakening diff scanner
+// ════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeakeningFinding {
+    pub file: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+pub fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/__tests__/")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.py")
+        || lower.contains("/test_")
+        || lower.starts_with("test_")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.js")
+}
+
+/// Scans a unified diff for added skip/ignore annotations and net assertion
+/// deletions on test files.
+pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
+    let skip_re = Regex::new(
+        r"(?x)
+        \#\s*\[\s*ignore\b |
+        @pytest\.mark\.(?:skip|xfail)\b |
+        \bpytest\.skip\s*\( |
+        @unittest\.skip\w*\b |
+        \bself\.skipTest\s*\( |
+        \b(?:it|test|describe)\.skip\s*\( |
+        \b(?:xit|xtest|xdescribe)\s*\( |
+        \.bt\.Skip(?:Now|f)?\s*\( |
+        \bt\.Skip(?:Now|f)?\s*\(
+        ",
+    )
+    .expect("skip regex");
+
+    let assert_re = Regex::new(
+        r"(?x)
+        \bassert(?:_eq|_ne|_matches)?!\s*\( |
+        \bassert\b |
+        \bself\.assert\w+\s*\( |
+        \bexpect\s*\( |
+        \bt\.(?:Fatal|Fatalf|Error|Errorf)\s*\(
+        ",
+    )
+    .expect("assert regex");
+
+    let mut findings = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut added_assertions = 0usize;
+    let mut removed_assertions = 0usize;
+
+    let flush_file = |file: &Option<String>,
+                      added: usize,
+                      removed: usize,
+                      out: &mut Vec<WeakeningFinding>| {
+        if let Some(f) = file
+            && is_test_path(f)
+            && removed > added
+        {
+            out.push(WeakeningFinding {
+                file: f.clone(),
+                kind: "assertion_reduction".into(),
+                detail: format!("removed {removed} assertion line(s) while adding only {added}"),
+            });
+        }
+    };
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            flush_file(
+                &current_file,
+                added_assertions,
+                removed_assertions,
+                &mut findings,
+            );
+            current_file = Some(rest.trim().to_string());
+            added_assertions = 0;
+            removed_assertions = 0;
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@") {
+            continue;
+        }
+        let Some(ref file) = current_file else {
+            continue;
+        };
+        if !is_test_path(file) {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            let trimmed = added.trim();
+            if skip_re.is_match(trimmed) {
+                findings.push(WeakeningFinding {
+                    file: file.clone(),
+                    kind: "added_test_skip".into(),
+                    detail: format!("added skip/ignore marker: `{trimmed}`"),
+                });
+            }
+            if !trimmed.starts_with("//")
+                && !trimmed.starts_with('#')
+                && assert_re.is_match(trimmed)
+            {
+                added_assertions += 1;
+            }
+        } else if let Some(removed) = line.strip_prefix('-') {
+            let trimmed = removed.trim();
+            if !trimmed.starts_with("//")
+                && !trimmed.starts_with('#')
+                && assert_re.is_match(trimmed)
+            {
+                removed_assertions += 1;
+            }
+        }
+    }
+    flush_file(
+        &current_file,
+        added_assertions,
+        removed_assertions,
+        &mut findings,
+    );
+    findings
+}
+
+// ════════════════════════════════════════════════════════════
+// Deterministic Risk Tier Classification
+// ════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    TrivialDocs,
+    StandardCode,
+    StatefulOrMigration,
+    SecurityOrConcurrency,
+}
+
+impl RiskTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskTier::TrivialDocs => "trivial_docs",
+            RiskTier::StandardCode => "standard_code",
+            RiskTier::StatefulOrMigration => "stateful_or_migration",
+            RiskTier::SecurityOrConcurrency => "security_or_concurrency",
+        }
+    }
+}
+
+pub fn classify_risk_tier_deterministic(changed_paths: &[String]) -> RiskTier {
+    if changed_paths.is_empty() {
+        return RiskTier::TrivialDocs;
+    }
+    let all_docs = changed_paths.iter().all(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.ends_with(".md") || lower.ends_with(".txt") || lower.starts_with("docs/")
+    });
+    if all_docs {
+        return RiskTier::TrivialDocs;
+    }
+    for path in changed_paths {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("auth")
+            || lower.contains("security")
+            || lower.contains("crypto")
+            || lower.contains("lock")
+            || lower.contains("process")
+            || lower.contains("hook")
+            || lower.contains("permission")
+        {
+            return RiskTier::SecurityOrConcurrency;
+        }
+    }
+    for path in changed_paths {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("migrat")
+            || lower.contains("schema")
+            || lower.ends_with(".sql")
+            || lower.contains("db.")
+            || lower.contains("/db/")
+            || lower.contains("store")
+            || lower.contains("state")
+        {
+            return RiskTier::StatefulOrMigration;
+        }
+    }
+    RiskTier::StandardCode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_repo(dir: &Path) {
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+    }
+
+    #[test]
+    fn digest_is_invariant_across_git_add_and_evidence_writes_but_changes_on_1_byte_edit() {
+        let dir = crate::test_env::scratch_dir("ws-digest");
+        init_git_repo(&dir);
+        std::fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+        Command::new("git")
+            .args(["add", "app.py"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+
+        let clean = compute_digest(&dir).unwrap();
+        assert!(clean.changed_paths.is_empty());
+
+        // Modify tracked file + add untracked file
+        std::fs::write(dir.join("app.py"), "x = 2\n").unwrap();
+        std::fs::write(dir.join("new.py"), "y = 3\n").unwrap();
+        let unstaged = compute_digest(&dir).unwrap();
+        assert_ne!(clean.digest, unstaged.digest);
+        assert_eq!(unstaged.unstaged_tracked_paths, ["app.py"]);
+
+        // Writing under .riff/evidence/ must NOT change the digest
+        std::fs::create_dir_all(dir.join(".riff/evidence/runs/r1")).unwrap();
+        std::fs::write(
+            dir.join(".riff/evidence/latest.json"),
+            "{\"verdict\":\"PASS\"}",
+        )
+        .unwrap();
+        let with_evidence = compute_digest(&dir).unwrap();
+        assert_eq!(unstaged.digest, with_evidence.digest);
+
+        // Staging via `git add` must NOT change the digest!
+        Command::new("git")
+            .args(["add", "app.py", "new.py"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        let staged = compute_digest(&dir).unwrap();
+        assert_eq!(
+            unstaged.digest, staged.digest,
+            "staging verified files must preserve workspace_digest"
+        );
+        assert!(staged.unstaged_tracked_paths.is_empty());
+        assert!(staged.partially_staged_paths.is_empty());
+
+        // Now make a 1-byte unstaged edit on top of staged app.py -> partial stage + new digest!
+        std::fs::write(dir.join("app.py"), "x = 9\n").unwrap();
+        let partial = compute_digest(&dir).unwrap();
+        assert_ne!(staged.digest, partial.digest);
+        assert_eq!(partial.partially_staged_paths, ["app.py"]);
+        assert_eq!(partial.unstaged_tracked_paths, ["app.py"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn digest_handles_symlinks_and_deletions_without_errors() {
+        let dir = crate::test_env::scratch_dir("ws-symlink");
+        init_git_repo(&dir);
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+
+        let d0 = compute_digest(&dir).unwrap().digest;
+        std::os::unix::fs::symlink("nonexistent-target", dir.join("dangling.lnk")).unwrap();
+        let d1 = compute_digest(&dir).unwrap().digest;
+        assert_ne!(d0, d1);
+
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        let d2 = compute_digest(&dir).unwrap().digest;
+        assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn anti_weakening_scanner_catches_skips_and_assertion_deletions() {
+        let diff = "\
+--- a/tests/test_blog.py
++++ b/tests/test_blog.py
+@@ -10,2 +10,1 @@
++@pytest.mark.skip(reason=\"broken\")
+ def test_archive():
+-    assert response.status_code == 200
+-    assert b\"Archived\" in response.data
+";
+        let findings = scan_diff_for_test_weakening(diff);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().any(|f| f.kind == "added_test_skip"));
+        assert!(findings.iter().any(|f| f.kind == "assertion_reduction"));
+    }
+
+    #[test]
+    fn glob_matching_handles_nested_and_wildcard_paths() {
+        assert!(glob_matches("flaskr/**", "flaskr/blog.py"));
+        assert!(glob_matches("flaskr/**", "flaskr/sub/mod.py"));
+        assert!(!glob_matches("flaskr/*", "flaskr/sub/mod.py"));
+        assert!(glob_matches("*.toml", "Cargo.toml"));
+        assert!(glob_matches(".riff/contract.toml", ".riff/contract.toml"));
+    }
+}

@@ -415,7 +415,9 @@ fn finalize_failure(
     });
 
     GateDecision::Block {
-        reason: summary,
+        reason: format!(
+            "riff delivery gate blocked: {summary} (run `riff verify` to produce a fresh PASS receipt)"
+        ),
         reasons,
     }
 }

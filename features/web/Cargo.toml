@@ -14,6 +14,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.34"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "socks", "rustls-no-provider"] }
+riff-core = { path = "../../crates/riff-core" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
@@ -25,4 +26,5 @@ url = "2.5.8"
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+riff-core = { path = "../../crates/riff-core", features = ["test-support"] }
 tokio = { version = "1.54.1", features = ["test-util"] }

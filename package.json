@@ -1,11 +1,12 @@
 {
-  "name": "riff-web",
-  "version": "0.2.2",
-  "description": "Routes web search and page reads through the riff command, so results are merged from every configured provider and pages are read verbatim. Ships the hook that answers the host's built-in web tools with the equivalent riff command; the searching-the-web skill is installed from the repository root.",
+  "name": "riff-plugins",
+  "version": "0.3.0",
+  "description": "Engineering skills, deterministic verification gates, and web search/fetch extensions for pi.",
   "private": true,
   "pi": {
     "extensions": [
-      "./pi/extensions/riff-web.ts"
+      "./pi/extensions/riff-web.ts",
+      "./pi/extensions/riff-verify.ts"
     ],
     "skills": [
       "./skills"

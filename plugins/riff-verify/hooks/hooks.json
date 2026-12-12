@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "riff hook stop --agent claude-code",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
