@@ -116,6 +116,19 @@ def antigravity_hooks(source_or_sources: dict | list[dict]) -> str:
     return json.dumps(groups, indent=2, ensure_ascii=False) + "\n"
 
 
+def antigravity_mcp(source_or_sources: dict | list[dict]) -> str | None:
+    """Antigravity plugin `mcp_config.json` merged from all `antigravity.mcp` entries."""
+    sources = [source_or_sources] if isinstance(source_or_sources, dict) else source_or_sources
+    servers: dict[str, dict] = {}
+    for src in sources:
+        ag = src.get("antigravity", {})
+        for name, cfg in ag.get("mcp", {}).items():
+            servers[name] = cfg
+    if not servers:
+        return None
+    return json.dumps({"mcpServers": servers}, indent=2, ensure_ascii=False) + "\n"
+
+
 def package_json(source_or_sources: dict | list[dict]) -> str:
     """The repository root as a pi package."""
     sources = [source_or_sources] if isinstance(source_or_sources, dict) else source_or_sources
@@ -148,6 +161,9 @@ def targets(sources: list[dict]) -> dict[Path, str]:
                 out[pdir / ".mcp.json"] = claude_mcp(src)
     out[REPO / ".antigravity-plugin" / "plugin.json"] = antigravity_manifest(sources[0])
     out[REPO / "hooks.json"] = antigravity_hooks(sources)
+    ag_mcp = antigravity_mcp(sources)
+    if ag_mcp is not None:
+        out[REPO / "mcp_config.json"] = ag_mcp
     out[REPO / "package.json"] = package_json(sources)
     return out
 

@@ -93,6 +93,9 @@ class GeneratedManifests(unittest.TestCase):
         self.assertEqual(merged_ag["riff-verify"]["Stop"][0]["command"], "riff hook stop --agent antigravity")
         self.assertEqual(merged_ag["riff-verify"]["PreToolUse"][0]["matcher"], "run_command")
 
+        merged_ag_mcp = json.loads(gen_manifests.antigravity_mcp(gen_manifests.load_all()))
+        self.assertEqual(merged_ag_mcp["mcpServers"]["riff"], {"command": "riff", "args": ["mcp"]})
+
         merged_pkg = json.loads(gen_manifests.package_json(gen_manifests.load_all()))
         self.assertEqual(
             merged_pkg["pi"]["extensions"],

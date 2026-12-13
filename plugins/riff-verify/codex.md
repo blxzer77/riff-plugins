@@ -38,8 +38,9 @@ and wire `.codex/hooks.json`:
 
 Verified on Codex CLI `0.177.4` (2026-12-13):
 
-- **Interactive sessions**: Codex prompts you to approve newly added project hooks in `.codex/hooks.json` before executing them.
+- **Interactive sessions**: Codex prompts you to trust the project (enabling `.codex/config.toml` MCP servers) and approve newly added project hooks in `.codex/hooks.json` before executing them.
 - **Headless automation (`codex exec`)**:
+  - Pass `--trust` on the first run in a fresh `CODEX_HOME` so project-local `.codex/config.toml` and `.codex/hooks.json` are enabled.
   - Pass `--no-daemon` when a background Codex app-server daemon is running so the invocation loads the current workspace's `.codex/hooks.json` directly.
-  - Because `codex exec` cannot show an interactive trust prompt, hooks must already be approved for that workspace (or explicitly enabled with `--dangerously-bypass-hook-trust` inside isolated CI/sandbox runs).
+  - Because `codex exec` cannot show an interactive hook-review prompt, hooks must already be approved for that workspace (or explicitly enabled with `--dangerously-bypass-hook-trust` inside isolated CI/sandbox runs).
 

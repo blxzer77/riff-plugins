@@ -138,7 +138,9 @@ fn run_pretooluse_hook(args: &[String]) -> i32 {
 
 pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value> {
     let tool_name = input
-        .get("tool_name")
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .or_else(|| input.get("tool_name"))
         .or_else(|| input.get("toolName"))
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -150,17 +152,18 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
         }
         StopHost::Antigravity => tool_name == "run_command",
     };
-    if is_shell_tool
-        && let Some(cmd) = extract_shell_command(input)
-        && is_git_commit_or_push(&cmd)
-    {
-        let cwd = extract_cwd(input)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let session = extract_session_id(host, input);
-        let decision = evaluate_gate(&cwd, GateStage::PreCommit, session.as_deref(), false);
-        if let GateDecision::Block { reason, .. } = decision {
-            return Some(format_pretooluse_deny(host, &reason));
+    if is_shell_tool {
+        if let Some(cmd) = extract_shell_command(input)
+            && is_git_commit_or_push(&cmd)
+        {
+            let cwd = extract_cwd(input)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let session = extract_session_id(host, input);
+            let decision = evaluate_gate(&cwd, GateStage::PreCommit, session.as_deref(), false);
+            if let GateDecision::Block { reason, .. } = decision {
+                return Some(format_pretooluse_deny(host, &reason));
+            }
         }
         return format_pretooluse_allow(host);
     }
@@ -180,7 +183,9 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
 
 fn extract_shell_command(input: &Value) -> Option<String> {
     let tool_input = input
-        .get("tool_input")
+        .get("toolCall")
+        .and_then(|tc| tc.get("args"))
+        .or_else(|| input.get("tool_input"))
         .or_else(|| input.get("toolInput"))
         .or_else(|| input.get("input"))?;
     for key in ["command", "CommandLine", "cmd"] {
@@ -445,10 +450,36 @@ mod tests {
 
         let ag_commit = handle_pretooluse_payload(
             StopHost::Antigravity,
-            &json!({ "conversationId": "ag-1", "workspacePaths": [ws], "toolName": "run_command", "toolInput": { "CommandLine": "git commit -am 'x'" } }),
+            &json!({
+                "conversationId": "ag-1",
+                "cwd": ws,
+                "workspacePaths": [ws],
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": "run_command",
+                    "args": { "CommandLine": "git commit -am 'x'" }
+                }
+            }),
         )
         .expect("ag pretooluse deny");
         assert_eq!(ag_commit["decision"], "deny");
+
+        let ag_harmless = handle_pretooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-1",
+                "cwd": ws,
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "id": "toolu_02",
+                    "name": "run_command",
+                    "args": { "CommandLine": "git status" }
+                }
+            }),
+        )
+        .expect("ag pretooluse allow");
+        assert_eq!(ag_harmless["decision"], "allow");
 
         // Harmless shell commands are allowed.
         assert!(

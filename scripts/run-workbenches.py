@@ -424,9 +424,14 @@ probes = ["legacy-index-loads", "bob-archive-forbidden", "alice-archives-welcome
             stdin_text=json.dumps(
                 {
                     "conversationId": "wb1-f2-ag",
+                    "cwd": str(wb_dir),
                     "workspacePaths": [str(wb_dir)],
-                    "toolName": "run_command",
-                    "toolInput": {"CommandLine": "git push origin feat"},
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "id": "toolu_wb1",
+                        "name": "run_command",
+                        "args": {"CommandLine": "git push origin feat"},
+                    },
                 }
             ),
         ).stdout
@@ -892,6 +897,10 @@ def run_wb3_todomvc(riff_bin: Path, riff_home: Path, root: Path, cache_dir: Path
 
     wb_dir = root / "wb3-todomvc"
     shutil.copytree(src_es5, wb_dir)
+    # Upstream `todomvc-common/base.js` fetches `learn.json` on load; provide a
+    # minimal valid JSON fixture so only intentionally injected 404s trigger errors.
+    if not (wb_dir / "learn.json").is_file():
+        (wb_dir / "learn.json").write_text("{}\n", encoding="utf-8")
     (wb_dir / ".riff").mkdir(parents=True, exist_ok=True)
 
     verify_toml = """version = 1

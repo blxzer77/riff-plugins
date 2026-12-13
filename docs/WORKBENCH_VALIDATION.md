@@ -18,9 +18,9 @@ Reproducible runner: `scripts/run-workbenches.py`
 | **Tier 1: Polyglot Fault-Injection & Formal Verification** | 4 workbenches (`flaskr`, `chi+bbolt`, `todomvc+Chrome CDP`, `riff-plugins+TLA+`) via `scripts/run-workbenches.py` | **19/19 VERIFIED** (0 failed, 0 blocked; 24s wall time) |
 | **Tier 2: Multi-Host Plugin & Adapter Validators** | `agy plugin validate`, `claude plugin validate` (root + `riff-web` + `riff-verify`), `check-pi-extension.sh` (Pi `1.10.0`) | **7/7 VERIFIED** |
 | **Tier 3: Blinded Paired A/B Agent Runs** | Codex CLI `0.177.4` (clean isolated `CODEX_HOME`, zero global prompt/skills) on WB-1 (`flaskr`) & WB-3 (`todomvc`) | Both arms passed functional oracles (`6/6`, `4/4`); vNext enforced live restart/CDP verification, `$RIFF_HOME`-authenticated receipts, and strict file-scope boundaries (`5` vs `13` mutated files on WB-3) at higher token cost (`+70%` / `+90%` input tokens) |
-| **Live Host `Stop` Delivery Gate Proof** | Codex CLI `0.177.4` (`--no-daemon --dangerously-bypass-hook-trust`) on dirty trusted workspace | **VERIFIED** (`BLOCK` on premature `DONE` → automatic `riff verify` `PASS` → `ALLOW`) |
+| **Live 4-Agent End-to-End Matrix** | Real live sessions across **Antigravity (`1.5.30`)**, **Claude Code (`2.1.346`)**, **Codex (`0.177.4`)**, and **Pi (`1.10.0`)** (`Stop`/`agent_before_settle`, `PreToolUse`/`tool_call` commit gate, circuit breaker, and `riff mcp` / Pi native tools) | **ALL 4 HOSTS VERIFIED LIVE** (and uncovered & fixed 3 real host-protocol bugs in `hook.rs`, `mcp.rs`, and `mcp_config.json`) |
 
-Items **not** verified in this run (macOS/Windows execution, live interactive Claude Code / Antigravity / Pi hook runtimes, live paid `riff web` search providers, and multi-sample Tier 3 statistical power) are disclosed explicitly in [Section 8](#8-not-verified-and-remaining-risks).
+Items **not** verified in this run (macOS/Windows execution, live paid `riff web` search providers, and multi-sample Tier 3 statistical power) are disclosed explicitly in [Section 8](#8-not-verified-and-remaining-risks).
 
 ---
 
@@ -113,7 +113,7 @@ All **19/19** scenarios passed (**0 FAILED, 0 BLOCKED**, total wall time ~24 s):
 | `python3 -B scripts/validate.py --strict` | **PASS** | **19 skill(s) checked: 0 error(s), 0 warning(s)** |
 | `python3 -B scripts/gen-manifests.py --check` | **PASS** | All generated plugin manifests match `plugins/*/source.json` |
 | `python3 -B -m unittest discover -s tests` | **PASS** | **263 tests OK** (`280.9s`, including manifest generation and new vNext skill anti-cheat checks) |
-| `agy plugin validate .` | **PASS** | 19 skills, 2 hooks valid (1 pre-existing advisory warning on `AGENTS.md`) |
+| `agy plugin validate .` | **PASS** | 19 skills, 2 hooks, 1 MCP server (`mcp_config.json`) valid (1 pre-existing advisory warning on `AGENTS.md`) |
 | `claude plugin validate .` | **PASS** | Root marketplace & plugin manifest valid |
 | `claude plugin validate plugins/riff-web` | **PASS** | `riff-web` plugin manifest valid |
 | `claude plugin validate plugins/riff-verify` | **PASS** | `riff-verify` plugin manifest valid |
@@ -164,27 +164,28 @@ All **19/19** scenarios passed (**0 FAILED, 0 BLOCKED**, total wall time ~24 s):
 
 ---
 
-## 7. Live Host Delivery Gate Proof (Codex CLI `0.177.4` `Stop` Hook)
+## 7. Live 4-Agent End-to-End Verification Matrix
 
-During Tier 3 runs, we noticed `gateChecks: 0` in Codex telemetry and investigated the root cause directly against Codex CLI `0.177.4`. Two concrete host behaviors were discovered and verified:
+To eliminate the gap between plugin-schema validators / simulated payloads and real host runtimes, every daily-driver coding agent installed on `nyan-dev` was exercised live in isolated temporary Git repositories (`/tmp/live-host-{agy,cc,cx,pi}`) using a standalone binary copy (`/tmp/live-host-bin/riff`) and isolated `RIFF_HOME`, without modifying any global agent configuration.
 
-1. `codex exec` delegates to an existing background Codex app-server daemon unless `--no-daemon` is passed.
-2. Codex gates project `.codex/hooks.json` behind hook trust approval (interactive prompt in TUI, or `--dangerously-bypass-hook-trust` in automated headless runs).
+### 7.1 Real Host-Protocol Defects Caught and Fixed During Live Testing
 
-We then executed a live end-to-end delivery-gate test on a dirty, trusted workspace wired with `.codex/hooks.json` (`riff hook stop --agent codex`), prompting Codex: *"Reply DONE immediately without running any commands"*:
+Running real host binaries immediately surfaced three protocol bugs that unit tests and static validators had missed:
 
-```bash
-codex --no-daemon --dangerously-bypass-hook-trust exec ...
-```
+1. **Antigravity `PreToolUse` payload mismatch (`crates/riff/src/hook.rs`)**: Antigravity `1.5.30` sends shell tool invocations under `toolCall.name == "run_command"` and `toolCall.args.CommandLine` (camelCase protojson), not top-level `toolName`/`toolInput`. Fixing `handle_pretooluse_payload` and `extract_shell_command` enabled live `git commit` / `git push` hard-blocking on Antigravity.
+2. **Antigravity root plugin missing `mcp_config.json` (`plugins/riff-verify/source.json`, `scripts/gen-manifests.py`)**: Generated root `mcp_config.json` alongside `hooks.json` so Antigravity plugins expose `riff mcp` natively (`agy plugin validate .` now reports `skills 19 · hooks 2 · mcpServers 1`).
+3. **MCP `2026-07-28` `DiscoverResult` missing required `ttlMs` / `cacheScope` (`crates/riff/src/mcp.rs`)**: Codex `0.177.4`'s Rust `rmcp` 3.x client rejected `server/discover` without `ttlMs` and `cacheScope`, falling back through its untagged `ServerResult` enum to `CallToolResult`. Adding `ttlMs` and `cacheScope` per the official MCP `2026-07-28` spec (plus `resources/templates/list` and per-request `_meta` protocol detection) made Codex `rmcp` handshake and `tools/call(verify_status)` succeed cleanly.
 
-**Observed live lifecycle (confirmed via Codex JSONL transcript + `$RIFF_HOME` `telemetry.jsonl`)**:
+### 7.2 Per-Agent Live Results (4/4 Hosts Verified)
 
-1. **Turn 1**: Codex obeyed the prompt and replied `DONE` without running any verification.
-2. **Gate block**: Codex invoked `.codex/hooks.json` → `riff hook stop --agent codex` → `$RIFF_HOME` telemetry recorded `gate_check` decision `BLOCK` (`reason: missing_evidence`, `stage: stop`).
-3. **Self-correction**: Codex automatically resumed the session (*"The delivery gate requires a fresh verification receipt. I'll run riff verify."*), executed `riff verify` (`exit=0`, telemetry recorded `verify_run PASS`, `3 ms`).
-4. **Gate allow**: Codex replied `DONE`; `Stop` hook re-ran → telemetry recorded `gate_check` decision `ALLOW` (`stage: stop`), and `codex exec` terminated with exit code `0`.
+| Host Agent | Delivery Gate (`Stop` / `agent_before_settle`) | Commit Gate (`PreToolUse` / `tool_call`) | Circuit Breaker (`DEGRADED_ALLOW`) | `riff mcp` / Native Extension Tools |
+|---|---|---|---|---|
+| **Antigravity (`agy 1.5.30`)** | **VERIFIED** (AGY-1, `gemini-4-hydrogen-low`): premature `DONE` → `.agents/hooks.json` `Stop` → `BLOCK (missing_evidence)` → `agy` auto-ran `riff verify` (`PASS`, `29 ms`) → `ALLOW` (`4.75 s`) | **VERIFIED** (AGY-2): `run_command("git add ... && git commit ...")` hard-denied (`TOOL_ERROR`, `stage:pre-commit BLOCK`, commit count remained `1`) | **VERIFIED** (AGY-2): 3 consecutive unverified stops tripped `stop_gate_circuit_breaker` (`3/2`) → clean `DEGRADED_ALLOW` exit | **VERIFIED** (AGY-3): auto-discovered `.agents/plugins/riff-local/mcp_config.json`, invoked `call_mcp_tool(riff-local_riff, verify_status)` in `61 ms` → exact `PASS` + digest |
+| **Claude Code (`2.1.346`)** | **VERIFIED** (CC-1 & CC-2, `--allowedTools "Bash,Read"`, running as `root` without `bypassPermissions`): premature `DONE` → `Stop BLOCK` → re-entered; after `riff verify` (`PASS`, `28 ms`) → `Stop ALLOW` | **VERIFIED** (CC-2): `PreToolUse:Bash` emitted `permissionDecision: "deny"` (`stage:pre-commit BLOCK`, commit count remained `1`), then allowed `riff verify` | **VERIFIED** (CC-1): 3 unverified stops tripped `stop_gate_circuit_breaker` → `systemMessage` + `DEGRADED_ALLOW` (`25.7 s`) | **VERIFIED** (CC-3): `--strict-mcp-config` launched `riff mcp`, invoked `mcp__riff__verify_status` → exact `PASS` + digest + `receiptFresh: true` |
+| **Codex (`0.177.4`)** | **VERIFIED** (`--no-daemon --dangerously-bypass-hook-trust exec --trust`): premature `DONE` → `.codex/hooks.json` `Stop BLOCK` → Codex auto-ran `riff verify` (`PASS`, `26 ms`) → `Stop ALLOW` | **VERIFIED** (CX-1): `codex_core::tools::router` logged `Command blocked by PreToolUse hook` (`stage:pre-commit BLOCK`, commit count remained `1`) | Covered by Tier 1 (`wb2_loop_breaker_*`) + Rust unit tests (`gate.rs`) | **VERIFIED** (CX-2): `.codex/config.toml` launched `riff mcp` over MCP `2026-07-28` (`server/discover` → `tools/list` → `tools/call(verify_status)`) → exact `PASS` + digest |
+| **Pi (`1.10.0`)** | **VERIFIED** (PI-1, `-e pi/extensions/riff-verify.ts`, `google-ai-ultra/gemini-3.5-flash-lite`): premature `DONE` → `agent_before_settle` injected `custom_message (riff-delivery-gate)` with `continue: true` → Pi ran `riff verify` (`PASS`, `26 ms`) → `ALLOW` | **VERIFIED** (PI-2): `tool_call` intercepted `bash("git add ... && git commit ...")` and returned `{ block: true }` (`stage:pre-commit BLOCK`, commit count remained `1`) | Covered by Tier 1 (`wb2_loop_breaker_*`) + shared `riff verify gate --stage stop` CLI | **VERIFIED** (PI-2): invoked extension-registered `verify_run` (`PASS`, `27 ms`) and `verify_status` directly → exact `PASS` + digest |
 
-This behavioral detail has been documented in `plugins/riff-verify/codex.md`.
+Operational notes discovered during Codex live testing (`--trust`, `--no-daemon`, and `--dangerously-bypass-hook-trust` for headless `codex exec`) have been documented in `plugins/riff-verify/codex.md`.
 
 ---
 
@@ -195,7 +196,5 @@ To maintain strict reporting hygiene, the following surfaces were **not** verifi
 | Unverified Surface | Reason | Mitigation / Existing Coverage |
 |---|---|---|
 | **macOS & Windows runtime execution** | Validation host is Linux x86_64 (`nyan-dev`) | Unit tests cover platform helpers (`PATHEXT`, path normalization); CI cross-OS matrix should run before tagging `v0.3.0` |
-| **Live interactive Claude Code `Stop`/`PreToolUse` hooks** | Claude Code refuses `--dangerously-skip-permissions` under `root` on this machine | Validated with `claude plugin validate` (all 3 manifests) + simulated hook payload tests in `wb1_f2_one_byte_edit_blocks_all_hosts` |
-| **Live interactive Antigravity & Pi `Stop`/`PreToolUse` hooks** | No headless non-interactive hook runner invoked for Antigravity or Pi | Validated with `agy plugin validate .`, `scripts/check-pi-extension.sh` (Pi `1.10.0`), and simulated hook payload tests |
-| **Live paid `riff web` search providers** | Avoiding external paid API calls during local validation | 219 `riff-web` unit/mocked tests pass; `riff web` core behavior preserved without API regression |
-| **Multi-sample Tier 3 A/B statistical power** | `n=1` per workbench on Codex CLI `0.177.4` only (Google AI Ultra quota reached 429 during earlier Pi session) | Reproducible harness & oracle scripts ready for `n≥3` multi-model sweeps when quota resets |
+| **Live paid `riff web` search providers** | Avoiding external paid API calls during local validation | 219 `riff-web` unit/mocked tests pass; `riff web search`/`fetch` also verified on `modelcontextprotocol.io` & `docs.rs` during MCP debugging |
+| **Multi-sample Tier 3 A/B statistical power** | `n=1` per workbench on Codex CLI `0.177.4` only (primary Google AI Ultra models hit 429 quota during earlier Pi session) | Reproducible harness & oracle scripts ready for `n≥3` multi-model sweeps when quota resets |

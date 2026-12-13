@@ -41,6 +41,14 @@
         "command": "riff hook stop --agent antigravity",
         "timeout": 15
       }
+    },
+    "mcp": {
+      "riff": {
+        "command": "riff",
+        "args": [
+          "mcp"
+        ]
+      }
     }
   },
   "pi": {

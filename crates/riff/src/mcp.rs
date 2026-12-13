@@ -172,6 +172,14 @@ fn handle_rpc_object(req: &Value, proto: &mut SessionProtocol) -> Option<Value> 
     let id_val = id?;
 
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    if params
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+        == Some("2026-07-28")
+    {
+        proto.stateless_2026 = true;
+    }
 
     match method {
         "server/discover" => {
@@ -192,6 +200,8 @@ fn handle_rpc_object(req: &Value, proto: &mut SessionProtocol) -> Option<Value> 
                             "listChanged": false
                         }
                     },
+                    "ttlMs": 3_600_000u64,
+                    "cacheScope": "public",
                     "_meta": {
                         "io.modelcontextprotocol/serverInfo": {
                             "name": "riff",
@@ -237,7 +247,7 @@ fn handle_rpc_object(req: &Value, proto: &mut SessionProtocol) -> Option<Value> 
             let mut result = json!({
                 "tools": tool_definitions()
             });
-            attach_result_type(&mut result, proto.stateless_2026);
+            attach_cacheable_2026_fields(&mut result, proto.stateless_2026);
             Some(ok_response(id_val, result))
         }
         "tools/call" => {
@@ -258,12 +268,17 @@ fn handle_rpc_object(req: &Value, proto: &mut SessionProtocol) -> Option<Value> 
         }
         "resources/list" => {
             let mut result = json!({ "resources": [] });
-            attach_result_type(&mut result, proto.stateless_2026);
+            attach_cacheable_2026_fields(&mut result, proto.stateless_2026);
+            Some(ok_response(id_val, result))
+        }
+        "resources/templates/list" => {
+            let mut result = json!({ "resourceTemplates": [] });
+            attach_cacheable_2026_fields(&mut result, proto.stateless_2026);
             Some(ok_response(id_val, result))
         }
         "prompts/list" => {
             let mut result = json!({ "prompts": [] });
-            attach_result_type(&mut result, proto.stateless_2026);
+            attach_cacheable_2026_fields(&mut result, proto.stateless_2026);
             Some(ok_response(id_val, result))
         }
         _ => Some(error_response(
@@ -277,6 +292,14 @@ fn handle_rpc_object(req: &Value, proto: &mut SessionProtocol) -> Option<Value> 
 fn attach_result_type(result: &mut Value, stateless_2026: bool) {
     if stateless_2026 && let Some(obj) = result.as_object_mut() {
         obj.insert("resultType".into(), Value::String("complete".into()));
+    }
+}
+
+fn attach_cacheable_2026_fields(result: &mut Value, stateless_2026: bool) {
+    if stateless_2026 && let Some(obj) = result.as_object_mut() {
+        obj.insert("resultType".into(), Value::String("complete".into()));
+        obj.insert("ttlMs".into(), Value::from(300_000u64));
+        obj.insert("cacheScope".into(), Value::String("private".into()));
     }
 }
 
@@ -638,6 +661,8 @@ mod tests {
             .collect();
         assert_eq!(s_lines.len(), 3);
         assert_eq!(s_lines[0]["result"]["resultType"], "complete");
+        assert_eq!(s_lines[0]["result"]["ttlMs"], 3_600_000);
+        assert_eq!(s_lines[0]["result"]["cacheScope"], "public");
         assert!(
             s_lines[0]["result"]["supportedVersions"]
                 .as_array()
@@ -646,6 +671,8 @@ mod tests {
                 .any(|v| v == "2026-07-28")
         );
         assert_eq!(s_lines[1]["result"]["resultType"], "complete");
+        assert_eq!(s_lines[1]["result"]["ttlMs"], 300_000);
+        assert_eq!(s_lines[1]["result"]["cacheScope"], "private");
         assert_eq!(s_lines[2]["result"]["resultType"], "complete");
         assert_eq!(s_lines[2]["result"]["isError"], false);
 
