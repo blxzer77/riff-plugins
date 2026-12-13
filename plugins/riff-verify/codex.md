@@ -33,3 +33,13 @@ and wire `.codex/hooks.json`:
   }
 }
 ```
+
+## Hook trust and headless `codex exec`
+
+Verified on Codex CLI `0.177.4` (2026-12-13):
+
+- **Interactive sessions**: Codex prompts you to approve newly added project hooks in `.codex/hooks.json` before executing them.
+- **Headless automation (`codex exec`)**:
+  - Pass `--no-daemon` when a background Codex app-server daemon is running so the invocation loads the current workspace's `.codex/hooks.json` directly.
+  - Because `codex exec` cannot show an interactive trust prompt, hooks must already be approved for that workspace (or explicitly enabled with `--dangerously-bypass-hook-trust` inside isolated CI/sandbox runs).
+
