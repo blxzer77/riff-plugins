@@ -145,9 +145,13 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
     cmd.arg(format!("--remote-debugging-port={debug_port}"));
     cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
     cmd.arg("about:blank");
+    let stderr_log = profile_dir.join("chrome-stderr.log");
+    let stderr_stdio = std::fs::File::create(&stderr_log)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     #[cfg(unix)]
     {
@@ -163,13 +167,21 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
     #[cfg(not(unix))]
     let pgid = None;
 
-    let _guard = ChromeGuard {
+    let mut guard = ChromeGuard {
         pgid,
         child: Some(child),
         profile_dir,
     };
 
-    let ws_url = wait_for_page_ws_url(debug_port, Duration::from_secs(8))?;
+    let startup_timeout = req
+        .timeout
+        .clamp(Duration::from_secs(15), Duration::from_secs(30));
+    let ws_url = wait_for_page_ws_url(
+        debug_port,
+        startup_timeout,
+        guard.child.as_mut(),
+        &stderr_log,
+    )?;
     let parsed_ws =
         Url::parse(&ws_url).map_err(|e| format!("invalid CDP ws url `{ws_url}`: {e}"))?;
     let ws_path = match parsed_ws.query() {
@@ -251,11 +263,43 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
     })
 }
 
-fn wait_for_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> {
+fn read_chrome_stderr_tail(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(500)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("; chrome stderr: {tail}")
+}
+
+fn wait_for_page_ws_url(
+    port: u16,
+    timeout: Duration,
+    mut child: Option<&mut Child>,
+    stderr_log: &Path,
+) -> Result<String, String> {
     let client = build_loopback_http_client(Duration::from_millis(800))?;
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if let Some(ch) = child.as_deref_mut()
+            && let Ok(Some(status)) = ch.try_wait()
+        {
+            return Err(format!(
+                "Headless Chrome exited early with {status} before exposing CDP on 127.0.0.1:{port}{}",
+                read_chrome_stderr_tail(stderr_log)
+            ));
+        }
         let client_cl = client.clone();
         let url_cl = list_url.clone();
         if let Ok(resp) =
@@ -275,8 +319,9 @@ fn wait_for_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> 
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(format!(
-        "Headless Chrome CDP on 127.0.0.1:{port} did not expose a page target within {}ms",
-        timeout.as_millis()
+        "Headless Chrome CDP on 127.0.0.1:{port} did not expose a page target within {}ms{}",
+        timeout.as_millis(),
+        read_chrome_stderr_tail(stderr_log)
     ))
 }
 
