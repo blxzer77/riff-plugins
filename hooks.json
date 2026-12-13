@@ -12,5 +12,26 @@
         ]
       }
     ]
+  },
+  "riff-verify": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "riff hook pretooluse --agent antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "riff hook stop --agent antigravity",
+        "timeout": 15
+      }
+    ]
   }
 }

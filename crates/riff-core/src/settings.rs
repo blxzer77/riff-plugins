@@ -494,6 +494,14 @@ pub const BUILTIN_DECISION_POINTS: &[BuiltinDecisionPoint] = &[
         max_prob: Some(0.05),
         keep_at_least: Some(5),
     },
+    BuiltinDecisionPoint {
+        name: "verify.risk_tier",
+        mode: DecisionMode::Shadow,
+        model: DecisionModel::Fast,
+        min_confidence: 0.75,
+        max_prob: None,
+        keep_at_least: None,
+    },
 ];
 
 pub fn decision_point_names() -> Vec<&'static str> {
@@ -596,6 +604,70 @@ impl EmrankSettings {
 }
 
 // ════════════════════════════════════════════════════════════
+// Verification & Delivery Gate
+// ════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateMode {
+    Block,
+    Warn,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default)]
+pub struct VerifySettings {
+    /// Pass `--no-sandbox` when spawning headless Chrome for `browser_dom`
+    /// probes (only for unprivileged container/root dev hosts; off by default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chrome_no_sandbox: Option<bool>,
+    /// Default verification timeout in seconds when omitted from `.riff/verify.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_timeout_secs: Option<u64>,
+    /// Retention days for local telemetry events in `$RIFF_HOME/state/telemetry/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_retention_days: Option<u32>,
+}
+
+impl VerifySettings {
+    pub fn chrome_no_sandbox(&self) -> bool {
+        self.chrome_no_sandbox.unwrap_or(false)
+    }
+    pub fn default_timeout_secs(&self) -> u64 {
+        self.default_timeout_secs.unwrap_or(120).clamp(5, 3_600)
+    }
+    pub fn telemetry_retention_days(&self) -> u32 {
+        self.telemetry_retention_days.unwrap_or(30)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default)]
+pub struct GateSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GateMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_stop_blocks_per_digest: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_total_stop_blocks: Option<u32>,
+}
+
+impl GateSettings {
+    pub fn mode(&self) -> GateMode {
+        self.mode.unwrap_or(GateMode::Block)
+    }
+    pub fn max_stop_blocks_per_digest(&self) -> u32 {
+        self.max_stop_blocks_per_digest.unwrap_or(2).clamp(1, 8)
+    }
+    pub fn max_total_stop_blocks(&self) -> u32 {
+        self.max_total_stop_blocks.unwrap_or(4).clamp(1, 16)
+    }
+}
+
+// ════════════════════════════════════════════════════════════
 // Config file
 // ════════════════════════════════════════════════════════════
 
@@ -608,4 +680,8 @@ pub struct Config {
     pub web: Option<WebSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<DecisionSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifySettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateSettings>,
 }

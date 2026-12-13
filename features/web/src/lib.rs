@@ -1,18 +1,15 @@
 //! riff web: external search and verbatim page fetch for coding agents.
 //!
-//! The search, fetch, snapshot and decision code comes from nyan (3227f768e);
-//! see `docs/design.md` for what changed and why.
+//! Shared platform facilities (`$RIFF_HOME`, settings, HTTP transport,
+//! `DecisionProvider`, and state locks) live in `riff-core` and are re-exported
+//! here so internal modules and callers share one namespace.
+
+pub use riff_core::{decision, home, net, runtime, service_health, settings};
 
 pub mod cli;
-pub mod decision;
-pub mod home;
-pub mod net;
 pub mod rerank;
-pub mod runtime;
-pub mod service_health;
-pub mod settings;
 pub mod state;
 pub mod web;
 
 #[cfg(test)]
-pub(crate) mod test_env;
+pub use riff_core::test_env;

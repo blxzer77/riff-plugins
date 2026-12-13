@@ -1,7 +1,8 @@
 # features
 
-Features that plugins ship to coding agents, such as command-line tools. Today:
-[`web`](web), the `riff web` search and page fetch.
+Features that plugins ship to coding agents, such as command-line tools and MCP servers. Today:
+- [`web`](web) (`riff-web`): multi-provider `riff web` search and verbatim page fetch.
+- [`verify`](verify) (`riff-verify`): deterministic end-to-end verification runtime (`riff verify`), acceptance contract & anti-weakening enforcement (`riff contract`), and local telemetry insights (`riff insights`).
 
 ## Conventions
 
@@ -16,4 +17,4 @@ Features that plugins ship to coding agents, such as command-line tools. Today:
 - The `riff` binary and the plugins share one release line, tagged
   `riff-vX.Y.Z`. Plain `vX.Y.Z` tags stay reserved for the skills, which
   installers fetch by repository tag.
-- The design is in [docs/design.md](../docs/design.md).
+- The designs live in [docs/design.md](../docs/design.md), [docs/design-vnext.md](../docs/design-vnext.md), and [docs/adr/](../docs/adr/README.md).

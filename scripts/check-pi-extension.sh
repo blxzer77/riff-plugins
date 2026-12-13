@@ -82,10 +82,10 @@ cat > "$work/tsconfig.json" <<EOF
       "typebox": ["$typebox_dts"]
     }
   },
-  "files": ["$repo/pi/extensions/riff-web.ts"]
+  "files": ["$repo/pi/extensions/riff-web.ts", "$repo/pi/extensions/riff-verify.ts"]
 }
 EOF
 
 cd "$work"
 npx --yes -p typescript@5 tsc -p tsconfig.json
-echo "ok: pi/extensions/riff-web.ts type-checks against $(node -p "require('$pi_pkg/package.json').version" 2>/dev/null || echo pi)"
+echo "ok: pi/extensions/{riff-web,riff-verify}.ts type-check against $(node -p "require('$pi_pkg/package.json').version" 2>/dev/null || echo pi)"

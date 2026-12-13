@@ -75,13 +75,29 @@ jobs:
             echo "::error::release version $version does not match the Cargo.toml version $cargo_version"
             exit 1
           fi
-          # The plugins share the binary's release line; agents compare the
+          # Every plugin shares the binary's release line; agents compare the
           # manifest version to decide whether to update.
-          plugin_version="$(python3 -c 'import json; print(json.load(open("plugins/riff-web/source.json"))["version"])')"
-          if [ "$plugin_version" != "$cargo_version" ]; then
-            echo "::error::plugins/riff-web/source.json is at $plugin_version, Cargo.toml at $cargo_version"
-            exit 1
-          fi
+          python3 - "$cargo_version" <<'PY'
+          import json, pathlib, sys
+          cargo_ver = sys.argv[1]
+          errors = []
+          plugin_names = set()
+          for p in sorted(pathlib.Path("plugins").glob("*/source.json")):
+              data = json.loads(p.read_text(encoding="utf-8"))
+              plugin_names.add(data["name"])
+              if data.get("version") != cargo_ver:
+                  errors.append(f"{p} is at {data.get('version')}, Cargo.toml at {cargo_ver}")
+          mkt = json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+          for entry in mkt.get("plugins", []):
+              if entry.get("name") in plugin_names and entry.get("version") != cargo_ver:
+                  errors.append(
+                      f".claude-plugin/marketplace.json `{entry['name']}` is at {entry.get('version')}, Cargo.toml at {cargo_ver}"
+                  )
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}", file=sys.stderr)
+              sys.exit(1)
+          PY
 
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi

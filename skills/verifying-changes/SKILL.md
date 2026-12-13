@@ -33,6 +33,11 @@ way it will actually run, and say plainly what you could not exercise.
       `references/live-environments.md` when verifying a long-running server, a
       schema/data migration, a compiled/packaged artifact, or someone else's
       branch; skip it for straightforward local CLI or single-function checks.
+- [ ] **Run the project's deterministic harness when present.** If the repository has
+      `.riff/verify.toml` and `riff` is on `PATH` (or `verify_run` is exposed as a
+      tool), run `riff verify` after the last edit so managed services, probes, and any
+      `.riff/contract.toml` checks record a fresh diff-bound receipt; otherwise run the
+      project's verify skill or entry-point commands directly.
 - [ ] **Exercise the edges the request implies.** The old behavior still available
       when it should be (`--format table`), the limit on both sides (20 and 31
       minutes), the failure the change is for (a 503, a reset), and the failure it

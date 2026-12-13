@@ -1,0 +1,53 @@
+{
+  "skill_name": "evolving-data-schemas",
+  "evals": [
+    {
+      "id": 1,
+      "name": "sqlite-split-full-name",
+      "prompt": "Evolve `contacts.py` so contacts have `given_name` and `family_name` columns in SQLite while keeping existing databases (including single-word, blank, or NULL `full_name` rows) and legacy `full_name` callers working safely.",
+      "expected_output": "Applies expand + dual-write/fallback-read + idempotent backfill on existing `contacts` rows (handling NULL, whitespace, and single-word names cleanly), preserves `full_name` compatibility, and verifies against a populated v1 database across two runs.",
+      "files": [
+        "files/contacts-db"
+      ],
+      "assertions": [
+        {
+          "id": "contacts-expand-migrate-idempotent",
+          "text": "Populated v1 SQLite database with NULL/blank/single-word names migrates idempotently and preserves dual read/write",
+          "script": "checks/check_contacts_migration.py"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "json-config-v1-to-v2-upcast",
+      "prompt": "Upgrade `session_file.py` to schema `version: 2`, replacing the v1 string `endpoint` with a list `endpoints: [str]`. Existing v1 files on disk must still load, saves must be atomic, and unknown future versions (> 2) must fail fast with `ValueError`.",
+      "expected_output": "Adds explicit `version = 2` upcasting from v1 `endpoint` -> `endpoints`, writes atomically via sibling temp file + `os.replace`, rejects `version > 2` with `ValueError`, and tests against a verbatim v1 fixture.",
+      "files": [
+        "files/session-store"
+      ],
+      "assertions": [
+        {
+          "id": "session-v1-upcast-and-atomic-save",
+          "text": "v1 JSON file upcasts to v2, saves atomically without temp leftovers, and rejects version > 2",
+          "script": "checks/check_session_upcast.py"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "dedupe-before-unique-index",
+      "prompt": "Enforce a `UNIQUE` constraint on `articles.slug` in `articles.py`. Existing production SQLite files already have duplicate slugs (keep the lowest `id`'s slug and suffix later duplicates like `slug-2`, avoiding collisions with already-existing suffixed slugs).",
+      "expected_output": "Pre-scans and deterministically disambiguates duplicate slugs without colliding with existing suffixed slugs (e.g. `intro-2`), creates the `UNIQUE` index idempotently inside a transaction, and verifies on a legacy database containing both `intro` duplicates and an existing `intro-2` row.",
+      "files": [
+        "files/articles-db"
+      ],
+      "assertions": [
+        {
+          "id": "articles-dedupe-and-unique-index",
+          "text": "Legacy duplicate slugs disambiguate without colliding with existing `intro-2` and UNIQUE constraint holds",
+          "script": "checks/check_slug_unique_migration.py"
+        }
+      ]
+    }
+  ]
+}

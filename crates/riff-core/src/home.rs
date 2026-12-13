@@ -39,20 +39,34 @@ pub fn riff_home() -> PathBuf {
     default_home()
 }
 
-#[cfg(not(test))]
-fn default_home() -> PathBuf {
+static PROCESS_ENV_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the current process as the top-level `riff` CLI binary so
+/// `RIFF_HOME` / `~/.riff` are honored even when Cargo unifies `test-support`
+/// across `cargo test --workspace`. Unit-test binaries never call this.
+pub fn enable_process_env_home() {
+    PROCESS_ENV_HOME.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn env_or_user_home() -> PathBuf {
     if let Some(path) = std::env::var_os("RIFF_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(path);
     }
     home_dir().unwrap_or_else(std::env::temp_dir).join(".riff")
 }
 
-/// Tests never see the real home: without an explicit `TempHome` /
-/// `HomeGuard`, each test process gets one throwaway directory. (nyan relied
-/// on the justfile setting `NYAN_CONFIG_DIR`; a bare `cargo test` wrote into
-/// `~/.nyan`.)
-#[cfg(test)]
+#[cfg(not(any(test, feature = "test-support")))]
 fn default_home() -> PathBuf {
+    env_or_user_home()
+}
+
+/// Unit tests never see the real home: without an explicit `TempHome` /
+/// `HomeGuard`, each unit-test process gets one throwaway directory.
+#[cfg(any(test, feature = "test-support"))]
+fn default_home() -> PathBuf {
+    if PROCESS_ENV_HOME.load(std::sync::atomic::Ordering::SeqCst) {
+        return env_or_user_home();
+    }
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| crate::test_env::scratch_dir("default-home"))
         .clone()

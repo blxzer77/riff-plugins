@@ -1,6 +1,6 @@
 [package]
 name = "riff"
-description = "Extensions for coding agents"
+description = "Platform CLI for coding agents: verification, web search, MCP, hooks, and diagnostics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,4 +13,13 @@ name = "riff"
 path = "src/main.rs"
 
 [dependencies]
+regex = "1"
+riff-core = { path = "../riff-core" }
+riff-verify = { path = "../../features/verify" }
 riff-web = { path = "../../features/web" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+
+[dev-dependencies]
+riff-core = { path = "../riff-core", features = ["test-support"] }

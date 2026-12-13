@@ -1,8 +1,10 @@
 # riff-plugins
 
-Extensions for coding agents, written once and adapted to each agent: Agent Skills
-for engineering work, and `riff web` — multi-provider web search and verbatim page
-reads — packaged so Claude Code, Codex, Antigravity and pi all use it.
+Extensions for coding agents, written once and adapted to each agent: 19 Agent Skills
+for software engineering work, `riff web` (multi-provider web search and verbatim page
+reads), `riff verify` & `riff contract` (deterministic end-to-end verification harnesses,
+acceptance contracts, and completion-time delivery gates), and `riff mcp` — packaged so
+Claude Code, Codex, Antigravity, pi, and MCP hosts all use them.
 
 The skills cover software engineering work that agents tend to skip or get wrong:
 writing tests, recording decisions, choosing technologies, drawing module and API
@@ -47,6 +49,8 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | [reviewing-designs](skills/reviewing-designs) | Review architecture proposals against the actual project |
 | [building-llm-applications](skills/building-llm-applications) | Build reliable, evaluated, cost-bounded LLM features |
 | [searching-the-web](skills/searching-the-web) | Search and read pages with `riff web`, citing only what was read |
+| [framing-acceptance-contracts](skills/framing-acceptance-contracts) | Frame explicit scope boundaries, anti-weakening rules, and observable acceptance criteria before coding |
+| [evolving-data-schemas](skills/evolving-data-schemas) | Evolve SQL, key-value, and versioned file schemas safely with expand-migrate-contract phases and legacy-data checks |
 
 ### Close calls
 
@@ -65,6 +69,8 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | "Run every package's checks and give me one report" | fanning-out-work | writing-tests, which writes the tests those checks run |
 | "Can two workers ever run the same job?" | checking-invariants | reviewing-designs, which reviews a whole proposal against the project; both apply to a design |
 | "What changed in the latest tokio release?" or "read this URL" | searching-the-web | debugging-failures, which is for a failure in this repository |
+| "Lock scope boundaries and acceptance criteria before building this multi-file feature" | framing-acceptance-contracts | verifying-changes, which verifies a change once implemented; both pair together |
+| "Split `full_name` or upgrade `state.json` v1 -> v2 without losing existing user data" | evolving-data-schemas | designing-modules, which restructures code boundaries rather than persistent stored state |
 
 ## riff web
 
@@ -109,6 +115,22 @@ Every adapter passes `--agent` so the decision log says who asked, and lets the
 built-in tool through when riff cannot serve the call (no configuration, no
 key, budget spent, every provider cooling down) rather than leaving the agent
 without the web.
+
+## riff verify, riff contract & riff mcp
+
+Beyond `riff web`, the `riff` binary provides deterministic end-to-end delivery verification and a zero-dependency stdio MCP server (see [docs/design-vnext.md](docs/design-vnext.md) and [docs/adr/](docs/adr/README.md)):
+
+```bash
+riff verify init                           # scaffolds .riff/verify.toml (`--trust` to trust immediately)
+riff verify run                            # launches isolated services, runs 8 probe kinds, writes ledger-verified receipt
+riff contract init --goal "..." --lock     # scaffolds & SHA-256 locks .riff/contract.toml against agent tampering
+riff contract check                        # enforces allowed/forbidden globs, anti-weakening diff checks, and criterion probes
+riff verify gate --stage stop              # fails when workspace diff drifted since the last verified PASS receipt
+riff doctor                                # read-only check of config, toolchains, prompt shadowing, and duplicate skills
+riff setup --project . --dry-run           # previews non-destructive host hooks/MCP wiring for Claude Code, Codex, Antigravity
+riff insights                              # summarizes local privacy-safe verification and gate telemetry
+riff mcp                                   # dual-revision stdio MCP server (2024-11-05..2026-07-28; 7 tools)
+```
 
 ## Install and update
 

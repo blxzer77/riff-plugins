@@ -30,6 +30,7 @@ pub(crate) struct WebSettingsGuard {
 
 impl WebSettingsGuard {
     /// No configuration loaded at all.
+    #[allow(dead_code)]
     pub fn none() -> Self {
         let lock = crate::test_env::TEST_ENV_LOCK
             .lock()
@@ -48,6 +49,7 @@ impl WebSettingsGuard {
         crate::runtime::set_config(Some(crate::settings::Config {
             web: Some(web),
             decision: Some(disabled_decisions()),
+            ..Default::default()
         }));
         Self {
             _home: crate::test_env::TempHome::new("web"),
@@ -64,9 +66,11 @@ impl Drop for WebSettingsGuard {
 
 /// Routes `decision::provider()` to a scripted backend for one test, so tool
 /// paths exercise the real seam without a key or a network.
+#[allow(dead_code)]
 pub(crate) struct DecisionOverrideGuard;
 
 impl DecisionOverrideGuard {
+    #[allow(dead_code)]
     pub fn install(provider: DecisionProvider) -> Self {
         super::decision::test_override::set(std::sync::Arc::new(provider));
         Self

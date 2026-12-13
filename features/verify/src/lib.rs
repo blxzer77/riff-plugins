@@ -1,0 +1,15 @@
+//! `riff-verify`: deterministic verification runtime, acceptance contracts,
+//! loopback probes (HTTP, TCP, command, file, SQLite, service-restart, headless
+//! Chrome CDP DOM), evidence bundles, and diff-bound delivery gates.
+
+pub mod browser;
+pub mod cli;
+pub mod contract;
+pub mod evidence;
+pub mod gate;
+pub mod harness;
+pub mod insights;
+pub mod probe;
+pub mod process;
+pub mod runner;
+pub mod trust;

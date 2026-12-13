@@ -1,0 +1,102 @@
+[
+  {
+    "query": "split `users.full_name` into `given_name` and `family_name` in PostgreSQL without breaking running workers or losing existing rows",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "add a `UNIQUE` index on `workspaces.slug` in SQLite — existing user databases may already have duplicate slugs",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "evolve `~/.myapp/state.json` from v1 (`server_url`) to v2 (`servers: [...]`) so upgrading users don't lose their saved state",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "rename the `account_id` column to `tenant_id` across our orders table with zero-downtime rolling deploy compatibility",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "migrate our BoltDB `sessions` bucket from gob-encoded v1 structs to JSON v2 envelopes while keeping existing local tokens readable",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "backfill `invoices.currency = 'USD'` and enforce `NOT NULL` on a 12M-row table without locking writes",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "drop the deprecated `legacy_token` column safely after checking whether any queries or rows still rely on it",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "change `events.payload` from plain text to structured JSONB and migrate existing malformed or NULL rows safely",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "upgrade the TOML receipt format to version 2 while still deserializing receipts written by version 1",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "write an idempotent SQLite schema migration that splits `address` into structured fields and preserves foreign keys",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "design a brand-new SQLite schema for a greenfield CLI todo app with no existing users or data",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "optimize this slow `SELECT * FROM orders WHERE created_at > ?` query by reading `EXPLAIN QUERY PLAN`",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "should we pick PostgreSQL, SQLite, or DuckDB for our local analytics tool?",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "fix an off-by-one bug in our React pagination component",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "write unit tests for the password hashing helper in `src/crypto.rs`",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "review this pull request changing CSS styles on the settings page",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "write an ADR explaining why we selected BoltDB over BadgerDB last quarter",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "search the web for SQLite 3.49 release notes",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "type this TypeScript REST response without using `any`",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "check in TLA+ whether two concurrent workers can acquire the same lease ID",
+    "should_trigger": false,
+    "set": "validation"
+  }
+]

@@ -26,14 +26,22 @@
         "./skills/reviewing-code",
         "./skills/reviewing-designs",
         "./skills/building-llm-applications",
-        "./skills/searching-the-web"
+        "./skills/searching-the-web",
+        "./skills/framing-acceptance-contracts",
+        "./skills/evolving-data-schemas"
       ]
     },
     {
       "name": "riff-web",
       "description": "Routes the built-in web search and fetch to the riff command, and passes the session id along",
       "source": "./plugins/riff-web",
-      "version": "0.2.2"
+      "version": "0.3.0"
+    },
+    {
+      "name": "riff-verify",
+      "description": "Deterministic end-to-end verification runtime, acceptance contract checker, `riff mcp` stdio server, and Stop delivery gate",
+      "source": "./plugins/riff-verify",
+      "version": "0.3.0"
     }
   ]
 }
