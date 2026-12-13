@@ -17,7 +17,7 @@ Agents optimizing for a green check frequently cross task boundaries—editing u
 
 ## Considered options
 
-1. Support `.riff/contract.toml` (`allow_touch`, `forbid_touch`, `forbid_test_weakening`, `[[claims]]`) checked by `riff contract check` and automatically integrated into `riff verify` and delivery gates, plus always-on diff anti-weakening scanning during `riff verify`.
+1. Support `.riff/contract.toml` (`allowed_globs`, `forbidden_globs`, `forbid_test_skips`, `forbid_assertion_reduction`, `[[criteria]]`, lockable in `$RIFF_HOME`) checked by `riff contract check` and automatically integrated into `riff verify` and delivery gates, plus always-on diff anti-weakening scanning (including deleted test files `+++ /dev/null`) during `riff verify`.
 2. Enforce file boundaries via OS container bind-mounts per task.
 3. Rely on post-hoc LLM code review (`reviewing-code`) alone.
 
@@ -28,12 +28,12 @@ We will implement declarative `.riff/contract.toml` checks in `features/verify` 
 ## Consequences
 
 - Good: Protected files and existing test assertions are guarded deterministically during every verification run and delivery gate check.
-- Bad: Heuristic diff scanning on test files can flag legitimate test deletions during intentional feature removal; authors must either replace removed assertions or explicitly set `allow_assertion_reduction = true` with a stated reason in `.riff/contract.toml`.
+- Bad: Heuristic diff scanning on test files can flag legitimate test deletions during intentional feature removal; authors must either replace removed assertions or explicitly set `forbid_assertion_reduction = false` in `.riff/contract.toml`.
 - Follow-up: Record boundary and test-weakening catches in local telemetry so `riff insights` tracks reward-hacking frequency over time.
 
 ## Confirmation
 
-Verified by unit and fault-injection tests covering `allow_touch`/`forbid_touch` globs, added skip annotations across Rust/Python/TypeScript/Go test files, and net assertion deletion diffs.
+Verified by unit and fault-injection tests covering `allowed_globs`/`forbidden_globs` globs, added skip annotations across Rust/Python/TypeScript/Go test files, deleted test files (`+++ /dev/null`), and net assertion deletion diffs.
 
 ## Options in detail
 

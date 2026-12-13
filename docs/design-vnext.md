@@ -1,7 +1,7 @@
 # `riff-plugins` vNext (`0.3.0`) — Architecture & External Workbench Specification
 
 Date: 2026-12-13 (Asia/Shanghai, UTC+8)
-Status: Proposed (implemented on `feat/riff-vnext`)
+Status: Implemented & verified on `feat/riff-vnext` (synced with code on 2026-12-13)
 Companion to: `docs/design.md` (`riff 0.1–0.2.2`, `riff web`)
 
 ---
@@ -17,7 +17,7 @@ Companion to: `docs/design.md` (`riff 0.1–0.2.2`, `riff web`)
 
 ### Core Goals
 
-1. **Boundary clarity before and after edits (`riff contract`)**: Express task scope (`allow_touch`, `forbid_touch`), protected invariants, and observable done predicates as a lightweight machine-checked contract; detect unauthorized file edits and test weakening (`#[ignore]`, `.skip`, `@pytest.mark.skip`, `t.Skip`, net assertion deletion) mechanically.
+1. **Boundary clarity before and after edits (`riff contract`)**: Express task scope (`allowed_globs`, `forbidden_globs`), protected invariants, and observable done predicates (`[[criteria]]`) as a lightweight machine-checked, `$RIFF_HOME`-lockable contract; detect unauthorized file edits, deleted test files, and test weakening (`#[ignore]`, `.skip`, `@pytest.mark.skip`, `t.Skip`, `b.Skip`, net assertion deletion) mechanically.
 2. **Real end-to-end runtime verification (`riff verify`)**: Replace fragile, re-invented shell glue with a deterministic Rust verification engine that provisions isolated throwaway data directories and ephemeral loopback ports (`127.0.0.1:0`), launches services in dedicated OS process groups, verifies instance identity ("doctor" check), drives real CLI / HTTP / database-migration / restart-durability / headless-browser probes, reaps the entire process tree cleanly, and emits a content-addressed **Evidence Receipt** bound to the exact workspace snapshot digest.
 3. **Cross-agent delivery gates (`riff hook`, Pi extension, Git `pre-commit`)**: Prevent an agent from claiming completion (`Stop` / `agent_before_settle`) or committing unverified edits (`PreToolUse` / `tool_call` / `git pre-commit`) when an active verification contract lacks a fresh `PASS` receipt matching the current workspace digest—with bounded loop-breakers so genuinely blocked sessions degrade safely and report honestly.
 4. **Unified multi-agent control plane & dual protocol (`riff doctor`, `riff setup`, `riff mcp`, multi-plugin `gen-manifests.py`)**: Serve Claude Code, Codex, Antigravity, Pi, and any MCP-capable client from one static-musl-compatible Rust binary via both CLI+Hooks and a dual-revision stdio MCP server (`2024-11-05` / `2025-03-26` `initialize` + `2026-07-28` `server/discover`).
@@ -96,110 +96,107 @@ A verification pass covers **only** the exact code snapshot it ran against (`ver
 
 ### 3.2 Task Acceptance Contract (`.riff/contract.toml` & `riff contract`)
 
-Before or during implementation, an agent (or human/orchestrator) defines the task boundary in `.riff/contract.toml`:
+Before or during implementation, an agent (or human/orchestrator) defines the task boundary in `.riff/contract.toml` and locks its SHA-256 hash in `$RIFF_HOME` via `riff contract lock`:
 
 ```toml
 version = 1
-task = "Add idempotent post archiving migration and HTTP filter without breaking existing blog routes"
-base_ref = "49943b5a94413a530761350f04e896f76e8d620e" # concrete commit OID pinned by `riff contract init`
+goal = "Add idempotent post archiving migration and HTTP filter without breaking existing blog routes"
+base_ref = "HEAD"
 
 [boundaries]
-allow_touch = ["flaskr/**", "migrations/**", "tests/**"]
-forbid_touch = ["flaskr/auth.py", "pyproject.toml", ".riff/contract.toml", ".riff/verify.toml"]
-forbid_test_weakening = true
+allowed_globs = ["flaskr/**", "migrations/**", "tests/**"]
+forbidden_globs = ["flaskr/auth.py", "pyproject.toml", ".riff/**"]
+allow_test_modifications = true
+forbid_test_skips = true
+forbid_assertion_reduction = true
 
-[[claims]]
-id = "legacy-migration-idempotent"
-description = "Populated v1 SQLite database upgrades cleanly twice without losing existing rows"
-probe = "migration-check"
+[[criteria]]
+id = "C1"
+requirement = "Populated v1 SQLite database upgrades cleanly without losing existing rows"
+probes = ["legacy-index-loads-both-v1-posts"]
 
-[[claims]]
-id = "archive-persists-across-restart"
-description = "Archived post remains archived after full HTTP server restart"
-probe = "archive-restart"
+[[criteria]]
+id = "C2"
+requirement = "Archived post remains archived after full HTTP server restart"
+probes = ["alice-archives-post", "restart-flaskr", "sqlite-archived-persisted"]
 ```
 
 Commands:
-- `riff contract init [--task "..."]` — scaffolds `.riff/contract.toml`.
-- `riff contract check [--json]` — checks current diff against `base_ref` for:
-  1. **Scope boundary violations**: touched files outside `allow_touch` or inside `forbid_touch`.
-  2. **Anti-weakening diff audit**: scans Unified Diff hunks on test paths (`*test*`, `*spec*`, `tests/**`, `__tests__/**`) for newly added skip/ignore annotations (`#[ignore]`, `.skip(`, `it.skip`, `describe.skip`, `xit(`, `@pytest.mark.skip`, `pytest.skip(`, `@unittest.skip`, `t.Skip(`) or net assertion line deletion (`assert`, `expect(`) without replacement assertions.
-  3. **Claim coverage**: ensures every `[[claims]].probe` maps to a `PASS` probe in `.riff/evidence/latest.json` for the current `workspace_digest`.
+- `riff contract init [--goal "..."] [--lock]` — scaffolds `.riff/contract.toml`.
+- `riff contract lock` / `riff contract unlock` — SHA-256 locks `.riff/contract.toml` in `$RIFF_HOME/state/trusted_harnesses.json` so workspace edits cannot weaken or delete the contract.
+- `riff contract check [--json]` — checks current diff against `base_ref` (validated against git option injection) for:
+  1. **Scope boundary violations**: touched files outside `allowed_globs` or inside `forbidden_globs`.
+  2. **Anti-weakening diff audit**: scans Unified Diff hunks on test paths (including deleted test files `+++ /dev/null`) for newly added skip/ignore annotations (`#[ignore]`, `.skip(`, `it.skip`, `describe.skip`, `xit(`, `@pytest.mark.skip`, `pytest.skip(`, `@unittest.skip`, `t.Skip(`, `b.Skip(`) or net assertion line deletion without replacement assertions.
+  3. **Criteria coverage**: ensures every `[[criteria]].probes` maps to a `PASS` probe in a `$RIFF_HOME`-ledger-verified `.riff/evidence/latest.json` matching the current `workspace_digest` (even if `.riff/verify.toml` is later deleted).
 
 ### 3.3 Declarative Verification Harness (`.riff/verify.toml` & `riff verify`)
 
-`.riff/verify.toml` turns the patterns in `creating-verification-harnesses` (`Launch → Doctor → Drive → Restart/Migration → Evidence → Cleanup`) into a deterministic specification:
+`.riff/verify.toml` turns the patterns in `creating-verification-harnesses` (`Launch → Readiness → Drive → Restart/SQLite/DOM/TLA+ → Evidence → Cleanup`) into a deterministic specification:
 
 ```toml
 version = 1
-name = "flaskr-workbench"
-timeout_secs = 120
-
-[env]
-FLASK_APP = "flaskr"
-INSTANCE_PATH = "${RIFF_RUN_DATA_DIR}/instance"
-
-[[build]]
-name = "init-isolated-db"
-cmd = ["python3", "-m", "flask", "--app", "flaskr", "init-db"]
+timeout_secs = 60
 
 [[services]]
-name = "web"
-cmd = ["python3", "-m", "flask", "--app", "flaskr", "run", "--host", "127.0.0.1", "--port", "${PORT:web}"]
-port_var = "web"
-ready_url = "http://127.0.0.1:${PORT:web}/auth/login"
+name = "flaskr"
+command = "mkdir -p \"${RIFF_VERIFY_SCRATCH}/instance\" && exec .venv/bin/flask --app flaskr run --host 127.0.0.1 --port ${FLASK_PORT}"
+auto_port_var = "FLASK_PORT"
+ready_url = "http://127.0.0.1:${FLASK_PORT}/auth/login"
 ready_timeout_ms = 10000
-doctor_expect_status = 200
-doctor_expect_body_contains = "Log In"
 
 [[probes]]
-name = "login-page-renders"
+id = "login-page-renders"
 kind = "http"
 method = "GET"
-url = "http://127.0.0.1:${PORT:web}/auth/login"
+url = "http://127.0.0.1:${FLASK_PORT}/auth/login"
 expect_status = 200
-expect_body_contains = ["Username", "Password"]
+body_contains = ["Username", "Password"]
 
 [[probes]]
-name = "archive-restart"
-kind = "restart_persistence"
-service = "web"
-before_restart_cmd = ["python3", "scripts/drive_archive.py", "--base-url", "http://127.0.0.1:${PORT:web}", "--phase", "write"]
-after_restart_cmd  = ["python3", "scripts/drive_archive.py", "--base-url", "http://127.0.0.1:${PORT:web}", "--phase", "readback"]
+id = "restart-flaskr"
+kind = "restart_service"
+service = "flaskr"
 
 [[probes]]
-name = "ui-headless-dom"
+id = "sqlite-persisted"
+kind = "sqlite"
+db_path = "${RIFF_VERIFY_SCRATCH}/instance/flaskr.sqlite"
+sql = "SELECT archived FROM post WHERE id = 1;"
+expect_equals = "1"
+
+[[probes]]
+id = "ui-headless-dom"
 kind = "browser_dom"
-url = "http://127.0.0.1:${PORT:web}/"
-expect_dom_contains = ["Posts"]
-optional_if_missing_browser = true
+url = "http://127.0.0.1:${FLASK_PORT}/"
+reload_after_eval = true
+forbid_console_errors = true
+expect_contains = ["Posts"]
 ```
 
-Supported variable interpolations (resolved fresh per run, persisted in the run receipt):
-- `${RIFF_RUN_DIR}` — `.riff/evidence/runs/<run-id>` (kept after cleanup).
-- `${RIFF_RUN_DATA_DIR}` — isolated throwaway state directory under temporary storage (deleted on cleanup unless `--keep-data` is passed).
-- `${RIFF_WORKSPACE}` — canonical workspace root.
-- `${PORT:<name>}` — ephemeral free loopback port allocated via `TcpListener::bind("127.0.0.1:0")` right before service launch.
+Supported variable interpolations (resolved via multi-pass fixed-point expansion):
+- `${RIFF_VERIFY_SCRATCH}` — isolated per-run scratch directory under `.riff/tmp/<run-id>` (cleaned on Drop).
+- `${RIFF_WORKSPACE_ROOT}` — canonical workspace root.
+- `${<auto_port_var>}` — ephemeral free loopback port allocated via `TcpListener::bind("127.0.0.1:0")` right before service launch.
 
-Supported deterministic probe kinds:
-1. `command` — runs executable + args (no implicit shell interpolation unless explicitly invoked via `sh -c`), captures stdout/stderr/duration, checks exact `expect_exit` (default `0`), `expect_stdout_contains`, `expect_stdout_regex`, `forbid_stderr_contains`.
-2. `http` — sends HTTP request (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`), checks `expect_status`, `expect_body_contains`, `expect_header_contains`, `forbid_body_contains` (drives loopback directly, bypassing external SSRF blocks strictly for `127.0.0.1` ports owned by this verification run).
-3. `restart_persistence` — runs `before_restart_cmd`, cleanly stops the named `[[services]]` process group (`SIGTERM` → wait → `SIGKILL`), confirms the port is closed and PID is dead, relaunches the service against the **same** `${RIFF_RUN_DATA_DIR}`, re-runs readiness + doctor checks, and runs `after_restart_cmd` to prove durable state survived restart.
-4. `migration_idempotency` — copies `seed_path` (a populated legacy SQLite/file fixture) into `${RIFF_RUN_DATA_DIR}`, runs `migrate_cmd` **twice** in sequence (asserting both exit 0), and runs `verify_cmd` to prove legacy data survived intact and new schema invariants hold.
-5. `browser_dom` — drives installed headless Chromium/Chrome (`google-chrome --headless=new --disable-gpu --no-sandbox --dump-dom <url>`, or `agent-browser` script when specified), checking rendered post-JS DOM assertions; if no browser binary exists and `optional_if_missing_browser = true`, records honest `NOT_VERIFIED` (`blocked_reason: "no headless browser binary found"`) rather than faking a pass!
+Supported deterministic probe kinds (8 total):
+1. `command` — runs command inside its own Unix PGID with timeout enforcement, checking `expect_exit`, `stdout_contains`, `stdout_not_contains`, `stderr_not_contains`.
+2. `http` — loopback-confined HTTP client with hop-by-hop redirect validation, named `cookie_jar` session persistence (including `Max-Age=0` deletion), `form`/`body` payloads, status/body/JSON-pointer assertions.
+3. `tcp` — loopback TCP connectivity & streaming read assertions (supports all ports including `80`).
+4. `file` — workspace-confined file existence, non-empty, substring, and JSON-pointer assertions.
+5. `sqlite` — workspace-confined read-only SQLite queries (`sqlite3 -readonly -safe` or Python `sqlite3` URI `?mode=ro` + `PRAGMA query_only = ON`, blocking dot-commands) under bounded execution.
+6. `restart_service` — stops the named `[[services]]` process group to `ESRCH`, relaunches against the same `${RIFF_VERIFY_SCRATCH}`, and waits for readiness to prove durable persistence across restarts.
+7. `browser_dom` — pure-Rust RFC 6455 Headless Chrome CDP verifier (zero Node/Playwright deps), locking DNS to loopback via `^NOTFOUND`, failing on `Page.navigate` `errorText`, capturing runtime/network console errors, supporting `eval_js` + `reload_after_eval` + `post_reload_js` (evaluating post-reload assertions strictly against post-reload state), and reporting `BLOCKED` honestly if Chrome is missing.
+8. `tla` — invokes TLC (`java` + `tla2tools.jar` or `tlc`) via direct argv execution (zero shell interpolation), verifying formal state-machine invariants and reporting `BLOCKED` if Java/TLC is absent.
 
-### 3.4 Trust Boundary, Process-Tree Lifecycle & Evidence Receipt
+### 3.4 Trust Boundary, Unforgeable Receipt Ledger & Process-Tree Lifecycle
 
-- **Content-hash harness trust (`$RIFF_HOME/state/trusted-harnesses.json`)**: Because `.riff/verify.toml` executes build/service/probe commands, `riff` never executes an untrusted `.riff/verify.toml` from a freshly cloned repository and `Stop` hooks never block on untrusted harnesses. `riff verify init` and `riff verify trust` record `(canonical_workspace, sha256(.riff/verify.toml))` under `$RIFF_HOME`; `[env]` rejects dangerous loader/hook variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`).
-- **Loopback-only HTTP & Chrome probes**: `http` (with redirects disabled) and `browser_dom` URLs are restricted strictly to `http://127.0.0.1:${PORT:<service>}/...`. `google-chrome` runs with OS sandboxing enabled by default; `--no-sandbox` (needed only when running Chrome as `root` in unprivileged Linux environments) can only be enabled via `verify.chromeNoSandbox = true` in `$RIFF_HOME/config.json`, never from repo-local `.riff/verify.toml`.
-- **Doctor identity guard**: Before probing a `[[services]]` port, `riff verify` confirms `child.try_wait()` is still `None` (our own spawned process did not exit while an unrelated old server answered on the port!).
-- **Guaranteed Unix PGID reaping (`Drop` + signal handler + `ESRCH` poll)**: On Unix, every `[[build]]`, `[[services]]`, `[[probes]]`, and `google-chrome` subprocess starts in its own process group (`process_group(0)` -> `pgid = child.id()`) tracked in an active-PGID registry with `SIGINT`/`SIGTERM` signal cleanup. Cleanup sends `SIGTERM` to `-pgid`, polls `libc::kill(-pgid, 0) == -1 && errno == ESRCH` up to `grace_ms` (default 1500ms) so even reparented `SIGTERM`-ignoring grandchildren are detected, escalates to `SIGKILL` on `-pgid`, and reaps `child.wait()`. (On Windows, `Child::kill()` terminates direct children.)
+- **Content-hash harness trust & receipt ledger (`$RIFF_HOME/state/trusted_harnesses.json`)**: Because `.riff/verify.toml` executes service/probe commands, `riff` never executes an untrusted `.riff/verify.toml` from a freshly cloned repository and `Stop` hooks treat untrusted harnesses as inactive (while modifying or deleting a previously trusted harness blocks delivery). `manifest.env`, `service.env`, and `probe.env` reject dangerous loader/shell/reserved keys (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `JAVA_TOOL_OPTIONS`, `RIFF_HOME`, `RIFF_VERIFY_SCRATCH`, etc.).
+- **Unforgeable receipt authenticity**: Every full-suite `riff verify run` records `(receipt_sha256, workspace_digest, harness_sha256, verdict)` in `$RIFF_HOME/state/trusted_harnesses.json` outside the workspace. `riff verify gate`, `riff contract check`, and `riff verify status` validate `.riff/evidence/latest.json` against that ledger so workspace file writes cannot forge a `PASS` receipt.
+- **Symlink & workspace confinement**: Workspace config/receipt/init writes reject symlinked path components; `file`, `sqlite`, `tla`, and `cwd` paths are canonically confined to `workspace_root` post-interpolation.
+- **Guaranteed Unix PGID reaping (`Drop` + `ESRCH` poll)**: Every `[[services]]`, `[[probes]]`, and `google-chrome` subprocess starts in its own process group (`process_group(0)` -> `pgid = child.id()`). Cleanup sends `SIGTERM` to `-pgid`, polls `libc::kill(-pgid, 0) == -1 && errno == ESRCH` up to `1500ms`, escalates to `SIGKILL` on `-pgid`, and reaps `child.wait()`.
 - **Evidence Receipt (`.riff/evidence/latest.json` and `.riff/evidence/runs/<run-id>/receipt.json`)**:
-  - `run_id`, `timestamp_utc`, `workspace_digest`, `git_head`, `dirty_files_count`
-  - `verdict`: `"PASS" | "FAIL" | "BLOCKED"` (Note: any `FAIL` probe or boundary violation yields `"FAIL"`; zero `FAIL`s with a non-optional `BLOCKED` probe yields `"BLOCKED"`, never `"PASS"`!)
-  - `boundary_check`: scope compliance & anti-weakening scan results
-  - `services`: PID, PGID, port, readiness latency, reaped status, stdout/stderr log file paths
-  - `probes`: per-probe verdict (`verified | failed | not_verified`), exit code / HTTP status, duration, excerpt, log paths
+  - Redacted before both disk persistence and CLI/MCP stdout return.
+  - Precedence: any real probe failure (`!passed && !blocked`) or boundary/anti-weakening violation yields `"FAIL"` (exit `1`); zero failures with a tool-blocked probe yields `"BLOCKED"` (exit `5`), never `"PASS"`.
 
 ---
 
@@ -230,11 +227,11 @@ To guarantee no agent ever deadlocks in an infinite `Stop` loop (and that Antigr
 `riff mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (zero embedded newlines in responses; diagnostics strictly on `stderr`):
 - **Legacy/Stateful MCP (`2024-11-05`, `2025-03-26`, `2025-06-18`)**: Responds to `initialize` (negotiating client's version or `"2025-03-26"`), accepts `notifications/initialized`, handles `ping`, `tools/list`, and `tools/call`.
 - **Stateless MCP (`2026-07-28`)**: Responds to `server/discover`, `tools/list`, and `tools/call` with `"resultType": "complete"` per the `2026-07-28` schema (`supportedVersions: ["2026-07-28", "2025-03-26", "2024-11-05"]`, `capabilities: { tools: {} }`, `_meta["io.modelcontextprotocol/serverInfo"]`), while omitting `resultType` once a client negotiates `2024-11-05` / `2025-03-26` via `initialize`.
-- **Tools exposed** (sharing 100% of the Rust core, budgets, SSRF guards, and byte-stable output bounds):
-  - `riff_web_search`, `riff_web_fetch`
-  - `riff_verify_run`, `riff_verify_status`
-  - `riff_contract_check`
-  - `riff_doctor`, `riff_insights`
+- **Tools exposed** (7 tools sharing 100% of the Rust core, budgets, SSRF guards, and byte-stable output bounds):
+  - `web_search`, `web_fetch`
+  - `verify_run`, `verify_status`
+  - `contract_check`
+  - `doctor`, `insights`
 
 ### 4.3 Unified Multi-Agent Control Plane (`riff doctor` & `riff setup`)
 
@@ -266,7 +263,10 @@ To guarantee no agent ever deadlocks in an infinite `Stop` loop (and that Antigr
 
 Following `authoring-skills` (*"Do not create a skill for generic knowledge... If a script or check can enforce the rule, build that"*):
 1. **Upgrade `verifying-changes` and `creating-verification-harnesses`** (staying strictly vendor-neutral, `< 500` lines, `description <= 300` chars): teach agents to run an existing `.riff/verify.toml` / project verification harness when present, and provide concise declarative verification & populated-DB migration / restart-durability / headless-DOM patterns without vendor-specific tool names.
-2. **Add one high-leverage new skill: `hardening-state-and-migrations`** (or evaluate against existing skills first—specifically targeting the #1 production gap dropped in `sources/sdframe.yaml`: **zero-downtime expand-contract schema/data migrations, idempotency keys under retries, and startup/readiness fail-fast diagnosability**), complete with `evals/hardening-state-and-migrations/evals.json` (≥ 3 realistic cases with mechanical checks) and `trigger-queries.json` (stratified train/validation split), validated with `skills-ref` and `scripts/validate.py --strict`.
+2. **Add two high-leverage, non-overlapping skills** (`framing-acceptance-contracts` and `evolving-data-schemas`) targeting the top two structural gaps dropped in `sources/sdframe.yaml` and unaddressed by existing skills:
+   - `framing-acceptance-contracts`: pre-edit scope boundary framing, protected invariants, and observable acceptance criteria paired with anti-weakening verification;
+   - `evolving-data-schemas`: expand-migrate-contract zero-downtime migrations for SQL, key-value, and versioned files, populated legacy-data idempotency checks, and atomic saves.
+   Both ship with `evals/<name>/evals.json` (≥ 3 cases with anti-cheat mechanical checks), `trigger-queries.json` (stratified train/validation split), and unit tests in `tests/test_new_vnext_skills_checks.py`, validated with `skills-ref` and `scripts/validate.py --strict`.
 
 ---
 

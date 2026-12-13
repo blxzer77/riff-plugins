@@ -1,7 +1,8 @@
 # plugins
 
-One directory per plugin. Today: [`riff-web`](riff-web), which wires the
-`riff web` command into each agent's web tools.
+One directory per plugin. Today:
+- [`riff-web`](riff-web), which wires `riff web` into each agent's web tools.
+- [`riff-verify`](riff-verify), which wires `riff verify`, `riff contract`, `riff mcp`, and completion-time Stop/AfterAgent delivery gates into Claude Code, Codex, Antigravity, pi, and MCP hosts.
 
 ## How each agent finds a plugin
 
