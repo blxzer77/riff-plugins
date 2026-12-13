@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use riff_core::decision::egress::redact_text;
 use riff_core::state::set_private;
-use riff_core::workspace::{RiskTier, WeakeningFinding};
+use riff_core::workspace::{RiskTier, WeakeningFinding, ensure_no_symlink_components};
+
+use crate::trust::{record_verified_receipt, verify_receipt_authenticity};
 
 pub const EVIDENCE_DIR_REL: &str = ".riff/evidence";
 pub const LATEST_RECEIPT_REL: &str = ".riff/evidence/latest.json";
@@ -105,6 +107,9 @@ impl EvidenceReceipt {
             .into_iter()
             .map(|v| redact_text(&v))
             .collect();
+        for finding in &mut self.weakening_findings {
+            finding.detail = redact_text(&finding.detail);
+        }
         self
     }
 
@@ -119,23 +124,75 @@ pub fn write_receipt(workspace_root: &Path, receipt: &EvidenceReceipt) -> std::i
     let clean = receipt.clone().redacted();
     let bytes = serde_json::to_vec_pretty(&clean).map_err(std::io::Error::other)?;
 
-    let run_path = run_receipt_path(workspace_root, &clean.run_id);
+    let run_rel = Path::new(EVIDENCE_DIR_REL)
+        .join("runs")
+        .join(&clean.run_id)
+        .join("receipt.json");
+    let run_path = ensure_no_symlink_components(workspace_root, &run_rel)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     if let Some(parent) = run_path.parent() {
         riff_core::home::ensure_private_dir(parent)?;
     }
     atomic_write(&run_path, &bytes)?;
 
-    let latest = latest_receipt_path(workspace_root);
+    let latest = ensure_no_symlink_components(workspace_root, Path::new(LATEST_RECEIPT_REL))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     if let Some(parent) = latest.parent() {
         riff_core::home::ensure_private_dir(parent)?;
     }
     atomic_write(&latest, &bytes)?;
+    record_verified_receipt(
+        workspace_root,
+        &bytes,
+        &clean.workspace_digest,
+        &clean.harness_sha256,
+        clean.verdict.as_str(),
+    )?;
     Ok(latest)
 }
 
+#[derive(Clone, Debug)]
+pub enum VerifiedReceipt {
+    Missing,
+    Valid(EvidenceReceipt),
+    Tampered(String),
+}
+
+pub fn load_verified_latest_receipt(workspace_root: &Path) -> VerifiedReceipt {
+    let path = match ensure_no_symlink_components(workspace_root, Path::new(LATEST_RECEIPT_REL)) {
+        Ok(p) => p,
+        Err(e) => return VerifiedReceipt::Tampered(e),
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VerifiedReceipt::Missing,
+        Err(e) => return VerifiedReceipt::Tampered(format!("cannot read latest receipt: {e}")),
+    };
+    let receipt: EvidenceReceipt = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            return VerifiedReceipt::Tampered(format!(
+                "`.riff/evidence/latest.json` is not valid JSON receipt: {e}"
+            ));
+        }
+    };
+    match verify_receipt_authenticity(
+        workspace_root,
+        &bytes,
+        &receipt.workspace_digest,
+        &receipt.harness_sha256,
+        receipt.verdict.as_str(),
+    ) {
+        Ok(()) => VerifiedReceipt::Valid(receipt),
+        Err(reason) => VerifiedReceipt::Tampered(reason),
+    }
+}
+
 pub fn read_latest_receipt(workspace_root: &Path) -> Option<EvidenceReceipt> {
-    let bytes = std::fs::read(latest_receipt_path(workspace_root)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    match load_verified_latest_receipt(workspace_root) {
+        VerifiedReceipt::Valid(r) => Some(r),
+        VerifiedReceipt::Missing | VerifiedReceipt::Tampered(_) => None,
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -5,6 +5,11 @@
   "min_riff": "0.3.0",
   "claude_code": {
     "hooks": {
+      "PreToolUse": {
+        "matcher": "Bash",
+        "command": "riff hook pretooluse --agent claude-code",
+        "timeout": 10
+      },
       "Stop": {
         "matcher": "",
         "command": "riff hook stop --agent claude-code",
@@ -26,9 +31,14 @@
   },
   "antigravity": {
     "hooks": {
-      "AfterAgent": {
+      "PreToolUse": {
+        "matcher": "run_command",
+        "command": "riff hook pretooluse --agent antigravity",
+        "timeout": 10
+      },
+      "Stop": {
         "matcher": "",
-        "command": "riff hook afteragent --agent antigravity",
+        "command": "riff hook stop --agent antigravity",
         "timeout": 15
       }
     }

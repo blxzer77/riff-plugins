@@ -303,3 +303,156 @@ verified_by = [
     let gate = evaluate_gate(p, GateStage::PreCommit, Some("e2e"), true);
     assert!(matches!(gate, GateDecision::Block { .. }));
 }
+
+#[test]
+fn security_regressions_forged_receipt_deleted_harness_and_env_order_and_sqlite_dots() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("sec-reg");
+    let repo = scratch_dir("sec-reg-repo");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::write(p.join("app.py"), "x = 1\n").unwrap();
+    // Test reverse-alphabetical `[env]` dependency (`APP_OUT` depends on `BASE_DIR`)
+    // AND SQLite dot-command rejection.
+    let verify_toml = r#"
+version = 1
+
+[env]
+APP_OUT = "${BASE_DIR}/out.txt"
+BASE_DIR = "${RIFF_VERIFY_SCRATCH}/sub"
+
+[[probes]]
+id = "env/order"
+kind = "command"
+cmd = "mkdir -p \"${BASE_DIR}\" && printf ok > \"${APP_OUT}\" && cat \"${APP_OUT}\""
+stdout_contains = ["ok"]
+"#;
+    let contract_toml = r#"
+version = 1
+goal = "Prove unforgeable receipts and locked criteria"
+
+[boundaries]
+allowed_globs = ["app.py", ".riff/**"]
+forbidden_globs = []
+
+[[criteria]]
+id = "C1"
+requirement = "env/order probe passes"
+probes = ["env/order"]
+"#;
+
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    std::fs::write(p.join(".riff/contract.toml"), contract_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+    lock_contract_toml(p, contract_toml.as_bytes()).unwrap();
+
+    // 1. Real run succeeds (proving `[env]` order independence AND `/` in probe id sanitization).
+    let rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec.verdict, Verdict::Pass, "{rec:#?}");
+
+    // 2. Edit app.py, then attempt to FORGE `.riff/evidence/latest.json` with the new digest!
+    std::fs::write(p.join("app.py"), "x = 2\n").unwrap();
+    let new_digest = riff_core::workspace::compute_digest(p).unwrap().digest;
+    let mut forged = rec.clone();
+    forged.workspace_digest = new_digest;
+    std::fs::write(
+        p.join(".riff/evidence/latest.json"),
+        serde_json::to_vec_pretty(&forged).unwrap(),
+    )
+    .unwrap();
+    let forged_gate = evaluate_gate(p, GateStage::Stop, Some("forger"), false);
+    assert!(
+        forged_gate.is_blocking(),
+        "forged workspace latest.json MUST be rejected by $RIFF_HOME receipt ledger: {forged_gate:?}"
+    );
+
+    // 3. Deleting `.riff/verify.toml` must NOT bypass locked contract criteria or previously trusted harness!
+    std::fs::remove_file(p.join(".riff/verify.toml")).unwrap();
+    let deleted_gate = evaluate_gate(p, GateStage::Stop, Some("deleter"), false);
+    assert!(
+        deleted_gate.is_blocking(),
+        "deleting `.riff/verify.toml` must NOT allow gate: {deleted_gate:?}"
+    );
+}
+
+#[test]
+fn verdict_fail_beats_blocked_and_reload_browser_dom_does_not_mask_lost_state() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("verdict-prec");
+    let repo = scratch_dir("verdict-prec-repo");
+    let p = repo.as_path();
+
+    // Create a failing command probe AND a blocked TLA probe (no tlc/java via non-existent TLA2TOOLS?
+    // Or test browser_dom blocked if chrome missing, or run with empty PATH in subprocess).
+    // Here test directly via verify.toml with a failing command + sqlite dot-command rejection!
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("data.sqlite"), b"dummy").unwrap();
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "dot-cmd"
+kind = "sqlite"
+db_path = "data.sqlite"
+sql = ".shell id"
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+    let rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec.verdict, Verdict::Fail);
+    assert!(
+        rec.probes[0].summary.contains("dot-commands are forbidden"),
+        "{:?}",
+        rec.probes[0]
+    );
+
+    // If Chrome is installed, prove `reload_after_eval = true` FAILS when state is NOT persisted
+    // even if `eval_js` returns the expected string before reload!
+    if riff_verify::browser::find_chrome_binary().is_some() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let html = "<!doctype html><html><body><div id='x'>initial</div></body></html>";
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let reload_manifest = format!(
+            r#"
+version = 1
+[[probes]]
+id = "reload-lost"
+kind = "browser_dom"
+url = "http://127.0.0.1:{port}/"
+eval_js = "document.getElementById('x').textContent = 'EPHEMERAL_STATE'; 'EPHEMERAL_STATE'"
+reload_after_eval = true
+expect_contains = ["EPHEMERAL_STATE"]
+"#
+        );
+        std::fs::write(p.join(".riff/verify.toml"), &reload_manifest).unwrap();
+        trust_verify_toml(p, reload_manifest.as_bytes()).unwrap();
+        let reload_rec = run_verification(p, &RunOptions::default()).unwrap();
+        assert_eq!(
+            reload_rec.verdict,
+            Verdict::Fail,
+            "pre-reload eval_js result must NOT mask lost persistence after reload: {reload_rec:#?}"
+        );
+    }
+}

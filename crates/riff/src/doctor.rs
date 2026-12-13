@@ -2,16 +2,16 @@
 //!
 //! Checks `$RIFF_HOME/config.json`, web search/fetch capability, verification
 //! probe runtimes (`git`, `sqlite3`/Python `sqlite3`, Headless Chrome, TLA+/TLC),
-//! and detected coding-agent hosts (`claude`, `codex`, `pi`, `agy`) without
-//! mutating any file or making external API requests.
+//! global prompt shadowing, duplicate-skill double-loading, and detected coding-agent
+//! hosts (`claude`, `codex`, `pi`, `agy`) strictly read-only without mutating disk.
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
-use riff_core::state::unix_now;
-use riff_core::telemetry::{EventKind, TelemetryEvent, record_event};
+use riff_core::home::ConfigError;
 
 pub const HELP: &str = "\
 Usage: riff doctor [--json]
@@ -56,18 +56,6 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let report = collect_report();
-    record_event(TelemetryEvent {
-        timestamp_unix: unix_now(),
-        kind: EventKind::DoctorRun,
-        workspace_hash: "global".into(),
-        workspace_digest: None,
-        session_id: None,
-        verdict: if report.healthy { "PASS" } else { "WARN" }.into(),
-        failed_items: Vec::new(),
-        tags: Vec::new(),
-        duration_ms: None,
-        note: None,
-    });
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -118,12 +106,17 @@ pub fn collect_report() -> DoctorReport {
             });
         }
         Err(err) => {
+            let is_corrupt = !matches!(err, ConfigError::Missing(_));
             checks.push(DoctorCheck {
                 category: "core",
                 name: "config".into(),
                 ok: false,
-                required: false,
-                detail: format!("{err} (run `riff init` to create a starter config)"),
+                required: is_corrupt,
+                detail: if is_corrupt {
+                    format!("{err} (fix invalid JSON/schema in {})", cfg_path.display())
+                } else {
+                    format!("{err} (run `riff init` to create a starter config)")
+                },
             });
         }
     }
@@ -176,22 +169,73 @@ pub fn collect_report() -> DoctorReport {
             let p = PathBuf::from("/usr/local/share/java/tla2tools.jar");
             p.is_file().then_some(p)
         });
-    let tla_ok = (which("java").is_some() && tla_jar.is_some()) || which("tlc").is_some();
+    let java_ok = which("java").is_some();
+    let tlc_bin = which("tlc");
+    let tla_ok = (java_ok && tla_jar.is_some()) || tlc_bin.is_some();
     checks.push(DoctorCheck {
         category: "verify",
         name: "tla_tlc".into(),
         ok: tla_ok,
         required: false,
         detail: if let Some(jar) = tla_jar {
-            format!("TLC ready ({})", jar.display())
-        } else if let Some(tlc) = which("tlc") {
+            if java_ok {
+                format!("TLC ready ({})", jar.display())
+            } else {
+                format!(
+                    "found {} but `java` is missing from PATH (`tla` probes will report BLOCKED)",
+                    jar.display()
+                )
+            }
+        } else if let Some(tlc) = tlc_bin {
             format!("tlc ready ({})", tlc.display())
         } else {
             "tla2tools.jar / tlc not found (`tla` probes will report BLOCKED)".into()
         },
     });
 
-    // 3. Coding agent hosts on PATH
+    // 3. Global prompt shadowing & duplicate-skill double-loading diagnostics
+    let user_home = user_home_dir();
+    if let Some(ref uhome) = user_home {
+        let shadows = detect_prompt_shadowing(uhome);
+        checks.push(DoctorCheck {
+            category: "hosts",
+            name: "prompt_shadowing".into(),
+            ok: shadows.is_empty(),
+            required: false,
+            detail: if shadows.is_empty() {
+                "no stray Antigravity/Codex prompt shadowing files detected".into()
+            } else {
+                format!(
+                    "shadowing prompt file(s) may cause duplicate rules: {}",
+                    shadows.join(", ")
+                )
+            },
+        });
+
+        let dupes = detect_duplicate_skills(uhome);
+        checks.push(DoctorCheck {
+            category: "hosts",
+            name: "skill_duplicates".into(),
+            ok: dupes.is_empty(),
+            required: false,
+            detail: if dupes.is_empty() {
+                "no duplicate skills across `.agents/skills` and plugin caches".into()
+            } else {
+                format!(
+                    "{} double-loaded skill(s): {}",
+                    dupes.len(),
+                    dupes
+                        .iter()
+                        .take(5)
+                        .map(|(name, srcs)| format!("{name} ({})", srcs.join(" & ")))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            },
+        });
+    }
+
+    // 4. Coding agent hosts on PATH
     for (host_label, bin) in [
         ("claude-code", "claude"),
         ("codex", "codex"),
@@ -219,12 +263,133 @@ pub fn collect_report() -> DoctorReport {
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn detect_prompt_shadowing(user_home: &Path) -> Vec<String> {
+    let mut shadows = Vec::new();
+    let gemini_dir = user_home.join(".gemini");
+    for candidate in [
+        gemini_dir.join("GEMINI.md"),
+        gemini_dir.join("config/AGENTS.md"),
+        gemini_dir.join("config/GEMINI.md"),
+    ] {
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            shadows.push(candidate.display().to_string());
+        }
+    }
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home.join(".codex"));
+    let codex_override = codex_home.join("AGENTS.override.md");
+    if std::fs::symlink_metadata(&codex_override).is_ok() {
+        shadows.push(codex_override.display().to_string());
+    }
+    shadows
+}
+
+fn detect_duplicate_skills(user_home: &Path) -> Vec<(String, Vec<String>)> {
+    let mut skill_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    // 1. Generic `.agents/skills` (user-level and current working directory)
+    record_skills_under(
+        &user_home.join(".agents/skills"),
+        "~/.agents/skills",
+        &mut skill_sources,
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        record_skills_under(
+            &cwd.join(".agents/skills"),
+            ".agents/skills",
+            &mut skill_sources,
+        );
+    }
+
+    // 2. Antigravity plugins (`~/.gemini/config/plugins/<plugin>/skills`)
+    let ag_plugins = user_home.join(".gemini/config/plugins");
+    if let Ok(entries) = std::fs::read_dir(&ag_plugins) {
+        for entry in entries.flatten() {
+            let skills_dir = entry.path().join("skills");
+            let label = format!("antigravity:{}", entry.file_name().to_string_lossy());
+            record_skills_under(&skills_dir, &label, &mut skill_sources);
+        }
+    }
+
+    // 3. Claude Code plugin cache (`~/.claude/plugins/cache/<mkt>/<plugin>/<ver>/skills`)
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home.join(".claude"));
+    let cache_root = claude_dir.join("plugins/cache");
+    if let Ok(mkts) = std::fs::read_dir(&cache_root) {
+        for mkt in mkts.flatten() {
+            if let Ok(plugs) = std::fs::read_dir(mkt.path()) {
+                for plug in plugs.flatten() {
+                    if let Ok(vers) = std::fs::read_dir(plug.path()) {
+                        for ver in vers.flatten() {
+                            let label = format!(
+                                "claude-plugin:{}/{}",
+                                mkt.file_name().to_string_lossy(),
+                                plug.file_name().to_string_lossy()
+                            );
+                            record_skills_under(
+                                &ver.path().join("skills"),
+                                &label,
+                                &mut skill_sources,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    skill_sources
+        .into_iter()
+        .filter(|(_, srcs)| srcs.len() > 1)
+        .map(|(name, srcs)| (name, srcs.into_iter().collect()))
+        .collect()
+}
+
+fn record_skills_under(
+    dir: &Path,
+    source_label: &str,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join("SKILL.md").is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            out.entry(name)
+                .or_default()
+                .insert(source_label.to_string());
+        }
+    }
+}
+
 fn which(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
         if candidate.is_file() {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let win_cand = dir.join(format!("{binary}.{ext}"));
+                if win_cand.is_file() {
+                    return Some(win_cand);
+                }
+            }
         }
     }
     None
@@ -235,4 +400,55 @@ fn python_has_sqlite3() -> bool {
         .args(["-c", "import sqlite3"])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use riff_core::test_env::{TEST_ENV_LOCK, scratch_dir};
+
+    #[test]
+    fn doctor_detects_prompt_shadowing_and_duplicate_skills_without_mutating_disk() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = scratch_dir("doctor-conflicts");
+        let _cleanup = Cleanup(fake_home.clone());
+        std::fs::create_dir_all(fake_home.join(".gemini")).unwrap();
+        std::fs::write(fake_home.join(".gemini/GEMINI.md"), "# shadow\n").unwrap();
+
+        std::fs::create_dir_all(fake_home.join(".agents/skills/verifying-changes")).unwrap();
+        std::fs::write(
+            fake_home.join(".agents/skills/verifying-changes/SKILL.md"),
+            "---\nname: verifying-changes\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            fake_home.join(".gemini/config/plugins/riff-web/skills/verifying-changes"),
+        )
+        .unwrap();
+        std::fs::write(
+            fake_home.join(".gemini/config/plugins/riff-web/skills/verifying-changes/SKILL.md"),
+            "---\nname: verifying-changes\n---\n",
+        )
+        .unwrap();
+
+        let shadows = detect_prompt_shadowing(&fake_home);
+        assert!(
+            shadows.iter().any(|s| s.ends_with(".gemini/GEMINI.md")),
+            "{shadows:?}"
+        );
+
+        let dupes = detect_duplicate_skills(&fake_home);
+        assert!(
+            dupes
+                .iter()
+                .any(|(name, srcs)| name == "verifying-changes" && srcs.len() >= 2),
+            "{dupes:?}"
+        );
+    }
 }

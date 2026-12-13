@@ -15,15 +15,15 @@ use riff_core::state::{SessionId, unix_now};
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
 use riff_core::workspace::{
     RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
-    resolve_workspace_root, scan_diff_for_test_weakening,
+    ensure_no_symlink_components, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
 use crate::contract::evaluate_contract;
 use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
-use crate::harness::{VerifyManifest, interpolate, parse_manifest, verify_toml_path};
+use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
 use crate::probe::{ProbeContext, execute_probe};
-use crate::process::{ManagedService, allocate_ephemeral_port};
+use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
 use crate::trust::{TrustError, check_verify_trust};
 
 #[derive(Debug, thiserror::Error)]
@@ -91,7 +91,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         Utc::now().format("%Y%m%dT%H%M%SZ"),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
-    let scratch_dir = workspace_root.join(".riff/tmp").join(&run_id);
+    let scratch_rel = Path::new(".riff/tmp").join(&run_id);
+    let scratch_dir =
+        ensure_no_symlink_components(&workspace_root, &scratch_rel).map_err(VerifyRunError::Io)?;
     std::fs::create_dir_all(&scratch_dir)
         .map_err(|e| VerifyRunError::Io(format!("cannot create {}: {e}", scratch_dir.display())))?;
     let _cleanup = ScratchCleanup(scratch_dir.clone());
@@ -103,13 +105,13 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     });
     let default_timeout = Duration::from_secs(default_timeout_secs);
 
-    let mut vars = BTreeMap::new();
-    vars.insert("RIFF_VERIFY_RUN".into(), "1".into());
-    vars.insert(
+    let mut base_vars = BTreeMap::new();
+    base_vars.insert("RIFF_VERIFY_RUN".into(), "1".into());
+    base_vars.insert(
         "RIFF_VERIFY_SCRATCH".into(),
         scratch_dir.to_string_lossy().into_owned(),
     );
-    vars.insert(
+    base_vars.insert(
         "RIFF_WORKSPACE_ROOT".into(),
         workspace_root.to_string_lossy().into_owned(),
     );
@@ -118,13 +120,10 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         if let Some(ref port_var) = svc.auto_port_var {
             let port = allocate_ephemeral_port()
                 .map_err(|e| VerifyRunError::Io(format!("cannot allocate loopback port: {e}")))?;
-            vars.insert(port_var.clone(), port.to_string());
+            base_vars.insert(port_var.clone(), port.to_string());
         }
     }
-    for (k, v) in &manifest.env {
-        let expanded = interpolate(v, &vars);
-        vars.insert(k.clone(), expanded);
-    }
+    let vars = resolve_env_map(&base_vars, &manifest.env);
 
     let start = Instant::now();
     let (mut probe_receipts, mut service_logs_tail, startup_failure) = execute_services_and_probes(
@@ -154,12 +153,14 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // Compute post-run workspace snapshot (after services stop & flush, ignoring .riff/tmp and .riff/evidence).
     let post_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
 
+    let any_failed = probe_receipts.iter().any(|p| !p.passed && !p.blocked);
     let any_blocked = probe_receipts.iter().any(|p| p.blocked);
-    let all_probes_passed = !probe_receipts.is_empty() && probe_receipts.iter().all(|p| p.passed);
+    let all_probes_passed = !probe_receipts.is_empty() && !any_failed && !any_blocked;
 
     let is_full_suite = opts.probe_filter.is_none();
 
     // Draft receipt used for contract evaluation so criteria -> probe checks can inspect this run's probes.
+    // Precedence: FAIL beats BLOCKED (a real test/probe failure must never be masked as BLOCKED).
     let mut receipt = EvidenceReceipt {
         schema_version: 1,
         run_id: run_id.clone(),
@@ -172,7 +173,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         harness_sha256,
         contract_sha256: None,
         risk_tier,
-        verdict: if any_blocked {
+        verdict: if any_failed || probe_receipts.is_empty() {
+            Verdict::Fail
+        } else if any_blocked {
             Verdict::Blocked
         } else if all_probes_passed {
             Verdict::Pass
@@ -187,7 +190,10 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     };
 
     // Evaluate `.riff/contract.toml` (when present/locked) or zero-config diff anti-weakening.
-    let contract_report = evaluate_contract(&post_snap, Some(&receipt), is_full_suite);
+    // On purely tool-blocked runs (zero failed probes), evaluate boundaries & anti-weakening
+    // without letting "verdict is BLOCKED (must be PASS)" downgrade Verdict::Blocked to Fail.
+    let require_criteria = is_full_suite && receipt.verdict != Verdict::Blocked;
+    let contract_report = evaluate_contract(&post_snap, Some(&receipt), require_criteria);
     if contract_report.present {
         receipt.contract_sha256 = contract_report.locked_sha256;
         receipt.weakening_findings = contract_report.weakening_findings;
@@ -215,6 +221,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         receipt.service_logs_tail.append(&mut service_logs_tail);
     }
 
+    // Always redact before both disk persistence AND returning to CLI stdout / MCP responses.
+    let receipt = receipt.redacted();
+
     // Persist receipt: partial `--probe` runs write only under `runs/<run_id>/receipt.json`
     // so running one trivial probe can never overwrite `latest.json` to bypass delivery gates.
     if is_full_suite {
@@ -229,10 +238,14 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
             clear_gate_blocks_on_pass(&sid, &workspace_root);
         }
     } else {
-        let clean = receipt.clone().redacted();
         let bytes =
-            serde_json::to_vec_pretty(&clean).map_err(|e| VerifyRunError::Io(e.to_string()))?;
-        let run_path = crate::evidence::run_receipt_path(&workspace_root, &clean.run_id);
+            serde_json::to_vec_pretty(&receipt).map_err(|e| VerifyRunError::Io(e.to_string()))?;
+        let run_rel = Path::new(crate::evidence::EVIDENCE_DIR_REL)
+            .join("runs")
+            .join(&receipt.run_id)
+            .join("receipt.json");
+        let run_path =
+            ensure_no_symlink_components(&workspace_root, &run_rel).map_err(VerifyRunError::Io)?;
         if let Some(parent) = run_path.parent() {
             let _ = riff_core::home::ensure_private_dir(parent);
         }

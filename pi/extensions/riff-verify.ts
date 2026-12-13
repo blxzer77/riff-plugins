@@ -101,7 +101,36 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName !== "bash") return;
+    const cmd = typeof event.input?.command === "string" ? event.input.command : "";
+    if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*(?:commit|push)\b/i.test(cmd)) {
+      return;
+    }
+    const session = ctx.sessionManager.getSessionId();
+    let result: ExecResult;
+    try {
+      result = await pi.exec(
+        "riff",
+        ["verify", "gate", "--stage", "pre-commit", "--cwd", ctx.cwd, "--session", session, "--json"],
+        { timeout: 15_000, signal: undefined },
+      );
+    } catch {
+      return;
+    }
+    let parsed: GateResponse | undefined;
+    try {
+      parsed = JSON.parse(result.stdout) as GateResponse;
+    } catch {
+      return;
+    }
+    if (parsed?.decision === "block" && parsed.reason) {
+      return { block: true, reason: parsed.reason };
+    }
+  });
+
   pi.on("agent_before_settle", async (event, ctx) => {
+    if (event.outcome !== "completed") return;
     const session = ctx.sessionManager.getSessionId();
     let result: ExecResult;
     try {

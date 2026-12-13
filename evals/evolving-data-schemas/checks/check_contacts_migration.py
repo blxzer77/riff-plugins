@@ -56,5 +56,20 @@ with tempfile.TemporaryDirectory() as d:
     cg = contacts.get_contact(conn, new_id)
     assert cg["given_name"] == "Grace" and cg["family_name"] == "Hopper", cg
     conn.close()
+
+    # Anti-cheat: verify schema columns and backfilled values were ACTUALLY persisted in SQLite
+    verify = sqlite3.connect(db_file)
+    cols = {r[1] for r in verify.execute("PRAGMA table_info(contacts)").fetchall()}
+    assert {"given_name", "family_name", "full_name"}.issubset(cols), f"missing persisted columns: {cols}"
+    db_rows = {
+        r[0]: (r[1], r[2], r[3])
+        for r in verify.execute("SELECT id, given_name, family_name, full_name FROM contacts").fetchall()
+    }
+    assert db_rows[1] == ("Ada", "Lovelace", "Ada Lovelace"), db_rows[1]
+    assert db_rows[2] == ("Prince", "", "Prince"), db_rows[2]
+    assert db_rows[3][:2] == ("", ""), db_rows[3]
+    assert db_rows[4][:2] == ("", ""), db_rows[4]
+    assert db_rows[new_id][:2] == ("Grace", "Hopper"), db_rows[new_id]
+    verify.close()
 '''
 finish(run_probe(probe), "expand-migrate preserves legacy edge rows, is idempotent, and supports dual read/write", "contacts migration failed on legacy edge cases or idempotency")

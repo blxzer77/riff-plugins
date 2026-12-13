@@ -14,16 +14,23 @@
     ]
   },
   "riff-verify": {
-    "AfterAgent": [
+    "PreToolUse": [
       {
-        "matcher": "",
+        "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "riff hook afteragent --agent antigravity",
-            "timeout": 15
+            "command": "riff hook pretooluse --agent antigravity",
+            "timeout": 10
           }
         ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "riff hook stop --agent antigravity",
+        "timeout": 15
       }
     ]
   }

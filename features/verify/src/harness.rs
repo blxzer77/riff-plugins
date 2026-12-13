@@ -216,6 +216,7 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
         return Err("`.riff/verify.toml` must define at least one `[[probes]]` entry".into());
     }
 
+    let mut auto_port_vars = BTreeSet::new();
     let mut service_names = BTreeSet::new();
     for svc in &manifest.services {
         if svc.name.trim().is_empty() {
@@ -226,6 +227,24 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
         }
         if let Some(ref cwd) = svc.cwd {
             validate_relative_path(cwd, &format!("service `{}` cwd", svc.name))?;
+        }
+        if let Some(ref port_var) = svc.auto_port_var {
+            validate_env_key(port_var, &format!("service `{}` auto_port_var", svc.name))?;
+            if !auto_port_vars.insert(port_var.to_ascii_uppercase()) {
+                return Err(format!("duplicate auto_port_var `{port_var}`"));
+            }
+        }
+        for key in svc.env.keys() {
+            validate_env_key(key, &format!("service `{}` env", svc.name))?;
+        }
+    }
+
+    for key in manifest.env.keys() {
+        validate_env_key(key, "manifest [env]")?;
+        if auto_port_vars.contains(&key.to_ascii_uppercase()) {
+            return Err(format!(
+                "manifest [env] key `{key}` collides with a service `auto_port_var`"
+            ));
         }
     }
 
@@ -238,10 +257,13 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
             return Err(format!("duplicate probe id `{}`", probe.id()));
         }
         match probe {
-            ProbeSpec::Command {
-                cwd: Some(cwd), id, ..
-            } => {
-                validate_relative_path(cwd, &format!("probe `{id}` cwd"))?;
+            ProbeSpec::Command { cwd, env, id, .. } => {
+                if let Some(cwd) = cwd {
+                    validate_relative_path(cwd, &format!("probe `{id}` cwd"))?;
+                }
+                for key in env.keys() {
+                    validate_env_key(key, &format!("probe `{id}` env"))?;
+                }
             }
             ProbeSpec::RestartService { id, service } => {
                 if !service_names.contains(service.as_str()) {
@@ -258,6 +280,43 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Rejects dangerous dynamic-loader / shell-hook / reserved riff environment variables
+/// inside `.riff/verify.toml` so harnesses cannot hijack process loading or riff state.
+pub fn validate_env_key(key: &str, scope: &str) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
+        return Err(format!("invalid env var name `{key}` in {scope}"));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let forbidden_exact = [
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "RIFF_HOME",
+        "RIFF_VERIFY_SCRATCH",
+        "RIFF_WORKSPACE_ROOT",
+        "RIFF_VERIFY_RUN",
+        "RIFF_CHROME_BIN",
+        "TLA2TOOLS",
+    ];
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || forbidden_exact.contains(&upper.as_str())
+    {
+        return Err(format!(
+            "forbidden or reserved environment variable `{key}` in {scope}"
+        ));
     }
     Ok(())
 }
@@ -303,7 +362,8 @@ pub fn validate_loopback_url(raw: &str) -> Result<Url, String> {
 }
 
 pub fn validate_loopback_tcp_addr(raw: &str) -> Result<String, String> {
-    let url = Url::parse(&format!("http://{raw}"))
+    // Use non-special `tcp://` scheme so `Url::port()` does not strip default port 80.
+    let url = Url::parse(&format!("tcp://{raw}"))
         .map_err(|e| format!("invalid TCP address `{raw}`: {e}"))?;
     let Some(host) = url.host_str() else {
         return Err(format!("TCP address `{raw}` has no host"));
@@ -333,17 +393,19 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end) = input[i + 2..].find('}') {
-                let key = &input[i + 2..i + 2 + end];
-                if let Some(val) = vars.get(key) {
-                    out.push_str(val);
-                } else {
-                    out.push_str(&input[i..i + 3 + end]);
-                }
-                i += 3 + end;
-                continue;
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(end) = input[i + 2..].find('}')
+        {
+            let key = &input[i + 2..i + 2 + end];
+            if let Some(val) = vars.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&input[i..i + 3 + end]);
             }
+            i += 3 + end;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
@@ -433,6 +495,26 @@ mod tests {
         assert!(validate_loopback_url("file:///etc/passwd").is_err());
         assert!(validate_loopback_tcp_addr("192.168.1.1:6379").is_err());
         assert!(validate_loopback_tcp_addr("127.0.0.1:6379").is_ok());
+        assert_eq!(
+            validate_loopback_tcp_addr("127.0.0.1:80").unwrap(),
+            "127.0.0.1:80"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_dangerous_and_reserved_env_vars() {
+        for bad in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "RIFF_HOME",
+            "GIT_SSH_COMMAND",
+        ] {
+            let src = format!(
+                "version = 1\n[env]\n{bad} = \"x\"\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n"
+            );
+            assert!(parse_manifest(&src).is_err(), "{bad} should be rejected");
+        }
     }
 
     #[test]

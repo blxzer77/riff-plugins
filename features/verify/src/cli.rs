@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use riff_core::workspace::{compute_digest, resolve_workspace_root};
+use riff_core::workspace::{compute_digest, ensure_no_symlink_components, resolve_workspace_root};
 
-use crate::contract::{contract_toml_path, evaluate_contract, parse_contract, starter_contract};
-use crate::evidence::{EvidenceReceipt, Verdict, read_latest_receipt};
+use crate::contract::{
+    CONTRACT_REL_PATH, contract_toml_path, evaluate_contract_with_receipt_error, parse_contract,
+    starter_contract,
+};
+use crate::evidence::{EvidenceReceipt, Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::gate::{GateDecision, GateStage, evaluate_gate, install_git_pre_commit_hook};
-use crate::harness::{detect_starter_manifest, parse_manifest, verify_toml_path};
+use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
 use crate::insights::{build_insights, render_insights_markdown};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
 use crate::trust::{
@@ -79,6 +82,8 @@ pub struct VerifyStatusPayload {
     pub contract_present: bool,
     pub receipt_fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_receipt: Option<EvidenceReceipt>,
 }
 
@@ -87,19 +92,28 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
     let snap = compute_digest(&root)?;
     let vpath = verify_toml_path(&root);
     let harness_bytes = std::fs::read(&vpath).ok();
-    let (harness_present, harness_trusted, harness_trust_error) = match harness_bytes {
-        None => (false, false, None),
-        Some(bytes) => match check_verify_trust(&root, &bytes) {
-            Ok(_) => (true, true, None),
-            Err(e) => (true, false, Some(e.to_string())),
-        },
-    };
+    let (harness_present, harness_trusted, harness_trust_error, expected_harness_sha) =
+        match harness_bytes {
+            None => (false, false, None, None),
+            Some(bytes) => match check_verify_trust(&root, &bytes) {
+                Ok(sha) => (true, true, None, Some(sha)),
+                Err(e) => (true, false, Some(e.to_string()), None),
+            },
+        };
     let contract_present =
         contract_toml_path(&root).is_file() || check_contract_lock(&root, None).is_err();
-    let latest = read_latest_receipt(&root);
-    let receipt_fresh = latest
-        .as_ref()
-        .is_some_and(|r| r.workspace_digest == snap.digest && r.verdict == Verdict::Pass);
+    let (latest, receipt_error) = match load_verified_latest_receipt(&root) {
+        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(err) => (None, Some(err)),
+    };
+    let receipt_fresh = latest.as_ref().is_some_and(|r| {
+        r.workspace_digest == snap.digest
+            && r.verdict == Verdict::Pass
+            && expected_harness_sha
+                .as_deref()
+                .is_none_or(|sha| r.harness_sha256 == sha)
+    });
 
     Ok(VerifyStatusPayload {
         workspace_root: root.display().to_string(),
@@ -110,6 +124,7 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
         harness_trust_error,
         contract_present,
         receipt_fresh,
+        receipt_error,
         latest_receipt: latest,
     })
 }
@@ -166,8 +181,14 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
 
     match sub {
         "init" => {
-            let path = contract_toml_path(&root);
-            if path.exists() && !flags.force {
+            let path = match ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH)) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("riff contract init: {e}");
+                    return 1;
+                }
+            };
+            if std::fs::symlink_metadata(&path).is_ok() && !flags.force {
                 eprintln!(
                     "riff contract init: {} already exists (pass `--force` to overwrite)",
                     path.display()
@@ -254,9 +275,14 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                     return 1;
                 }
             };
-            let receipt = read_latest_receipt(&root);
-            let require_probes = verify_toml_path(&root).is_file();
-            let report = evaluate_contract(&snap, receipt.as_ref(), require_probes);
+            let verified = load_verified_latest_receipt(&root);
+            let (receipt_opt, receipt_err) = match &verified {
+                VerifiedReceipt::Valid(r) => (Some(r), None),
+                VerifiedReceipt::Missing => (None, None),
+                VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
+            };
+            let report =
+                evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
             if flags.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else if !report.present {
@@ -421,8 +447,14 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
 
 fn cmd_verify_init(cwd: &Path, flags: &CommonFlags) -> i32 {
     let root = resolve_workspace_root(cwd);
-    let path = verify_toml_path(&root);
-    if path.exists() && !flags.force {
+    let path = match ensure_no_symlink_components(&root, Path::new(VERIFY_REL_PATH)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("riff verify init: {e}");
+            return 1;
+        }
+    };
+    if std::fs::symlink_metadata(&path).is_ok() && !flags.force {
         eprintln!(
             "riff verify init: {} already exists (pass `--force` to overwrite)",
             path.display()
@@ -581,9 +613,19 @@ pub fn mcp_contract_check(cwd: &Path) -> Result<Value, String> {
     let _ = load_optional_config();
     let root = resolve_workspace_root(cwd);
     let snap = compute_digest(&root)?;
-    let receipt = read_latest_receipt(&root);
-    let require_probes = verify_toml_path(&root).is_file();
-    let report = evaluate_contract(&snap, receipt.as_ref(), require_probes);
+    let verified = load_verified_latest_receipt(&root);
+    let (receipt_opt, receipt_err) = match &verified {
+        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
+    };
+    let report = evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+pub fn mcp_insights(cwd: Option<&Path>) -> Result<Value, String> {
+    let _ = load_optional_config();
+    let report = build_insights(cwd);
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 

@@ -5,16 +5,18 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use riff_core::workspace::ensure_confined_path;
 
 use crate::browser::{BrowserOutcome, BrowserProbeRequest, run_browser_dom_probe};
 use crate::evidence::ProbeReceipt;
 use crate::harness::{ProbeSpec, interpolate, validate_loopback_url};
 use crate::process::{
-    ManagedService, build_loopback_http_client, run_command_bounded, tcp_connect_loopback,
+    ManagedService, build_loopback_http_client, resolve_env_map, run_argv_bounded,
+    run_command_bounded, sanitize_filename_token, tcp_connect_loopback,
 };
 
 pub struct ProbeContext<'a> {
@@ -120,12 +122,19 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             json_pointer_equals,
         ),
         ProbeSpec::Sqlite {
+            id,
             db_path,
             sql,
             expect_contains,
             expect_equals,
-            ..
-        } => exec_sqlite(ctx, db_path, sql, expect_contains, expect_equals.as_deref()),
+        } => exec_sqlite(
+            ctx,
+            id,
+            db_path,
+            sql,
+            expect_contains,
+            expect_equals.as_deref(),
+        ),
         ProbeSpec::RestartService { service, .. } => exec_restart_service(ctx, service),
         ProbeSpec::BrowserDom {
             url,
@@ -228,15 +237,23 @@ fn exec_command(
     timeout: Duration,
     label: &str,
 ) -> ProbeOutcome {
-    let expanded_cmd = interpolate(cmd, ctx.vars);
+    let merged_env = resolve_env_map(ctx.vars, env);
+    let expanded_cmd = interpolate(cmd, &merged_env);
     let run_cwd = match cwd {
-        Some(rel) => ctx.workspace_root.join(interpolate(rel, ctx.vars)),
+        Some(rel) => {
+            let expanded_rel = interpolate(rel, &merged_env);
+            match ensure_confined_path(ctx.workspace_root, Path::new(&expanded_rel)) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ProbeOutcome::Fail {
+                        summary: e,
+                        stderr: None,
+                    };
+                }
+            }
+        }
         None => ctx.workspace_root.to_path_buf(),
     };
-    let mut merged_env = ctx.vars.clone();
-    for (k, v) in env {
-        merged_env.insert(k.clone(), interpolate(v, ctx.vars));
-    }
 
     let outcome = match run_command_bounded(
         &expanded_cmd,
@@ -276,7 +293,7 @@ fn exec_command(
     }
 
     for needle in stdout_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = interpolate(needle, &merged_env);
         if !outcome.stdout.contains(&exp) {
             return ProbeOutcome::Fail {
                 summary: format!("stdout missing expected substring `{exp}`"),
@@ -285,7 +302,7 @@ fn exec_command(
         }
     }
     for needle in stdout_not_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = interpolate(needle, &merged_env);
         if outcome.stdout.contains(&exp) {
             return ProbeOutcome::Fail {
                 summary: format!("stdout contained forbidden substring `{exp}`"),
@@ -294,7 +311,7 @@ fn exec_command(
         }
     }
     for needle in stderr_not_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = interpolate(needle, &merged_env);
         if outcome.stderr.contains(&exp) {
             return ProbeOutcome::Fail {
                 summary: format!("stderr contained forbidden substring `{exp}`"),
@@ -381,6 +398,12 @@ fn exec_http(
 
         let mut req = client.request(method, current_url.clone());
         for (k, v) in headers {
+            if !include_payload
+                && (k.eq_ignore_ascii_case("content-type")
+                    || k.eq_ignore_ascii_case("content-length"))
+            {
+                continue;
+            }
             req = req.header(k.as_str(), interpolate(v, ctx.vars));
         }
         if let Some(jar_name) = cookie_jar
@@ -418,16 +441,31 @@ fn exec_http(
         if let Some(jar_name) = cookie_jar {
             let jar = ctx.cookie_jars.entry(jar_name.to_string()).or_default();
             for val in resp.headers().get_all("set-cookie") {
-                if let Ok(raw_cookie) = val.to_str()
-                    && let Some(first_pair) = raw_cookie.split(';').next()
-                    && let Some((ck, cv)) = first_pair.split_once('=')
-                {
-                    let key = ck.trim().to_string();
-                    let val = cv.trim().to_string();
-                    if val.is_empty() {
-                        jar.remove(&key);
-                    } else {
-                        jar.insert(key, val);
+                if let Ok(raw_cookie) = val.to_str() {
+                    let mut parts = raw_cookie.split(';');
+                    if let Some(first_pair) = parts.next()
+                        && let Some((ck, cv)) = first_pair.split_once('=')
+                    {
+                        let key = ck.trim().to_string();
+                        let val = cv.trim().to_string();
+                        let unquoted = val.trim_matches('"');
+                        let expired_by_attr = parts.any(|attr| {
+                            let a = attr.trim();
+                            if let Some((ak, av)) = a.split_once('=') {
+                                if ak.trim().eq_ignore_ascii_case("max-age") {
+                                    return av.trim().parse::<i64>().is_ok_and(|n| n <= 0);
+                                }
+                                if ak.trim().eq_ignore_ascii_case("expires") {
+                                    return av.contains("1970");
+                                }
+                            }
+                            false
+                        });
+                        if unquoted.is_empty() || expired_by_attr {
+                            jar.remove(&key);
+                        } else {
+                            jar.insert(key, val);
+                        }
                     }
                 }
             }
@@ -440,43 +478,55 @@ fn exec_http(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
-        if follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = location {
-                hops += 1;
-                if hops > 5 {
+        if follow_redirects
+            && matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = location
+        {
+            hops += 1;
+            if hops > 5 {
+                return ProbeOutcome::Fail {
+                    summary: format!("HTTP `{expanded_url}` exceeded 5 redirects"),
+                    stderr: None,
+                };
+            }
+            let next = match current_url.join(&loc) {
+                Ok(u) => u,
+                Err(e) => {
                     return ProbeOutcome::Fail {
-                        summary: format!("HTTP `{expanded_url}` exceeded 5 redirects"),
+                        summary: format!("invalid redirect Location `{loc}`: {e}"),
                         stderr: None,
                     };
                 }
-                let next = match current_url.join(&loc) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        return ProbeOutcome::Fail {
-                            summary: format!("invalid redirect Location `{loc}`: {e}"),
-                            stderr: None,
-                        };
-                    }
-                };
-                current_url = match validate_loopback_url(next.as_str()) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        return ProbeOutcome::Fail {
-                            summary: format!("redirect blocked: {e}"),
-                            stderr: None,
-                        };
-                    }
-                };
-                if matches!(status, 301 | 302 | 303) {
-                    current_method = "GET".into();
-                    include_payload = false;
+            };
+            current_url = match validate_loopback_url(next.as_str()) {
+                Ok(u) => u,
+                Err(e) => {
+                    return ProbeOutcome::Fail {
+                        summary: format!("redirect blocked: {e}"),
+                        stderr: None,
+                    };
                 }
-                continue;
+            };
+            if matches!(status, 301..=303) {
+                if current_method != "HEAD" {
+                    current_method = "GET".into();
+                }
+                include_payload = false;
             }
+            continue;
         }
 
-        let text =
-            riff_core::runtime::block_on(async move { resp.text().await }).unwrap_or_default();
+        let text = match riff_core::runtime::block_on(async move { resp.text().await }) {
+            Ok(t) => t,
+            Err(e) => {
+                return ProbeOutcome::Fail {
+                    summary: format!(
+                        "HTTP body read failed ({current_method} `{current_url}`): {e}"
+                    ),
+                    stderr: None,
+                };
+            }
+        };
         break (status, text);
     };
 
@@ -574,13 +624,56 @@ fn exec_tcp(
 
     if let Some(needle) = expect_contains {
         let exp = interpolate(needle, ctx.vars);
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let text = String::from_utf8_lossy(&buf[..n]);
-        if !text.contains(&exp) {
+        let deadline = Instant::now() + timeout;
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut read_err: Option<String> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                read_err = Some(format!("timed out after {}ms", timeout.as_millis()));
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(200))));
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&chunk[..n]);
+                    if String::from_utf8_lossy(&collected).contains(&exp) {
+                        break;
+                    }
+                    if collected.len() >= 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    read_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&collected);
+        if !text.contains(&exp) || (exp.is_empty() && read_err.is_some()) {
+            let detail = match read_err {
+                Some(err) if text.is_empty() => err,
+                Some(err) => format!("{err}; received: {}", truncate_str(&text, 512)),
+                None => truncate_str(&text, 512),
+            };
             return ProbeOutcome::Fail {
                 summary: format!("TCP response from `{expanded_addr}` missing `{exp}`"),
-                stderr: Some(truncate_str(&text, 512)),
+                stderr: Some(detail),
             };
         }
     }
@@ -600,10 +693,14 @@ fn exec_file(
     json_pointer_equals: &BTreeMap<String, Value>,
 ) -> ProbeOutcome {
     let expanded = interpolate(rel_path, ctx.vars);
-    let full = if Path::new(&expanded).is_absolute() {
-        Path::new(&expanded).to_path_buf()
-    } else {
-        ctx.workspace_root.join(&expanded)
+    let full = match ensure_confined_path(ctx.workspace_root, Path::new(&expanded)) {
+        Ok(p) => p,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
     };
 
     let exists = full.exists();
@@ -685,16 +782,21 @@ fn exec_file(
 
 fn exec_sqlite(
     ctx: &ProbeContext<'_>,
+    id: &str,
     db_path: &str,
     sql: &str,
     expect_contains: &[String],
     expect_equals: Option<&str>,
 ) -> ProbeOutcome {
     let expanded_db = interpolate(db_path, ctx.vars);
-    let full_db = if Path::new(&expanded_db).is_absolute() {
-        Path::new(&expanded_db).to_path_buf()
-    } else {
-        ctx.workspace_root.join(&expanded_db)
+    let full_db = match ensure_confined_path(ctx.workspace_root, Path::new(&expanded_db)) {
+        Ok(p) => p,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
     };
     if !full_db.is_file() {
         return ProbeOutcome::Fail {
@@ -703,46 +805,103 @@ fn exec_sqlite(
         };
     }
     let expanded_sql = interpolate(sql, ctx.vars);
+    if expanded_sql.trim_start().starts_with('.') {
+        return ProbeOutcome::Fail {
+            summary: format!(
+                "SQLite dot-commands are forbidden in `sqlite` probes (`{}`)",
+                truncate_str(expanded_sql.trim(), 60)
+            ),
+            stderr: None,
+        };
+    }
 
-    // Prefer `sqlite3` CLI when present; fall back to Python 3 stdlib `sqlite3`
-    // so hosts without the standalone `sqlite3` apt package still run natively.
-    let output = Command::new("sqlite3")
-        .arg(&full_db)
-        .arg(&expanded_sql)
-        .output()
-        .or_else(|_| {
-            let py = r#"
+    // Prefer `sqlite3 -readonly -safe` when present; fall back to read-only Python 3
+    // stdlib `sqlite3` URI mode (`?mode=ro` + `PRAGMA query_only = ON`) inside a
+    // timeout-bounded process group.
+    let outcome = if which_binary("sqlite3").is_some() {
+        let args = vec![
+            "-readonly".to_string(),
+            "-safe".to_string(),
+            "-cmd".to_string(),
+            ".timeout 5000".to_string(),
+            full_db.to_string_lossy().into_owned(),
+            expanded_sql.clone(),
+        ];
+        run_argv_bounded(
+            "sqlite3",
+            &args,
+            ctx.workspace_root,
+            ctx.vars,
+            ctx.scratch_dir,
+            id,
+            ctx.default_timeout,
+        )
+    } else if which_binary("python3").is_some() {
+        let py = r#"
 import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-cur = conn.execute(sys.argv[2])
-for row in cur.fetchall():
+from urllib.parse import quote
+db_uri = "file:" + quote(sys.argv[1], safe="/:") + "?mode=ro"
+conn = sqlite3.connect(db_uri, uri=True, timeout=5.0)
+conn.execute("PRAGMA query_only = ON")
+sql = sys.argv[2]
+parts = [p.strip() for p in sql.split(";") if p.strip()]
+rows = []
+for part in parts:
+    cur = conn.execute(part)
+    if cur.description is not None:
+        rows = cur.fetchall()
+for row in rows:
     print("|".join("" if v is None else str(v) for v in row))
 "#;
-            Command::new("python3")
-                .arg("-c")
-                .arg(py)
-                .arg(&full_db)
-                .arg(&expanded_sql)
-                .output()
-        });
+        let args = vec![
+            "-c".to_string(),
+            py.to_string(),
+            full_db.to_string_lossy().into_owned(),
+            expanded_sql.clone(),
+        ];
+        run_argv_bounded(
+            "python3",
+            &args,
+            ctx.workspace_root,
+            ctx.vars,
+            ctx.scratch_dir,
+            id,
+            ctx.default_timeout,
+        )
+    } else {
+        return ProbeOutcome::Blocked {
+            reason: "neither `sqlite3` nor `python3` available to query SQLite".into(),
+        };
+    };
 
-    let out = match output {
+    let out = match outcome {
         Ok(o) => o,
         Err(e) => {
-            return ProbeOutcome::Blocked {
-                reason: format!("neither `sqlite3` nor `python3` available to query SQLite: {e}"),
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
             };
         }
     };
 
-    if !out.status.success() {
+    if out.timed_out {
         return ProbeOutcome::Fail {
-            summary: format!("SQLite query failed on `{expanded_db}`"),
-            stderr: Some(String::from_utf8_lossy(&out.stderr).into_owned()),
+            summary: format!(
+                "SQLite query timed out after {}ms on `{expanded_db}`",
+                ctx.default_timeout.as_millis()
+            ),
+            stderr: Some(excerpt(&out.stderr, &out.stdout)),
         };
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.exit_code != Some(0) {
+        return ProbeOutcome::Fail {
+            summary: format!("SQLite query failed on `{expanded_db}`"),
+            stderr: Some(excerpt(&out.stderr, &out.stdout)),
+        };
+    }
+
+    let stdout = out.stdout.trim().to_string();
     if let Some(eq) = expect_equals {
         let exp = interpolate(eq, ctx.vars);
         if stdout != exp {
@@ -838,12 +997,19 @@ fn exec_browser_dom(
                 };
             }
 
-            let combined_surface = format!(
-                "{}\n{}\n{}",
-                eval_result.as_deref().unwrap_or(""),
-                post_reload_result.as_deref().unwrap_or(""),
-                html
-            );
+            // When `reload_after_eval` is enabled, judge `expect_contains` /
+            // `expect_not_contains` strictly on post-reload output & DOM so
+            // pre-reload `eval_result` cannot mask lost client persistence.
+            let combined_surface = if reload_after_eval {
+                format!("{}\n{}", post_reload_result.as_deref().unwrap_or(""), html)
+            } else {
+                format!(
+                    "{}\n{}\n{}",
+                    eval_result.as_deref().unwrap_or(""),
+                    post_reload_result.as_deref().unwrap_or(""),
+                    html
+                )
+            };
 
             for needle in expect_contains {
                 let exp = interpolate(needle, ctx.vars);
@@ -892,8 +1058,24 @@ fn exec_tla(
 ) -> ProbeOutcome {
     let spec_rel = interpolate(spec, ctx.vars);
     let cfg_rel = interpolate(config, ctx.vars);
-    let spec_path = ctx.workspace_root.join(&spec_rel);
-    let cfg_path = ctx.workspace_root.join(&cfg_rel);
+    let spec_path = match ensure_confined_path(ctx.workspace_root, Path::new(&spec_rel)) {
+        Ok(p) => p,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
+    };
+    let cfg_path = match ensure_confined_path(ctx.workspace_root, Path::new(&cfg_rel)) {
+        Ok(p) => p,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
+    };
     if !spec_path.is_file() {
         return ProbeOutcome::Fail {
             summary: format!("TLA+ spec `{spec_rel}` does not exist"),
@@ -916,32 +1098,58 @@ fn exec_tla(
             p.is_file().then_some(p)
         });
 
-    let metadir = ctx.scratch_dir.join(format!("tlc-{id}"));
-    let cmd_str = if let Some(jar_path) = jar {
-        format!(
-            "java -XX:+UseParallelGC -cp '{}' tlc2.TLC -workers {} -cleanup -metadir '{}' -config '{}' '{}'",
-            jar_path.display(),
-            workers.max(1),
-            metadir.display(),
-            cfg_path.display(),
-            spec_path.display()
+    let safe_id = sanitize_filename_token(id);
+    let metadir = ctx.scratch_dir.join(format!("tlc-{safe_id}"));
+    let (program, argv): (&str, Vec<String>) = if let Some(jar_path) =
+        jar.filter(|_| which_binary("java").is_some())
+    {
+        (
+            "java",
+            vec![
+                "-XX:+UseParallelGC".into(),
+                "-cp".into(),
+                jar_path.to_string_lossy().into_owned(),
+                "tlc2.TLC".into(),
+                "-workers".into(),
+                workers.max(1).to_string(),
+                "-cleanup".into(),
+                "-metadir".into(),
+                metadir.to_string_lossy().into_owned(),
+                "-config".into(),
+                cfg_path.to_string_lossy().into_owned(),
+                spec_path.to_string_lossy().into_owned(),
+            ],
         )
-    } else if Command::new("tlc").arg("-h").output().is_ok() {
-        format!(
-            "tlc -workers {} -cleanup -metadir '{}' -config '{}' '{}'",
-            workers.max(1),
-            metadir.display(),
-            cfg_path.display(),
-            spec_path.display()
+    } else if which_binary("tlc").is_some() {
+        (
+            "tlc",
+            vec![
+                "-workers".into(),
+                workers.max(1).to_string(),
+                "-cleanup".into(),
+                "-metadir".into(),
+                metadir.to_string_lossy().into_owned(),
+                "-config".into(),
+                cfg_path.to_string_lossy().into_owned(),
+                spec_path.to_string_lossy().into_owned(),
+            ],
         )
     } else {
         return ProbeOutcome::Blocked {
-            reason: "TLA+ model checker (`tla2tools.jar` / `tlc`) not installed".into(),
+            reason: "TLA+ model checker (`java` + `tla2tools.jar`, or `tlc`) not installed".into(),
         };
     };
 
     let spec_dir = spec_path.parent().unwrap_or(ctx.workspace_root);
-    match run_command_bounded(&cmd_str, spec_dir, ctx.vars, ctx.scratch_dir, id, timeout) {
+    match run_argv_bounded(
+        program,
+        &argv,
+        spec_dir,
+        ctx.vars,
+        ctx.scratch_dir,
+        id,
+        timeout,
+    ) {
         Err(e) => ProbeOutcome::Fail {
             summary: e,
             stderr: None,
@@ -968,6 +1176,26 @@ fn exec_tla(
             }
         }
     }
+}
+
+fn which_binary(name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let win_cand = dir.join(format!("{name}.{ext}"));
+                if win_cand.is_file() {
+                    return Some(win_cand);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn excerpt(stderr: &str, stdout: &str) -> String {

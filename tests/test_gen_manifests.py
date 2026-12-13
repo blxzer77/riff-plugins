@@ -78,13 +78,20 @@ class GeneratedManifests(unittest.TestCase):
         cc_hooks = json.loads(gen_manifests.claude_hooks(verify))["hooks"]
         self.assertIn("Stop", cc_hooks)
         self.assertIn("riff hook stop --agent claude-code", cc_hooks["Stop"][0]["hooks"][0]["command"])
+        self.assertIn("PreToolUse", cc_hooks)
+        self.assertEqual(cc_hooks["PreToolUse"][0]["matcher"], "Bash")
+        self.assertIn("riff hook pretooluse --agent claude-code", cc_hooks["PreToolUse"][0]["hooks"][0]["command"])
 
         mcp = json.loads(gen_manifests.claude_mcp(verify))["mcpServers"]
         self.assertEqual(mcp["riff"], {"command": "riff", "args": ["mcp"]})
 
+        ag_manifest = json.loads(gen_manifests.antigravity_manifest(self.source))
+        self.assertEqual(ag_manifest["name"], "riff-web")
+
         merged_ag = json.loads(gen_manifests.antigravity_hooks(gen_manifests.load_all()))
         self.assertEqual(set(merged_ag), {"riff-web", "riff-verify"})
-        self.assertIn("AfterAgent", merged_ag["riff-verify"])
+        self.assertEqual(merged_ag["riff-verify"]["Stop"][0]["command"], "riff hook stop --agent antigravity")
+        self.assertEqual(merged_ag["riff-verify"]["PreToolUse"][0]["matcher"], "run_command")
 
         merged_pkg = json.loads(gen_manifests.package_json(gen_manifests.load_all()))
         self.assertEqual(

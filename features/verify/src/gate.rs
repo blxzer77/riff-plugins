@@ -17,10 +17,10 @@ use riff_core::workspace::{
     resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
-use crate::contract::{contract_toml_path, evaluate_contract};
-use crate::evidence::{Verdict, read_latest_receipt};
+use crate::contract::{contract_toml_path, evaluate_contract_with_receipt_error};
+use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::harness::verify_toml_path;
-use crate::trust::check_contract_lock;
+use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -128,16 +128,56 @@ pub fn evaluate_gate(
         }
     };
 
-    let has_verify = verify_toml_path(&workspace_root).is_file();
+    let verify_path = verify_toml_path(&workspace_root);
+    let verify_bytes = std::fs::read(&verify_path).ok();
+    let prior_trusted_sha = trusted_harness_sha256(&workspace_root);
     let contract_path = contract_toml_path(&workspace_root);
     let contract_bytes = std::fs::read(&contract_path).ok();
     let contract_locked_or_present =
         contract_bytes.is_some() || check_contract_lock(&workspace_root, None).is_err();
 
-    // Unconfigured repositories are never broken by global host hooks unless
-    // `--require-harness` or `--stage ci` is requested, though diff-level test
-    // weakening is still inspected on dirty git diffs.
-    if !has_verify && !contract_locked_or_present && !require_harness && stage != GateStage::Ci {
+    // Trust-aware harness activation:
+    // - An untrusted `.riff/verify.toml` from a freshly cloned repo never blocks `Stop`
+    //   hooks (avoiding nagging users/agents to blindly trust untrusted repos).
+    // - Once trusted, modifying or deleting `.riff/verify.toml` keeps the gate active
+    //   so deleting the harness cannot silently disable delivery verification.
+    let (verify_active, verify_trust_violation, expected_harness_sha) = match (
+        verify_bytes.as_deref(),
+        prior_trusted_sha,
+    ) {
+        (Some(bytes), _) => match check_verify_trust(&workspace_root, bytes) {
+            Ok(sha) => (true, None, Some(sha)),
+            Err(TrustError::UntrustedHarness { .. }) => {
+                if require_harness || stage == GateStage::Ci {
+                    (
+                        true,
+                        Some(
+                            "`.riff/verify.toml` is not trusted yet; inspect it and run `riff verify trust`"
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                } else {
+                    (false, None, None)
+                }
+            }
+            Err(err) => (true, Some(err.to_string()), None),
+        },
+        (None, Some(trusted_sha)) => (
+            true,
+            Some(format!(
+                "previously trusted `.riff/verify.toml` (sha256={}) was deleted from workspace",
+                &trusted_sha[..trusted_sha.len().min(12)]
+            )),
+            Some(trusted_sha),
+        ),
+        (None, None) => (false, None, None),
+    };
+
+    // Unconfigured repositories (and untrusted harnesses on `Stop`) are never broken
+    // by global host hooks unless `--require-harness` or `--stage ci` is requested,
+    // though diff-level test weakening is still inspected on dirty git diffs.
+    if !verify_active && !contract_locked_or_present && !require_harness && stage != GateStage::Ci {
         if snapshot.is_git
             && !snapshot.changed_paths.is_empty()
             && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
@@ -162,12 +202,21 @@ pub fn evaluate_gate(
             }
         }
         return GateDecision::Allow {
-            note: "no `.riff/verify.toml` or `.riff/contract.toml` in workspace".into(),
+            note: if verify_bytes.is_some() {
+                "`.riff/verify.toml` is untrusted; Stop gate inactive until `riff verify trust`"
+                    .into()
+            } else {
+                "no `.riff/verify.toml` or `.riff/contract.toml` in workspace".into()
+            },
         };
     }
 
-    // Clean workspace with no active contract requires no stop-hook block.
-    if stage == GateStage::Stop && snapshot.changed_paths.is_empty() && !contract_locked_or_present
+    // Clean workspace with no active contract requires no stop-hook block (unless a
+    // previously trusted harness was deleted or tampered with).
+    if stage == GateStage::Stop
+        && snapshot.changed_paths.is_empty()
+        && !contract_locked_or_present
+        && verify_trust_violation.is_none()
     {
         return GateDecision::Allow {
             note: "workspace has no uncommitted changes".into(),
@@ -176,6 +225,7 @@ pub fn evaluate_gate(
 
     // Docs-only fast path when no contract requires probe criteria and only trivial docs changed.
     if !contract_locked_or_present
+        && verify_trust_violation.is_none()
         && !snapshot.changed_paths.is_empty()
         && classify_risk_tier_deterministic(&snapshot.changed_paths) == RiskTier::TrivialDocs
         && stage != GateStage::Ci
@@ -187,6 +237,11 @@ pub fn evaluate_gate(
 
     let mut reasons = Vec::new();
     let mut tags = Vec::new();
+
+    if let Some(trust_err) = verify_trust_violation {
+        tags.push("harness_trust_violation".into());
+        reasons.push(trust_err);
+    }
 
     // Pre-commit partial-staging & untracked-file integrity guard: ensures the
     // tree being committed is 100% identical to the verified working tree.
@@ -213,18 +268,36 @@ pub fn evaluate_gate(
         }
     }
 
-    let receipt = read_latest_receipt(&workspace_root);
+    let verified_receipt = load_verified_latest_receipt(&workspace_root);
+    let (receipt_opt, receipt_tamper_err) = match &verified_receipt {
+        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(err) => (None, Some(err.as_str())),
+    };
 
-    if has_verify || require_harness || stage == GateStage::Ci {
-        match &receipt {
-            None => {
+    if verify_active || require_harness || stage == GateStage::Ci {
+        match &verified_receipt {
+            VerifiedReceipt::Missing => {
                 tags.push("missing_evidence".into());
                 reasons.push(
                     "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing"
                         .into(),
                 );
             }
-            Some(rec) => {
+            VerifiedReceipt::Tampered(err) => {
+                tags.push("tampered_evidence".into());
+                reasons.push(err.clone());
+            }
+            VerifiedReceipt::Valid(rec) => {
+                if let Some(ref exp_sha) = expected_harness_sha
+                    && rec.harness_sha256 != *exp_sha
+                {
+                    tags.push("stale_evidence".into());
+                    reasons.push(
+                        "verification receipt was produced for an older `.riff/verify.toml`; re-run `riff verify`"
+                            .into(),
+                    );
+                }
                 if rec.workspace_digest != snapshot.digest {
                     tags.push("stale_evidence".into());
                     reasons.push(format!(
@@ -255,7 +328,8 @@ pub fn evaluate_gate(
     }
 
     if contract_locked_or_present {
-        let report = evaluate_contract(&snapshot, receipt.as_ref(), has_verify);
+        let report =
+            evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
         if !report.passed {
             tags.push("contract_violation".into());
             if !report.weakening_findings.is_empty() {
@@ -424,7 +498,7 @@ fn finalize_failure(
 
 pub const PRE_COMMIT_MARKER: &str = "# riff-verify-pre-commit:v1";
 
-pub fn install_git_pre_commit_hook(workspace_root: &Path, force: bool) -> Result<PathBuf, String> {
+pub fn resolve_git_pre_commit_hook_path(workspace_root: &Path) -> Result<PathBuf, String> {
     let git_dir_out = std::process::Command::new("git")
         .args([
             "-C",
@@ -448,11 +522,14 @@ pub fn install_git_pre_commit_hook(workspace_root: &Path, force: bool) -> Result
     } else {
         workspace_root.join(raw_git_dir)
     };
-    let hooks_dir = git_dir.join("hooks");
-    std::fs::create_dir_all(&hooks_dir)
-        .map_err(|e| format!("cannot create {}: {e}", hooks_dir.display()))?;
-    let hook_path = hooks_dir.join("pre-commit");
+    Ok(git_dir.join("hooks").join("pre-commit"))
+}
 
+pub fn check_git_pre_commit_hook_installable(
+    workspace_root: &Path,
+    force: bool,
+) -> Result<(PathBuf, bool), String> {
+    let hook_path = resolve_git_pre_commit_hook_path(workspace_root)?;
     if hook_path.exists() {
         let existing = std::fs::read_to_string(&hook_path).unwrap_or_default();
         if !existing.contains(PRE_COMMIT_MARKER) && !force {
@@ -461,6 +538,16 @@ pub fn install_git_pre_commit_hook(workspace_root: &Path, force: bool) -> Result
                 hook_path.display()
             ));
         }
+        return Ok((hook_path, existing.contains(PRE_COMMIT_MARKER)));
+    }
+    Ok((hook_path, false))
+}
+
+pub fn install_git_pre_commit_hook(workspace_root: &Path, force: bool) -> Result<PathBuf, String> {
+    let (hook_path, _) = check_git_pre_commit_hook_installable(workspace_root, force)?;
+    if let Some(hooks_dir) = hook_path.parent() {
+        std::fs::create_dir_all(hooks_dir)
+            .map_err(|e| format!("cannot create {}: {e}", hooks_dir.display()))?;
     }
 
     let script =

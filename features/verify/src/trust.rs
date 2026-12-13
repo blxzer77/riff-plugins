@@ -36,6 +36,14 @@ pub struct WorkspaceTrust {
     pub contract_toml_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_locked_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_harness_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_verdict: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +98,63 @@ pub fn check_verify_trust(
         }),
         Some(_) => Ok(actual),
     }
+}
+
+pub fn trusted_harness_sha256(workspace_root: &Path) -> Option<String> {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    ledger
+        .workspaces
+        .get(&key)
+        .and_then(|w| w.verify_toml_sha256.clone())
+}
+
+pub fn record_verified_receipt(
+    workspace_root: &Path,
+    receipt_bytes: &[u8],
+    workspace_digest: &str,
+    harness_sha256: &str,
+    verdict: &str,
+) -> std::io::Result<String> {
+    let receipt_sha = sha256_hex(receipt_bytes);
+    let key = canonical_key(workspace_root);
+    let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    let entry = ledger.value.workspaces.entry(key).or_default();
+    entry.latest_receipt_sha256 = Some(receipt_sha.clone());
+    entry.latest_receipt_digest = Some(workspace_digest.to_string());
+    entry.latest_receipt_harness_sha256 = Some(harness_sha256.to_string());
+    entry.latest_receipt_verdict = Some(verdict.to_string());
+    ledger.store()?;
+    Ok(receipt_sha)
+}
+
+pub fn verify_receipt_authenticity(
+    workspace_root: &Path,
+    receipt_bytes: &[u8],
+    workspace_digest: &str,
+    harness_sha256: &str,
+    verdict: &str,
+) -> Result<(), String> {
+    let actual_sha = sha256_hex(receipt_bytes);
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    let Some(entry) = ledger.workspaces.get(&key) else {
+        return Err(
+            "`.riff/evidence/latest.json` is not recorded in $RIFF_HOME receipt ledger (re-run `riff verify`)"
+                .into(),
+        );
+    };
+    if entry.latest_receipt_sha256.as_deref() != Some(actual_sha.as_str())
+        || entry.latest_receipt_digest.as_deref() != Some(workspace_digest)
+        || entry.latest_receipt_harness_sha256.as_deref() != Some(harness_sha256)
+        || entry.latest_receipt_verdict.as_deref() != Some(verdict)
+    {
+        return Err(
+            "`.riff/evidence/latest.json` does not match the $RIFF_HOME verified receipt ledger (possible workspace tampering; re-run `riff verify`)"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn lock_contract_toml(workspace_root: &Path, contract_bytes: &[u8]) -> std::io::Result<String> {

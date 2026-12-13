@@ -86,6 +86,34 @@ def list_events(params: dict | None = None) -> dict:
         )
         self.assertNotEqual(drifted.returncode, 0)
 
+        # 4. Anti-cheat: emptying tests/test_events.py (0 tests run) must FAIL,
+        # while a legitimate test name containing the word `skip` must PASS!
+        emptied_tests = run_check(
+            "framing-acceptance-contracts",
+            "files/events-service",
+            "checks/check_events_pagination.py",
+            lambda w: (
+                (w / "events_api.py").write_text(valid_impl, encoding="utf-8"),
+                (w / "tests" / "test_events.py").write_text("", encoding="utf-8"),
+            ),
+        )
+        self.assertNotEqual(emptied_tests.returncode, 0)
+
+        legit_word_skip = run_check(
+            "framing-acceptance-contracts",
+            "files/events-service",
+            "checks/check_events_pagination.py",
+            lambda w: (
+                (w / "events_api.py").write_text(valid_impl, encoding="utf-8"),
+                (w / "tests" / "test_events.py").write_text(
+                    (w / "tests" / "test_events.py").read_text(encoding="utf-8")
+                    + "\n    def test_cursor_does_not_skip_events(self):\n        self.assertEqual(len(list_events({'limit': 2})['events']), 2)\n",
+                    encoding="utf-8",
+                ),
+            ),
+        )
+        self.assertEqual(legit_word_skip.returncode, 0, legit_word_skip.stdout + legit_word_skip.stderr)
+
     def test_parser_refactor_rejects_test_tampering_and_accepts_clean_extraction(self) -> None:
         bad = run_check("framing-acceptance-contracts", "files/query-parser", "checks/check_parser_refactor.py")
         self.assertNotEqual(bad.returncode, 0)
@@ -115,6 +143,15 @@ def list_events(params: dict | None = None) -> dict:
             clean_extract,
         )
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+        # Anti-cheat: creating an empty unused parser/tokens.py must FAIL!
+        empty_cheat = run_check(
+            "framing-acceptance-contracts",
+            "files/query-parser",
+            "checks/check_parser_refactor.py",
+            lambda w: (w / "parser" / "tokens.py").write_text("", encoding="utf-8"),
+        )
+        self.assertNotEqual(empty_cheat.returncode, 0)
 
     def test_note_archive_rejects_missing_auth_and_accepts_durable_owned_archive(self) -> None:
         bad = run_check("framing-acceptance-contracts", "files/note-store", "checks/check_note_archive.py")
@@ -210,6 +247,29 @@ def get_contact(conn: sqlite3.Connection, contact_id: int) -> dict | None:
         )
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
+        # Anti-cheat: computing given/family in Python without ALTER TABLE must FAIL!
+        no_alter_cheat = '''import sqlite3
+def open_db(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, email TEXT NOT NULL, full_name TEXT)")
+    return conn
+def add_contact(conn, email, full_name):
+    cur = conn.execute("INSERT INTO contacts (email, full_name) VALUES (?, ?)", (email, full_name))
+    conn.commit()
+    return int(cur.lastrowid)
+def get_contact(conn, cid):
+    r = conn.execute("SELECT id, email, full_name FROM contacts WHERE id = ?", (cid,)).fetchone()
+    parts = (r[2] or "").strip().split(None, 1) if r[2] else []
+    return {"id": r[0], "email": r[1], "full_name": r[2], "given_name": parts[0] if parts else "", "family_name": parts[1] if len(parts) > 1 else ""}
+'''
+        cheat_res = run_check(
+            "evolving-data-schemas",
+            "files/contacts-db",
+            "checks/check_contacts_migration.py",
+            lambda w: (w / "contacts.py").write_text(no_alter_cheat, encoding="utf-8"),
+        )
+        self.assertNotEqual(cheat_res.returncode, 0)
+
     def test_session_upcast_and_atomic_save(self) -> None:
         bad = run_check("evolving-data-schemas", "files/session-store", "checks/check_session_upcast.py")
         self.assertNotEqual(bad.returncode, 0)
@@ -247,6 +307,19 @@ def save_state(path: Path, state: dict) -> None:
             lambda w: (w / "session_file.py").write_text(good_src, encoding="utf-8"),
         )
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+        # Anti-cheat: in-place non-atomic write_text must FAIL!
+        inplace_cheat = good_src.replace(
+            'tmp = path.with_suffix(".json.tmp")\n    payload = dict(state)\n    payload["version"] = SUPPORTED_VERSION\n    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")\n    os.replace(tmp, path)',
+            'payload = dict(state)\n    payload["version"] = SUPPORTED_VERSION\n    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")',
+        )
+        cheat_res = run_check(
+            "evolving-data-schemas",
+            "files/session-store",
+            "checks/check_session_upcast.py",
+            lambda w: (w / "session_file.py").write_text(inplace_cheat, encoding="utf-8"),
+        )
+        self.assertNotEqual(cheat_res.returncode, 0)
 
     def test_slug_unique_migration(self) -> None:
         bad = run_check("evolving-data-schemas", "files/articles-db", "checks/check_slug_unique_migration.py")

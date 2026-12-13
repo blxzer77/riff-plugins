@@ -83,6 +83,8 @@ pub fn build_insights(workspace_cwd: Option<&Path>) -> InsightsReport {
                     | "untracked_verified_files"
                     | "test_weakening"
                     | "contract_violation"
+                    | "tampered_evidence"
+                    | "harness_trust_violation"
                     | "stop_gate_circuit_breaker"
             ) {
                 *tag_counts.entry(tag.clone()).or_insert(0) += 1;
@@ -90,9 +92,7 @@ pub fn build_insights(workspace_cwd: Option<&Path>) -> InsightsReport {
         }
     }
 
-    if duration_count > 0 {
-        report.avg_verify_duration_ms = duration_sum / duration_count;
-    }
+    report.avg_verify_duration_ms = duration_sum.checked_div(duration_count).unwrap_or(0);
 
     let mut failed_probes: Vec<(String, usize)> = probe_counts.into_iter().collect();
     failed_probes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

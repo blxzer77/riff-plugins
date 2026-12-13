@@ -84,22 +84,24 @@ pub fn try_record_event(event: TelemetryEvent) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(&clean).map_err(std::io::Error::other)?;
     line.push(b'\n');
 
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    set_private(&path);
-    file.write_all(&line)?;
+    let file_len = {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        set_private(&path);
+        file.write_all(&line)?;
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
 
-    // Compact oversized logs (> 4 MiB) keeping records within retention window.
-    if let Ok(meta) = file.metadata()
-        && meta.len() > 4 * 1024 * 1024
-    {
+    // Compact oversized logs (> 4 MiB) keeping records within retention window,
+    // capped to the newest 2 MiB so subsequent writes do not compact every call.
+    if file_len > 4 * 1024 * 1024 {
         let retention_days = crate::runtime::config()
             .and_then(|c| c.verify.as_ref().map(|v| v.telemetry_retention_days()))
             .unwrap_or(30);
         let cutoff = unix_now().saturating_sub(u64::from(retention_days) * 86_400);
-        let _ = compact_events(&path, cutoff);
+        let _ = compact_events(&path, cutoff, 2 * 1024 * 1024);
     }
     Ok(())
 }
@@ -127,22 +129,49 @@ pub fn read_events(workspace_filter: Option<&str>) -> Vec<TelemetryEvent> {
     out
 }
 
-fn compact_events(path: &Path, cutoff_unix: u64) -> std::io::Result<()> {
-    let kept: Vec<TelemetryEvent> = read_events(None)
+fn compact_events(path: &Path, cutoff_unix: u64, max_retained_bytes: usize) -> std::io::Result<()> {
+    let mut kept_lines: Vec<Vec<u8>> = read_events(None)
         .into_iter()
         .filter(|e| e.timestamp_unix >= cutoff_unix)
+        .filter_map(|ev| {
+            let mut line = serde_json::to_vec(&ev).ok()?;
+            line.push(b'\n');
+            Some(line)
+        })
         .collect();
+
+    // Trim oldest entries if recent events alone still exceed max_retained_bytes.
+    let mut total_bytes = 0usize;
+    let mut start_idx = kept_lines.len();
+    while start_idx > 0 {
+        let next_len = kept_lines[start_idx - 1].len();
+        if total_bytes + next_len > max_retained_bytes && start_idx < kept_lines.len() {
+            break;
+        }
+        total_bytes += next_len;
+        start_idx -= 1;
+    }
+    let slice = kept_lines.split_off(start_idx);
+
     let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut out = std::fs::File::create(&temp)?;
         set_private(&temp);
-        for ev in kept {
-            let mut line = serde_json::to_vec(&ev).map_err(std::io::Error::other)?;
-            line.push(b'\n');
+        for line in slice {
             out.write_all(&line)?;
         }
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
     }
-    std::fs::rename(&temp, path)
+    if let Err(e) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

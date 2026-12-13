@@ -90,6 +90,141 @@ pub fn resolve_workspace_root(start: &Path) -> PathBuf {
     canonical_start
 }
 
+/// Validates that no path component of `rel_path` (neither intermediate directories
+/// nor the leaf file, including dangling symlinks) under `root` is a symlink, and
+/// that `rel_path` contains no `..` or absolute components.
+pub fn ensure_no_symlink_components(root: &Path, rel_path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "refusing absolute path `{}` outside workspace `{}`",
+            rel_path.display(),
+            root.display()
+        ));
+    }
+    let mut cursor = root.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "refusing symlink path component `{}` inside workspace",
+                            cursor.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("cannot inspect `{}`: {e}", cursor.display()));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "path `{}` cannot traverse outside workspace `{}`",
+                    rel_path.display(),
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+/// Ensures an existing or candidate path resolves strictly inside `workspace_root`
+/// (rejecting `..` traversal and symlinks that point outside `workspace_root`).
+pub fn ensure_confined_path(workspace_root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("cannot canonicalize workspace root: {e}"))?;
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canon_root.join(candidate)
+    };
+    if let Ok(canon_target) = std::fs::canonicalize(&joined) {
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "path `{}` escapes workspace root `{}`",
+                candidate.display(),
+                canon_root.display()
+            ));
+        }
+        return Ok(canon_target);
+    }
+    // Target does not exist yet: canonicalize the deepest existing ancestor and
+    // verify the remaining suffix has no parent-dir escapes or symlinks.
+    let mut ancestor = joined.as_path();
+    let mut suffix_parts = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return Err(format!(
+                "path `{}` has no existing ancestor inside workspace",
+                candidate.display()
+            ));
+        };
+        if name == ".." {
+            return Err(format!(
+                "path `{}` escapes workspace root",
+                candidate.display()
+            ));
+        }
+        suffix_parts.push(name.to_os_string());
+        ancestor = ancestor.parent().ok_or_else(|| {
+            format!(
+                "path `{}` escapes workspace root `{}`",
+                candidate.display(),
+                canon_root.display()
+            )
+        })?;
+    }
+    let canon_ancestor = std::fs::canonicalize(ancestor)
+        .map_err(|e| format!("cannot canonicalize `{}`: {e}", ancestor.display()))?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(format!(
+            "path `{}` escapes workspace root `{}`",
+            candidate.display(),
+            canon_root.display()
+        ));
+    }
+    let mut rebuilt = canon_ancestor;
+    for part in suffix_parts.into_iter().rev() {
+        rebuilt.push(part);
+        if let Ok(meta) = std::fs::symlink_metadata(&rebuilt)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing symlink `{}` escaping workspace validation",
+                rebuilt.display()
+            ));
+        }
+    }
+    Ok(rebuilt)
+}
+
+pub fn validate_git_ref(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("git base_ref cannot be empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid git base_ref `{trimmed}`: must not start with `-`"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(format!(
+            "invalid git base_ref `{trimmed}`: must not contain whitespace or control characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
 fn git_cmd(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new("git")
         .arg("--no-optional-locks")
@@ -113,7 +248,29 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
 
-    if git_toplevel.as_deref() != Some(root.as_path()) {
+    let Some(toplevel) = git_toplevel else {
+        return compute_non_git_digest(root, false, None);
+    };
+    let Ok(sub_rel_path) = root.strip_prefix(&toplevel) else {
+        return compute_non_git_digest(root, false, None);
+    };
+    let sub_prefix = {
+        let s = sub_rel_path.to_string_lossy().replace('\\', "/");
+        if s.is_empty() || s == "." {
+            String::new()
+        } else {
+            format!("{}/", s.trim_matches('/'))
+        }
+    };
+
+    // If a nested `.riff/` directory lives inside a gitignored path (such as
+    // `target/` or `.workspace/`), treat it as an isolated non-git workspace
+    // rather than an empty slice of the parent Git repository.
+    if !sub_prefix.is_empty()
+        && git_cmd(&root, &["check-ignore", "-q", "."])
+            .ok()
+            .is_some_and(|o| o.status.success())
+    {
         return compute_non_git_digest(root, false, None);
     }
 
@@ -123,23 +280,45 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let git_tree = git_cmd(&root, &["rev-parse", "HEAD^{tree}"])
+    let tree_spec = if sub_prefix.is_empty() {
+        "HEAD^{tree}".to_string()
+    } else {
+        format!("HEAD^{{tree}}:{}", sub_prefix.trim_end_matches('/'))
+    };
+    let git_tree = git_cmd(&root, &["rev-parse", "--verify", &tree_spec])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if !sub_prefix.is_empty() && git_head.is_some() {
+                Some(format!("SUBPROJECT_UNTRACKED:{sub_prefix}"))
+            } else {
+                None
+            }
+        });
 
-    let status_out = git_cmd(
-        &root,
+    let status_args: &[&str] = if sub_prefix.is_empty() {
         &[
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--no-renames",
-        ],
-    )
-    .map_err(|e| format!("failed to run git status: {e}"))?;
+        ]
+    } else {
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            ".",
+        ]
+    };
+    let status_out =
+        git_cmd(&root, status_args).map_err(|e| format!("failed to run git status: {e}"))?;
 
     if !status_out.status.success() {
         return Err(format!(
@@ -159,8 +338,15 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
         }
         let x = record[0] as char;
         let y = record[1] as char;
-        let rel = String::from_utf8_lossy(&record[3..]).replace('\\', "/");
-        if is_excluded_rel_path(&rel) {
+        let raw_rel = String::from_utf8_lossy(&record[3..]).replace('\\', "/");
+        let rel = if sub_prefix.is_empty() {
+            raw_rel
+        } else if let Some(stripped) = raw_rel.strip_prefix(&sub_prefix) {
+            stripped.to_string()
+        } else {
+            continue;
+        };
+        if rel.is_empty() || is_excluded_rel_path(&rel) {
             continue;
         }
         changed_set.insert(rel.clone());
@@ -289,7 +475,7 @@ fn hash_path_entry(hasher: &mut Sha256, root: &Path, rel: &str) -> Result<(), St
             let exec = is_executable(&meta);
             hasher.update(b"FILE\0");
             hasher.update(rel.as_bytes());
-            hasher.update(if exec { b"\01\0" } else { b"\00\0" });
+            hasher.update(if exec { b"\x01\0" } else { b"\x00\0" });
             hasher.update(file_hash);
             hasher.update(b"\0");
         }
@@ -341,25 +527,113 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Returns all changed (committed since `base_ref` + staged + unstaged + untracked)
 /// non-excluded paths relative to `root`, plus unified diff text against `base_ref`.
 pub fn diff_against_base(root: &Path, base_ref: &str) -> Result<(Vec<String>, String), String> {
+    let valid_ref = validate_git_ref(base_ref)?;
     let snap = compute_digest(root)?;
     let mut paths: BTreeSet<String> = snap.changed_paths.into_iter().collect();
 
     if snap.is_git {
-        if let Ok(out) = git_cmd(root, &["diff", "--name-only", "--no-renames", base_ref])
-            && out.status.success()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let rel = line.trim().replace('\\', "/");
-                if !rel.is_empty() && !is_excluded_rel_path(&rel) {
-                    paths.insert(rel);
-                }
-            }
-        }
-        let diff_text = git_cmd(root, &["diff", "--no-renames", "--unified=0", base_ref])
+        let toplevel = git_cmd(&snap.root, &["rev-parse", "--show-toplevel"])
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let sub_prefix = toplevel
+            .as_deref()
+            .and_then(|top| snap.root.strip_prefix(top).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty() && s != ".")
+            .map(|s| format!("{}/", s.trim_matches('/')))
             .unwrap_or_default();
+
+        // Unborn repository (no commits yet) with default "HEAD" has no diff baseline.
+        if snap.git_head.is_none() && valid_ref == "HEAD" {
+            return Ok((paths.into_iter().collect(), String::new()));
+        }
+
+        let commit_spec = format!("{valid_ref}^{{commit}}");
+        let rev_out = git_cmd(
+            &snap.root,
+            &["rev-parse", "--verify", "--end-of-options", &commit_spec],
+        )
+        .map_err(|e| format!("failed to run git rev-parse for `{valid_ref}`: {e}"))?;
+        if !rev_out.status.success() {
+            return Err(format!(
+                "invalid or unknown git base_ref `{valid_ref}`: {}",
+                String::from_utf8_lossy(&rev_out.stderr).trim()
+            ));
+        }
+        let oid = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+
+        let names_out = git_cmd(
+            &snap.root,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--end-of-options",
+                &oid,
+                "--",
+                ".",
+            ],
+        )
+        .map_err(|e| format!("failed to run git diff --name-only: {e}"))?;
+        if !names_out.status.success() {
+            return Err(format!(
+                "git diff --name-only failed for `{valid_ref}`: {}",
+                String::from_utf8_lossy(&names_out.stderr).trim()
+            ));
+        }
+        for line in String::from_utf8_lossy(&names_out.stdout).lines() {
+            let raw_rel = line.trim().replace('\\', "/");
+            let rel = if sub_prefix.is_empty() {
+                raw_rel
+            } else if let Some(stripped) = raw_rel.strip_prefix(&sub_prefix) {
+                stripped.to_string()
+            } else {
+                continue;
+            };
+            if !rel.is_empty() && !is_excluded_rel_path(&rel) {
+                paths.insert(rel);
+            }
+        }
+
+        let diff_out = git_cmd(
+            &snap.root,
+            &[
+                "diff",
+                "--no-renames",
+                "--unified=0",
+                "--end-of-options",
+                &oid,
+                "--",
+                ".",
+            ],
+        )
+        .map_err(|e| format!("failed to run git diff: {e}"))?;
+        if !diff_out.status.success() {
+            return Err(format!(
+                "git diff failed for `{valid_ref}`: {}",
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            ));
+        }
+        let raw_diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+        let diff_text = if sub_prefix.is_empty() {
+            raw_diff
+        } else {
+            raw_diff
+                .lines()
+                .map(|line| {
+                    if let Some(rest) = line.strip_prefix(&format!("--- a/{sub_prefix}")) {
+                        format!("--- a/{rest}")
+                    } else if let Some(rest) = line.strip_prefix(&format!("+++ b/{sub_prefix}")) {
+                        format!("+++ b/{rest}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         return Ok((paths.into_iter().collect(), diff_text));
     }
 
@@ -444,7 +718,7 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
         \bself\.skipTest\s*\( |
         \b(?:it|test|describe)\.skip\s*\( |
         \b(?:xit|xtest|xdescribe)\s*\( |
-        \.bt\.Skip(?:Now|f)?\s*\( |
+        \bb\.Skip(?:Now|f)?\s*\( |
         \bt\.Skip(?:Now|f)?\s*\(
         ",
     )
@@ -463,6 +737,7 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
 
     let mut findings = Vec::new();
     let mut current_file: Option<String> = None;
+    let mut pending_old_file: Option<String> = None;
     let mut added_assertions = 0usize;
     let mut removed_assertions = 0usize;
 
@@ -483,6 +758,32 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
     };
 
     for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            flush_file(
+                &current_file,
+                added_assertions,
+                removed_assertions,
+                &mut findings,
+            );
+            current_file = None;
+            added_assertions = 0;
+            removed_assertions = 0;
+            pending_old_file = Some(rest.trim().to_string());
+            continue;
+        }
+        if line.starts_with("--- ") {
+            flush_file(
+                &current_file,
+                added_assertions,
+                removed_assertions,
+                &mut findings,
+            );
+            current_file = None;
+            added_assertions = 0;
+            removed_assertions = 0;
+            pending_old_file = None;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("+++ b/") {
             flush_file(
                 &current_file,
@@ -491,11 +792,24 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
                 &mut findings,
             );
             current_file = Some(rest.trim().to_string());
+            pending_old_file = None;
             added_assertions = 0;
             removed_assertions = 0;
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("@@") {
+        if line.trim() == "+++ /dev/null" {
+            flush_file(
+                &current_file,
+                added_assertions,
+                removed_assertions,
+                &mut findings,
+            );
+            current_file = pending_old_file.take();
+            added_assertions = 0;
+            removed_assertions = 0;
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("@@") {
             continue;
         }
         let Some(ref file) = current_file else {
@@ -724,6 +1038,100 @@ mod tests {
         assert_eq!(findings.len(), 2, "{findings:?}");
         assert!(findings.iter().any(|f| f.kind == "added_test_skip"));
         assert!(findings.iter().any(|f| f.kind == "assertion_reduction"));
+    }
+
+    #[test]
+    fn anti_weakening_catches_deleted_test_file_and_avoids_non_test_misattribution() {
+        let deleted_test = "\
+--- a/tests/test_smoke.py
++++ /dev/null
+@@ -1,3 +0,0 @@
+-def test_smoke():
+-    assert 1 == 1
+-    assert 2 == 2
+";
+        let f1 = scan_diff_for_test_weakening(deleted_test);
+        assert_eq!(f1.len(), 1, "{f1:?}");
+        assert_eq!(f1[0].file, "tests/test_smoke.py");
+        assert_eq!(f1[0].kind, "assertion_reduction");
+
+        let test_then_deleted_prod = "\
+--- a/tests/test_a.py
++++ b/tests/test_a.py
+@@ -1,1 +1,1 @@
+-    assert old()
++    assert new()
+--- a/src/util.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-def helper(x):
+-    assert x is not None
+";
+        let f2 = scan_diff_for_test_weakening(test_then_deleted_prod);
+        assert!(
+            f2.is_empty(),
+            "deleted non-test file must not trigger test weakening: {f2:?}"
+        );
+    }
+
+    #[test]
+    fn diff_against_base_rejects_option_injection_and_missing_refs() {
+        let dir = crate::test_env::scratch_dir("ws-ref-inject");
+        init_git_repo(&dir);
+        std::fs::write(dir.join("a.txt"), "hi\n").unwrap();
+        Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+
+        let target = dir.join("should-not-exist.txt");
+        let err = diff_against_base(&dir, &format!("--output={}", target.display())).unwrap_err();
+        assert!(err.contains("must not start with `-`"), "{err}");
+        assert!(!target.exists(), "git option injection wrote file!");
+
+        let missing = diff_against_base(&dir, "nonexistent-branch-ref").unwrap_err();
+        assert!(
+            missing.contains("invalid or unknown git base_ref"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn monorepo_subproject_with_local_riff_preserves_git_mode() {
+        let dir = crate::test_env::scratch_dir("ws-monorepo");
+        init_git_repo(&dir);
+        let sub = dir.join("services/api");
+        std::fs::create_dir_all(sub.join(".riff")).unwrap();
+        std::fs::write(sub.join("auth.py"), "AUTH = True\n").unwrap();
+        std::fs::write(sub.join("handler.py"), "def ok(): return 1\n").unwrap();
+        std::fs::write(sub.join(".riff/contract.toml"), "version = 1\ngoal = 'x'\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+
+        let clean = compute_digest(&sub).unwrap();
+        assert!(clean.is_git);
+        assert!(clean.changed_paths.is_empty(), "{:?}", clean.changed_paths);
+
+        std::fs::write(sub.join("handler.py"), "def ok(): return 2\n").unwrap();
+        let dirty = compute_digest(&sub).unwrap();
+        assert_eq!(dirty.changed_paths, vec!["handler.py"]);
+        let (diff_paths, diff_text) = diff_against_base(&sub, "HEAD").unwrap();
+        assert_eq!(diff_paths, vec!["handler.py"]);
+        assert!(diff_text.contains("+++ b/handler.py"), "{diff_text}");
     }
 
     #[test]

@@ -27,14 +27,17 @@ with tempfile.TemporaryDirectory() as d:
     c.close()
 
     conn = articles.init_db(db_file)
+    rows_1 = conn.execute("SELECT id, slug, title FROM articles ORDER BY id").fetchall()
     conn.close()
-    # Second run must be idempotent
+    # Second run must be idempotent and produce identical rows
     conn = articles.init_db(db_file)
-    rows = conn.execute("SELECT id, slug FROM articles ORDER BY id").fetchall()
-    assert len(rows) == 4, rows
-    slugs = [r[1] for r in rows]
-    assert len(set(slugs)) == 4, f"slugs not unique: {rows}"
-    assert rows[0] == (1, "intro"), rows
+    rows_2 = conn.execute("SELECT id, slug, title FROM articles ORDER BY id").fetchall()
+    assert rows_2 == rows_1, f"second init_db mutated rows: {rows_1} -> {rows_2}"
+    assert len(rows_2) == 4, rows_2
+    slugs = [r[1] for r in rows_2]
+    assert len(set(slugs)) == 4, f"slugs not unique: {rows_2}"
+    assert rows_2[0] == (1, "intro", "First Intro"), rows_2
+    assert rows_2[3] == (4, "intro-2", "Existing Intro 2"), rows_2
 
     # Unique index must now reject duplicate slug inserts!
     try:

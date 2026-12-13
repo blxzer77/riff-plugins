@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use riff_core::workspace::{
     WeakeningFinding, WorkspaceSnapshot, diff_against_base, glob_matches, is_test_path,
-    scan_diff_for_test_weakening,
+    scan_diff_for_test_weakening, validate_git_ref,
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
@@ -86,6 +86,9 @@ pub fn parse_contract(text: &str) -> Result<AcceptanceContract, String> {
     if contract.goal.trim().is_empty() {
         return Err("contract `goal` cannot be empty".into());
     }
+    if let Some(ref base) = contract.base_ref {
+        validate_git_ref(base)?;
+    }
     for c in &contract.criteria {
         if c.id.trim().is_empty() {
             return Err("criterion `id` cannot be empty".into());
@@ -112,9 +115,22 @@ pub struct ContractCheckReport {
 
 /// Evaluates `.riff/contract.toml` (if present or previously locked) against
 /// the workspace snapshot, unified diff, and optional verification receipt.
+///
+/// Whenever `[[criteria]]` is non-empty, verified probe evidence is required
+/// regardless of whether `.riff/verify.toml` currently exists on disk (preventing
+/// deletion of `.riff/verify.toml` from bypassing locked acceptance criteria).
 pub fn evaluate_contract(
     snapshot: &WorkspaceSnapshot,
     receipt: Option<&EvidenceReceipt>,
+    require_probe_evidence: bool,
+) -> ContractCheckReport {
+    evaluate_contract_with_receipt_error(snapshot, receipt, None, require_probe_evidence)
+}
+
+pub fn evaluate_contract_with_receipt_error(
+    snapshot: &WorkspaceSnapshot,
+    receipt: Option<&EvidenceReceipt>,
+    receipt_error: Option<&str>,
     require_probe_evidence: bool,
 ) -> ContractCheckReport {
     let path = contract_toml_path(&snapshot.root);
@@ -237,33 +253,37 @@ pub fn evaluate_contract(
     }
 
     if require_probe_evidence && !contract.criteria.is_empty() {
-        match receipt {
-            None => {
-                violations.push(
-                    "no verification receipt `.riff/evidence/latest.json` found; run `riff verify`"
-                        .into(),
-                );
-            }
-            Some(rec) => {
-                if rec.workspace_digest != snapshot.digest {
-                    violations.push(format!(
-                        "stale verification receipt: receipt digest `{}` != current workspace digest `{}`",
-                        rec.workspace_digest, snapshot.digest
-                    ));
+        if let Some(err) = receipt_error {
+            violations.push(err.to_string());
+        } else {
+            match receipt {
+                None => {
+                    violations.push(
+                        "no verified receipt `.riff/evidence/latest.json` found for contract criteria; run `riff verify`"
+                            .into(),
+                    );
                 }
-                if rec.verdict != Verdict::Pass {
-                    violations.push(format!(
-                        "latest verification verdict is `{}` (must be `PASS`)",
-                        rec.verdict.as_str()
-                    ));
-                }
-                for crit in &contract.criteria {
-                    for probe_id in &crit.probes {
-                        if !rec.probe_passed(probe_id) {
-                            violations.push(format!(
-                                "criterion `{}` ({}) requires passing probe `{probe_id}`",
-                                crit.id, crit.requirement
-                            ));
+                Some(rec) => {
+                    if rec.workspace_digest != snapshot.digest {
+                        violations.push(format!(
+                            "stale verification receipt: receipt digest `{}` != current workspace digest `{}`",
+                            rec.workspace_digest, snapshot.digest
+                        ));
+                    }
+                    if rec.verdict != Verdict::Pass {
+                        violations.push(format!(
+                            "latest verification verdict is `{}` (must be `PASS`)",
+                            rec.verdict.as_str()
+                        ));
+                    }
+                    for crit in &contract.criteria {
+                        for probe_id in &crit.probes {
+                            if !rec.probe_passed(probe_id) {
+                                violations.push(format!(
+                                    "criterion `{}` ({}) requires passing probe `{probe_id}`",
+                                    crit.id, crit.requirement
+                                ));
+                            }
                         }
                     }
                 }

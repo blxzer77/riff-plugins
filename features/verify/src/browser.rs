@@ -137,7 +137,7 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
         "--disable-sync",
         "--disable-dev-shm-usage",
         "--proxy-server=direct://",
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
+        "--host-resolver-rules=MAP * ^NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
     ]);
     if should_use_no_sandbox() {
         cmd.arg("--no-sandbox");
@@ -192,8 +192,16 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
             cdp.call("Log.enable", json!({})).await?;
 
             cdp.reset_load_flag();
-            cdp.call("Page.navigate", json!({ "url": target_url }))
+            let nav_res = cdp
+                .call("Page.navigate", json!({ "url": target_url }))
                 .await?;
+            if let Some(err_text) = nav_res.get("errorText").and_then(Value::as_str)
+                && !err_text.is_empty()
+            {
+                return Err(format!(
+                    "browser navigation to `{target_url}` failed: {err_text}"
+                ));
+            }
             cdp.wait_for_load(Duration::from_secs(10)).await?;
             if wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -275,6 +283,7 @@ fn wait_for_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> 
 struct CdpSession {
     stream: TcpStream,
     read_buf: Vec<u8>,
+    pending_fragment: Vec<u8>,
     next_id: u64,
     load_fired: bool,
     console_errors: Vec<String>,
@@ -331,6 +340,7 @@ impl CdpSession {
         Ok(Self {
             stream,
             read_buf: leftover,
+            pending_fragment: Vec::new(),
             next_id: 1,
             load_fired: false,
             console_errors: Vec::new(),
@@ -380,13 +390,54 @@ impl CdpSession {
     }
 
     async fn drain_pending_events(&mut self) -> Result<(), String> {
-        while let Ok(res) =
-            tokio::time::timeout(Duration::from_millis(30), self.read_json_message()).await
+        while let Some(msg) = self
+            .try_read_json_message(Duration::from_millis(30))
+            .await?
         {
-            let msg = res?;
             self.handle_event(&msg);
         }
         Ok(())
+    }
+
+    /// Cancel-safe bounded read: timeout only interrupts waiting for new TCP bytes
+    /// (which are appended directly to `self.read_buf` without draining partial frames)
+    /// and multi-frame payloads persist in `self.pending_fragment` across timeouts.
+    async fn try_read_json_message(&mut self, wait: Duration) -> Result<Option<Value>, String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some((fin, opcode, payload)) = self.try_decode_frame()? {
+                match opcode {
+                    0x0..=0x2 => {
+                        self.pending_fragment.extend_from_slice(&payload);
+                        if fin {
+                            let complete = std::mem::take(&mut self.pending_fragment);
+                            let val = serde_json::from_slice(&complete)
+                                .map_err(|e| format!("invalid CDP JSON frame: {e}"))?;
+                            return Ok(Some(val));
+                        }
+                    }
+                    0x8 => return Err("CDP WebSocket closed by browser".into()),
+                    0x9 => {
+                        self.write_masked_frame(0xA, &payload).await?;
+                    }
+                    0xA => {}
+                    _ => {}
+                }
+                continue;
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let mut chunk = [0u8; 8192];
+            match tokio::time::timeout(remaining, self.stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => return Err("CDP socket EOF while draining events".into()),
+                Ok(Ok(n)) => self.read_buf.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) => return Err(format!("CDP socket read error: {e}")),
+                Err(_) => return Ok(None),
+            }
+        }
     }
 
     async fn evaluate_js(&mut self, expression: &str) -> Result<String, String> {
@@ -456,24 +507,24 @@ impl CdpSession {
                     self.console_errors.push(format!("console.error: {text}"));
                 }
             }
-            "Log.entryAdded" => {
-                if msg.pointer("/params/entry/level").and_then(Value::as_str) == Some("error") {
-                    let source = msg
-                        .pointer("/params/entry/source")
+            "Log.entryAdded"
+                if msg.pointer("/params/entry/level").and_then(Value::as_str) == Some("error") =>
+            {
+                let source = msg
+                    .pointer("/params/entry/source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                // Ignore missing favicon.ico 404 noise, but keep real subresource/API network errors.
+                let url = msg
+                    .pointer("/params/entry/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !(source == "network" && url.ends_with("/favicon.ico")) {
+                    let text = msg
+                        .pointer("/params/entry/text")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    // Ignore missing favicon.ico 404 noise unless explicitly from JS/runtime.
-                    let url = msg
-                        .pointer("/params/entry/url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !url.ends_with("/favicon.ico") && source != "network" {
-                        let text = msg
-                            .pointer("/params/entry/text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("log error");
-                        self.console_errors.push(format!("log.error: {text}"));
-                    }
+                        .unwrap_or("log error");
+                    self.console_errors.push(format!("log.error: {text}"));
                 }
             }
             _ => {}
@@ -508,14 +559,14 @@ impl CdpSession {
     }
 
     async fn read_json_message(&mut self) -> Result<Value, String> {
-        let mut message = Vec::new();
         loop {
             let (fin, opcode, payload) = self.read_raw_frame().await?;
             match opcode {
                 0x0..=0x2 => {
-                    message.extend_from_slice(&payload);
+                    self.pending_fragment.extend_from_slice(&payload);
                     if fin {
-                        return serde_json::from_slice(&message)
+                        let complete = std::mem::take(&mut self.pending_fragment);
+                        return serde_json::from_slice(&complete)
                             .map_err(|e| format!("invalid CDP JSON frame: {e}"));
                     }
                 }
@@ -527,6 +578,65 @@ impl CdpSession {
                 _ => {}
             }
         }
+    }
+
+    fn try_decode_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+        if self.read_buf.len() < 2 {
+            return Ok(None);
+        }
+        let b0 = self.read_buf[0];
+        let b1 = self.read_buf[1];
+        let fin = (b0 & 0x80) != 0;
+        let opcode = b0 & 0x0f;
+        let masked = (b1 & 0x80) != 0;
+        let mut len = (b1 & 0x7f) as usize;
+        let mut cursor = 2usize;
+
+        if len == 126 {
+            if self.read_buf.len() < cursor + 2 {
+                return Ok(None);
+            }
+            len = u16::from_be_bytes([self.read_buf[cursor], self.read_buf[cursor + 1]]) as usize;
+            cursor += 2;
+        } else if len == 127 {
+            if self.read_buf.len() < cursor + 8 {
+                return Ok(None);
+            }
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&self.read_buf[cursor..cursor + 8]);
+            len = usize::try_from(u64::from_be_bytes(arr))
+                .map_err(|_| "oversized CDP WebSocket frame")?;
+            cursor += 8;
+        }
+
+        let mask_key = if masked {
+            if self.read_buf.len() < cursor + 4 {
+                return Ok(None);
+            }
+            let k = [
+                self.read_buf[cursor],
+                self.read_buf[cursor + 1],
+                self.read_buf[cursor + 2],
+                self.read_buf[cursor + 3],
+            ];
+            cursor += 4;
+            Some(k)
+        } else {
+            None
+        };
+
+        if self.read_buf.len() < cursor + len {
+            return Ok(None);
+        }
+        let mut payload = self.read_buf[cursor..cursor + len].to_vec();
+        self.read_buf.drain(..cursor + len);
+
+        if let Some(k) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= k[i & 3];
+            }
+        }
+        Ok(Some((fin, opcode, payload)))
     }
 
     async fn read_raw_frame(&mut self) -> Result<(bool, u8, Vec<u8>), String> {

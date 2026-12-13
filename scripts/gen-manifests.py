@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -73,9 +74,11 @@ def claude_mcp(source: dict) -> str:
 
 
 def antigravity_manifest(source: dict) -> str:
+    # Keep root package name `riff-web` stable so existing v0.2.x Antigravity installs
+    # upgrade in place instead of side-by-side double-loading skills and hooks.
     manifest = {
         "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-        "name": "riff-plugins",
+        "name": "riff-web",
         "version": source["version"],
         "description": "Multi-agent verification gates, MCP runtime, and web search/fetch plugins for riff.",
     }
@@ -83,26 +86,32 @@ def antigravity_manifest(source: dict) -> str:
 
 
 def antigravity_hooks(source_or_sources: dict | list[dict]) -> str:
-    """Antigravity `hooks.json`: named groups of event lists; `matcher` is a regex."""
+    """Antigravity `hooks.json`: named groups of event lists.
+    Tool events (`PreToolUse`/`PostToolUse`) wrap handlers in `{matcher, hooks: [...]}`;
+    lifecycle events (`Stop`, `SessionStart`, `PreInvocation`, `PostInvocation`) take flat handler arrays.
+    """
     sources = [source_or_sources] if isinstance(source_or_sources, dict) else source_or_sources
+    flat_events = {"Stop", "SessionStart", "PreInvocation", "PostInvocation"}
     groups = {}
     for src in sources:
         if "antigravity" not in src:
             continue
         events = {}
         for event, spec in src["antigravity"]["hooks"].items():
-            events[event] = [
-                {
-                    "matcher": spec["matcher"],
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": spec["command"],
-                            "timeout": spec["timeout"],
-                        }
-                    ],
-                }
-            ]
+            handler = {
+                "type": "command",
+                "command": spec["command"],
+                "timeout": spec["timeout"],
+            }
+            if event in flat_events:
+                events[event] = [handler]
+            else:
+                events[event] = [
+                    {
+                        "matcher": spec["matcher"],
+                        "hooks": [handler],
+                    }
+                ]
         groups[src["name"]] = events
     return json.dumps(groups, indent=2, ensure_ascii=False) + "\n"
 
@@ -143,11 +152,41 @@ def targets(sources: list[dict]) -> dict[Path, str]:
     return out
 
 
+def check_version_alignment(sources: list[dict]) -> list[str]:
+    """Verify every `plugins/*/source.json` and `.claude-plugin/marketplace.json`
+    binary-backed plugin entry matches `Cargo.toml`'s workspace version."""
+    errors: list[str] = []
+    cargo_toml = REPO / "Cargo.toml"
+    cargo_ver = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    source_names = {s["name"] for s in sources}
+    for src in sources:
+        if src.get("version") != cargo_ver:
+            errors.append(
+                f"plugins/{src['name']}/source.json version {src.get('version')} != Cargo.toml {cargo_ver}"
+            )
+    mkt_path = REPO / ".claude-plugin" / "marketplace.json"
+    if mkt_path.is_file():
+        mkt = json.loads(mkt_path.read_text(encoding="utf-8"))
+        for entry in mkt.get("plugins", []):
+            name = entry.get("name")
+            if name in source_names and entry.get("version") != cargo_ver:
+                errors.append(
+                    f".claude-plugin/marketplace.json plugin `{name}` version {entry.get('version')} != Cargo.toml {cargo_ver}"
+                )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="fail if a generated file is stale")
     args = parser.parse_args()
     sources = load_all()
+    version_errors = check_version_alignment(sources)
+    if version_errors:
+        print("version mismatch across workspace manifests:", file=sys.stderr)
+        for err in version_errors:
+            print(f"  {err}", file=sys.stderr)
+        return 1
     stale = []
     for path, content in targets(sources).items():
         current = path.read_text(encoding="utf-8") if path.is_file() else None

@@ -8,9 +8,58 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use riff_core::workspace::ensure_confined_path;
+
 use crate::harness::{
     ServiceSpec, interpolate, is_loopback_host, validate_loopback_tcp_addr, validate_loopback_url,
 };
+
+pub fn sanitize_filename_token(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "item".into()
+    } else {
+        sanitized
+    }
+}
+
+pub fn resolve_env_map(
+    base: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut vars = base.clone();
+    for (k, v) in overrides {
+        vars.insert(k.clone(), v.clone());
+    }
+    // Multi-pass fixed-point expansion so `[env]` key order never matters.
+    let max_passes = overrides.len().max(1) + 1;
+    for _ in 0..max_passes {
+        let mut changed = false;
+        let snapshot = vars.clone();
+        for key in overrides.keys() {
+            if let Some(cur) = snapshot.get(key) {
+                let next = interpolate(cur, &snapshot);
+                if next != *cur {
+                    vars.insert(key.clone(), next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    vars
+}
 
 pub fn allocate_ephemeral_port() -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -36,18 +85,51 @@ pub fn run_command_bounded(
     label: &str,
     timeout: Duration,
 ) -> Result<CommandOutcome, String> {
+    let command = build_shell_command(cmd, cwd, envs);
+    run_prepared_command_bounded(command, cmd, log_dir, label, timeout)
+}
+
+/// Runs `program` with explicit `args` (no shell interpretation) inside a
+/// dedicated process group (`PGID == child PID`), enforces `timeout`, and reaps
+/// the entire process group on completion or timeout.
+pub fn run_argv_bounded(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &BTreeMap<String, String>,
+    log_dir: &Path,
+    label: &str,
+    timeout: Duration,
+) -> Result<CommandOutcome, String> {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(cwd).envs(envs);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    run_prepared_command_bounded(command, program, log_dir, label, timeout)
+}
+
+fn run_prepared_command_bounded(
+    mut command: Command,
+    display_cmd: &str,
+    log_dir: &Path,
+    label: &str,
+    timeout: Duration,
+) -> Result<CommandOutcome, String> {
     std::fs::create_dir_all(log_dir)
         .map_err(|e| format!("cannot create temp log dir {}: {e}", log_dir.display()))?;
+    let safe_label = sanitize_filename_token(label);
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let out_path = log_dir.join(format!("{label}-{nonce}.stdout.log"));
-    let err_path = log_dir.join(format!("{label}-{nonce}.stderr.log"));
+    let out_path = log_dir.join(format!("{safe_label}-{nonce}.stdout.log"));
+    let err_path = log_dir.join(format!("{safe_label}-{nonce}.stderr.log"));
 
     let out_file = File::create(&out_path)
         .map_err(|e| format!("cannot open stdout capture {}: {e}", out_path.display()))?;
     let err_file = File::create(&err_path)
         .map_err(|e| format!("cannot open stderr capture {}: {e}", err_path.display()))?;
 
-    let mut command = build_shell_command(cmd, cwd, envs);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
@@ -56,7 +138,7 @@ pub fn run_command_bounded(
     let start = Instant::now();
     let mut child = command
         .spawn()
-        .map_err(|e| format!("failed to spawn `{cmd}`: {e}"))?;
+        .map_err(|e| format!("failed to spawn `{display_cmd}`: {e}"))?;
     let pgid = child_pgid(&child);
 
     let mut exit_code = None;
@@ -77,7 +159,7 @@ pub fn run_command_bounded(
             }
             Err(e) => {
                 reap_process_group(pgid, Some(child));
-                return Err(format!("failed waiting on `{cmd}`: {e}"));
+                return Err(format!("failed waiting on `{display_cmd}`: {e}"));
             }
         }
     }
@@ -145,31 +227,30 @@ impl ManagedService {
     pub fn start(&mut self) -> Result<(), String> {
         self.stop();
 
-        let cmd_str = interpolate(&self.spec.command, &self.vars);
+        let merged_env = resolve_env_map(&self.vars, &self.spec.env);
+        let cmd_str = interpolate(&self.spec.command, &merged_env);
         let cwd = match &self.spec.cwd {
-            Some(rel) => self.workspace_root.join(interpolate(rel, &self.vars)),
+            Some(rel) => {
+                let expanded_rel = interpolate(rel, &merged_env);
+                ensure_confined_path(&self.workspace_root, Path::new(&expanded_rel))?
+            }
             None => self.workspace_root.clone(),
         };
 
         let ready_url = match &self.spec.ready_url {
             Some(raw) => {
-                let expanded = interpolate(raw, &self.vars);
+                let expanded = interpolate(raw, &merged_env);
                 Some(validate_loopback_url(&expanded)?.to_string())
             }
             None => None,
         };
         let ready_tcp = match &self.spec.ready_tcp {
             Some(raw) => {
-                let expanded = interpolate(raw, &self.vars);
+                let expanded = interpolate(raw, &merged_env);
                 Some(validate_loopback_tcp_addr(&expanded)?)
             }
             None => None,
         };
-
-        let mut merged_env = self.vars.clone();
-        for (k, v) in &self.spec.env {
-            merged_env.insert(k.clone(), interpolate(v, &self.vars));
-        }
 
         let out_file = OpenOptions::new()
             .create(true)
