@@ -62,11 +62,11 @@ Cargo.toml (workspace: crates/riff-core, features/web, features/verify, crates/r
 
 ### 2.2 Static Binary & Cross-Platform Constraint
 
-`.github/workflows/release.yml` ships static musl binaries on Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) alongside macOS (`aarch64`, `x86_64`) and Windows (`x86_64-pc-windows-msvc`). Therefore:
+`.github/workflows/release.yml` ships static musl binaries on Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) alongside macOS (`aarch64`) and Windows (`x86_64-pc-windows-msvc`). Therefore:
 
 - Only **one** new external crate is added: `toml = "1.2"` (`1.2.3+spec-1.1.0`, verified on crates.io 2026-12-13, pure Rust, zero C dependencies).
 - No C-backed database bindings (`libsqlite3-sys`, `openssl-sys`) are linked into `riff`. Database migration probes execute through project CLIs or system runtimes (`python3`/`sqlite3`/HTTP) under isolated throwaway files.
-- Unix process-group isolation uses `std::os::unix::process::CommandExt::process_group(0)` and `libc::kill(-pgid, sig)` (`libc` is already in `Cargo.lock` via `tokio`), with a `#[cfg(not(unix))]` `Child::kill()` fallback on Windows so all five release targets compile cleanly.
+- Unix process-group isolation uses `std::os::unix::process::CommandExt::process_group(0)` and `libc::kill(-pgid, sig)` (`libc` is already in `Cargo.lock` via `tokio`), with a `#[cfg(not(unix))]` `Child::kill()` fallback on Windows so all four release targets compile cleanly.
 
 ---
 

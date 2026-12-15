@@ -35,6 +35,11 @@ case "$(uname -m)" in
     ;;
 esac
 
+if [ "$asset_os" = macos ] && [ "$asset_arch" != aarch64 ]; then
+  printf 'unsupported platform: macOS releases support Apple Silicon (arm64/aarch64) only\n' >&2
+  exit 1
+fi
+
 fetch() {
   curl --fail --silent --show-error --location "$@"
 }
