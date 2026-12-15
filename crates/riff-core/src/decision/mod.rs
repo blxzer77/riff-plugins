@@ -81,7 +81,7 @@ impl DecisionPoint {
         }
     }
 
-    pub fn from_str(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|p| p.as_str() == name)
     }
 }
@@ -845,25 +845,26 @@ mod tests {
     }
 
     fn settings_with(mode: DecisionMode, min_confidence: f64) -> DecisionSettings {
-        let mut settings = DecisionSettings::default();
-        settings.enabled = Some(true);
-        settings.max_calls_per_session = Some(600);
-        settings.max_input_tokens_per_session = Some(3_000_000);
-        settings.points = Some(
-            [(
-                "web.answers".to_string(),
-                DecisionPointConfig {
-                    mode: Some(mode),
-                    model: None,
-                    min_confidence: Some(min_confidence),
-                    max_prob: None,
-                    keep_at_least: None,
-                },
-            )]
-            .into_iter()
-            .collect(),
-        );
-        settings
+        DecisionSettings {
+            enabled: Some(true),
+            max_calls_per_session: Some(600),
+            max_input_tokens_per_session: Some(3_000_000),
+            points: Some(
+                [(
+                    "web.answers".to_string(),
+                    DecisionPointConfig {
+                        mode: Some(mode),
+                        model: None,
+                        min_confidence: Some(min_confidence),
+                        max_prob: None,
+                        keep_at_least: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        }
     }
 
     fn questions() -> BTreeMap<String, Question> {
@@ -886,8 +887,10 @@ mod tests {
 
     #[tokio::test]
     async fn off_and_disabled_do_not_call_the_backend() {
-        let mut globally_disabled = DecisionSettings::default();
-        globally_disabled.enabled = Some(false);
+        let globally_disabled = DecisionSettings {
+            enabled: Some(false),
+            ..Default::default()
+        };
         for (settings, expected) in [
             (globally_disabled, FallbackReason::Disabled),
             (
@@ -1194,11 +1197,11 @@ mod tests {
         let enum_names: Vec<&str> = DecisionPoint::ALL.iter().map(|p| p.as_str()).collect();
         assert_eq!(enum_names, registry);
         for point in DecisionPoint::ALL {
-            assert_eq!(DecisionPoint::from_str(point.as_str()), Some(*point));
+            assert_eq!(DecisionPoint::parse(point.as_str()), Some(*point));
         }
         // Design decision 8: speculation is not wired and has no point.
-        assert_eq!(DecisionPoint::from_str("speculation.start"), None);
-        assert_eq!(DecisionPoint::from_str("web.nope"), None);
+        assert_eq!(DecisionPoint::parse("speculation.start"), None);
+        assert_eq!(DecisionPoint::parse("web.nope"), None);
     }
 
     #[test]

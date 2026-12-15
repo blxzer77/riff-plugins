@@ -13,13 +13,13 @@ name = "riff"
 path = "src/main.rs"
 
 [dependencies]
-regex = "1"
-riff-core = { path = "../riff-core" }
-riff-verify = { path = "../../features/verify" }
-riff-web = { path = "../../features/web" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1.2"
+regex.workspace = true
+riff-core.workspace = true
+riff-verify.workspace = true
+riff-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
-riff-core = { path = "../riff-core", features = ["test-support"] }
+riff-core = { workspace = true, features = ["test-support"] }

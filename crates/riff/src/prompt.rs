@@ -22,10 +22,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::web::exit;
+const EXIT_OTHER: i32 = 1;
+const EXIT_USAGE: i32 = 2;
 
 /// The bundled template; release archives ship only the binary.
-pub const TEMPLATE: &str = include_str!("../../../../template/global-prompt.md");
+pub const TEMPLATE: &str = include_str!("../../../template/global-prompt.md");
 /// Every placeholder in the template starts with this.
 const PLACEHOLDER: &str = "[fill in";
 const SOURCE_NAME: &str = "global-prompt.md";
@@ -113,8 +114,8 @@ impl Env {
                 .map(|value| expand_tilde(PathBuf::from(value)))
         };
         Self {
-            riff_home: crate::home::riff_home(),
-            home: crate::home::home_dir(),
+            riff_home: riff_core::home::riff_home(),
+            home: riff_core::home::home_dir(),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             codex_home: var("CODEX_HOME"),
             pi_agent_dir: var("PI_CODING_AGENT_DIR"),
@@ -150,7 +151,7 @@ impl Env {
 
 fn expand_tilde(path: PathBuf) -> PathBuf {
     match path.to_str() {
-        Some(text) if text == "~" || text.starts_with("~/") => crate::home::expand_path(text),
+        Some(text) if text == "~" || text.starts_with("~/") => riff_core::home::expand_path(text),
         _ => path,
     }
 }
@@ -324,11 +325,11 @@ fn ensure_source(source: &Path, dry_run: bool) -> SourceState {
         return SourceState::Written;
     }
     if let Some(dir) = source.parent()
-        && let Err(error) = crate::home::ensure_private_dir(dir)
+        && let Err(error) = riff_core::home::ensure_private_dir(dir)
     {
         return SourceState::Failed(format!("cannot create {}: {error}", dir.display()));
     }
-    match super::setup::write_private(source, TEMPLATE) {
+    match riff_core::home::write_private_new(source, TEMPLATE) {
         Ok(()) => SourceState::Written,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => SourceState::Kept,
         Err(error) => SourceState::Failed(format!("cannot write {}: {error}", source.display())),
@@ -458,7 +459,7 @@ fn points_to(link: &Path, source: &Path) -> bool {
 
 fn create_link(dir: &Path, source: &Path, target: &Path) -> std::io::Result<()> {
     if !dir.is_dir() {
-        crate::home::ensure_private_dir(dir)?;
+        riff_core::home::ensure_private_dir(dir)?;
     }
     #[cfg(unix)]
     {
@@ -483,7 +484,7 @@ impl Report {
                 .agents
                 .iter()
                 .all(|agent| agent.outcome == Outcome::NotInstalled);
-        if failed { exit::OTHER } else { 0 }
+        if failed { EXIT_OTHER } else { 0 }
     }
 
     fn render(&self) -> String {
@@ -583,7 +584,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Err(message) => {
             eprintln!("riff prompt: {message}\nRun `riff prompt --help` for usage.");
-            exit::USAGE
+            EXIT_USAGE
         }
     }
 }
@@ -609,7 +610,7 @@ mod tests {
     }
 
     fn fake_home(name: &str, agent_dirs: &[&str]) -> PathBuf {
-        let root = crate::test_env::scratch_dir(&format!("prompt-{name}"));
+        let root = riff_core::test_env::scratch_dir(&format!("prompt-{name}"));
         for dir in agent_dirs {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -754,7 +755,7 @@ mod tests {
         );
         // The other agent is still linked; the run as a whole needs attention.
         assert_eq!(outcome(&report, Agent::Codex), &Outcome::Linked);
-        assert_eq!(report.exit_code(), exit::OTHER);
+        assert_eq!(report.exit_code(), EXIT_OTHER);
         assert!(
             report.render().contains("To finish: merge"),
             "{}",
@@ -789,7 +790,7 @@ mod tests {
             report.render()
         );
         assert!(!present(&root.join(".pi/agent/AGENTS.md")));
-        assert_eq!(report.exit_code(), exit::OTHER);
+        assert_eq!(report.exit_code(), EXIT_OTHER);
     }
 
     #[cfg(unix)]
@@ -871,7 +872,7 @@ mod tests {
                 .iter()
                 .all(|entry| entry.outcome == Outcome::NotInstalled)
         );
-        assert_eq!(report.exit_code(), exit::OTHER);
+        assert_eq!(report.exit_code(), EXIT_OTHER);
         assert!(report.render().contains("No agent directory found"));
     }
 
@@ -911,7 +912,7 @@ mod tests {
             report.source_state
         );
         assert!(!present(&root.join(".codex/AGENTS.md")));
-        assert_eq!(report.exit_code(), exit::OTHER);
+        assert_eq!(report.exit_code(), EXIT_OTHER);
     }
 
     #[test]
@@ -920,7 +921,7 @@ mod tests {
         std::fs::write(root.join(".codex/AGENTS.md"), "the user's own\n").unwrap();
         let report = install(&env_at(&root), Selection::All, true);
         assert_eq!(outcome(&report, Agent::Codex), &Outcome::Kept);
-        assert_eq!(report.exit_code(), exit::OTHER);
+        assert_eq!(report.exit_code(), EXIT_OTHER);
     }
 
     #[cfg(unix)]

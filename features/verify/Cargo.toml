@@ -9,24 +9,24 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.104"
-chrono = { version = "0.4.45", features = ["serde"] }
-regex = "1.13.1"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "socks", "rustls-no-provider"] }
-riff-core = { path = "../../crates/riff-core" }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
-sha2 = "0.10.9"
-thiserror = "1.0.69"
-tokio = { version = "1.54.1", features = ["full"] }
-toml = "1.2"
-url = "2.5.8"
-uuid = { version = "1.26.1", features = ["v4"] }
+anyhow.workspace = true
+chrono.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+riff-core.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-riff-core = { path = "../../crates/riff-core", features = ["test-support"] }
-tokio = { version = "1.54.1", features = ["test-util"] }
+riff-core = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

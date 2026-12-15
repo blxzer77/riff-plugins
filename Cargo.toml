@@ -10,6 +10,25 @@ license = "Apache-2.0"
 repository = "https://github.com/blxzer77/riff-plugins"
 publish = false
 
+[workspace.dependencies]
+anyhow = "1.0.104"
+chrono = { version = "0.4.45", features = ["serde"] }
+futures = "0.3.34"
+regex = "1.13.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "socks", "rustls-no-provider"] }
+riff-core = { path = "crates/riff-core" }
+riff-verify = { path = "features/verify" }
+riff-web = { path = "features/web" }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+sha2 = "0.10.9"
+thiserror = "1.0.69"
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2"
+url = "2.5.8"
+uuid = { version = "1.26.1", features = ["v4"] }
+
 [profile.release]
 strip = "symbols"
 lto = "thin"

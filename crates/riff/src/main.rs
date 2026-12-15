@@ -1,6 +1,8 @@
 mod doctor;
 mod hook;
+mod init;
 mod mcp;
+mod prompt;
 mod setup;
 
 pub const HELP: &str = "\
@@ -31,8 +33,8 @@ fn dispatch(args: Vec<String>) -> i32 {
         Some("mcp") => mcp::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
-        Some("prompt") => riff_web::cli::prompt::run(&args[1..]),
-        Some("init") => riff_web::cli::setup::init(&args[1..]),
+        Some("prompt") => prompt::run(&args[1..]),
+        Some("init") => init::run(&args[1..]),
         Some("hook") => hook::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("riff {}", env!("CARGO_PKG_VERSION"));
@@ -56,4 +58,26 @@ fn dispatch(args: Vec<String>) -> i32 {
 fn main() {
     riff_core::home::enable_process_env_home();
     std::process::exit(dispatch(std::env::args().skip(1).collect()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn dispatches_top_level_help_version_and_rejects_unknown_commands() {
+        assert_eq!(dispatch(args(&["web", "--help"])), 0);
+        assert_eq!(dispatch(args(&["web", "fetch"])), 2);
+        assert_eq!(dispatch(args(&["prompt", "--help"])), 0);
+        assert_eq!(dispatch(args(&["prompt"])), 2);
+        assert_eq!(dispatch(args(&["init", "--help"])), 0);
+        assert_eq!(dispatch(args(&["--version"])), 0);
+        assert_eq!(dispatch(args(&["--help"])), 0);
+        assert_eq!(dispatch(args(&["nope"])), 2);
+        assert_eq!(dispatch(Vec::new()), 2);
+    }
 }

@@ -395,7 +395,7 @@ stdout_contains = ["ok"]
 "#;
     let contract_toml = r#"
 version = 1
-goal = "Prove unforgeable receipts and locked criteria"
+goal = "Prove workspace-isolated receipts and locked criteria"
 
 [boundaries]
 allowed_globs = ["app.py", ".riff/**"]

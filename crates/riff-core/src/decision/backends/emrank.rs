@@ -78,12 +78,14 @@ mod tests {
 
     #[test]
     fn the_model_alias_table_is_overridable_per_alias() {
-        let mut settings = EmrankSettings::default();
-        settings.models = Some(
-            [("fast".to_string(), "typesafe/jev-1.15.0".to_string())]
-                .into_iter()
-                .collect(),
-        );
+        let settings = EmrankSettings {
+            models: Some(
+                [("fast".to_string(), "typesafe/jev-1.15.0".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
         assert_eq!(
             settings.model_id(crate::settings::DecisionModel::Fast),
             "typesafe/jev-1.15.0"
@@ -97,8 +99,10 @@ mod tests {
 
     #[test]
     fn building_without_a_key_file_fails_without_leaking_anything() {
-        let mut settings = EmrankSettings::default();
-        settings.api_key_file = Some("/nonexistent/nyan/emrank-key".to_string());
+        let settings = EmrankSettings {
+            api_key_file: Some("/nonexistent/nyan/emrank-key".to_string()),
+            ..Default::default()
+        };
         let error = from_settings(&settings).unwrap_err();
         assert!(error.to_string().contains("/nonexistent/nyan/emrank-key"));
     }

@@ -759,7 +759,7 @@ mod tests {
                         .map(|(key, value)| (key.into_owned(), value.into_owned()))
                         .collect::<BTreeMap<_, _>>();
                     assert_eq!(pairs.get("format").map(String::as_str), Some("json"));
-                    assert!(pairs.get("count").is_none());
+                    assert!(!pairs.contains_key("count"));
                     Some(cap)
                 }
                 "brave" => {
@@ -878,8 +878,10 @@ mod tests {
             json!({"search": {"maxConcurrentSearches": 1, "deadlineMs": 300, "perProviderDeadlineMs": 5000}}),
         );
         // Occupy the only concurrency slot for longer than the total deadline.
-        let mut held = crate::settings::WebSearchSettings::default();
-        held.max_concurrent_searches = Some(1);
+        let held = crate::settings::WebSearchSettings {
+            max_concurrent_searches: Some(1),
+            ..Default::default()
+        };
         let permit = budget::begin_search(&held, Duration::from_secs(5))
             .await
             .unwrap();

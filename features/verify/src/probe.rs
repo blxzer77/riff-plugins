@@ -1,6 +1,6 @@
-//! Deterministic probe executor for all 7 probe kinds: `command`, `http`
+//! Deterministic probe executor for all 8 probe kinds: `command`, `http`
 //! (with hop-by-hop loopback redirect checking & named session cookie jars),
-//! `tcp`, `file`, `sqlite`, `restart_service`, and `browser_dom`.
+//! `tcp`, `file`, `sqlite`, `restart_service`, `browser_dom`, and `tla`.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

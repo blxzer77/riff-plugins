@@ -83,7 +83,7 @@ fn parse(args: &[String]) -> Result<Option<Option<DecisionPoint>>, String> {
                 _ => return Err(format!("unexpected argument `{arg}`")),
             },
         };
-        let point = DecisionPoint::from_str(name.trim()).ok_or_else(|| {
+        let point = DecisionPoint::parse(name.trim()).ok_or_else(|| {
             let known = DecisionPoint::ALL
                 .iter()
                 .map(|point| point.as_str())

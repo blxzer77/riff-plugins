@@ -357,7 +357,7 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("riff web: `doctor` takes no arguments");
             return exit::USAGE;
         }
-        return super::setup::doctor();
+        return super::doctor::doctor();
     }
     if args.first().map(String::as_str) == Some("decisions") {
         return super::decisions::run(&args[1..]);
@@ -1425,7 +1425,7 @@ mod tests {
         );
         assert!(middle.contains(&text[1000..2000]));
         assert!(middle.contains("continuation"));
-        assert!(middle.contains(&format!("--range 2000-]")));
+        assert!(middle.contains("--range 2000-]"));
 
         let last = exec(&["fetch", &url, "--range", "2000-"], &web)
             .await

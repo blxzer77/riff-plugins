@@ -444,14 +444,11 @@ fn hit_envelope(kind: &str) -> Value {
     }
 }
 
+type ProviderCtor = fn(&str, Option<String>) -> Result<Box<dyn SearchProvider>, ProviderError>;
+
 #[tokio::test]
 async fn every_provider_sends_its_auth_header_and_parses_hits() {
-    let cases: [(
-        &str,
-        fn(&str, Option<String>) -> Result<Box<dyn SearchProvider>, ProviderError>,
-        &str,
-        &str,
-    ); 7] = [
+    let cases: [(&str, ProviderCtor, &str, &str); 7] = [
         (
             "anysearch",
             |u, k| Ok(Box::new(AnySearchProvider::with_base_url(u, k)?)),

@@ -98,7 +98,7 @@ pub fn restore(persisted: &[PersistedProbe]) {
         .filter_map(|probe| {
             Some(Probe {
                 id: probe.id.clone(),
-                point: DecisionPoint::from_str(&probe.point)?,
+                point: DecisionPoint::parse(&probe.point)?,
                 kind: Kind::Url,
                 created: probe.created,
                 candidates: probe.candidates.clone(),

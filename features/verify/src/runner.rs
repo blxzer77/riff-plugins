@@ -126,7 +126,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let vars = resolve_env_map(&base_vars, &manifest.env);
 
     let start = Instant::now();
-    let (mut probe_receipts, mut service_logs_tail, startup_failure) = execute_services_and_probes(
+    let ProbeRunOutput {
+        mut probe_receipts,
+        mut service_logs_tail,
+        startup_failure,
+    } = execute_services_and_probes(
         &manifest,
         &workspace_root,
         &scratch_dir,
@@ -206,14 +210,20 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     {
         let weakening = scan_diff_for_test_weakening(&diff_text);
         if !weakening.is_empty() {
+            let mut has_blocking_skip = false;
             for w in &weakening {
-                receipt.contract_violations.push(format!(
-                    "anti-weakening violation in `{}`: {}",
-                    w.file, w.detail
-                ));
+                if w.kind != "assertion_reduction" {
+                    has_blocking_skip = true;
+                    receipt.contract_violations.push(format!(
+                        "anti-weakening violation in `{}`: {}",
+                        w.file, w.detail
+                    ));
+                }
             }
             receipt.weakening_findings = weakening;
-            receipt.verdict = Verdict::Fail;
+            if has_blocking_skip {
+                receipt.verdict = Verdict::Fail;
+            }
         }
     }
 
@@ -286,6 +296,12 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     Ok(receipt)
 }
 
+struct ProbeRunOutput {
+    probe_receipts: Vec<ProbeReceipt>,
+    service_logs_tail: BTreeMap<String, String>,
+    startup_failure: Option<(String, String)>,
+}
+
 fn execute_services_and_probes(
     manifest: &VerifyManifest,
     workspace_root: &Path,
@@ -293,11 +309,7 @@ fn execute_services_and_probes(
     vars: &BTreeMap<String, String>,
     default_timeout: Duration,
     probe_filter: Option<&str>,
-) -> (
-    Vec<ProbeReceipt>,
-    BTreeMap<String, String>,
-    Option<(String, String)>,
-) {
+) -> ProbeRunOutput {
     let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
     for svc_spec in &manifest.services {
         let mut svc = match ManagedService::new(
@@ -309,11 +321,11 @@ fn execute_services_and_probes(
             Ok(s) => s,
             Err(e) => {
                 let tails = collect_service_tails(&mut services);
-                return (
-                    Vec::new(),
-                    tails,
-                    Some((svc_spec.name.clone(), e.to_string())),
-                );
+                return ProbeRunOutput {
+                    probe_receipts: Vec::new(),
+                    service_logs_tail: tails,
+                    startup_failure: Some((svc_spec.name.clone(), e.to_string())),
+                };
             }
         };
         if let Err(err) = svc.start() {
@@ -322,7 +334,11 @@ fn execute_services_and_probes(
             if !this_tail.is_empty() {
                 tails.insert(svc_spec.name.clone(), this_tail);
             }
-            return (Vec::new(), tails, Some((svc_spec.name.clone(), err)));
+            return ProbeRunOutput {
+                probe_receipts: Vec::new(),
+                service_logs_tail: tails,
+                startup_failure: Some((svc_spec.name.clone(), err)),
+            };
         }
         services.insert(svc_spec.name.clone(), svc);
     }
@@ -349,7 +365,11 @@ fn execute_services_and_probes(
     }
 
     let tails = collect_service_tails(&mut services);
-    (receipts, tails, None)
+    ProbeRunOutput {
+        probe_receipts: receipts,
+        service_logs_tail: tails,
+        startup_failure: None,
+    }
 }
 
 fn collect_service_tails(

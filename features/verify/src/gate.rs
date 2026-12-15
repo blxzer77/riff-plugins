@@ -13,8 +13,8 @@ use riff_core::state::{
 };
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
 use riff_core::workspace::{
-    RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
-    resolve_workspace_root, scan_diff_for_test_weakening,
+    RiskTier, WeakeningFinding, classify_risk_tier_deterministic, compute_digest,
+    diff_against_base, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
 use crate::contract::{contract_toml_path, evaluate_contract_with_receipt_error};
@@ -175,19 +175,17 @@ pub fn evaluate_gate(
     };
 
     // Unconfigured repositories (and untrusted harnesses on `Stop`) are never broken
-    // by global host hooks unless `--require-harness` or `--stage ci` is requested,
-    // though diff-level test weakening is still inspected on dirty git diffs.
+    // by global host hooks unless `--require-harness` or `--stage ci` is requested.
+    // On dirty git diffs, explicit test skip/ignore markers still block while heuristic
+    // assertion-count drops downgrade to non-blocking `Warn` (no contract opts in).
     if !verify_active && !contract_locked_or_present && !require_harness && stage != GateStage::Ci {
         if snapshot.is_git
             && !snapshot.changed_paths.is_empty()
             && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
         {
             let weakening = scan_diff_for_test_weakening(&diff_text);
-            if !weakening.is_empty() {
-                let details: Vec<String> = weakening
-                    .iter()
-                    .map(|w| format!("test weakening in `{}`: {}", w.file, w.detail))
-                    .collect();
+            let (blocking, advisory) = split_contractless_weakening(&weakening);
+            if !blocking.is_empty() {
                 return finalize_failure(
                     &workspace_root,
                     &snapshot.digest,
@@ -196,8 +194,17 @@ pub fn evaluate_gate(
                     gate_cfg.max_stop_blocks_per_digest(),
                     gate_cfg.max_total_stop_blocks(),
                     session_override,
-                    details,
+                    blocking,
                     vec!["test_weakening".into()],
+                );
+            }
+            if !advisory.is_empty() {
+                return emit_advisory_warn(
+                    &workspace_root,
+                    &snapshot.digest,
+                    stage,
+                    session_override,
+                    advisory,
                 );
             }
         }
@@ -270,7 +277,7 @@ pub fn evaluate_gate(
 
     let verified_receipt = load_verified_latest_receipt(&workspace_root);
     let (receipt_opt, receipt_tamper_err) = match &verified_receipt {
-        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
         VerifiedReceipt::Missing => (None, None),
         VerifiedReceipt::Tampered(err) => (None, Some(err.as_str())),
     };
@@ -327,6 +334,7 @@ pub fn evaluate_gate(
         }
     }
 
+    let mut advisory_warnings = Vec::new();
     if contract_locked_or_present {
         let report =
             evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
@@ -341,12 +349,12 @@ pub fn evaluate_gate(
         && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
     {
         let weakening = scan_diff_for_test_weakening(&diff_text);
-        if !weakening.is_empty() {
+        let (blocking, advisory) = split_contractless_weakening(&weakening);
+        if !blocking.is_empty() {
             tags.push("test_weakening".into());
-            for w in weakening {
-                reasons.push(format!("test weakening in `{}`: {}", w.file, w.detail));
-            }
+            reasons.extend(blocking);
         }
+        advisory_warnings.extend(advisory);
     }
 
     if reasons.is_empty() {
@@ -356,6 +364,15 @@ pub fn evaluate_gate(
             std::time::SystemTime::now(),
         );
         clear_gate_blocks_on_pass(&sid, &workspace_root);
+        if !advisory_warnings.is_empty() {
+            return emit_advisory_warn(
+                &workspace_root,
+                &snapshot.digest,
+                stage,
+                session_override,
+                advisory_warnings,
+            );
+        }
         record_event(TelemetryEvent {
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
@@ -387,6 +404,53 @@ pub fn evaluate_gate(
         reasons,
         tags,
     )
+}
+
+fn split_contractless_weakening(weakening: &[WeakeningFinding]) -> (Vec<String>, Vec<String>) {
+    let mut blocking = Vec::new();
+    let mut advisory = Vec::new();
+    for w in weakening {
+        if w.kind == "assertion_reduction" {
+            advisory.push(format!(
+                "advisory assertion reduction in `{}`: {}",
+                w.file, w.detail
+            ));
+        } else {
+            blocking.push(format!("test weakening in `{}`: {}", w.file, w.detail));
+        }
+    }
+    (blocking, advisory)
+}
+
+fn emit_advisory_warn(
+    workspace_root: &Path,
+    digest: &str,
+    stage: GateStage,
+    session_override: Option<&str>,
+    warnings: Vec<String>,
+) -> GateDecision {
+    let summary = warnings.join("; ");
+    let sid = SessionId::resolve(
+        session_override,
+        workspace_root,
+        std::time::SystemTime::now(),
+    );
+    record_event(TelemetryEvent {
+        timestamp_unix: unix_now(),
+        kind: EventKind::GateCheck,
+        workspace_hash: workspace_id(workspace_root),
+        workspace_digest: Some(digest.to_string()),
+        session_id: Some(sid.as_str().to_string()),
+        verdict: "WARN".into(),
+        failed_items: Vec::new(),
+        tags: vec![
+            "assertion_reduction_warn".into(),
+            format!("stage:{}", stage.as_str()),
+        ],
+        duration_ms: None,
+        note: Some(summary.clone()),
+    });
+    GateDecision::Warn { reason: summary }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,6 +742,153 @@ contains = ["pub fn add"]
         assert!(
             pre_after_trip.is_blocking(),
             "pre-commit must remain unconditional even after stop circuit-breaker trips"
+        );
+    }
+
+    #[test]
+    fn gate_warns_not_blocks_on_assertion_reduction_without_contract_but_blocks_skips_and_locked_contracts()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-assert-warn");
+
+        // 1. Unconfigured repo (no `.riff/verify.toml`, no `.riff/contract.toml`):
+        let ws_plain = scratch_dir("gate-plain-ws");
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws_plain)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@example.com"])
+            .current_dir(&ws_plain)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "T"])
+            .current_dir(&ws_plain)
+            .status()
+            .unwrap();
+        std::fs::create_dir_all(ws_plain.join("tests")).unwrap();
+        std::fs::write(
+            ws_plain.join("tests/test_calc.py"),
+            "def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    assert 3 + 3 == 6\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "tests/test_calc.py"])
+            .current_dir(&ws_plain)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws_plain)
+            .status()
+            .unwrap();
+
+        // Refactor 3 repeated asserts into a table-driven loop with 1 assert -> Warn, not Block!
+        std::fs::write(
+            ws_plain.join("tests/test_calc.py"),
+            "def test_add():\n    for a, b, c in [(1, 1, 2), (2, 2, 4), (3, 3, 6)]:\n        assert a + b == c\n",
+        )
+        .unwrap();
+        let plain_stop = evaluate_gate(&ws_plain, GateStage::Stop, Some("s-plain"), false);
+        assert!(
+            matches!(plain_stop, GateDecision::Warn { .. }),
+            "unconfigured repo must warn (not block) on assertion_reduction: {plain_stop:?}"
+        );
+        let plain_pre = evaluate_gate(&ws_plain, GateStage::PreCommit, Some("s-plain"), false);
+        assert!(
+            matches!(plain_pre, GateDecision::Warn { .. }),
+            "unconfigured repo pre-commit must warn (not block) on assertion_reduction: {plain_pre:?}"
+        );
+
+        // Adding a skip marker in the same unconfigured repo MUST still block!
+        std::fs::write(
+            ws_plain.join("tests/test_calc.py"),
+            "import pytest\n@pytest.mark.skip(reason=\"flaky\")\ndef test_add():\n    assert 1 + 1 == 2\n",
+        )
+        .unwrap();
+        let plain_skip = evaluate_gate(&ws_plain, GateStage::Stop, Some("s-plain-skip"), false);
+        assert!(
+            plain_skip.is_blocking(),
+            "added_test_skip must still block in unconfigured repo: {plain_skip:?}"
+        );
+
+        // 2. Verify-only repo (`.riff/verify.toml` trusted, NO `.riff/contract.toml`):
+        let ws_verify = scratch_dir("gate-verify-only-ws");
+        init_repo(&ws_verify);
+        std::fs::create_dir_all(ws_verify.join("tests")).unwrap();
+        std::fs::write(
+            ws_verify.join("tests/test_calc.py"),
+            "def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    assert 3 + 3 == 6\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "tests/test_calc.py"])
+            .current_dir(&ws_verify)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "add test"])
+            .current_dir(&ws_verify)
+            .status()
+            .unwrap();
+        let verify_bytes = std::fs::read(ws_verify.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws_verify, &verify_bytes).unwrap();
+
+        std::fs::write(
+            ws_verify.join("tests/test_calc.py"),
+            "def test_add():\n    for a, b, c in [(1, 1, 2), (2, 2, 4), (3, 3, 6)]:\n        assert a + b == c\n",
+        )
+        .unwrap();
+        let rec = run_verification(
+            &ws_verify,
+            &RunOptions {
+                probe_filter: None,
+                session_override: Some("s-vonly".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rec.verdict,
+            Verdict::Pass,
+            "verify-only repo without contract must not fail receipt on assertion_reduction: {rec:?}"
+        );
+        assert!(
+            rec.weakening_findings
+                .iter()
+                .any(|f| f.kind == "assertion_reduction"),
+            "advisory assertion_reduction should still be recorded in receipt: {rec:?}"
+        );
+        let vonly_stop = evaluate_gate(&ws_verify, GateStage::Stop, Some("s-vonly"), false);
+        assert!(
+            matches!(vonly_stop, GateDecision::Warn { .. }),
+            "verify-only repo must warn (not block) on assertion_reduction: {vonly_stop:?}"
+        );
+        Command::new("git")
+            .args(["add", "tests/test_calc.py"])
+            .current_dir(&ws_verify)
+            .status()
+            .unwrap();
+        let vonly_pre = evaluate_gate(&ws_verify, GateStage::PreCommit, Some("s-vonly"), false);
+        assert!(
+            matches!(vonly_pre, GateDecision::Warn { .. }),
+            "verify-only repo pre-commit must warn (not block) on assertion_reduction: {vonly_pre:?}"
+        );
+
+        // 3. Adding explicit `.riff/contract.toml` with `forbid_assertion_reduction = true` MUST block!
+        let contract = r#"version = 1
+goal = "Strictly forbid assertion reduction"
+[boundaries]
+allowed_globs = ["tests/**"]
+forbid_test_skips = true
+forbid_assertion_reduction = true
+"#;
+        std::fs::write(ws_verify.join(".riff/contract.toml"), contract).unwrap();
+        let contract_stop = evaluate_gate(&ws_verify, GateStage::Stop, Some("s-contract"), false);
+        assert!(
+            contract_stop.is_blocking(),
+            "explicit contract with forbid_assertion_reduction = true must still block: {contract_stop:?}"
         );
     }
 }

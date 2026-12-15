@@ -247,7 +247,10 @@ fn should_fallback(error: &FetchError) -> bool {
     )
 }
 
+// Each `#[tokio::test]` runs its own current_thread runtime while sharing
+// process-global env/health locks with sync tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use serde_json::{Value, json};
 

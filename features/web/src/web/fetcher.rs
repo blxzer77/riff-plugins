@@ -469,7 +469,10 @@ fn ensure_not_aborted(abort_controller: &AbortController) -> Result<(), FetchErr
     }
 }
 
+// Each `#[tokio::test]` runs its own current_thread runtime while sharing the
+// process-global `TEST_ENV_LOCK` with sync tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -509,7 +512,10 @@ mod tests {
     }
 }
 
+// Each `#[tokio::test]` runs its own current_thread runtime while sharing the
+// process-global `TEST_ENV_LOCK` with sync tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod network_tests {
     use super::*;
     use crate::test_env::{EnvVarGuard, TEST_ENV_LOCK};

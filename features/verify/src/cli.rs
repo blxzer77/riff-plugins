@@ -103,7 +103,7 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
     let contract_present =
         contract_toml_path(&root).is_file() || check_contract_lock(&root, None).is_err();
     let (latest, receipt_error) = match load_verified_latest_receipt(&root) {
-        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Valid(r) => (Some(*r), None),
         VerifiedReceipt::Missing => (None, None),
         VerifiedReceipt::Tampered(err) => (None, Some(err)),
     };
@@ -277,7 +277,7 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             };
             let verified = load_verified_latest_receipt(&root);
             let (receipt_opt, receipt_err) = match &verified {
-                VerifiedReceipt::Valid(r) => (Some(r), None),
+                VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
                 VerifiedReceipt::Missing => (None, None),
                 VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
             };
@@ -615,7 +615,7 @@ pub fn mcp_contract_check(cwd: &Path) -> Result<Value, String> {
     let snap = compute_digest(&root)?;
     let verified = load_verified_latest_receipt(&root);
     let (receipt_opt, receipt_err) = match &verified {
-        VerifiedReceipt::Valid(r) => (Some(r), None),
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
         VerifiedReceipt::Missing => (None, None),
         VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
     };

@@ -154,7 +154,7 @@ pub fn write_receipt(workspace_root: &Path, receipt: &EvidenceReceipt) -> std::i
 #[derive(Clone, Debug)]
 pub enum VerifiedReceipt {
     Missing,
-    Valid(EvidenceReceipt),
+    Valid(Box<EvidenceReceipt>),
     Tampered(String),
 }
 
@@ -183,14 +183,14 @@ pub fn load_verified_latest_receipt(workspace_root: &Path) -> VerifiedReceipt {
         &receipt.harness_sha256,
         receipt.verdict.as_str(),
     ) {
-        Ok(()) => VerifiedReceipt::Valid(receipt),
+        Ok(()) => VerifiedReceipt::Valid(Box::new(receipt)),
         Err(reason) => VerifiedReceipt::Tampered(reason),
     }
 }
 
 pub fn read_latest_receipt(workspace_root: &Path) -> Option<EvidenceReceipt> {
     match load_verified_latest_receipt(workspace_root) {
-        VerifiedReceipt::Valid(r) => Some(r),
+        VerifiedReceipt::Valid(r) => Some(*r),
         VerifiedReceipt::Missing | VerifiedReceipt::Tampered(_) => None,
     }
 }

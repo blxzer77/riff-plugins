@@ -556,7 +556,6 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn init_starter_config_quiet(cfg_path: &Path) -> Result<(), String> {
-    use std::io::Write;
     if let Some(parent) = cfg_path.parent() {
         riff_core::home::ensure_private_dir(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -567,17 +566,7 @@ fn init_starter_config_quiet(cfg_path: &Path) -> Result<(), String> {
         "gate": { "mode": "block" }
     }))
     .map_err(|e| e.to_string())?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(cfg_path)
-        .map_err(|e| format!("cannot create {}: {e}", cfg_path.display()))?;
-    file.write_all(format!("{starter}\n").as_bytes())
+    riff_core::home::write_private_new(cfg_path, &format!("{starter}\n"))
         .map_err(|e| format!("cannot write {}: {e}", cfg_path.display()))?;
     riff_core::state::set_private(cfg_path);
     Ok(())

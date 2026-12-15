@@ -243,7 +243,10 @@ pub fn reset() {
     budget.wake.notify_waiters();
 }
 
+// Each `#[tokio::test]` runs its own current_thread runtime while sharing the
+// process-global `TEST_ENV_LOCK` with sync tests.
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -261,8 +264,10 @@ mod tests {
     #[tokio::test]
     async fn counts_calls_bytes_and_provider_limits() {
         let _lock = test_lock();
-        let mut search = WebSearchSettings::default();
-        search.max_per_session = Some(1);
+        let search = WebSearchSettings {
+            max_per_session: Some(1),
+            ..Default::default()
+        };
         let permit = begin_search(&search, Duration::from_secs(1)).await.unwrap();
         assert_eq!(snapshot().0, 1);
         drop(permit);
@@ -271,8 +276,10 @@ mod tests {
             Err(BudgetError::SearchCalls { limit: 1 })
         ));
 
-        let mut fetch = WebFetchSettings::default();
-        fetch.max_bytes_per_session = Some(4);
+        let fetch = WebFetchSettings {
+            max_bytes_per_session: Some(4),
+            ..Default::default()
+        };
         begin_fetch(&fetch).unwrap();
         add_fetch_bytes(&fetch, 4).unwrap();
         assert!(matches!(
@@ -289,8 +296,10 @@ mod tests {
     #[tokio::test]
     async fn third_search_waits_for_a_permit() {
         let _lock = test_lock();
-        let mut settings = WebSearchSettings::default();
-        settings.max_concurrent_searches = Some(1);
+        let settings = WebSearchSettings {
+            max_concurrent_searches: Some(1),
+            ..Default::default()
+        };
         let first = begin_search(&settings, Duration::from_secs(1))
             .await
             .unwrap();

@@ -84,9 +84,10 @@ impl Drop for DecisionOverrideGuard {
 }
 
 fn disabled_decisions() -> crate::settings::DecisionSettings {
-    let mut settings = crate::settings::DecisionSettings::default();
-    settings.enabled = Some(false);
-    settings
+    crate::settings::DecisionSettings {
+        enabled: Some(false),
+        ..Default::default()
+    }
 }
 
 /// Tests name the providers they mock. Every other builtin starts disabled so
@@ -121,9 +122,11 @@ pub(crate) fn key_file() -> String {
     .into_owned()
 }
 
+type ScriptFn = Box<dyn Fn(&DecisionRequest) -> BTreeMap<String, Answer> + Send + Sync>;
+
 /// A Decision backend that answers from a closure and records every request.
 pub(crate) struct ScriptedBackend {
-    script: Box<dyn Fn(&DecisionRequest) -> BTreeMap<String, Answer> + Send + Sync>,
+    script: ScriptFn,
     failure: Option<FallbackReason>,
     requests: Mutex<Vec<DecisionRequest>>,
 }

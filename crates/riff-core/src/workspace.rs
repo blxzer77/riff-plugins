@@ -707,7 +707,13 @@ pub fn is_test_path(path: &str) -> bool {
 }
 
 /// Scans a unified diff for added skip/ignore annotations and net assertion
-/// deletions on test files.
+/// deletions across test files.
+///
+/// Skip/ignore annotations are reported per file immediately. Assertion count
+/// reductions are evaluated as a net total across all test files in the diff so
+/// moving or splitting tests between files does not trigger false positives;
+/// when the net assertion count across the diff drops, each test file with a
+/// net removal is reported.
 pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
     let skip_re = Regex::new(
         r"(?x)
@@ -738,75 +744,27 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
     let mut findings = Vec::new();
     let mut current_file: Option<String> = None;
     let mut pending_old_file: Option<String> = None;
-    let mut added_assertions = 0usize;
-    let mut removed_assertions = 0usize;
-
-    let flush_file = |file: &Option<String>,
-                      added: usize,
-                      removed: usize,
-                      out: &mut Vec<WeakeningFinding>| {
-        if let Some(f) = file
-            && is_test_path(f)
-            && removed > added
-        {
-            out.push(WeakeningFinding {
-                file: f.clone(),
-                kind: "assertion_reduction".into(),
-                detail: format!("removed {removed} assertion line(s) while adding only {added}"),
-            });
-        }
-    };
+    let mut per_file_counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
 
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("--- a/") {
-            flush_file(
-                &current_file,
-                added_assertions,
-                removed_assertions,
-                &mut findings,
-            );
             current_file = None;
-            added_assertions = 0;
-            removed_assertions = 0;
             pending_old_file = Some(rest.trim().to_string());
             continue;
         }
         if line.starts_with("--- ") {
-            flush_file(
-                &current_file,
-                added_assertions,
-                removed_assertions,
-                &mut findings,
-            );
             current_file = None;
-            added_assertions = 0;
-            removed_assertions = 0;
             pending_old_file = None;
             continue;
         }
         if let Some(rest) = line.strip_prefix("+++ b/") {
-            flush_file(
-                &current_file,
-                added_assertions,
-                removed_assertions,
-                &mut findings,
-            );
             current_file = Some(rest.trim().to_string());
             pending_old_file = None;
-            added_assertions = 0;
-            removed_assertions = 0;
             continue;
         }
         if line.trim() == "+++ /dev/null" {
-            flush_file(
-                &current_file,
-                added_assertions,
-                removed_assertions,
-                &mut findings,
-            );
             current_file = pending_old_file.take();
-            added_assertions = 0;
-            removed_assertions = 0;
             continue;
         }
         if line.starts_with("+++ ") || line.starts_with("@@") {
@@ -831,7 +789,7 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
             {
-                added_assertions += 1;
+                per_file_counts.entry(file.clone()).or_default().0 += 1;
             }
         } else if let Some(removed) = line.strip_prefix('-') {
             let trimmed = removed.trim();
@@ -839,16 +797,33 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
             {
-                removed_assertions += 1;
+                per_file_counts.entry(file.clone()).or_default().1 += 1;
             }
         }
     }
-    flush_file(
-        &current_file,
-        added_assertions,
-        removed_assertions,
-        &mut findings,
-    );
+
+    let (total_added, total_removed) = per_file_counts
+        .values()
+        .fold((0usize, 0usize), |(ta, tr), &(a, r)| (ta + a, tr + r));
+    if total_removed > total_added {
+        let multi_file = per_file_counts.len() > 1;
+        for (file, (added, removed)) in per_file_counts {
+            if removed > added {
+                let detail = if multi_file {
+                    format!(
+                        "removed {removed} assertion line(s) while adding only {added} (net across test diff: -{total_removed}/+{total_added})"
+                    )
+                } else {
+                    format!("removed {removed} assertion line(s) while adding only {added}")
+                };
+                findings.push(WeakeningFinding {
+                    file,
+                    kind: "assertion_reduction".into(),
+                    detail,
+                });
+            }
+        }
+    }
     findings
 }
 
@@ -1072,6 +1047,73 @@ mod tests {
             f2.is_empty(),
             "deleted non-test file must not trigger test weakening: {f2:?}"
         );
+    }
+
+    #[test]
+    fn anti_weakening_allows_moving_assertions_across_test_files_and_flags_net_drop() {
+        let split_tests = "\
+--- a/tests/test_alpha.py
++++ b/tests/test_alpha.py
+@@ -1,4 +1,1 @@
+ def test_keep():
+-    assert a == 1
+-    assert b == 2
+-    assert c == 3
++    pass
+--- /dev/null
++++ b/tests/test_beta.py
+@@ -0,0 +1,4 @@
++def test_moved():
++    assert a == 1
++    assert b == 2
++    assert c == 3
+";
+        let f_split = scan_diff_for_test_weakening(split_tests);
+        assert!(
+            f_split.is_empty(),
+            "moving assertions across test files must not trigger assertion_reduction: {f_split:?}"
+        );
+
+        let net_drop = "\
+--- a/tests/test_alpha.py
++++ b/tests/test_alpha.py
+@@ -1,5 +1,1 @@
+ def test_alpha():
+-    assert a == 1
+-    assert b == 2
+-    assert c == 3
+-    assert d == 4
++    pass
+--- a/tests/test_beta.py
++++ b/tests/test_beta.py
+@@ -1,1 +1,2 @@
+ def test_beta():
++    assert a == 1
+";
+        let f_drop = scan_diff_for_test_weakening(net_drop);
+        assert_eq!(f_drop.len(), 1, "{f_drop:?}");
+        assert_eq!(f_drop[0].file, "tests/test_alpha.py");
+        assert_eq!(f_drop[0].kind, "assertion_reduction");
+
+        let moved_with_skip = "\
+--- a/tests/test_alpha.py
++++ b/tests/test_alpha.py
+@@ -1,3 +1,1 @@
+-def test_old():
+-    assert a == 1
+-    assert b == 2
+--- /dev/null
++++ b/tests/test_beta.py
+@@ -0,0 +1,4 @@
++@pytest.mark.skip(reason=\"flaky\")
++def test_new():
++    assert a == 1
++    assert b == 2
+";
+        let f_skip = scan_diff_for_test_weakening(moved_with_skip);
+        assert_eq!(f_skip.len(), 1, "{f_skip:?}");
+        assert_eq!(f_skip[0].file, "tests/test_beta.py");
+        assert_eq!(f_skip[0].kind, "added_test_skip");
     }
 
     #[test]

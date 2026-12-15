@@ -106,6 +106,20 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Creates a new file at `path` with `content` and mode 0600 on Unix.
+/// Fails with `ErrorKind::AlreadyExists` instead of overwriting an existing file.
+pub fn write_private_new(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(content.as_bytes())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("no configuration at {0} (run `riff init`)")]
