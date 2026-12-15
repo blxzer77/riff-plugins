@@ -12,7 +12,7 @@ Commands:
   web       Multi-provider web search and verbatim page fetch (riff web --help)
   mcp       Model Context Protocol (MCP) stdio JSON-RPC 2.0 server (riff mcp --help)
   doctor    Platform, toolchain, and multi-host readiness diagnostics (riff doctor --help)
-  setup     Initialize $RIFF_HOME and project-local multi-agent hooks/MCP (riff setup --help)
+  setup     Initialize $RIFF_HOME and global/project multi-agent hooks & MCP (riff setup --help)
   insights  Local verification & delivery-gate telemetry summary (riff insights --help)
   prompt    One global instructions file for every agent (riff prompt --help)
   init      Write a starting configuration (never overwrites)

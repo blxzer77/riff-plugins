@@ -193,7 +193,7 @@ pub fn collect_report() -> DoctorReport {
         },
     });
 
-    // 3. Global prompt shadowing & duplicate-skill double-loading diagnostics
+    // 3. Global prompt shadowing, duplicate-skill, and global delivery-gate diagnostics
     let user_home = user_home_dir();
     if let Some(ref uhome) = user_home {
         let shadows = detect_prompt_shadowing(uhome);
@@ -235,7 +235,8 @@ pub fn collect_report() -> DoctorReport {
         });
     }
 
-    // 4. Coding agent hosts on PATH
+    // 4. Coding agent hosts on PATH + global delivery gate / MCP readiness
+    let mut detected_bins = BTreeSet::new();
     for (host_label, bin) in [
         ("claude-code", "claude"),
         ("codex", "codex"),
@@ -243,6 +244,9 @@ pub fn collect_report() -> DoctorReport {
         ("antigravity", "agy"),
     ] {
         let found = which(bin);
+        if found.is_some() {
+            detected_bins.insert(host_label);
+        }
         checks.push(DoctorCheck {
             category: "host",
             name: host_label.into(),
@@ -254,6 +258,9 @@ pub fn collect_report() -> DoctorReport {
         });
     }
 
+    let host_env = crate::setup::HostEnv::from_process();
+    checks.extend(collect_global_wiring_checks(&host_env, &detected_bins));
+
     let healthy = checks.iter().all(|c| !c.required || c.ok);
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -261,6 +268,134 @@ pub fn collect_report() -> DoctorReport {
         healthy,
         checks,
     }
+}
+
+fn collect_global_wiring_checks(
+    env: &crate::setup::HostEnv,
+    detected_bins: &BTreeSet<&str>,
+) -> Vec<DoctorCheck> {
+    let status = crate::setup::inspect_global_hosts(env);
+    let mut wired = Vec::new();
+    let mut missing = Vec::new();
+    let mut dup_hooks = Vec::new();
+
+    if status.claude.dir_exists || detected_bins.contains("claude-code") {
+        if status.claude.stop_active() && status.claude.mcp_active() {
+            let src = match (
+                status.claude.verify_plugin_enabled,
+                status.claude.user_stop_hook,
+            ) {
+                (true, true) => "plugin+user",
+                (true, false) => "plugin",
+                (false, true) => "user",
+                (false, false) => "active",
+            };
+            wired.push(format!("claude-code ({src})"));
+        } else {
+            missing.push("claude-code");
+        }
+        if status.claude.has_duplicate_stop() {
+            dup_hooks.push(
+                "claude-code (plugin `riff-verify@riff-plugins` & user `settings.json`)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if status.codex.dir_exists || detected_bins.contains("codex") {
+        if status.codex.stop_active() && status.codex.user_mcp_configured {
+            wired.push("codex (user)".to_string());
+        } else {
+            missing.push("codex");
+        }
+        if status.codex.has_duplicate_hooks_source() {
+            dup_hooks.push(
+                "codex (`$CODEX_HOME/hooks.json` & inline `[hooks]` in `config.toml`)".into(),
+            );
+        }
+    }
+
+    if status.antigravity.dir_exists || detected_bins.contains("antigravity") {
+        if status.antigravity.stop_active() && status.antigravity.mcp_active() {
+            let src = match (
+                !status.antigravity.plugin_stop_sources.is_empty(),
+                status.antigravity.user_stop_hook,
+            ) {
+                (true, true) => "plugin+user",
+                (true, false) => "plugin",
+                (false, true) => "user",
+                (false, false) => "active",
+            };
+            wired.push(format!("antigravity ({src})"));
+        } else {
+            missing.push("antigravity");
+        }
+        if status.antigravity.has_duplicate_stop() {
+            dup_hooks.push(
+                "antigravity (plugin `hooks.json` & user `~/.gemini/config/hooks.json`)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if status.pi.dir_exists || detected_bins.contains("pi") {
+        if status.pi.verify_extension_path.is_some() {
+            wired.push("pi (package)".to_string());
+        } else {
+            missing.push("pi");
+        }
+    }
+
+    let missing_hint = if missing.is_empty() {
+        ""
+    } else if missing.as_slice() == ["pi"] {
+        "run `pi install git:github.com/blxzer77/riff-plugins`"
+    } else if missing.contains(&"pi") {
+        "run `riff setup --global` and `pi install git:github.com/blxzer77/riff-plugins`"
+    } else {
+        "run `riff setup --global`"
+    };
+    let gate_ok = missing.is_empty();
+    let gate_detail = if wired.is_empty() && missing.is_empty() {
+        "no coding-agent host directories detected".into()
+    } else if missing.is_empty() {
+        format!("active globally: {}", wired.join(", "))
+    } else if wired.is_empty() {
+        format!(
+            "not wired globally for {} ({missing_hint})",
+            missing.join(", ")
+        )
+    } else {
+        format!(
+            "active: {}; missing: {} ({missing_hint})",
+            wired.join(", "),
+            missing.join(", ")
+        )
+    };
+
+    vec![
+        DoctorCheck {
+            category: "hosts",
+            name: "global_delivery_gate".into(),
+            ok: gate_ok,
+            required: false,
+            detail: gate_detail,
+        },
+        DoctorCheck {
+            category: "hosts",
+            name: "hook_duplicates".into(),
+            ok: dup_hooks.is_empty(),
+            required: false,
+            detail: if dup_hooks.is_empty() {
+                "no duplicate global Stop hooks across plugins and user configs".into()
+            } else {
+                format!(
+                    "duplicate global Stop hook(s) may double-fire: {}",
+                    dup_hooks.join("; ")
+                )
+            },
+        },
+    ]
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -450,5 +585,58 @@ mod tests {
                 .any(|(name, srcs)| name == "verifying-changes" && srcs.len() >= 2),
             "{dupes:?}"
         );
+    }
+
+    #[test]
+    fn doctor_reports_global_delivery_gate_readiness_and_duplicate_hooks() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = scratch_dir("doctor-global-gate");
+        let _cleanup = Cleanup(fake_home.clone());
+        std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".gemini/config/plugins/riff-web")).unwrap();
+
+        // Initially missing across all 3 hosts.
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let empty_bins = BTreeSet::new();
+        let before = collect_global_wiring_checks(&env, &empty_bins);
+        assert!(!before[0].ok, "{before:?}");
+        assert!(before[0].detail.contains("codex"), "{before:?}");
+        assert!(before[1].ok, "{before:?}");
+
+        // Wire via `setup_global`: all 3 hosts become ready with zero duplicates.
+        let mut actions = Vec::new();
+        crate::setup::setup_global(&env, "all", false, false, false, &mut actions).unwrap();
+        let wired = collect_global_wiring_checks(&env, &empty_bins);
+        assert!(wired[0].ok, "{wired:?}");
+        assert!(wired[0].detail.contains("claude-code (user)"), "{wired:?}");
+        assert!(wired[0].detail.contains("codex (user)"), "{wired:?}");
+        assert!(wired[0].detail.contains("antigravity (user)"), "{wired:?}");
+        assert!(wired[1].ok, "{wired:?}");
+
+        // Now enable Antigravity plugin Stop hook alongside user `~/.gemini/config/hooks.json`
+        // -> doctor MUST catch the duplicate Stop hook!
+        std::fs::write(
+            fake_home.join(".gemini/config/plugins/riff-web/hooks.json"),
+            r#"{"riff-verify":{"Stop":[{"type":"command","command":"riff hook stop --agent antigravity","timeout":15}]}}"#,
+        )
+        .unwrap();
+        let dup = collect_global_wiring_checks(&env, &empty_bins);
+        assert!(
+            !dup[1].ok,
+            "must detect duplicate Antigravity Stop hook: {dup:?}"
+        );
+        assert!(dup[1].detail.contains("antigravity"), "{dup:?}");
     }
 }

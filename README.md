@@ -126,8 +126,10 @@ riff verify run                            # launches isolated services, runs 8 
 riff contract init --goal "..." --lock     # scaffolds & SHA-256 locks .riff/contract.toml against agent tampering
 riff contract check                        # enforces allowed/forbidden globs, anti-weakening diff checks, and criterion probes
 riff verify gate --stage stop              # fails when workspace diff drifted since the last verified PASS receipt
-riff doctor                                # read-only check of config, toolchains, prompt shadowing, and duplicate skills
-riff setup --project . --dry-run           # previews non-destructive host hooks/MCP wiring for Claude Code, Codex, Antigravity
+riff doctor                                # read-only check of config, toolchains, global delivery gates, and host conflicts
+riff setup --global --dry-run              # previews user-global Stop gate & `riff mcp` wiring (skips hosts covered by plugins)
+riff setup --global                        # wires global Stop gate & `riff mcp` once so projects only need `.riff/verify.toml`
+riff setup --project . --git-hook          # optional per-project hooks/MCP + local Git pre-commit gate
 riff insights                              # summarizes local privacy-safe verification and gate telemetry
 riff mcp                                   # dual-revision stdio MCP server (2024-11-05..2026-07-28; 7 tools)
 ```
