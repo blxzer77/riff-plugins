@@ -56,7 +56,7 @@ Before running final validation, three isolated read-only review passes audited 
 
 Key confirmed defects fixed in commit `ee87a18` (and verified via regression tests + Tier 1 fault injections):
 
-- **Receipt forgery prevention**: Added an unforgeable `$RIFF_HOME` receipt ledger (`features/verify/src/trust.rs`, `evidence.rs`) so hand-editing `.riff/evidence/latest.json` inside a workspace can no longer forge `PASS` delivery receipts.
+- **Receipt forgery prevention**: Added a workspace-isolated `$RIFF_HOME` receipt ledger (`features/verify/src/trust.rs`, `evidence.rs`) so hand-editing `.riff/evidence/latest.json` inside a workspace cannot forge `PASS` delivery receipts.
 - **Git option injection & ref hardening**: Hardened `validate_git_ref` and all `git rev-parse` / `git diff` calls with `--end-of-options` (`crates/riff-core/src/workspace.rs`, `features/verify/src/contract.rs`) and returned errors instead of silently falling back on malformed refs.
 - **Symlink confinement & execution safety**: Added `ensure_no_symlink_components` / `ensure_confined_path` across `setup`, `evidence`, `runner`, `process`, and `probe`; migrated `exec_tla` off `sh -c` onto bounded `argv` execution; hardened `exec_sqlite` (dot-command rejection + read-only mode + timeout); blocked dangerous `[env]` overrides (`LD_*`, `DYLD_*`, `BASH_ENV`, `RIFF_HOME`, `JAVA_TOOL_OPTIONS`, etc.); redacted receipts (including `weakening_findings`) before both disk write and stdout/MCP output.
 - **Anti-weakening & verdict precedence**: Tracked `--- a/<path>` / `+++ /dev/null` so deleting a test file triggers `assertion_reduction`; fixed `\bb\.Skip` regex typo; ensured `Verdict::Fail` strictly dominates `Verdict::Blocked` and tool-blocked runs are not downgraded by contract evaluation.

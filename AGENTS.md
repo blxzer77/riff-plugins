@@ -3,22 +3,31 @@
 Extensions for coding agents, written once and adapted to each agent. Today it holds
 Agent Skills (https://agentskills.io/specification) for software engineering work:
 writing tests and ADRs, selecting technologies, designing modules,
-reviewing code and designs, and building LLM applications. It also holds one
-feature packaged as a plugin: `riff web`, web search and page fetch
-(`docs/design.md`). Skills must work in any spec-compliant agent; no skill may
-depend on one vendor's client. Formerly `riff-skills`.
+reviewing code and designs, and building LLM applications. It also holds the `riff`
+platform CLI (`crates/riff-core`, `crates/riff`) and two sibling features packaged as
+plugins: `riff web` (web search and verbatim page fetch, `docs/design.md`) and
+`riff verify` (deterministic runtime verification, acceptance contracts, delivery
+gates, and dual-revision stdio MCP, `docs/design-vnext.md`). Skills must work in any
+spec-compliant agent; no skill may depend on one vendor's client. Formerly
+`riff-skills`.
 
 ## Layout
 
 - `skills/<name>/` — one skill per directory; `name` in `SKILL.md` equals the directory name.
-- `features/<name>/` — one feature per directory (today `web`, the `riff-web`
-  crate); see `features/README.md`. `crates/riff/` is the `riff` binary.
-- `plugins/<plugin>/` — one plugin per directory (today `riff-web`); manifests are
-  generated from its `source.json`, see `plugins/README.md`.
+- `crates/riff-core/` — shared platform kernel (`$RIFF_HOME`, settings, session locks,
+  workspace content digest & anti-weakening scanner, telemetry, HTTP transport,
+  `DecisionProvider`).
+- `crates/riff/` — the `riff` CLI binary (`main`, `init`, `prompt`, `setup`, `doctor`,
+  `hook`, `mcp`).
+- `features/<name>/` — sibling feature crates (`web` = `riff-web`, `verify` =
+  `riff-verify`); neither feature crate may depend on the other. See `features/README.md`.
+- `plugins/<plugin>/` — one plugin per directory (`riff-web`, `riff-verify`); manifests are
+  generated from each `plugins/<plugin>/source.json`, see `plugins/README.md`.
+- `docs/adr/` — Architecture Decision Records (`docs/adr/README.md`).
 - `evals/<name>/` — development-only output cases, trigger queries, fixtures, and checks.
 - `template/SKILL.template.md` — starting point for a new skill; it is not installable.
 - `template/global-prompt.md` — the global prompt template, built into `riff prompt install`
-  (`features/web/src/cli/prompt.rs`); keep it vendor-neutral plain Markdown, no frontmatter.
+  (`crates/riff/src/prompt.rs`); keep it vendor-neutral plain Markdown, no frontmatter.
 - `scripts/validate.py` — repository validator; CI runs it on every push.
 - `tests/` — standard-library `unittest` tests for the eval harness scripts; CI runs them.
 - `sources/` — curation maps from upstream material to skills, with the pinned commit.
@@ -32,8 +41,9 @@ depend on one vendor's client. Formerly `riff-skills`.
 - Only directories under `skills/` are installable. Templates, fixtures, and other
   repository material must not expose another file named `SKILL.md` that a generic
   installer could mistake for a released skill; use fixture-specific names instead.
-- Releases use Git tags in `vMAJOR.MINOR.PATCH` form. A tag identifies a repository
-  snapshot; per-project `skills-lock.json` files pin the installed snapshot.
+- Releases use two Git tag lines: `vMAJOR.MINOR.PATCH` for skill snapshots (pinned by
+  per-project `skills-lock.json`) and `riff-vMAJOR.MINOR.PATCH` for `riff` CLI binary
+  and plugin manifest releases.
 - Author skills with `skills/authoring-skills/SKILL.md`; evaluate them with
   `skills/evaluating-skills/SKILL.md`. Both are binding for this repository.
 - Frontmatter uses only `name`, `description`, `license`, `compatibility`, `metadata`.
@@ -62,7 +72,8 @@ python3 scripts/validate.py --strict     # warnings too; required before listing
 python3 -m unittest discover -s tests    # eval harness tests
 python3 scripts/gen-manifests.py --check # generated plugin manifests are current
 cargo fmt --all --check                  # when Rust changed
-cargo test --workspace                   # when Rust changed; writes only under target/test-tmp
+cargo clippy --workspace --all-targets --locked -- -D warnings # when Rust changed
+cargo test --workspace --locked          # when Rust changed; writes only under target/test-tmp
 ```
 
 Eval runs write to `.workspace/` (git-ignored). Never commit workspaces or move them
@@ -88,7 +99,8 @@ time, add a check instead of repeating the rule.
 | Nothing a harness run shows the agent (path, git history, environment) marks it as an eval | `tests/` (CI); prompts and manual runs: review |
 | Eval checks judge known good and bad outputs correctly | `tests/` for the checks that have them (CI); otherwise review |
 | Plugin manifests match `plugins/<plugin>/source.json` | `scripts/gen-manifests.py --check` (CI) |
-| `riff` builds, is formatted, and its tests pass | `cargo fmt --all --check` and `cargo test --workspace` (CI) |
+| `riff` builds, is formatted, passes clippy, and its tests pass | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` (CI) |
+| Sibling feature crates (`features/web`, `features/verify`) remain acyclic | Cargo workspace dependency graph (CI) |
 | No vendor-specific tools, variables, commands, or paths in skill bodies | review |
 | Upstream material rewritten and checked against primary sources | review |
 | Facts that age carry a date or a run-time check | review |
