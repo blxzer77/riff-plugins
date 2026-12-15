@@ -1,6 +1,6 @@
 {
   "name": "riff-verify",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Deterministic end-to-end verification runtime, acceptance contract checker, `riff mcp` stdio server, and Stop/AfterAgent delivery gates for coding agents.",
   "min_riff": "0.3.0",
   "claude_code": {
