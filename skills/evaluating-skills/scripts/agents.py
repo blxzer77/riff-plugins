@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import HarnessError, is_within, read_frontmatter
+from sandbox import resolve_confinement, wrap_confined
 
 _SKILL_PATH = re.compile(r"""(?:^|[/\\\s"'`=])([^/\\\s"'`=]+)[/\\]SKILL\.md""")
 # Agent Skills names: lowercase letters, digits, single hyphens, at most 64 characters.
@@ -52,6 +53,12 @@ class RunResult:
     # answer, so it ends in an error state; for routing, the agent had already
     # decided which skills to load, so the run is evidence, not an infra failure.
     asked_user: bool = False
+    # Granular token/turn metrics when reported by the agent adapter (additive).
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    thinking_tokens: int | None = None
+    num_turns: int | None = None
 
 
 @dataclass
@@ -72,10 +79,10 @@ def skill_names_in(text: str) -> set[str]:
 # searching a directory that happens to contain one (ls, find, glob, grep) is not
 # a load: an agent exploring an empty workspace would otherwise "trigger" every
 # installed skill.
-_READ_TOOLS = {"read", "read_file", "readfile", "view", "open", "cat", "notebookread"}
-_SEARCH_TOOLS = {"glob", "grep", "ls", "list", "list_dir", "list_directory", "search",
-                 "find", "find_files"}
-_SHELL_TOOLS = {"bash", "shell", "sh", "exec", "command", "run", "terminal",
+_READ_TOOLS = {"read", "read_file", "readfile", "view", "view_file", "open", "cat", "notebookread"}
+_SEARCH_TOOLS = {"glob", "grep", "grep_search", "ls", "list", "list_dir", "list_directory",
+                 "search", "find", "find_files", "find_by_name"}
+_SHELL_TOOLS = {"bash", "shell", "sh", "exec", "command", "run", "run_command", "terminal",
                 "command_execution"}
 _READ_COMMAND = re.compile(
     r"(?:^|[;&|(`]\s*|\$\(\s*|\bsudo\s+)"
@@ -85,7 +92,7 @@ _READ_COMMAND = re.compile(
 )
 # Tools that pause the run to ask the user something. In a non-interactive run the
 # request is aborted and the agent exits with an error.
-ASK_USER_TOOLS = {"AskUserQuestion"}
+ASK_USER_TOOLS = {"AskUserQuestion", "ask_question"}
 
 
 def skill_loads(tool: str, args) -> set[str]:
@@ -96,9 +103,10 @@ def skill_loads(tool: str, args) -> set[str]:
     if isinstance(args, dict):
         if name in _READ_TOOLS:
             path = " ".join(str(args.get(k, "")) for k in
-                            ("file_path", "path", "filePath", "filename", "file", "notebook_path"))
+                            ("file_path", "path", "Path", "filePath", "filename", "file", "notebook_path"))
             return skill_names_in(path)
-        command = args.get("command") or args.get("cmd") or args.get("script")
+        command = (args.get("command") or args.get("CommandLine")
+                   or args.get("cmd") or args.get("script"))
         if isinstance(command, list):
             command = " ".join(map(str, command))
     else:
@@ -108,16 +116,119 @@ def skill_loads(tool: str, args) -> set[str]:
     return set()
 
 
-def execute(argv, stdin_text, cwd, timeout, env=None, on_line=None) -> Process:
+_ESCAPE_PATH_RE = re.compile(r"""(?:^|[\s"'`=:(])(/(?:root|home|Users|tmp|var/tmp)/[^\s"'`<>|;)]+)""")
+_FORBIDDEN_FRAGMENTS = (
+    "/Projects/", "/.workspace/", "/evals/", "/skill-snapshot/",
+    "/.gemini/", "/.claude/", "/.codex/", "/.pi/", "/.ssh/", "/.config/",
+)
+
+
+def scan_transcript_escapes(transcript_lines: list[str], workdir: Path,
+                            allowed_roots: list[Path | str] | None = None) -> list[str]:
+    """Audit tool calls in a saved transcript for reads/commands escaping `workdir`.
+
+    Flags references to host repositories, eval directories, real agent homes, or
+    sibling checkouts outside `workdir` (and `/tmp/app` / `/home/dev` inside
+    confined runs). Returns deduplicated evidence strings; empty means clean.
+    """
+    allowed = [
+        str(Path(workdir).resolve()),
+        "/tmp/app",
+        "/home/dev",
+        "/var/tmp/t",
+    ]
+    for root in allowed_roots or []:
+        allowed.append(str(root))
+
+    def is_allowed_path(raw: str) -> bool:
+        norm = os.path.normpath(raw)
+        if any(norm == a or norm.startswith(a + "/") for a in allowed):
+            return True
+        # Ignore benign system/venv binaries & tool paths not matching forbidden host areas.
+        if norm.startswith(("/usr/", "/bin/", "/lib/", "/etc/", "/dev/", "/proc/")):
+            return True
+        if norm.startswith("/root/.local/bin") or norm.startswith("/root/.cargo") or norm.startswith("/root/.rustup"):
+            return False
+        return False
+
+    escapes: list[str] = []
+    seen: set[str] = set()
+
+    def inspect_text(label: str, text: str) -> None:
+        if not text:
+            return
+        for match in _ESCAPE_PATH_RE.findall(text):
+            cleaned = match.rstrip(".,:;")
+            norm = os.path.normpath(cleaned)
+            if any(norm == a or norm.startswith(a + "/") for a in allowed):
+                continue
+            # Flag any path referencing forbidden host areas, real home subtrees, or sibling checkouts.
+            suspicious = (
+                any(frag in norm + "/" for frag in _FORBIDDEN_FRAGMENTS)
+                or "/.cache/riff/checkouts/" in norm
+                or (norm.startswith("/root/") and not norm.startswith(("/root/.local/bin/", "/root/.local/share/fnm/")))
+            )
+            if suspicious:
+                entry = f"{label}: {cleaned}"
+                if entry not in seen:
+                    seen.add(entry)
+                    escapes.append(entry)
+
+    for event in _json_lines("\n".join(transcript_lines)):
+        # Antigravity stream-json
+        if event.get("event") == "step_update":
+            su = event.get("step_update") or {}
+            if su.get("step_type") == "tool":
+                ti = su.get("tool_info") or {}
+                tname = str(su.get("tool_name") or ti.get("name") or "tool")
+                params = ti.get("parameters") or {}
+                if isinstance(params, dict):
+                    for k, v in params.items():
+                        if isinstance(v, str):
+                            inspect_text(f"{tname}.{k}", v)
+        # Pi stream-json
+        elif event.get("type") == "tool_execution_start":
+            tname = str(event.get("toolName") or "tool")
+            args = event.get("args") or {}
+            if isinstance(args, dict):
+                for k, v in args.items():
+                    if isinstance(v, str):
+                        inspect_text(f"{tname}.{k}", v)
+        # Codex json
+        elif str(event.get("type", "")).startswith("item."):
+            item = event.get("item") or {}
+            if item.get("type") == "command_execution":
+                inspect_text("command_execution", str(item.get("command", "")))
+        # Claude Code session jsonl
+        else:
+            content = (event.get("message") or {}).get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tname = str(block.get("name") or "tool")
+                        payload = block.get("input") or {}
+                        if isinstance(payload, dict):
+                            for k, v in payload.items():
+                                if isinstance(v, str):
+                                    inspect_text(f"{tname}.{k}", v)
+    return escapes
+
+
+def execute(argv, stdin_text, cwd, timeout, env=None, on_line=None,
+            confinement: str = "none", extra_ro_dirs: list[Path] | None = None) -> Process:
     """Run a command, enforcing a wall-clock timeout on its whole process group.
 
     `on_line(line) -> bool` sees each stdout line as it arrives; returning True
     stops the process early (used to end trigger runs once the outcome is known).
+    `confinement` may be `none`, `auto`, or `unshare`.
     """
     # Inherited PWD and OLDPWD name the directory the harness was started from,
     # usually the repository under evaluation; the agent should see only its own.
     env = dict(os.environ if env is None else env, PWD=str(Path(cwd).resolve()))
     env.pop("OLDPWD", None)
+    active_confinement = resolve_confinement(confinement)
+    if active_confinement == "unshare":
+        argv, cwd, env = wrap_confined(list(argv), Path(cwd), env, extra_ro_dirs=extra_ro_dirs)
     start = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -193,6 +304,10 @@ class Adapter:
 
     def env(self) -> dict[str, str]:
         return dict(os.environ)
+
+    def run_env(self, workdir: Path) -> dict[str, str]:
+        """Environment for one isolated run rooted at `workdir`."""
+        return self.env()
 
     def skill_args(self, installed: Path | None) -> list[str]:
         """Extra CLI args for a run; `installed` is the copied skill dir or None."""
@@ -650,21 +765,231 @@ class CommandAdapter(Adapter):
         return proc.stdout.strip()
 
 
-ADAPTERS = {cls.name: cls for cls in (PiAdapter, ClaudeCodeAdapter, CodexAdapter, CommandAdapter)}
+class AntigravityAdapter(Adapter):
+    """Google Antigravity CLI (`agy`) verified headless adapter.
+
+    Runs each trial against a fresh ephemeral HOME (`<sandbox>/u-home`) carrying
+    only a mode-0600 copy of `antigravity-oauth-token`, so global rules
+    (`~/.gemini/AGENTS.md`), plugins (`~/.gemini/config/plugins/`), global skills,
+    and host conversation databases never leak into baseline or treatment runs.
+    Streams prompts over stdin via `--input-format stream-json` (zero ARG_MAX limit).
+    """
+
+    name = "antigravity"
+    verified = True
+    skills_subdir = ".agents/skills"
+    streams_events = True
+    _base = ["--input-format", "stream-json", "--output-format", "stream-json"]
+
+    def __init__(self, bin=None, home=None):
+        super().__init__(bin or "agy")
+        self.home_override = home
+
+    def _source_oauth_token(self) -> Path | None:
+        candidates: list[Path] = []
+        if self.home_override:
+            base = Path(self.home_override).expanduser()
+            candidates.extend([
+                base / "antigravity-oauth-token",
+                base / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
+                base / "antigravity-cli" / "antigravity-oauth-token",
+            ])
+        candidates.append(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    def _prepare_isolated_home(self, target_home: Path) -> dict[str, str]:
+        cli_dir = target_home / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        token_src = self._source_oauth_token()
+        if token_src is not None:
+            token_dst = cli_dir / "antigravity-oauth-token"
+            shutil.copy2(token_src, token_dst)
+            try:
+                os.chmod(token_dst, 0o600)
+            except OSError:
+                pass
+        env = dict(os.environ)
+        for leaked in ("ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CODEX_SESSION_ID",
+                       "RIFF_SESSION", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                       "PI_CODING_AGENT_DIR"):
+            env.pop(leaked, None)
+        env["HOME"] = str(target_home)
+        env["RIFF_HOME"] = str(target_home / ".riff")
+        return env
+
+    def run_env(self, workdir: Path) -> dict[str, str]:
+        return self._prepare_isolated_home(Path(workdir).resolve().parent / "u-home")
+
+    @staticmethod
+    def _stream_prompt(prompt: str) -> str:
+        return json.dumps({"event": "user", "message": {"content": prompt}},
+                          ensure_ascii=False) + "\n"
+
+    def command(self, prompt, workdir, model, extra_args=None):
+        argv = [self.bin, *self._base, "--dangerously-skip-permissions", *(extra_args or [])]
+        if model:
+            argv += ["--model", model]
+        return argv, self._stream_prompt(prompt)
+
+    def detect_line(self, line):
+        line = line.strip()
+        if '"step_update"' not in line or '"tool"' not in line:
+            return set()
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return set()
+        if event.get("event") != "step_update":
+            return set()
+        su = event.get("step_update") or {}
+        if su.get("step_type") != "tool":
+            return set()
+        ti = su.get("tool_info") or {}
+        tool_name = str(su.get("tool_name") or ti.get("name") or "")
+        return skill_loads(tool_name, ti.get("parameters") or {})
+
+    def parse(self, stdout, workdir):
+        text = ""
+        tokens = input_tokens = output_tokens = cache_read_tokens = thinking_tokens = num_turns = None
+        read: set[str] = set()
+        asked = False
+        error: str | None = None
+        seen_result = False
+        for event in _json_lines(stdout):
+            kind = event.get("event")
+            if kind == "step_update":
+                su = event.get("step_update") or {}
+                if su.get("step_type") == "tool":
+                    ti = su.get("tool_info") or {}
+                    tname = str(su.get("tool_name") or ti.get("name") or "")
+                    if tname in ASK_USER_TOOLS:
+                        asked = True
+                    else:
+                        read |= skill_loads(tname, ti.get("parameters") or {})
+            elif kind == "result":
+                seen_result = True
+                res = event.get("result") or {}
+                if isinstance(res.get("response"), str):
+                    text = res["response"]
+                status = str(res.get("status") or "")
+                if status and status != "SUCCESS":
+                    err_detail = str(res.get("error") or status)[:300]
+                    error = f"{status}: {err_detail}" if res.get("error") else status
+                elif res.get("error"):
+                    error = str(res["error"])[:300]
+                if isinstance(res.get("num_turns"), int):
+                    num_turns = res["num_turns"]
+                usage = res.get("usage") or {}
+                if isinstance(usage.get("total_tokens"), int):
+                    tokens = usage["total_tokens"]
+                if isinstance(usage.get("input_tokens"), int):
+                    input_tokens = usage["input_tokens"]
+                if isinstance(usage.get("output_tokens"), int):
+                    output_tokens = usage["output_tokens"]
+                if isinstance(usage.get("cache_read_tokens"), int):
+                    cache_read_tokens = usage["cache_read_tokens"]
+                if isinstance(usage.get("thinking_tokens"), int):
+                    thinking_tokens = usage["thinking_tokens"]
+            elif "status" in event and "response" in event:
+                # Also handle single-envelope `--output-format json` gracefully.
+                seen_result = True
+                text = str(event.get("response") or "")
+                if event.get("status") != "SUCCESS":
+                    error = str(event.get("error") or event.get("status"))[:300]
+                usage = event.get("usage") or {}
+                if isinstance(usage.get("total_tokens"), int):
+                    tokens = usage["total_tokens"]
+                if isinstance(usage.get("input_tokens"), int):
+                    input_tokens = usage["input_tokens"]
+                if isinstance(usage.get("output_tokens"), int):
+                    output_tokens = usage["output_tokens"]
+                if isinstance(usage.get("cache_read_tokens"), int):
+                    cache_read_tokens = usage["cache_read_tokens"]
+                if isinstance(usage.get("thinking_tokens"), int):
+                    thinking_tokens = usage["thinking_tokens"]
+                if isinstance(event.get("num_turns"), int):
+                    num_turns = event["num_turns"]
+        if not seen_result and not text and error is None and stdout.strip():
+            error = "antigravity stream ended without a terminal result event"
+        return RunResult(
+            response=text, tokens=tokens, transcript_lines=stdout.splitlines(),
+            read_skill=read, error=error, asked_user=asked,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens, thinking_tokens=thinking_tokens,
+            num_turns=num_turns,
+        )
+
+    def tool_log(self, transcript_lines):
+        steps = []
+        active: dict[int, tuple[str, str]] = {}
+        for event in _json_lines("\n".join(transcript_lines)):
+            if event.get("event") != "step_update":
+                continue
+            su = event.get("step_update") or {}
+            if su.get("step_type") != "tool":
+                continue
+            idx = su.get("step_index")
+            ti = su.get("tool_info") or {}
+            tname = str(su.get("tool_name") or ti.get("name") or "?")
+            params = json.dumps(ti.get("parameters") or {}, ensure_ascii=False)
+            state = su.get("state")
+            if state == "ACTIVE":
+                if isinstance(idx, int):
+                    active[idx] = (tname, params)
+            elif state == "DONE":
+                if isinstance(idx, int):
+                    active.pop(idx, None)
+                err_obj = ti.get("error")
+                is_err = err_obj is not None
+                out = _result_text(ti.get("output") or (json.dumps(err_obj) if err_obj else ""))
+                steps.append((tname, params, out, is_err))
+        for tname, params in active.values():
+            steps.append((tname, params, "(no result recorded)", False))
+        return format_steps(steps)
+
+    def complete(self, prompt, model, timeout=600):
+        argv = [self.bin, *self._base, "--disable-slash-commands"]
+        if model:
+            argv += ["--model", model]
+        with tempfile.TemporaryDirectory(prefix="riff-agy-complete-") as tmp:
+            base = Path(tmp)
+            work = base / "work"
+            work.mkdir()
+            env = self._prepare_isolated_home(base / "u-home")
+            proc = execute(argv, self._stream_prompt(prompt), work, timeout, env)
+        if proc.exit_code != 0:
+            tail = (proc.stderr or proc.stdout)[-800:]
+            raise HarnessError(f"{self.name} completion failed (exit {proc.exit_code}, "
+                               f"timed_out={proc.timed_out}): {tail}")
+        parsed = self.parse(proc.stdout, Path("."))
+        if parsed.error:
+            raise HarnessError(f"{self.name} completion error: {parsed.error}")
+        return parsed.response
+
+
+ADAPTERS = {cls.name: cls for cls in (
+    AntigravityAdapter, PiAdapter, ClaudeCodeAdapter, CodexAdapter, CommandAdapter
+)}
+ADAPTER_ALIASES = {"agy": "antigravity"}
 
 
 def get_adapter(name: str, bin: str | None = None, home: str | None = None,
                 cmd: str | None = None, skills_dir: str | None = None) -> Adapter:
-    if name not in ADAPTERS:
-        raise HarnessError(f"unknown agent '{name}'; choose from {', '.join(ADAPTERS)}")
-    if name == "command":
+    canonical = ADAPTER_ALIASES.get(name, name)
+    if canonical not in ADAPTERS:
+        raise HarnessError(f"unknown agent '{name}'; choose from {', '.join(sorted(ADAPTERS))}")
+    if canonical == "command":
         return CommandAdapter(bin, home, cmd=cmd, skills_dir=skills_dir)
-    return ADAPTERS[name](bin, home)
+    return ADAPTERS[canonical](bin, home)
 
 
 def add_agent_args(parser, required: bool = True) -> None:
     group = parser.add_argument_group("agent")
-    group.add_argument("--agent", required=required, choices=sorted(ADAPTERS),
+    group.add_argument("--agent", required=required,
+                       choices=sorted(list(ADAPTERS) + list(ADAPTER_ALIASES)),
                        help="agent adapter (see references/agents.md)")
     group.add_argument("--agent-bin", help="agent executable (default depends on adapter)")
     group.add_argument("--agent-home", help="agent config home, e.g. for transcript lookup")

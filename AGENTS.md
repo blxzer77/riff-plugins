@@ -24,7 +24,9 @@ spec-compliant agent; no skill may depend on one vendor's client. Formerly
 - `plugins/<plugin>/` — one plugin per directory (`riff-web`, `riff-verify`); manifests are
   generated from each `plugins/<plugin>/source.json`, see `plugins/README.md`.
 - `docs/adr/` — Architecture Decision Records (`docs/adr/README.md`).
-- `evals/<name>/` — development-only output cases, trigger queries, fixtures, and checks.
+- `evals/<name>/` — development-only output cases, trigger queries, fixtures, and checks;
+  `evals/workbenches/` holds the polyglot Coding Agent E2E workbench catalog, fixtures,
+  and external oracles (`docs/EVALUATION_SYSTEM.md`, `scripts/eval_suite.py`).
 - `template/SKILL.template.md` — starting point for a new skill; it is not installable.
 - `template/global-prompt.md` — the global prompt template, built into `riff prompt install`
   (`crates/riff/src/prompt.rs`); keep it vendor-neutral plain Markdown, no frontmatter.

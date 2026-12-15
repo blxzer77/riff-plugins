@@ -31,7 +31,7 @@ if __name__ == "__main__":
 from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
 from common import (HarnessError, die, evals_dir, read_frontmatter, read_json,  # noqa: E402
                     replace_description, write_json)
-from sandbox import DEFAULT_ROOT, sandbox
+from sandbox import DEFAULT_ROOT, resolve_confinement, sandbox
 
 # The spec allows 1024 characters, but some clients cut descriptions in their skill
 # list at about this length.
@@ -39,7 +39,8 @@ SHORT_DESCRIPTION = 300
 
 
 def run_query(query: str, skill_dir: Path, name: str, adapter, model, timeout, root,
-              fixture: Path | None = None, retries: int = 0, backoff: float = 0):
+              fixture: Path | None = None, retries: int = 0, backoff: float = 0,
+              confinement: str = "none"):
     """One routing decision. A run that ends in an agent error (rate limit, dropped
     connection) before deciding is retried with backoff; timeouts are not retried,
     because a query that runs too long would only run too long again."""
@@ -47,13 +48,14 @@ def run_query(query: str, skill_dir: Path, name: str, adapter, model, timeout, r
         if attempt:
             time.sleep(backoff * attempt)
         triggered, failed, proc, error = _run_once(query, skill_dir, name, adapter, model,
-                                                   timeout, root, fixture)
+                                                   timeout, root, fixture, confinement)
         if not failed or proc.timed_out:
             break
     return triggered, failed, proc, error, attempt
 
 
-def _run_once(query, skill_dir, name, adapter, model, timeout, root, fixture):
+def _run_once(query, skill_dir, name, adapter, model, timeout, root, fixture,
+              confinement: str = "none"):
     with sandbox(root, fixture) as workdir:
         extra = adapter.install(skill_dir, workdir)
         argv, stdin_text = adapter.command(query, workdir, model, extra)
@@ -61,8 +63,9 @@ def _run_once(query, skill_dir, name, adapter, model, timeout, root, fixture):
         def stop_when_known(line: str) -> bool:
             return name in adapter.detect_line(line)
 
-        proc = execute(argv, stdin_text, workdir, timeout, adapter.env(),
-                       on_line=stop_when_known if adapter.streams_events else None)
+        proc = execute(argv, stdin_text, workdir, timeout, adapter.run_env(workdir),
+                       on_line=stop_when_known if adapter.streams_events else None,
+                       confinement=confinement)
         result = adapter.parse(proc.stdout, workdir)
         adapter.uninstall(workdir)
     # Routing is judged by the agent's own skill-invocation signal when it has one.
@@ -97,6 +100,8 @@ def main() -> int:
                         help="seconds to wait before a retry, multiplied by the attempt number")
     parser.add_argument("--workspace", type=Path, help="default: .workspace/<skill-name>")
     parser.add_argument("--sandbox-root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--confinement", choices=["none", "auto", "unshare"], default="none",
+                        help="OS namespace confinement (`unshare` masks /root, /tmp, /home)")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     add_agent_args(parser)
     args = parser.parse_args()
@@ -105,6 +110,7 @@ def main() -> int:
     try:
         meta = read_frontmatter(skill_dir)
         adapter = adapter_from_args(args)
+        active_confinement = resolve_confinement(args.confinement) if not args.dry_run else args.confinement
     except HarnessError as exc:
         die(str(exc))
     name = meta.get("name") or skill_dir.name
@@ -158,7 +164,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futures = {pool.submit(run_query, q["query"], tested, name, adapter, args.model,
                                    args.timeout, args.sandbox_root, q.get("_fixture"),
-                                   args.retries, args.retry_backoff): i
+                                   args.retries, args.retry_backoff, active_confinement): i
                        for i, q in enumerate(queries) for _ in range(args.runs)}
             for future in as_completed(futures):
                 i = futures[future]

@@ -1,20 +1,21 @@
 # Agent adapters
 
-Contents: [Adapters](#adapters) · [pi](#pi) · [claude-code](#claude-code) · [codex](#codex-unverified) · [command](#command-generic) · [Filesystem access](#filesystem-access) · [Caveats](#caveats-for-every-agent) · [Adding an adapter](#adding-an-adapter)
+Contents: [Adapters](#adapters) · [antigravity](#antigravity) · [pi](#pi) · [claude-code](#claude-code) · [codex](#codex-unverified) · [command](#command-generic) · [Filesystem access](#filesystem-access) · [Caveats](#caveats-for-every-agent) · [Adding an adapter](#adding-an-adapter)
 
 The eval scripts drive agents through the repository's adapter layer. Pick one with
-`--agent <name>`; `--agent-bin`, `--agent-home` and `--model` pass through.
+`--agent <name>`; `--agent-bin`, `--agent-home`, `--model`, and `--confinement` pass through.
 
 ## Adapters
 
 | Adapter | Status | Skill installed at | Trigger detected when | Config isolation |
 |---|---|---|---|---|
+| `antigravity` (`agy`) | Verified | `<workdir>/.agents/skills/<name>/` | `step_update` tool call reads `<name>/SKILL.md` (`read_file` / `view_file` / `run_command`) | Ephemeral per-run `HOME` (`u-home`) copying only `antigravity-oauth-token` (0600); zero global rules/plugins/skills; `--input-format stream-json` |
 | `pi` | Verified | `<workdir>/.riff-skill/<name>/`, passed with `--skill` | a `read` tool call opens `<name>/SKILL.md` | `--no-skills --no-context-files --no-extensions --no-prompt-templates --no-session` |
 | `claude-code` | Verified (with a Claude Code-compatible binary) | `<workdir>/.claude/skills/<name>/` | trigger evals: a `Skill` call for `<name>`; output evals: that or a read of `<name>/SKILL.md` | `--setting-sources project --strict-mcp-config` |
 | `codex` | **Unverified** (written from the Codex CLI docs) | `<workdir>/.agents/skills/<name>/` | a `command_execution` item reads `<name>/SKILL.md` (cat, head, sed, …) | `exec --ephemeral --skip-git-repo-check --sandbox workspace-write` |
 | `command` | Generic | `--skills-dir` (default `.agents/skills`) | stdout contains `<name>/SKILL.md` | whatever your command does |
 
-Last end-to-end runs: `claude-code` on 2026-11-16 with a Claude Code-compatible
+Last end-to-end runs: `antigravity` on 2026-12-15 (`agy 1.5.31`, confined via Linux `unshare`), `claude-code` on 2026-11-16 with a Claude Code-compatible
 binary, `pi` on 2026-10-30; `codex` has never been run. Agent CLIs change their
 flags and output, so re-verify an adapter that has not run recently (see
 [Adding an adapter](#adding-an-adapter)).
@@ -35,6 +36,21 @@ git. The install is removed before outputs are copied. The path, the initial com
 and its author say nothing about evaluation, and `PWD` names the run's own
 directory; keep it that way when choosing a `--sandbox-root`. A fresh directory is
 not a confinement; see [Filesystem access](#filesystem-access).
+
+### antigravity
+
+- Accepts `--agent antigravity` (or alias `agy`). Streams prompts on `stdin` via
+  `--input-format stream-json --output-format stream-json --dangerously-skip-permissions`,
+  avoiding command-line `ARG_MAX` limits on large prompts and grader transcripts.
+- Each trial receives a fresh ephemeral `HOME` (`<sandbox>/u-home`) containing only a
+  mode-0600 copy of `antigravity-oauth-token` (from `--agent-home` or
+  `~/.gemini/antigravity-cli/antigravity-oauth-token`), so global `AGENTS.md`,
+  `~/.gemini/config/plugins/`, global skills, and host conversation databases never leak.
+- Records granular usage (`input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `thinking_tokens`, `total_tokens`) and `num_turns` from the terminal `result` event.
+- The grader (`complete()`) runs with `--disable-slash-commands` and can pick a
+  cross-family model (for example `claude-sonnet-5-5-medium`) while runs use Gemini 4
+  models (`gemini-4-hydrogen-high`, `gemini-4-neon-medium`, `gemini-4-carbon-medium`).
 
 ### pi
 
@@ -95,11 +111,17 @@ run_triggers.py --skill skills/x --agent command \
 
 ## Filesystem access
 
-The harness gives each run its own working directory but does not confine the
-agent to it. A run without permission prompts can read your home directory, the
-credentials in your environment, and other runs' directories, and can write
-outside its own. Fixtures and queries are instructions the agent acts on; one that
-misleads it acts with your permissions.
+By default (`--confinement none`), the harness gives each run its own working directory
+but does not confine the agent to it. Pass `--confinement unshare` (or `--confinement auto`)
+on Linux to wrap every agent process in a private mount+PID namespace (`unshare --mount
+--pid --fork --mount-proc` as root, or `--user --map-root-user` when rootless user
+namespaces are enabled): host `/root`, `/home`, `/tmp`, and `/var/tmp` are replaced with
+fresh empty `tmpfs` mounts, exposing only the trial workdir at `/tmp/app`, the ephemeral
+auth-only `HOME` at `/home/dev`, and read-only toolchains under `/var/tmp/t/`. PID
+namespace teardown guarantees zero leaked background processes. Every run is also audited
+by `scan_transcript_escapes`; runs that access paths outside the working directory are
+marked `contaminated: true` in `timing.json` and excluded from `aggregate.py` quality
+denominators.
 
 - Run evals inside a container or VM, or pass a wrapper that confines the agent to
   its working directory as `--agent-bin` (for example bubblewrap, or a separate OS

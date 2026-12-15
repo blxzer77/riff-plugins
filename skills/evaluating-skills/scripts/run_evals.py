@@ -24,10 +24,11 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
+from agents import add_agent_args, adapter_from_args, execute, scan_transcript_escapes  # noqa: E402
 from common import (HarnessError, die, eval_dirname, evals_dir, is_within,  # noqa: E402
                     load_evals, normalize_assertions, skill_name, utc_now, write_json)
-from sandbox import DEFAULT_ROOT, copy_fixture, diff_against_fixture, sandbox  # noqa: E402
+from sandbox import (DEFAULT_ROOT, copy_fixture, diff_against_fixture,  # noqa: E402
+                     resolve_confinement, sandbox)
 
 RETRY_BACKOFF_SECONDS = 30
 
@@ -38,16 +39,18 @@ def next_iteration(workspace: Path) -> int:
     return max(taken, default=0) + 1
 
 
-def attempt(job, adapter, model, timeout, sandbox_root, outputs):
-    """One agent run in a fresh sandbox; writes outputs/ and returns (proc, result)."""
+def attempt(job, adapter, model, timeout, sandbox_root, outputs, confinement: str = "none"):
+    """One agent run in a fresh sandbox; writes outputs/ and returns (proc, result, escapes)."""
     if outputs.exists():
         shutil.rmtree(outputs)
     outputs.mkdir(parents=True)
     with sandbox(sandbox_root, job["fixture"]) as workdir:
         extra = adapter.install(job["skill"], workdir)
         argv, stdin_text = adapter.command(job["prompt"], workdir, model, extra)
-        proc = execute(argv, stdin_text, workdir, timeout, adapter.env())
+        run_env = adapter.run_env(workdir)
+        proc = execute(argv, stdin_text, workdir, timeout, run_env, confinement=confinement)
         result = adapter.parse(proc.stdout, workdir)
+        escapes = scan_transcript_escapes(result.transcript_lines, workdir)
         adapter.uninstall(workdir)
         (outputs / "response.md").write_text(result.response, encoding="utf-8")
         (outputs / "transcript.jsonl").write_text("\n".join(result.transcript_lines) + "\n",
@@ -59,19 +62,21 @@ def attempt(job, adapter, model, timeout, sandbox_root, outputs):
         # working directory into the workspace.
         shutil.copytree(workdir, outputs / "workdir", ignore=shutil.ignore_patterns(".git"),
                         symlinks=True)
-    return proc, result
+    return proc, result, escapes
 
 
-def run_one(job: dict, adapter, model, timeout, sandbox_root, retries) -> dict:
+def run_one(job: dict, adapter, model, timeout, sandbox_root, retries,
+            confinement: str = "none") -> dict:
     run_dir: Path = job["run_dir"]
     attempts = []
     proc = result = final_error = None
+    escapes: list[str] = []
     for n in range(retries + 1):
         if n:
             time.sleep(RETRY_BACKOFF_SECONDS * n)
         attempt_dir = run_dir / "attempts" / f"attempt-{n + 1}"
-        proc, result = attempt(job, adapter, model, timeout, sandbox_root,
-                               attempt_dir / "outputs")
+        proc, result, escapes = attempt(job, adapter, model, timeout, sandbox_root,
+                                        attempt_dir / "outputs", confinement=confinement)
         error = result.error
         if proc.timed_out:
             error = f"timed out after {timeout}s"
@@ -111,11 +116,24 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries) -> dict:
               "duration_ms": sum(a["duration_ms"] for a in attempts),
               "final_duration_ms": proc.duration_ms,
               "agent": adapter.name, "model": model, "configuration": job["config"],
+              "confinement": confinement,
               "exit_code": proc.exit_code, "attempts": attempts,
               "retry_count": max(0, len(attempts) - 1),
               "retry_error_count": sum(1 for a in attempts if a["error"] is not None),
               "skill_loaded": loaded, "skill_load_evidence": sorted(result.read_skill),
-              "treatment_status": treatment_status}
+              "treatment_status": treatment_status,
+              "contaminated": bool(escapes)}
+    if escapes:
+        timing["contamination_evidence"] = escapes
+    for field_name, val in (
+        ("input_tokens", result.input_tokens),
+        ("output_tokens", result.output_tokens),
+        ("cache_read_tokens", result.cache_read_tokens),
+        ("thinking_tokens", result.thinking_tokens),
+        ("num_turns", result.num_turns),
+    ):
+        if val is not None:
+            timing[field_name] = val
     if proc.timed_out:
         timing["timed_out"] = True
     if final_error is not None:
@@ -124,7 +142,7 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries) -> dict:
     return {"run": run_dir, "exit_code": proc.exit_code, "timed_out": proc.timed_out,
             "seconds": proc.duration_ms / 1000, "tokens": result.tokens,
             "read_skill": sorted(result.read_skill), "error": final_error,
-            "treatment_status": treatment_status}
+            "treatment_status": treatment_status, "contaminated": bool(escapes)}
 
 
 def main() -> int:
@@ -146,6 +164,8 @@ def main() -> int:
                         help="re-run a run whose agent ended in an error (rate limit, API "
                              "failure); timeouts are not retried")
     parser.add_argument("--sandbox-root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--confinement", choices=["none", "auto", "unshare"], default="none",
+                        help="OS namespace confinement (`unshare` masks /root, /tmp, /home)")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     add_agent_args(parser)
     args = parser.parse_args()
@@ -155,6 +175,7 @@ def main() -> int:
         name = skill_name(skill_dir)
         evals = load_evals(skill_dir)
         adapter = adapter_from_args(args)
+        active_confinement = resolve_confinement(args.confinement) if not args.dry_run else args.confinement
     except HarnessError as exc:
         die(str(exc))
 
@@ -216,6 +237,7 @@ def main() -> int:
         "skill_name": name, "skill_dir": str(skill_dir),
         "snapshot_dir": str(snapshot) if args.baseline == "old_skill" else None,
         "agent": adapter.name, "model": args.model, "configurations": list(configs),
+        "confinement": active_confinement,
         "runs": args.runs, "jobs": args.jobs, "timeout": args.timeout,
         "retries": args.retries, "created": utc_now()})
 
@@ -223,7 +245,8 @@ def main() -> int:
     rows = []
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = {pool.submit(run_one, job, adapter, args.model, args.timeout,
-                               args.sandbox_root, args.retries): job for job in jobs}
+                               args.sandbox_root, args.retries,
+                               active_confinement): job for job in jobs}
         for future in as_completed(futures):
             job = futures[future]
             try:

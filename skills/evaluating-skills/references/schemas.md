@@ -153,8 +153,13 @@ the agent from reaching files outside it.
   "configuration": "with_skill",
   "exit_code": 0,
   "treatment_status": "treated",
+  "confinement": "unshare",
+  "contaminated": false,
   "skill_loaded": true,
   "skill_load_evidence": ["writing-tests"],
+  "input_tokens": 20194,
+  "output_tokens": 290,
+  "cache_read_tokens": 0,
   "attempts": [{"number": 1, "error": null, "timed_out": false}]
 }
 ```
@@ -163,7 +168,9 @@ the agent from reaching files outside it.
 by the runner around the agent process, never taken from the agent's own report.
 A run killed by `--timeout` adds `"timed_out": true` and is invalid for quality
 scoring. A run whose agent ended in an error state after all retries adds `"error":
-"<message>"`; it is invalid and excluded from the benchmark. A with-skill run whose
+"<message>"`; it is invalid and excluded from the benchmark. A run whose transcript
+read paths outside its sandbox sets `"contaminated": true` with
+`"contamination_evidence"` and is excluded from quality scoring. A with-skill run whose
 transcript does not prove the skill was loaded has `"treatment_status":
 "not_treated"`; it is reported as a routing result and excluded from body-effect
 comparisons. Retry attempt records are retained under `attempts` rather than
@@ -218,9 +225,12 @@ within one agent only.
 ```
 
 `delta` is always primary minus baseline and is computed only across evals with
-valid results in both configurations. Each configuration also reports requested,
-completed, untreated, timed-out, errored, missing-grading, and invalid-grading
-counts. `assertion_patterns` lists `"<eval-name>: <assertion text>"` entries;
+valid results in both configurations. Alongside assertion-level `pass_rate`, each eval
+and summary records task-level `strict_pass_rate` (fraction of completed runs with 100%
+assertions passing, i.e., `pass@1`), `pass_pow_k` (`strict_pass_rate ** k` consistency),
+and `strict_pass_all_k` (whether all `k/k` runs strictly passed). Each configuration also
+reports requested, completed, untreated, contaminated, timed-out, errored, missing-grading,
+and invalid-grading counts. `assertion_patterns` lists `"<eval-name>: <assertion text>"` entries;
 `pass_both` and `fail_both` are candidates to replace, while raw per-assertion
 passed/total/rate data remains in each eval (see the output evaluation guide).
 

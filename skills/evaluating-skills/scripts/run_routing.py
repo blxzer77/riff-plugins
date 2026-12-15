@@ -29,17 +29,18 @@ if __name__ == "__main__":
 
 from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
 from common import HarnessError, die, evals_dir, read_frontmatter, read_json, write_json  # noqa: E402
-from sandbox import DEFAULT_ROOT, sandbox  # noqa: E402
+from sandbox import DEFAULT_ROOT, resolve_confinement, sandbox  # noqa: E402
 
 NONE = "(none)"
 
 
-def route_once(query, skills, adapter, model, timeout, root, fixture):
+def route_once(query, skills, adapter, model, timeout, root, fixture, confinement: str = "none"):
     """One run with every skill installed: (skills loaded, failed, process, agent error)."""
     with sandbox(root, fixture) as workdir:
         extra = adapter.install_suite(skills, workdir)
         argv, stdin_text = adapter.command(query, workdir, model, extra)
-        proc = execute(argv, stdin_text, workdir, timeout, adapter.env())
+        proc = execute(argv, stdin_text, workdir, timeout, adapter.run_env(workdir),
+                       confinement=confinement)
         result = adapter.parse(proc.stdout, workdir)
         adapter.uninstall(workdir)
     loaded = set(result.invoked_skill if adapter.native_invocation else result.read_skill)
@@ -48,12 +49,13 @@ def route_once(query, skills, adapter, model, timeout, root, fixture):
     return loaded, failed, proc, result.error
 
 
-def route(query, skills, adapter, model, timeout, root, fixture, retries, backoff):
+def route(query, skills, adapter, model, timeout, root, fixture, retries, backoff,
+          confinement: str = "none"):
     for attempt in range(max(0, retries) + 1):
         if attempt:
             time.sleep(backoff * attempt)
         loaded, failed, proc, error = route_once(query, skills, adapter, model, timeout,
-                                                 root, fixture)
+                                                 root, fixture, confinement)
         if not failed or proc.timed_out:
             break
     return loaded, failed, proc, error, attempt
@@ -108,6 +110,8 @@ def main() -> int:
                         help="seconds to wait before a retry, multiplied by the attempt number")
     parser.add_argument("--workspace", type=Path, help="default: .workspace/_suite")
     parser.add_argument("--sandbox-root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--confinement", choices=["none", "auto", "unshare"], default="none",
+                        help="OS namespace confinement (`unshare` masks /root, /tmp, /home)")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     add_agent_args(parser)
     args = parser.parse_args()
@@ -118,6 +122,7 @@ def main() -> int:
     try:
         names = {d: read_frontmatter(d).get("name") or d.name for d in skill_dirs}
         adapter = adapter_from_args(args)
+        active_confinement = resolve_confinement(args.confinement) if not args.dry_run else args.confinement
     except HarnessError as exc:
         die(str(exc))
     duplicates = sorted(n for n, k in Counter(names.values()).items() if k > 1)
@@ -143,7 +148,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futures = {pool.submit(route, q["query"], installed, adapter, args.model, args.timeout,
                                    args.sandbox_root, q["fixture"], args.retries,
-                                   args.retry_backoff): i
+                                   args.retry_backoff, active_confinement): i
                        for i, q in enumerate(queries) for _ in range(args.runs)}
             for done, future in enumerate(as_completed(futures), 1):
                 i = futures[future]

@@ -1,10 +1,12 @@
-"""Fresh per-run working directories, kept outside the repository under test."""
+"""Fresh per-run working directories and optional OS-level namespace confinement."""
 
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +19,275 @@ from common import HarnessError, git
 DEFAULT_ROOT = Path.home() / ".cache" / "riff" / "checkouts"
 # Git directory, next to the working directory, recording the state the agent starts from.
 START_GIT = "start.git"
+
+# Neutral paths inside a confined mount namespace (zero harness vocabulary).
+# All three live under tmpfs-masked roots (`/tmp`, `/home`, `/var/tmp`), so
+# confined runs never create directories on the host filesystem and keep `/opt`
+# (e.g. `/opt/google/chrome`) intact.
+CONFINED_WORKDIR = "/tmp/app"
+CONFINED_HOME = "/home/dev"
+CONFINED_TOOL_ROOT = "/var/tmp/t"
+
+_UNSHARE_CACHE: tuple[bool, list[str]] | None = None
+
+
+def unshare_command() -> list[str] | None:
+    """Return the working `unshare` argv prefix on Linux, or None if unavailable."""
+    global _UNSHARE_CACHE
+    if _UNSHARE_CACHE is not None:
+        ok, cmd = _UNSHARE_CACHE
+        return list(cmd) if ok else None
+    if sys.platform != "linux" or not shutil.which("unshare") or not Path("/mnt").is_dir():
+        _UNSHARE_CACHE = (False, [])
+        return None
+    candidates = (
+        [["unshare", "--mount", "--pid", "--fork", "--mount-proc"]]
+        if os.geteuid() == 0
+        else [["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc"]]
+    )
+    for prefix in candidates:
+        try:
+            proc = subprocess.run(
+                [*prefix, "sh", "-c", "mount --make-rprivate / && mount -t tmpfs tmpfs /mnt && umount /mnt"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0:
+                _UNSHARE_CACHE = (True, prefix)
+                return list(prefix)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    _UNSHARE_CACHE = (False, [])
+    return None
+
+
+def unshare_available() -> bool:
+    return unshare_command() is not None
+
+
+def resolve_confinement(mode: str) -> str:
+    """Resolve `auto|unshare|none` to an active confinement mode (`unshare` or `none`)."""
+    if mode == "none":
+        return "none"
+    if mode == "unshare":
+        if not unshare_available():
+            raise HarnessError(
+                "confinement `unshare` requested, but Linux mount+PID namespaces are unavailable here"
+            )
+        return "unshare"
+    if mode == "auto":
+        if unshare_available():
+            return "unshare"
+        print("warning: Linux unshare confinement unavailable; falling back to unconfined sandbox",
+              file=sys.stderr)
+        return "none"
+    raise HarnessError(f"unknown confinement mode {mode!r} (expected auto, unshare, or none)")
+
+
+def _rewrite_prefix(value: str, old_prefix: str, new_prefix: str) -> str:
+    if value == old_prefix:
+        return new_prefix
+    if value.startswith(old_prefix + "/"):
+        return new_prefix + value[len(old_prefix):]
+    return value
+
+
+def _discover_ro_mounts(argv0: str, extra_ro_dirs: list[Path] | None) -> list[tuple[Path, bool]]:
+    """Collect read-only host directories to bind into the confined namespace.
+
+    Returns list of `(host_path, add_to_path)`. Never mounts `/root/Projects`,
+    `.workspace`, `evals/`, `.cache/riff`, or real agent config homes (`.gemini`,
+    `.claude`, `.codex`, `.riff`, `.ssh`, `.config`).
+    """
+    mounts: list[tuple[Path, bool]] = []
+    seen: set[Path] = set()
+
+    def add(p: Path, on_path: bool) -> None:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return
+        if not resolved.is_dir() or resolved in seen:
+            return
+        # Only bind paths under masked roots (/root, /home, /tmp, /var/tmp) or explicit extras.
+        seen.add(resolved)
+        mounts.append((resolved, on_path))
+
+    # 1. Explicit read-only directories (e.g., standalone `riff` binary dir).
+    for d in extra_ro_dirs or []:
+        add(Path(d), True)
+
+    # 2. The resolved agent binary's directory if it sits under a masked root.
+    resolved_bin = shutil.which(argv0) or argv0
+    bin_path = Path(resolved_bin)
+    if bin_path.exists():
+        real_bin = bin_path.resolve()
+        for parent in {bin_path.parent.resolve(), real_bin.parent}:
+            if any(str(parent).startswith(root) for root in ("/root/", "/home/", "/tmp/", "/var/tmp/")):
+                add(parent, True)
+
+    # 3. Read-only language toolchains installed under the real user's home (never credentials/projects).
+    real_home = Path.home().resolve()
+    for rel, on_path in (
+        (".local/bin", True),
+        (".cargo/bin", True),
+        (".cargo", False),
+        (".rustup", False),
+        (".local/share/fnm", False),
+    ):
+        cand = real_home / rel
+        if cand.is_dir():
+            add(cand, on_path)
+
+    # Also preserve fnm active node bin directory from current PATH if present under masked roots.
+    for entry in os.environ.get("PATH", "").split(":"):
+        if not entry:
+            continue
+        p = Path(entry)
+        s = str(p)
+        if any(s.startswith(root) for root in ("/root/", "/home/")) and p.is_dir():
+            if any(part in p.parts for part in (".gemini", ".claude", ".codex", ".riff", ".ssh", "Projects")):
+                continue
+            add(p, True)
+
+    return mounts
+
+
+def wrap_confined(
+    argv: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    extra_ro_dirs: list[Path] | None = None,
+) -> tuple[list[str], Path, dict[str, str]]:
+    """Wrap `argv` inside a private Linux mount+PID namespace (`unshare`).
+
+    Masks `/root`, `/tmp`, `/var/tmp`, and `/home` with fresh empty `tmpfs` mounts,
+    then exposes ONLY:
+      - `cwd` -> `/srv/app` (rw)
+      - `env["HOME"]` -> `/home/dev` (rw)
+      - read-only binary/toolchain directories -> `/opt/t/<n>` (ro)
+
+    Creates zero directories on the host filesystem (stages on a private tmpfs
+    mounted over `/mnt` inside the child mount namespace).
+    """
+    prefix = unshare_command()
+    if prefix is None:
+        raise HarnessError("Linux unshare confinement is not available on this host")
+
+    host_cwd = Path(cwd).resolve()
+    real_home = Path.home().resolve()
+    host_home_raw = env.get("HOME")
+    host_home = Path(host_home_raw).resolve() if host_home_raw else real_home
+    # Never bind-mount the real host home directory into a confined sandbox.
+    if host_home == real_home or real_home in host_home.parents and ".cache/riff" not in host_home.as_posix() and not str(host_home).startswith("/tmp/"):
+        host_home = host_cwd.parent / "u-home"
+    host_home.mkdir(parents=True, exist_ok=True)
+
+    ro_mounts = _discover_ro_mounts(argv[0], extra_ro_dirs)
+    ro_map: list[tuple[Path, str, bool]] = [
+        (host_path, f"{CONFINED_TOOL_ROOT}/{idx}", on_path)
+        for idx, (host_path, on_path) in enumerate(ro_mounts)
+    ]
+
+    # Rewrite argv entries pointing inside host_cwd, host_home, or mounted ro tool dirs.
+    def map_arg(arg: str) -> str:
+        # Handle `--flag=/path` as well as bare `/path`
+        if "=" in arg and arg.startswith("-"):
+            flag, val = arg.split("=", 1)
+            mapped = map_arg(val)
+            return f"{flag}={mapped}"
+        mapped = _rewrite_prefix(arg, str(host_cwd), CONFINED_WORKDIR)
+        if mapped != arg:
+            return mapped
+        mapped = _rewrite_prefix(arg, str(host_home), CONFINED_HOME)
+        if mapped != arg:
+            return mapped
+        for host_dir, target_dir, _ in ro_map:
+            mapped = _rewrite_prefix(arg, str(host_dir), target_dir)
+            if mapped != arg:
+                return mapped
+        return arg
+
+    # Resolve argv[0] if it's an absolute or PATH binary under a masked root.
+    resolved_bin = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
+    mapped_argv = [map_arg(resolved_bin)] + [map_arg(a) for a in argv[1:]]
+
+    # Build confined PATH: ro tool dirs + standard system paths.
+    path_parts: list[str] = []
+    for _, target_dir, on_path in ro_map:
+        if on_path and target_dir not in path_parts:
+            path_parts.append(target_dir)
+    for sys_dir in ("/usr/local/go/bin", "/usr/local/sbin", "/usr/local/bin",
+                    "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        if Path(sys_dir).is_dir() and sys_dir not in path_parts:
+            path_parts.append(sys_dir)
+
+    # Remap env cleanly and strip host-leaking paths.
+    confined_env = {}
+    for k, v in env.items():
+        if k in ("HOME", "PWD", "OLDPWD", "TMPDIR", "PATH", "RIFF_HOME",
+                 "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+                 "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+            continue
+        confined_env[k] = v
+    confined_env["HOME"] = CONFINED_HOME
+    confined_env["PWD"] = CONFINED_WORKDIR
+    confined_env["TMPDIR"] = "/tmp"
+    confined_env["PATH"] = ":".join(path_parts)
+    if "RIFF_HOME" in env:
+        confined_env["RIFF_HOME"] = _rewrite_prefix(
+            str(Path(env["RIFF_HOME"]).resolve()), str(host_home), CONFINED_HOME
+        )
+    else:
+        confined_env["RIFF_HOME"] = f"{CONFINED_HOME}/.riff"
+    for var_name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"):
+        if var_name in env and env[var_name]:
+            confined_env[var_name] = _rewrite_prefix(
+                str(Path(env[var_name]).resolve()), str(host_home), CONFINED_HOME
+            )
+    # Remap RUSTUP_HOME / CARGO_HOME if those dirs were mounted read-only.
+    real_home = Path.home().resolve()
+    for host_dir, target_dir, _ in ro_map:
+        if host_dir == real_home / ".rustup":
+            confined_env["RUSTUP_HOME"] = target_dir
+        elif host_dir == real_home / ".cargo":
+            confined_env["CARGO_HOME"] = target_dir
+
+    # Generate small, auditable mount setup shell script executed inside unshare namespace.
+    lines = [
+        "set -eu",
+        "mount --make-rprivate /",
+        "mount -t tmpfs tmpfs /mnt",
+        "mkdir -p /mnt/w /mnt/h",
+        f"mount --bind {shlex.quote(str(host_cwd))} /mnt/w",
+        f"mount --bind {shlex.quote(str(host_home))} /mnt/h",
+    ]
+    for idx, (host_dir, _, _) in enumerate(ro_map):
+        lines.append(f"mkdir -p /mnt/t{idx}")
+        lines.append(f"mount --bind {shlex.quote(str(host_dir))} /mnt/t{idx}")
+        lines.append(f"mount -o remount,ro,bind /mnt/t{idx}")
+
+    # Mask all host user/temp directories with fresh empty tmpfs mounts.
+    for masked in ("/root", "/tmp", "/var/tmp", "/home"):
+        if Path(masked).is_dir():
+            lines.append(f"mount -t tmpfs tmpfs {masked}")
+
+    lines.extend([
+        f"mkdir -p {CONFINED_WORKDIR} {CONFINED_HOME} {CONFINED_TOOL_ROOT}",
+        f"mount --move /mnt/w {CONFINED_WORKDIR}",
+        f"mount --move /mnt/h {CONFINED_HOME}",
+    ])
+    for idx, (_, target_dir, _) in enumerate(ro_map):
+        lines.append(f"mkdir -p {target_dir}")
+        lines.append(f"mount --move /mnt/t{idx} {target_dir}")
+
+    lines.extend([
+        "umount /mnt",
+        f"cd {CONFINED_WORKDIR}",
+        'exec "$@"',
+    ])
+    script = "\n".join(lines)
+    wrapped_argv = [*prefix, "sh", "-c", script, "_", *mapped_argv]
+    return wrapped_argv, host_cwd, confined_env
 
 
 def copy_fixture(skill_dir: Path, files: list[str], dest: Path) -> None:

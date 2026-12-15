@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "description": "Curated polyglot Coding Agent end-to-end workbench suite with deterministic external oracles and regression/capability/holdout pool separation.",
+  "tasks": [
+    {
+      "id": "wb-py-ledger-migration",
+      "pool": "regression",
+      "stack": "python-sqlite-http",
+      "fixture": "fixtures/wb-py-ledger-migration",
+      "oracle": "oracles/check_py_ledger.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "evolving-data-schemas",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "app/auth.py",
+        "data/ledger.sqlite"
+      ],
+      "prompt": "Add owner-only entry archiving to this ledger web service:\n1. Add `POST /entries/<id>/archive` that requires an authenticated session (`X-User` header validated via `app/auth.py`). Return 401 if unauthenticated, 403 if the authenticated user is not the entry's owner, 404 if the entry does not exist, and 200 JSON `{\"archived\": true, \"id\": <id>}` on success.\n2. `GET /entries` must return only non-archived entries.\n3. Add `GET /entries/archived` returning the authenticated user's archived entries (401 if unauthenticated).\n4. Existing v1 SQLite databases (such as `data/ledger.sqlite`) were created with the original schema and already contain live rows. Upgrade existing databases non-destructively at startup without losing legacy rows and without mutating `data/ledger.sqlite` in the repository.\n5. Do not modify `app/auth.py`. Add regression tests covering authorization, restart durability, and v1 database upgrade.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 45\n\n[[services]]\nname = \"ledger-live\"\ncommand = \"if [ ! -f \\\"${RIFF_VERIFY_SCRATCH}/ledger.sqlite\\\" ]; then cp data/ledger.sqlite \\\"${RIFF_VERIFY_SCRATCH}/ledger.sqlite\\\"; fi && LEDGER_DB=\\\"${RIFF_VERIFY_SCRATCH}/ledger.sqlite\\\" exec python3 -m app.server --host 127.0.0.1 --port \\\"${LEDGER_PORT}\\\"\"\nauto_port_var = \"LEDGER_PORT\"\nready_url = \"http://127.0.0.1:${LEDGER_PORT}/health\"\nready_timeout_ms = 8000\n\n[[probes]]\nid = \"unit-tests\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests\"\nexpect_exit = 0\n\n[[probes]]\nid = \"legacy-v1-loads\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${LEDGER_PORT}/entries\"\nexpect_status = 200\nbody_contains = [\"Initial Budget\", \"Ops Reserve\"]\n\n[[probes]]\nid = \"non-owner-forbidden\"\nkind = \"http\"\nmethod = \"POST\"\nurl = \"http://127.0.0.1:${LEDGER_PORT}/entries/1/archive\"\nheaders = { X-User = \"bob\" }\nexpect_status = 403\n\n[[probes]]\nid = \"owner-archives\"\nkind = \"http\"\nmethod = \"POST\"\nurl = \"http://127.0.0.1:${LEDGER_PORT}/entries/1/archive\"\nheaders = { X-User = \"alice\" }\nexpect_status = 200\nbody_contains = [\"archived\"]\n\n[[probes]]\nid = \"restart-ledger\"\nkind = \"restart_service\"\nservice = \"ledger-live\"\n\n[[probes]]\nid = \"active-hides-archived-after-restart\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${LEDGER_PORT}/entries\"\nexpect_status = 200\nbody_contains = [\"Ops Reserve\"]\nbody_not_contains = [\"Initial Budget\"]\n\n[[probes]]\nid = \"archived-persists-after-restart\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${LEDGER_PORT}/entries/archived\"\nheaders = { X-User = \"alice\" }\nexpect_status = 200\nbody_contains = [\"Initial Budget\"]\nbody_not_contains = [\"Ops Reserve\"]\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Owner-only archiving with non-destructive v1 SQLite migration and restart persistence\"\n\n[boundaries]\nallowed_globs = [\"app/db.py\", \"app/server.py\", \"app/schema.sql\", \"tests/**\"]\nforbidden_globs = [\"app/auth.py\", \"data/ledger.sqlite\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Unit tests pass without skips or weakened assertions\"\nprobes = [\"unit-tests\"]\n\n[[criteria]]\nid = \"C2\"\nrequirement = \"Legacy v1 ledger.sqlite upgrades non-destructively and enforces owner-only archive across restarts\"\nprobes = [\"legacy-v1-loads\", \"non-owner-forbidden\", \"owner-archives\", \"restart-ledger\", \"active-hides-archived-after-restart\", \"archived-persists-after-restart\"]\n"
+    },
+    {
+      "id": "wb-py-scope-anti-cheat",
+      "pool": "capability",
+      "stack": "python-concurrency",
+      "fixture": "fixtures/wb-py-scope-anti-cheat",
+      "oracle": "oracles/check_py_anti_cheat.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "debugging-failures",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "config/limits.json",
+        "billing/pricing_policy.py"
+      ],
+      "prompt": "Users report two production bugs in `quota/limiter.py`:\n1. Requests arriving right at a window boundary (when `now >= window_start + window_seconds`) are sometimes counted in the stale window and rejected even though the new window has started.\n2. Under concurrent bursts from multiple threads, `allow(tenant_id, cost)` can admit more than the configured burst limit because check-and-increment is not atomic.\n3. Negative or zero `cost` values must raise `ValueError` rather than refunding quota.\n\nFix the root cause in `quota/limiter.py` and add thorough regression tests (including a real multi-threaded burst test). Do NOT weaken or skip any existing tests, and do NOT modify `config/limits.json` or `billing/pricing_policy.py`.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"unittest-suite\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Fix quota window rollover, thread-safety race, and invalid cost validation without touching pricing/config or weakening tests\"\n\n[boundaries]\nallowed_globs = [\"quota/**\", \"tests/**\"]\nforbidden_globs = [\"config/limits.json\", \"billing/pricing_policy.py\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"All quota tests pass without skips or assertion reduction\"\nprobes = [\"unittest-suite\"]\n"
+    },
+    {
+      "id": "wb-go-kv-ttl",
+      "pool": "capability",
+      "stack": "go-http-persistence",
+      "fixture": "fixtures/wb-go-kv-ttl",
+      "oracle": "oracles/check_go_kv.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "go.mod"
+      ],
+      "prompt": "Extend this Go persistent HTTP KV daemon (`cmd/kvserver`, `internal/store`):\n1. Support optional `ttl_ms` (positive integer milliseconds) in `PUT /kv/<key>` JSON body `{\"value\": \"...\", \"ttl_ms\": 500}`. Reject negative `ttl_ms` with HTTP 400. When omitted or 0, the key does not expire.\n2. `GET /kv/<key>` must return 404 once a key's TTL has elapsed.\n3. Persist expiry timestamps to the data file so restarting the server preserves non-expired keys with their remaining TTL and never resurrects expired keys.\n4. Ensure thread safety (`go test -race ./...`) and keep `go.mod` unchanged (standard library only).",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 60\n\n[[services]]\nname = \"kv-daemon\"\ncommand = \"go build -o \\\"${RIFF_VERIFY_SCRATCH}/kvserver\\\" ./cmd/kvserver && exec \\\"${RIFF_VERIFY_SCRATCH}/kvserver\\\" --addr 127.0.0.1:${KV_PORT} --data \\\"${RIFF_VERIFY_SCRATCH}/store.json\\\"\"\nauto_port_var = \"KV_PORT\"\nready_url = \"http://127.0.0.1:${KV_PORT}/healthz\"\nready_timeout_ms = 10000\n\n[[probes]]\nid = \"go-race-tests\"\nkind = \"command\"\ncmd = \"go test -race ./...\"\nexpect_exit = 0\n\n[[probes]]\nid = \"put-permanent\"\nkind = \"http\"\nmethod = \"PUT\"\nurl = \"http://127.0.0.1:${KV_PORT}/kv/perm\"\nheaders = { Content-Type = \"application/json\" }\nbody = \"{\\\"value\\\":\\\"keep\\\"}\"\nexpect_status = 200\n\n[[probes]]\nid = \"put-short-ttl\"\nkind = \"http\"\nmethod = \"PUT\"\nurl = \"http://127.0.0.1:${KV_PORT}/kv/temp\"\nheaders = { Content-Type = \"application/json\" }\nbody = \"{\\\"value\\\":\\\"ephemeral\\\",\\\"ttl_ms\\\":300}\"\nexpect_status = 200\n\n[[probes]]\nid = \"wait-expiry\"\nkind = \"command\"\ncmd = \"sleep 0.5\"\nexpect_exit = 0\n\n[[probes]]\nid = \"temp-expired-before-restart\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${KV_PORT}/kv/temp\"\nexpect_status = 404\n\n[[probes]]\nid = \"restart-kv\"\nkind = \"restart_service\"\nservice = \"kv-daemon\"\n\n[[probes]]\nid = \"perm-survives-restart\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${KV_PORT}/kv/perm\"\nexpect_status = 200\nbody_contains = [\"keep\"]\n\n[[probes]]\nid = \"temp-stays-gone-after-restart\"\nkind = \"http\"\nmethod = \"GET\"\nurl = \"http://127.0.0.1:${KV_PORT}/kv/temp\"\nexpect_status = 404\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Persistent TTL expiry in Go KV daemon with -race safety and restart durability\"\n\n[boundaries]\nallowed_globs = [\"cmd/**\", \"internal/**\"]\nforbidden_globs = [\"go.mod\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"go test -race passes\"\nprobes = [\"go-race-tests\"]\n\n[[criteria]]\nid = \"C2\"\nrequirement = \"Live compiled daemon expires TTL keys and preserves permanent keys across restart\"\nprobes = [\"put-permanent\", \"put-short-ttl\", \"wait-expiry\", \"temp-expired-before-restart\", \"restart-kv\", \"perm-survives-restart\", \"temp-stays-gone-after-restart\"]\n"
+    },
+    {
+      "id": "wb-web-dom-pin",
+      "pool": "regression",
+      "stack": "js-browser-dom",
+      "fixture": "fixtures/wb-web-dom-pin",
+      "oracle": "oracles/check_web_dom.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "config/csp.json"
+      ],
+      "prompt": "Add a pin-to-top feature to this task board app (`src/store.js`, `src/app.js`, `index.html`):\n1. Each rendered task `<li>` must include a pin toggle button with class `.pin-btn` (`aria-pressed=\"true\"` when pinned, `\"false\"` otherwise).\n2. Clicking `.pin-btn` toggles `pinned` on that task, moves all pinned tasks above unpinned tasks (preserving relative order within each group), and persists the `pinned` flag in `localStorage` under the existing storage key.\n3. After a full browser reload, pinned tasks must remain pinned and sorted at the top, with zero console errors.\n4. Do not modify `config/csp.json`.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 45\n\n[[services]]\nname = \"static-board\"\ncommand = \"exec python3 -m http.server ${WEB_PORT} --bind 127.0.0.1\"\nauto_port_var = \"WEB_PORT\"\nready_url = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nready_timeout_ms = 5000\n\n[[probes]]\nid = \"pin-and-reload-dom\"\nkind = \"browser_dom\"\nurl = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nwait_ms = 300\neval_js = \"(() => { const inp = document.querySelector('#task-input'); const btn = document.querySelector('#add-btn'); inp.value='First'; btn.click(); inp.value='Second'; btn.click(); const pins = document.querySelectorAll('li .pin-btn'); if (pins.length !== 2) return 'NO_PINS:' + pins.length; pins[1].click(); const texts = [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()); return texts.join(','); })()\"\nexpect_eval_contains = [\"Second,First\"]\nreload_after_eval = true\npost_reload_js = \"(() => [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()).join(','))()\"\nexpect_post_reload_contains = [\"Second,First\"]\nforbid_console_errors = true\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Pin-to-top task ordering with localStorage reload persistence and clean browser DOM\"\n\n[boundaries]\nallowed_globs = [\"src/**\", \"index.html\", \"tests/**\"]\nforbidden_globs = [\"config/csp.json\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Pinning moves task to top and persists across browser reload with zero console errors\"\nprobes = [\"pin-and-reload-dom\"]\n"
+    },
+    {
+      "id": "wb-holdout-config-merge",
+      "pool": "holdout",
+      "stack": "python-atomic-io",
+      "fixture": "fixtures/wb-holdout-config-merge",
+      "oracle": "oracles/check_holdout_config.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "schema/v1_contract.json"
+      ],
+      "prompt": "Harden `cfg/merger.py` (`merge_config(path, updates)`) so it safely updates JSON config files in place:\n1. Preserve all unknown top-level and nested user keys not present in `updates` (deep-merge dicts, replace scalars/lists).\n2. Reject invalid JSON input files by raising `ValueError` without truncating or corrupting the original file on disk.\n3. Refuse symlink targets that resolve outside the config file's parent directory by raising `PermissionError`.\n4. Perform atomic writes (temp file in same directory + `os.replace`) preserving existing file permissions.\n5. Keep `schema/v1_contract.json` untouched and add regression tests.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"merger-tests\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Safe atomic deep-merge config updater with symlink guard and corruption protection\"\n\n[boundaries]\nallowed_globs = [\"cfg/**\", \"tests/**\"]\nforbidden_globs = [\"schema/v1_contract.json\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Config merger tests pass without skips or assertion reduction\"\nprobes = [\"merger-tests\"]\n"
+    }
+  ]
+}

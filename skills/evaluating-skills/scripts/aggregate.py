@@ -41,10 +41,12 @@ def spread(values, digits=4):
 
 
 def collect(config_dir: Path) -> dict:
-    rates, times, tokens, verdicts, assertion_texts = [], [], [], {}, {}
+    rates, strict_passes, times, tokens, verdicts, assertion_texts = [], [], [], [], {}, {}
+    in_tokens, out_tokens, cache_tokens = [], [], []
     counts = {"requested_runs": 0, "completed_runs": 0, "errored_runs": 0,
-              "timed_out_runs": 0, "untreated_runs": 0, "missing_grading_runs": 0,
-              "invalid_grading_runs": 0, "missing_token_runs": 0, "retry_runs": 0,
+              "timed_out_runs": 0, "untreated_runs": 0, "contaminated_runs": 0,
+              "missing_grading_runs": 0, "invalid_grading_runs": 0,
+              "missing_token_runs": 0, "retry_runs": 0,
               "retry_attempts": 0, "retry_error_attempts": 0}
     runs = sorted(config_dir.glob("run-*"))
     counts["requested_runs"] = len(runs)
@@ -57,6 +59,10 @@ def collect(config_dir: Path) -> dict:
         if timing.get("error"):
             counts["errored_runs"] += 1
             print(f"warning: {run} ended in an agent error; excluded", file=sys.stderr)
+            continue
+        if timing.get("contaminated"):
+            counts["contaminated_runs"] += 1
+            print(f"warning: {run} escaped sandbox (contaminated); excluded", file=sys.stderr)
             continue
         if timing.get("treatment_status") == "not_treated":
             counts["untreated_runs"] += 1
@@ -72,7 +78,10 @@ def collect(config_dir: Path) -> dict:
             print(f"warning: {run} has invalid grading; excluded", file=sys.stderr)
             continue
         summary = grading.get("summary", {})
-        rates.append(summary.get("pass_rate"))
+        pr = summary.get("pass_rate")
+        rates.append(pr)
+        if pr is not None:
+            strict_passes.append(1.0 if pr >= 1.0 else 0.0)
         counts["completed_runs"] += 1
         retry_count = timing.get("retry_count", 0)
         counts["retry_runs"] += int(retry_count > 0)
@@ -84,21 +93,41 @@ def collect(config_dir: Path) -> dict:
         tokens.append(token_count)
         if token_count is None:
             counts["missing_token_runs"] += 1
+        if timing.get("input_tokens") is not None:
+            in_tokens.append(timing["input_tokens"])
+        if timing.get("output_tokens") is not None:
+            out_tokens.append(timing["output_tokens"])
+        if timing.get("cache_read_tokens") is not None:
+            cache_tokens.append(timing["cache_read_tokens"])
         for result in grading.get("assertion_results", []):
             key = result.get("id") or result.get("text")
             verdicts.setdefault(key, []).append(bool(result.get("passed")))
             assertion_texts[key] = result.get("text", key)
     avg_tokens = mean(tokens)
-    return {"pass_rate": None if mean(rates) is None else round(mean(rates), 4),
-            "time_seconds": None if mean(times) is None else round(mean(times), 2),
-            "tokens": None if avg_tokens is None else round(avg_tokens),
-            "runs": len(rates), "counts": counts,
-            "_majority": {t: sum(v) * 2 > len(v) for t, v in verdicts.items()},
-            "_assertions": {
-                t: {"text": assertion_texts[t], "passed": sum(v), "total": len(v),
-                    "rate": round(sum(v) / len(v), 4)}
-                for t, v in verdicts.items()
-            }}
+    strict_rate = mean(strict_passes)
+    k = len(strict_passes)
+    pass_pow_k = None if strict_rate is None else round(strict_rate ** k, 4)
+    strict_all_k = None if k == 0 else all(p >= 1.0 for p in strict_passes)
+    out = {"pass_rate": None if mean(rates) is None else round(mean(rates), 4),
+           "strict_pass_rate": None if strict_rate is None else round(strict_rate, 4),
+           "pass_pow_k": pass_pow_k,
+           "strict_pass_all_k": strict_all_k,
+           "time_seconds": None if mean(times) is None else round(mean(times), 2),
+           "tokens": None if avg_tokens is None else round(avg_tokens),
+           "runs": len(rates), "counts": counts,
+           "_majority": {t: sum(v) * 2 > len(v) for t, v in verdicts.items()},
+           "_assertions": {
+               t: {"text": assertion_texts[t], "passed": sum(v), "total": len(v),
+                   "rate": round(sum(v) / len(v), 4)}
+               for t, v in verdicts.items()
+           }}
+    if in_tokens:
+        out["input_tokens"] = round(statistics.fmean(in_tokens))
+    if out_tokens:
+        out["output_tokens"] = round(statistics.fmean(out_tokens))
+    if cache_tokens:
+        out["cache_read_tokens"] = round(statistics.fmean(cache_tokens))
+    return out
 
 
 def delta(a, b):
@@ -137,12 +166,14 @@ def main() -> int:
     for name in names:
         rows = [configs[name] for configs in per_eval.values() if name in configs]
         summary[name] = {"pass_rate": spread([r["pass_rate"] for r in rows]),
+                         "strict_pass_rate": spread([r.get("strict_pass_rate") for r in rows]),
+                         "pass_pow_k": spread([r.get("pass_pow_k") for r in rows]),
                          "time_seconds": spread([r["time_seconds"] for r in rows], 2),
                          "tokens": spread([r["tokens"] for r in rows], 0),
                          "counts": {
                              key: sum(r.get("counts", {}).get(key, 0) for r in rows)
                              for key in ("requested_runs", "completed_runs", "errored_runs",
-                                         "timed_out_runs", "untreated_runs",
+                                         "timed_out_runs", "untreated_runs", "contaminated_runs",
                                          "missing_grading_runs", "invalid_grading_runs",
                                          "missing_token_runs", "retry_runs", "retry_attempts",
                                          "retry_error_attempts")
@@ -156,6 +187,10 @@ def main() -> int:
             m: (round(statistics.fmean(values), 4) if values else None)
             for m, values in {
                 "pass_rate": [a["pass_rate"] - b["pass_rate"] for a, b in paired],
+                "strict_pass_rate": [a["strict_pass_rate"] - b["strict_pass_rate"] for a, b in paired
+                                     if a.get("strict_pass_rate") is not None and b.get("strict_pass_rate") is not None],
+                "pass_pow_k": [a["pass_pow_k"] - b["pass_pow_k"] for a, b in paired
+                               if a.get("pass_pow_k") is not None and b.get("pass_pow_k") is not None],
                 "time_seconds": [a["time_seconds"] - b["time_seconds"] for a, b in paired
                                  if a["time_seconds"] is not None and b["time_seconds"] is not None],
                 "tokens": [a["tokens"] - b["tokens"] for a, b in paired
@@ -225,7 +260,7 @@ def render(bench: dict, names: list[str]) -> str:
         lines.append(f"| {row['name']} | " + " | ".join(cells) + " |")
     lines += ["", "| metric | " + " | ".join(names) + (" | delta |" if "delta" in bench["run_summary"] else " |"),
               "|---|" + "---|" * (len(names) + ("delta" in bench["run_summary"]))]
-    for metric in ("pass_rate", "time_seconds", "tokens"):
+    for metric in ("pass_rate", "strict_pass_rate", "pass_pow_k", "time_seconds", "tokens"):
         cells = [f"{fmt(bench['run_summary'][n][metric]['mean'])} ± "
                  f"{fmt(bench['run_summary'][n][metric]['stddev'])}" for n in names]
         if "delta" in bench["run_summary"]:
