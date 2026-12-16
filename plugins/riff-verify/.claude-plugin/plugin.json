@@ -1,6 +1,6 @@
 {
   "name": "riff-verify",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Deterministic end-to-end verification runtime, acceptance contract checker, `riff mcp` stdio server, and Stop/AfterAgent delivery gates for coding agents.",
   "hooks": "./hooks/hooks.json",
   "mcpServers": "./.mcp.json"
