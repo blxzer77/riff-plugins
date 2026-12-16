@@ -175,7 +175,7 @@ pub fn run_browser_dom_probe(req: &BrowserProbeRequest<'_>) -> Result<BrowserOut
 
     let startup_timeout = req
         .timeout
-        .clamp(Duration::from_secs(15), Duration::from_secs(30));
+        .clamp(Duration::from_secs(30), Duration::from_secs(60));
     let ws_url = wait_for_page_ws_url(
         debug_port,
         startup_timeout,
@@ -797,7 +797,7 @@ mod tests {
             eval_js: Some("localStorage.setItem('todo', 'buy-milk'); 'stored'"),
             reload_after_eval: true,
             post_reload_js: Some("document.getElementById('status').textContent"),
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(30),
             scratch_dir: &scratch,
         })
         .unwrap();

@@ -13,7 +13,9 @@ use crate::contract::{
     starter_contract,
 };
 use crate::evidence::{EvidenceReceipt, Verdict, VerifiedReceipt, load_verified_latest_receipt};
-use crate::gate::{GateDecision, GateStage, evaluate_gate, install_git_pre_commit_hook};
+use crate::gate::{
+    GateDecision, GateOptions, GateStage, evaluate_gate_with_options, install_git_pre_commit_hook,
+};
 use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
 use crate::insights::{build_insights, render_insights_markdown};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
@@ -36,7 +38,8 @@ Subcommands:
 Options:
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
-  --require-harness  Require `.riff/verify.toml` in `gate` even outside `--stage ci`
+  --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
+  --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
   --cwd <dir>        Target workspace directory (defaults to current working directory)
   --session <id>     Explicit session identifier
   --json             Emit machine-readable JSON
@@ -425,7 +428,15 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
         None => GateStage::Stop,
     };
 
-    let decision = evaluate_gate(cwd, stage, flags.session.as_deref(), flags.require_harness);
+    let decision = evaluate_gate_with_options(
+        cwd,
+        stage,
+        flags.session.as_deref(),
+        GateOptions {
+            require_harness: flags.require_harness,
+            check_staging: !flags.skip_staging_check,
+        },
+    );
 
     if flags.json {
         println!("{}", serde_json::to_string_pretty(&decision).unwrap());
@@ -650,6 +661,7 @@ struct CommonFlags {
     lock: bool,
     force: bool,
     require_harness: bool,
+    skip_staging_check: bool,
     workspace_only: bool,
 }
 
@@ -671,6 +683,7 @@ impl CommonFlags {
                 "--lock" => self.lock = true,
                 "--force" | "-f" => self.force = true,
                 "--require-harness" => self.require_harness = true,
+                "--skip-staging-check" => self.skip_staging_check = true,
                 "--workspace" => self.workspace_only = true,
                 "--probe" => {
                     i += 1;

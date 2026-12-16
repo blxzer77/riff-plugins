@@ -102,18 +102,51 @@ pub fn clear_gate_blocks_on_pass(session_id: &SessionId, workspace_root: &Path) 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateOptions {
+    pub require_harness: bool,
+    pub check_staging: bool,
+}
+
+impl Default for GateOptions {
+    fn default() -> Self {
+        Self {
+            require_harness: false,
+            check_staging: true,
+        }
+    }
+}
+
 pub fn evaluate_gate(
     cwd: &Path,
     stage: GateStage,
     session_override: Option<&str>,
     require_harness: bool,
 ) -> GateDecision {
+    evaluate_gate_with_options(
+        cwd,
+        stage,
+        session_override,
+        GateOptions {
+            require_harness,
+            check_staging: true,
+        },
+    )
+}
+
+pub fn evaluate_gate_with_options(
+    cwd: &Path,
+    stage: GateStage,
+    session_override: Option<&str>,
+    opts: GateOptions,
+) -> GateDecision {
+    let require_harness = opts.require_harness;
     let workspace_root = resolve_workspace_root(cwd);
     let gate_cfg = riff_core::runtime::config()
         .and_then(|c| c.gate.clone())
         .unwrap_or_default();
 
-    if gate_cfg.mode() == GateMode::Off && stage == GateStage::Stop {
+    if gate_cfg.mode() == GateMode::Off && matches!(stage, GateStage::Stop | GateStage::PreCommit) {
         return GateDecision::Allow {
             note: "delivery gate mode is `off`".into(),
         };
@@ -205,6 +238,7 @@ pub fn evaluate_gate(
                     stage,
                     session_override,
                     advisory,
+                    vec!["assertion_reduction_warn".into()],
                 );
             }
         }
@@ -244,32 +278,44 @@ pub fn evaluate_gate(
 
     let mut reasons = Vec::new();
     let mut tags = Vec::new();
+    let mut advisory_warnings = Vec::new();
+    let mut advisory_tags = Vec::new();
 
     if let Some(trust_err) = verify_trust_violation {
         tags.push("harness_trust_violation".into());
         reasons.push(trust_err);
     }
 
-    // Pre-commit partial-staging & untracked-file integrity guard: ensures the
-    // tree being committed is 100% identical to the verified working tree.
-    if stage == GateStage::PreCommit && snapshot.is_git {
+    // Pre-commit staging integrity guard (only enforced when `check_staging` is true,
+    // i.e. from the real `.git/hooks/pre-commit` after Git finalizes the index; host
+    // `PreToolUse` hooks run before `git add` / `git commit -a` executes and skip it).
+    // Only same-file partial staging (`MM`) hard-blocks; unrelated unstaged tracked files
+    // and untracked files emit non-blocking warnings so agents can commit their own files
+    // cleanly without staging or stashing another session's work.
+    if stage == GateStage::PreCommit && opts.check_staging && snapshot.is_git {
         if !snapshot.partially_staged_paths.is_empty() {
             tags.push("partial_staging".into());
             reasons.push(format!(
                 "partially staged files {:?} differ between Git index and working tree; stage all verified hunks (`git add`) or stash unstaged edits and re-run `riff verify`",
                 snapshot.partially_staged_paths
             ));
-        } else if !snapshot.unstaged_tracked_paths.is_empty() {
-            tags.push("partial_staging".into());
-            reasons.push(format!(
-                "unstaged tracked changes remain in {:?}; a partial commit would diverge from the verified working tree (stage all verified files or stash unstaged edits and re-run `riff verify`)",
-                snapshot.unstaged_tracked_paths
+        }
+        let unrelated_unstaged: Vec<&String> = snapshot
+            .unstaged_tracked_paths
+            .iter()
+            .filter(|p| !snapshot.partially_staged_paths.contains(p))
+            .collect();
+        if !unrelated_unstaged.is_empty() {
+            advisory_tags.push("unstaged_files_warn".into());
+            advisory_warnings.push(format!(
+                "unstaged tracked changes remain in {:?} (not included in this commit)",
+                unrelated_unstaged
             ));
         }
         if !snapshot.untracked_paths.is_empty() {
-            tags.push("untracked_verified_files".into());
-            reasons.push(format!(
-                "untracked files {:?} were part of the verified workspace digest but are not staged for commit; `git add` them or ignore/remove temporary files and re-run `riff verify`",
+            advisory_tags.push("untracked_files_warn".into());
+            advisory_warnings.push(format!(
+                "untracked files {:?} are present in the workspace (not included in this commit)",
                 snapshot.untracked_paths
             ));
         }
@@ -334,7 +380,6 @@ pub fn evaluate_gate(
         }
     }
 
-    let mut advisory_warnings = Vec::new();
     if contract_locked_or_present {
         let report =
             evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
@@ -354,7 +399,10 @@ pub fn evaluate_gate(
             tags.push("test_weakening".into());
             reasons.extend(blocking);
         }
-        advisory_warnings.extend(advisory);
+        if !advisory.is_empty() {
+            advisory_tags.push("assertion_reduction_warn".into());
+            advisory_warnings.extend(advisory);
+        }
     }
 
     if reasons.is_empty() {
@@ -371,6 +419,7 @@ pub fn evaluate_gate(
                 stage,
                 session_override,
                 advisory_warnings,
+                advisory_tags,
             );
         }
         record_event(TelemetryEvent {
@@ -428,6 +477,7 @@ fn emit_advisory_warn(
     stage: GateStage,
     session_override: Option<&str>,
     warnings: Vec<String>,
+    mut tags: Vec<String>,
 ) -> GateDecision {
     let summary = warnings.join("; ");
     let sid = SessionId::resolve(
@@ -435,6 +485,7 @@ fn emit_advisory_warn(
         workspace_root,
         std::time::SystemTime::now(),
     );
+    tags.push(format!("stage:{}", stage.as_str()));
     record_event(TelemetryEvent {
         timestamp_unix: unix_now(),
         kind: EventKind::GateCheck,
@@ -443,10 +494,7 @@ fn emit_advisory_warn(
         session_id: Some(sid.as_str().to_string()),
         verdict: "WARN".into(),
         failed_items: Vec::new(),
-        tags: vec![
-            "assertion_reduction_warn".into(),
-            format!("stage:{}", stage.as_str()),
-        ],
+        tags,
         duration_ms: None,
         note: Some(summary.clone()),
     });
@@ -473,7 +521,7 @@ fn finalize_failure(
         std::time::SystemTime::now(),
     );
 
-    if mode == GateMode::Warn && stage == GateStage::Stop {
+    if mode == GateMode::Warn && matches!(stage, GateStage::Stop | GateStage::PreCommit) {
         record_event(TelemetryEvent {
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
@@ -704,9 +752,13 @@ contains = ["pub fn add"]
         let d2 = evaluate_gate(&ws, GateStage::Stop, Some("sess-1"), false);
         assert!(matches!(d2, GateDecision::Allow { .. }), "{d2:?}");
 
-        // Pre-commit BEFORE `git add` must BLOCK because `app.rs` is unstaged!
+        // Pre-commit BEFORE `git add` emits a non-blocking Warn for unstaged whole files
+        // (same-file partial staging `MM` is what hard-blocks; see dedicated test below).
         let pre_unstaged = evaluate_gate(&ws, GateStage::PreCommit, Some("sess-1"), false);
-        assert!(pre_unstaged.is_blocking(), "{pre_unstaged:?}");
+        assert!(
+            matches!(pre_unstaged, GateDecision::Warn { .. }),
+            "{pre_unstaged:?}"
+        );
 
         // Stage `app.rs` (`git add app.rs`) -> digest is invariant, AND pre-commit now ALLOWS!
         Command::new("git")
@@ -889,6 +941,107 @@ forbid_assertion_reduction = true
         assert!(
             contract_stop.is_blocking(),
             "explicit contract with forbid_assertion_reduction = true must still block: {contract_stop:?}"
+        );
+    }
+
+    #[test]
+    fn precommit_warns_on_unrelated_dirty_files_blocks_same_file_partial_and_respects_gate_mode() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-frictionless");
+        let ws = scratch_dir("gate-frictionless-ws");
+        init_repo(&ws);
+        std::fs::write(ws.join("other.rs"), "pub const X: i32 = 1;\n").unwrap();
+        Command::new("git")
+            .args(["add", "other.rs"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "add other"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // Modify `app.rs` (the file we intend to commit), leave `other.rs` unstaged, and add an untracked note.
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 3 }\n").unwrap();
+        std::fs::write(ws.join("other.rs"), "pub const X: i32 = 2;\n").unwrap();
+        std::fs::write(ws.join("scratch.txt"), "unrelated\n").unwrap();
+        run_verification(&ws, &RunOptions::default()).unwrap();
+
+        Command::new("git")
+            .args(["add", "app.rs"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        // Unrelated unstaged tracked file + untracked file MUST warn (non-blocking), NOT block!
+        let pre_unrelated = evaluate_gate(&ws, GateStage::PreCommit, Some("s1"), false);
+        assert!(
+            matches!(pre_unrelated, GateDecision::Warn { .. }),
+            "unrelated unstaged/untracked files should warn without blocking pre-commit: {pre_unrelated:?}"
+        );
+
+        // Same-file partial staging (MM on `app.rs`) MUST still block!
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 4 }\n").unwrap();
+        run_verification(&ws, &RunOptions::default()).unwrap();
+        let pre_partial = evaluate_gate(&ws, GateStage::PreCommit, Some("s1"), false);
+        assert!(
+            pre_partial.is_blocking(),
+            "same-file partially staged hunks must still block pre-commit: {pre_partial:?}"
+        );
+
+        // Skipping staging checks (used by host PreToolUse before `git add` / `git commit -a` runs)
+        // allows the verified commit command to proceed.
+        let pre_skip_staging = evaluate_gate_with_options(
+            &ws,
+            GateStage::PreCommit,
+            Some("s1"),
+            GateOptions {
+                require_harness: false,
+                check_staging: false,
+            },
+        );
+        assert!(
+            matches!(pre_skip_staging, GateDecision::Allow { .. }),
+            "check_staging=false should allow verified PreToolUse commit: {pre_skip_staging:?}"
+        );
+
+        // GateMode::Warn and GateMode::Off must apply to PreCommit, while Ci remains blocking.
+        struct ResetCfg;
+        impl Drop for ResetCfg {
+            fn drop(&mut self) {
+                riff_core::runtime::set_config(None);
+            }
+        }
+        let _reset = ResetCfg;
+
+        let warn_cfg: riff_core::settings::Config =
+            serde_json::from_str(r#"{"gate":{"mode":"warn"}}"#).unwrap();
+        riff_core::runtime::set_config(Some(warn_cfg));
+        let pre_warn = evaluate_gate(&ws, GateStage::PreCommit, Some("s1"), false);
+        assert!(
+            matches!(pre_warn, GateDecision::Warn { .. }),
+            "gate.mode=warn must downgrade PreCommit to Warn: {pre_warn:?}"
+        );
+
+        // Make workspace unverified so Ci must strictly block even under warn/off.
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 5 }\n").unwrap();
+        assert!(evaluate_gate(&ws, GateStage::Ci, Some("s1"), false).is_blocking());
+
+        let off_cfg: riff_core::settings::Config =
+            serde_json::from_str(r#"{"gate":{"mode":"off"}}"#).unwrap();
+        riff_core::runtime::set_config(Some(off_cfg));
+        let pre_off = evaluate_gate(&ws, GateStage::PreCommit, Some("s1"), false);
+        assert!(
+            matches!(pre_off, GateDecision::Allow { .. }),
+            "gate.mode=off must allow PreCommit: {pre_off:?}"
+        );
+        assert!(
+            evaluate_gate(&ws, GateStage::Ci, Some("s1"), false).is_blocking(),
+            "gate.mode=off must keep Ci blocking"
         );
     }
 }

@@ -430,7 +430,7 @@ probes = ["legacy-index-loads", "bob-archive-forbidden", "alice-archives-welcome
                     "toolCall": {
                         "id": "toolu_wb1",
                         "name": "run_command",
-                        "args": {"CommandLine": "git push origin feat"},
+                        "args": {"CommandLine": "git commit -m 'unverified'"},
                     },
                 }
             ),

@@ -1,9 +1,10 @@
 //! Multi-host hook dispatcher (`riff hook <event> --agent <host>`).
 //!
 //! - `pretooluse` (`claude-code`, `codex`, `antigravity`) intercepts built-in web
-//!   tools (delegating to `riff_web::cli::hook`) AND guards shell `git commit` /
-//!   `git push` calls with the PreCommit Delivery Gate when an active trusted
-//!   harness or acceptance contract exists.
+//!   tools (delegating to `riff_web::cli::hook`) AND guards shell `git commit`
+//!   calls with the PreCommit Delivery Gate when an active trusted harness or
+//!   acceptance contract exists (skipping staging-state checks because `git add`
+//!   / `-a` has not executed yet; `git push` is not intercepted here).
 //! - `sessionstart` (`claude-code`) delegates to `riff_web::cli::hook`.
 //! - `stop` / `afteragent` (`claude-code`, `codex`, `antigravity`) evaluate the
 //!   deterministic Delivery Gate (`riff_verify::gate::evaluate_gate`) against
@@ -16,7 +17,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use riff_verify::gate::{GateDecision, GateStage, evaluate_gate};
+use riff_verify::gate::{
+    GateDecision, GateOptions, GateStage, evaluate_gate, evaluate_gate_with_options,
+};
 
 pub const HELP: &str = "\
 Usage: riff hook pretooluse --agent <claude-code|codex|antigravity>
@@ -25,7 +28,7 @@ Usage: riff hook pretooluse --agent <claude-code|codex|antigravity>
        riff hook afteragent --agent antigravity
 
 Events:
-  pretooluse    Intercepts built-in web tools (`riff web`) and guards `git commit`/`git push`
+  pretooluse    Intercepts built-in web tools (`riff web`) and guards `git commit`
                 with the PreCommit delivery gate when `.riff/verify.toml` or `.riff/contract.toml` is active
   sessionstart  Exports RIFF_SESSION via CLAUDE_ENV_FILE and resets session state on /clear
   stop          Delivery gate: blocks premature task completion when `.riff/verify.toml` or
@@ -145,7 +148,10 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    // 1. Shell commit/push delivery gate (`Bash` on Claude Code/Codex, `run_command` on Antigravity).
+    // 1. Shell commit delivery gate (`Bash` on Claude Code/Codex, `run_command` on Antigravity).
+    //    `git push` is intentionally excluded (pushing already-committed history should not
+    //    re-run `PreCommit` after `HEAD^{tree}` advances), and staging checks are skipped here
+    //    because `PreToolUse` runs before `git add && git commit` or `git commit -a` executes.
     let is_shell_tool = match host {
         StopHost::ClaudeCode | StopHost::Codex => {
             tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("shell")
@@ -154,13 +160,21 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
     };
     if is_shell_tool {
         if let Some(cmd) = extract_shell_command(input)
-            && is_git_commit_or_push(&cmd)
+            && is_git_commit(&cmd)
         {
             let cwd = extract_cwd(input)
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
             let session = extract_session_id(host, input);
-            let decision = evaluate_gate(&cwd, GateStage::PreCommit, session.as_deref(), false);
+            let decision = evaluate_gate_with_options(
+                &cwd,
+                GateStage::PreCommit,
+                session.as_deref(),
+                GateOptions {
+                    require_harness: false,
+                    check_staging: false,
+                },
+            );
             if let GateDecision::Block { reason, .. } = decision {
                 return Some(format_pretooluse_deny(host, &reason));
             }
@@ -198,13 +212,11 @@ fn extract_shell_command(input: &Value) -> Option<String> {
     None
 }
 
-fn is_git_commit_or_push(cmd: &str) -> bool {
+fn is_git_commit(cmd: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*(?:commit|push)\b",
-        )
-        .expect("git commit/push regex")
+        Regex::new(r"(?i)(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b")
+            .expect("git commit regex")
     });
     re.is_match(cmd)
 }
@@ -443,7 +455,7 @@ mod tests {
 
         let cx_commit = handle_pretooluse_payload(
             StopHost::Codex,
-            &json!({ "session_id": "cx-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git push origin feat" } }),
+            &json!({ "session_id": "cx-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git commit -m 'wip'" } }),
         )
         .expect("codex pretooluse block");
         assert_eq!(cx_commit["decision"], "block");
@@ -494,6 +506,136 @@ mod tests {
         assert_eq!(
             extract_event(&["--agent".into(), "claude-code".into(), "pretooluse".into()]),
             Some("pretooluse")
+        );
+    }
+
+    #[test]
+    fn pretooluse_allows_git_push_after_commit_and_chained_git_add_or_commit_am() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-frictionless");
+        let ws = scratch_dir("hook-frictionless-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = "version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n";
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        std::fs::write(ws.join("app.py"), "print(1)\n").unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        riff_verify::trust::trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        // Edit and verify, leaving `app.py` unstaged (simulating pre-`git add` state).
+        std::fs::write(ws.join("app.py"), "print(2)\n").unwrap();
+        std::fs::write(ws.join("untracked.tmp"), "note\n").unwrap();
+        riff_verify::runner::run_verification(&ws, &riff_verify::runner::RunOptions::default())
+            .unwrap();
+
+        // 1. Chained `git add app.py && git commit` and `git commit -am` MUST be allowed by PreToolUse!
+        let cc_chained = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git add app.py && git commit -m 'update'" } }),
+        );
+        assert!(
+            cc_chained.is_none(),
+            "chained git add && git commit should be allowed: {cc_chained:?}"
+        );
+
+        let ag_am = handle_pretooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-1",
+                "cwd": ws,
+                "workspacePaths": [ws],
+                "toolCall": { "name": "run_command", "args": { "CommandLine": "git commit -am 'update'" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ag_am["decision"], "allow",
+            "git commit -am should be allowed after verify: {ag_am:?}"
+        );
+
+        // 2. Commit `app.py` (which mutates HEAD^{tree}) -> immediate `git push` MUST be allowed on all hosts!
+        assert!(
+            Command::new("git")
+                .args(["add", "app.py"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "update"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git push origin feat" } }),
+            )
+            .is_none(),
+            "git push must not be blocked after commit on Claude Code"
+        );
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::Codex,
+                &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git push origin feat" } }),
+            )
+            .is_none(),
+            "git push must not be blocked after commit on Codex"
+        );
+        let ag_push = handle_pretooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-1",
+                "cwd": ws,
+                "workspacePaths": [ws],
+                "toolCall": { "name": "run_command", "args": { "CommandLine": "git push origin feat" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ag_push["decision"], "allow",
+            "git push must not be blocked after commit on Antigravity: {ag_push:?}"
+        );
+
+        // 3. Even when an edit is unverified, `git push` stays allowed while `git commit` is still denied.
+        std::fs::write(ws.join("app.py"), "print(3)\n").unwrap();
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git push origin feat" } }),
+            )
+            .is_none()
+        );
+        let unverified_commit = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git add app.py && git commit -m 'stale'" } }),
+        )
+        .expect("unverified commit must still be denied");
+        assert_eq!(
+            unverified_commit["hookSpecificOutput"]["permissionDecision"],
+            "deny"
         );
     }
 }

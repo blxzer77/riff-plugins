@@ -104,7 +104,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash") return;
     const cmd = typeof event.input?.command === "string" ? event.input.command : "";
-    if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*(?:commit|push)\b/i.test(cmd)) {
+    if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
       return;
     }
     const session = ctx.sessionManager.getSessionId();
@@ -112,7 +112,18 @@ export default function (pi: ExtensionAPI) {
     try {
       result = await pi.exec(
         "riff",
-        ["verify", "gate", "--stage", "pre-commit", "--cwd", ctx.cwd, "--session", session, "--json"],
+        [
+          "verify",
+          "gate",
+          "--stage",
+          "pre-commit",
+          "--skip-staging-check",
+          "--cwd",
+          ctx.cwd,
+          "--session",
+          session,
+          "--json",
+        ],
         { timeout: 15_000, signal: undefined },
       );
     } catch {
