@@ -6,6 +6,7 @@ pub mod browser;
 pub mod cli;
 pub mod contract;
 pub mod evidence;
+pub mod feedback;
 pub mod gate;
 pub mod harness;
 pub mod insights;

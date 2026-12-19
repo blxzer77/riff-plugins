@@ -1198,13 +1198,174 @@ fn which_binary(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn excerpt(stderr: &str, stdout: &str) -> String {
-    let src = if !stderr.trim().is_empty() {
-        stderr.trim()
+pub const EXCERPT_HEAD_CHARS: usize = 200;
+pub const EXCERPT_TAIL_CHARS: usize = 1_200;
+
+/// Strips ANSI terminal escape sequences (CSI `\x1b\[[0-9;?]*[ -/]*[@-~]`,
+/// OSC `\x1b]...(\x07|\x1b\\)`, DCS/SOS/PM/APC strings, and standard 2-byte /
+/// charset-designation ESC sequences) while preserving all non-escape UTF-8 text.
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return input.to_string();
+    }
+
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+
+    while i < len {
+        if bytes[i] != 0x1B {
+            i += 1;
+            continue;
+        }
+
+        // Flush preceding plain UTF-8 chunk (`i` is guaranteed to be a UTF-8 char boundary
+        // because 0x1B is ASCII < 0x80 and every resume index below lands on a char boundary).
+        if chunk_start < i {
+            out.push_str(&input[chunk_start..i]);
+        }
+
+        i += 1; // consume ESC (0x1B)
+        if i >= len {
+            chunk_start = i;
+            break;
+        }
+
+        match bytes[i] {
+            // CSI: ESC '[' param(0x30..=0x3F)* intermediate(0x20..=0x2F)* final(0x40..=0x7E)
+            b'[' => {
+                i += 1;
+                while i < len && (0x30..=0x3F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                while i < len && (0x20..=0x2F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len && (0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+            }
+            // OSC: ESC ']' ... (BEL | ST)
+            b']' => {
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        0x07 => {
+                            i += 1;
+                            break;
+                        }
+                        0x1B if i + 1 < len && bytes[i + 1] == b'\\' => {
+                            i += 2;
+                            break;
+                        }
+                        // Guard against malformed/unterminated OSC swallowing subsequent log lines.
+                        b'\n' => break,
+                        _ => i += 1,
+                    }
+                }
+            }
+            // DCS ('P'), SOS ('X'), PM ('^'), APC ('_'): terminated by ST (`ESC \`)
+            b'P' | b'X' | b'^' | b'_' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // nF sequences (e.g. charset designation `ESC ( B`)
+            0x20..=0x2F => {
+                i += 1;
+                while i < len && (0x20..=0x2F).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < len && (0x30..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+            }
+            // Standard 2-byte Fe/Fp/Fs ESC sequences (e.g. `ESC M`, `ESC c`, `ESC =`)
+            0x30..=0x7E => {
+                i += 1;
+            }
+            // Standalone/malformed ESC before control or UTF-8 byte: drop only ESC.
+            _ => {}
+        }
+
+        chunk_start = i;
+    }
+
+    if chunk_start < len {
+        out.push_str(&input[chunk_start..]);
+    }
+    out
+}
+
+/// Strips ANSI escapes and slices `input` to `head_chars` + omission marker +
+/// `tail_chars` on UTF-8 char boundaries. Returns the ANSI-stripped text intact
+/// when its character count is `<= head_chars + tail_chars`.
+pub fn head_tail_excerpt(input: &str, head_chars: usize, tail_chars: usize) -> String {
+    let clean = strip_ansi(input);
+    let total_chars = clean.chars().count();
+    let keep_limit = head_chars.saturating_add(tail_chars);
+    if total_chars <= keep_limit {
+        return clean;
+    }
+
+    let head_end_byte = if head_chars == 0 {
+        0
     } else {
-        stdout.trim()
+        clean
+            .char_indices()
+            .nth(head_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(clean.len())
     };
-    truncate_str(src, 1500)
+    let tail_start_byte = if tail_chars == 0 {
+        clean.len()
+    } else {
+        clean
+            .char_indices()
+            .nth(total_chars - tail_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    };
+
+    let omitted = total_chars - keep_limit;
+    format!(
+        "{}\n... [omitted {omitted} chars] ...\n{}",
+        &clean[..head_end_byte],
+        &clean[tail_start_byte..]
+    )
+}
+
+fn excerpt(stderr: &str, stdout: &str) -> String {
+    let err_clean = strip_ansi(stderr);
+    let err_trimmed = err_clean.trim();
+    let out_clean = strip_ansi(stdout);
+    let out_trimmed = out_clean.trim();
+
+    let combined: std::borrow::Cow<'_, str> = match (err_trimmed.is_empty(), out_trimmed.is_empty())
+    {
+        (true, true) => return String::new(),
+        (false, true) => std::borrow::Cow::Borrowed(err_trimmed),
+        (true, false) => std::borrow::Cow::Borrowed(out_trimmed),
+        (false, false) => {
+            // Keep stdout followed by stderr so both `cargo test`/`pytest`
+            // (short progress/warnings on stderr + failure summary on stdout)
+            // and compiler/runtime crashes (traceback on stderr) preserve
+            // their high-signal tail inside the 1,200-char tail window.
+            std::borrow::Cow::Owned(format!("[stdout]\n{out_trimmed}\n[stderr]\n{err_trimmed}"))
+        }
+    };
+
+    head_tail_excerpt(&combined, EXCERPT_HEAD_CHARS, EXCERPT_TAIL_CHARS)
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -1214,5 +1375,161 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push_str("...[truncated]");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use riff_core::test_env::scratch_dir;
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_charset_sequences_while_preserving_utf8() {
+        let raw = concat!(
+            "\x1b]0;测试标题\x07",
+            "\x1b[1;31mFAILED\x1b[0m ",
+            "\x1b]8;;file:///src/auth.rs\x1b\\src/auth.rs\x1b]8;;\x1b\\: ",
+            "\x1b[38;5;196m断言失败\x1b[0m ",
+            "\x1b[38;2;255;0;0m🚀\x1b[?25h\x1b[2K\x1b[0 q\x1b(B",
+            "\x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
+        );
+        assert_eq!(strip_ansi(raw), "FAILED src/auth.rs: 断言失败 🚀docs");
+
+        // Plain text without ESC passes through identically.
+        assert_eq!(strip_ansi("plain ascii + 中文"), "plain ascii + 中文");
+
+        // Malformed / truncated sequences never panic and never swallow next lines or UTF-8.
+        assert_eq!(strip_ansi("prefix\x1b[31你好"), "prefix你好");
+        assert_eq!(
+            strip_ansi("\x1b]0;unterminated\nAssertionError: boom\x1b"),
+            "\nAssertionError: boom"
+        );
+        assert_eq!(strip_ansi("tail\x1b[31"), "tail");
+    }
+
+    #[test]
+    fn excerpt_returns_input_intact_up_to_1400_chars_after_ansi_stripping() {
+        let exact_1400 = "a".repeat(1_400);
+        assert_eq!(excerpt(&exact_1400, ""), exact_1400);
+
+        // Raw length > 1400 due to ANSI codes, but visible length <= 1400 -> intact.
+        let colored_1350 = format!("\x1b[31m{}\x1b[0m", "x".repeat(1_350));
+        assert_eq!(excerpt(&colored_1350, ""), "x".repeat(1_350));
+        let colored_with_many_codes = "\x1b[32m.\x1b[0m".repeat(1_000);
+        assert!(colored_with_many_codes.len() > 1_400);
+        assert_eq!(excerpt(&colored_with_many_codes, ""), ".".repeat(1_000));
+
+        // 1,401 chars -> omitted 1 chars with exact head(200) and tail(1200).
+        let over_by_one = format!("{}M{}", "H".repeat(200), "T".repeat(1_200));
+        let out = excerpt(&over_by_one, "");
+        assert_eq!(
+            out,
+            format!(
+                "{}\n... [omitted 1 chars] ...\n{}",
+                "H".repeat(200),
+                "T".repeat(1_200)
+            )
+        );
+    }
+
+    #[test]
+    fn excerpt_preserves_head_and_final_assertion_error_on_10kb_log() {
+        let header = "\x1b[1m============================= test session starts ==============================\x1b[0m\nplatform linux -- Python 3.12, pytest-8.3\n";
+        let middle = "tests/test_ok.py::test_case_passing PASSED [ 50%]\n".repeat(200);
+        let footer = concat!(
+            "\x1b[31m=================================== FAILURES ===================================\x1b[0m\n",
+            "_______________________________ test_login_token _______________________________\n",
+            "E       AssertionError: expected status 200, got 401\n",
+            "\x1b[1;31mFAILED tests/test_auth.py::test_login_token - AssertionError: expected status 200, got 401\x1b[0m\n",
+            "1 failed, 200 passed in 2.41s\n"
+        );
+        let huge_log = format!("{header}{middle}{footer}");
+        assert!(huge_log.len() > 10_000);
+
+        let res = excerpt("", &huge_log);
+        assert!(!res.contains('\x1b'), "ANSI codes must be stripped: {res}");
+        assert!(
+            res.starts_with("============================= test session starts"),
+            "head must be preserved: {res}"
+        );
+        assert!(
+            res.contains("\n... [omitted ") && res.contains(" chars] ...\n"),
+            "omission marker missing: {res}"
+        );
+        assert!(
+            res.contains("FAILED tests/test_auth.py::test_login_token - AssertionError: expected status 200, got 401"),
+            "final assertion summary must be preserved: {res}"
+        );
+        assert!(
+            res.ends_with("1 failed, 200 passed in 2.41s"),
+            "final summary line must be preserved: {res}"
+        );
+
+        // `cargo test` pattern: short stderr compiler banner + 10KB stdout ending in failure.
+        let cargo_stderr = "\x1b[32m   Compiling\x1b[0m demo v0.1.0\n    Finished `test` profile\n";
+        let cargo_res = excerpt(cargo_stderr, &huge_log);
+        assert!(!cargo_res.contains('\x1b'));
+        assert!(
+            cargo_res.contains("FAILED tests/test_auth.py::test_login_token"),
+            "stdout failure must survive short stderr banner: {cargo_res}"
+        );
+        assert!(cargo_res.contains("Compiling demo v0.1.0"));
+    }
+
+    #[test]
+    fn excerpt_handles_multibyte_utf8_boundaries_safely() {
+        // Mix 2-byte, 3-byte, and 4-byte UTF-8 chars across 200 / 1200 char boundaries.
+        let head_part = "é中🚀".repeat(66) + "AB"; // 200 chars
+        let mid_part = "测试🎉".repeat(1_200); // 3,600 chars
+        let tail_part = "错Ω🔥".repeat(400); // 1,200 chars
+        let raw = format!("\x1b[33m{head_part}{mid_part}\x1b[31m{tail_part}\x1b[0m");
+
+        let res = excerpt(&raw, "");
+        assert!(!res.contains('\x1b'));
+        assert_eq!(
+            res,
+            format!("{head_part}\n... [omitted 3600 chars] ...\n{tail_part}")
+        );
+    }
+
+    #[test]
+    fn execute_probe_command_failure_strips_ansi_and_preserves_tail_assertion() {
+        let ws = scratch_dir("probe-excerpt-e2e");
+        let scratch = ws.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let manifest = crate::harness::parse_manifest(
+            r#"version = 1
+[[probes]]
+id = "pytest-sim"
+kind = "command"
+cmd = '''python3 -c 'import sys; print("\x1b[32mHEAD_MARKER\x1b[0m"); print("ok line\n" * 400); print("\x1b[31mFINAL_ASSERTION_ERROR: expected 42 got 0\x1b[0m"); sys.exit(1)' '''
+timeout_ms = 10000
+"#,
+        )
+        .expect("valid test manifest");
+
+        let vars = BTreeMap::new();
+        let mut services = BTreeMap::new();
+        let mut cookie_jars = BTreeMap::new();
+        let mut ctx = ProbeContext {
+            workspace_root: &ws,
+            scratch_dir: &scratch,
+            vars: &vars,
+            services: &mut services,
+            cookie_jars: &mut cookie_jars,
+            default_timeout: Duration::from_secs(10),
+        };
+
+        let receipt = execute_probe(&manifest.probes[0], &mut ctx);
+        assert!(!receipt.passed);
+        let ex = receipt.stderr_excerpt.expect("stderr_excerpt present");
+        assert!(!ex.contains('\x1b'), "ANSI escaped leaked: {ex}");
+        assert!(ex.contains("HEAD_MARKER"), "head lost: {ex}");
+        assert!(ex.contains("[omitted "), "omission marker missing: {ex}");
+        assert!(
+            ex.contains("FINAL_ASSERTION_ERROR: expected 42 got 0"),
+            "tail assertion lost: {ex}"
+        );
     }
 }
