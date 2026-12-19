@@ -615,6 +615,74 @@ pub enum GateMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewMode {
+    #[default]
+    Off,
+    Advisory,
+    Enforce,
+}
+
+impl ReviewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewMode::Off => "off",
+            ReviewMode::Advisory => "advisory",
+            ReviewMode::Enforce => "enforce",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default)]
+pub struct ReviewSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ReviewMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_tiers: Option<Vec<String>>,
+}
+
+impl ReviewSettings {
+    pub fn mode(&self) -> ReviewMode {
+        self.mode.unwrap_or_default()
+    }
+
+    pub fn command(&self) -> Option<&str> {
+        self.command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(60).clamp(5, 600)
+    }
+
+    /// Risk tiers that trigger risk-gated independent review when enabled.
+    /// Defaults to `["security_or_concurrency", "stateful_or_migration"]`.
+    pub fn risk_tiers(&self) -> Vec<String> {
+        self.risk_tiers.clone().unwrap_or_else(|| {
+            vec![
+                "security_or_concurrency".to_string(),
+                "stateful_or_migration".to_string(),
+            ]
+        })
+    }
+
+    pub fn matches_risk_tier(&self, tier: crate::workspace::RiskTier) -> bool {
+        let name = tier.as_str();
+        self.risk_tiers()
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(name))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(default)]
@@ -632,6 +700,9 @@ pub struct VerifySettings {
     /// Maximum concurrent stateless probes in Phase 1 (clamped to `1..=4`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_parallel_probes: Option<usize>,
+    /// Optional risk-gated independent review settings (default `mode = "off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewSettings>,
 }
 
 impl VerifySettings {
@@ -650,6 +721,9 @@ impl VerifySettings {
             .unwrap_or(1)
             .min(3);
         self.max_parallel_probes.unwrap_or(default_par).clamp(1, 4)
+    }
+    pub fn review(&self) -> ReviewSettings {
+        self.review.clone().unwrap_or_default()
     }
 }
 
@@ -729,5 +803,70 @@ mod tests {
 
         let parsed: VerifySettings = serde_json::from_str(r#"{"maxParallelProbes": 4}"#).unwrap();
         assert_eq!(parsed.max_parallel_probes(), 4);
+    }
+
+    #[test]
+    fn review_settings_defaults_roundtrip_and_deny_unknown_fields() {
+        let default_verify = VerifySettings::default();
+        assert_eq!(default_verify.review, None);
+        let review = default_verify.review();
+        assert_eq!(review.mode(), ReviewMode::Off);
+        assert_eq!(review.command(), None);
+        assert_eq!(review.timeout_secs(), 60);
+        assert_eq!(
+            review.risk_tiers(),
+            vec!["security_or_concurrency", "stateful_or_migration"]
+        );
+        assert!(review.matches_risk_tier(crate::workspace::RiskTier::SecurityOrConcurrency));
+        assert!(review.matches_risk_tier(crate::workspace::RiskTier::StatefulOrMigration));
+        assert!(!review.matches_risk_tier(crate::workspace::RiskTier::StandardCode));
+
+        // Omitted when None
+        let serialized_default = serde_json::to_string(&default_verify).unwrap();
+        assert_eq!(serialized_default, "{}");
+
+        // Timeout clamping & blank command trimming
+        let clamped = ReviewSettings {
+            mode: Some(ReviewMode::Advisory),
+            command: Some("   ".into()),
+            timeout_secs: Some(1),
+            risk_tiers: Some(vec!["security_or_concurrency".into()]),
+        };
+        assert_eq!(clamped.command(), None);
+        assert_eq!(clamped.timeout_secs(), 5);
+        assert!(clamped.matches_risk_tier(crate::workspace::RiskTier::SecurityOrConcurrency));
+        assert!(!clamped.matches_risk_tier(crate::workspace::RiskTier::StatefulOrMigration));
+
+        let high_timeout = ReviewSettings {
+            timeout_secs: Some(9_999),
+            ..Default::default()
+        };
+        assert_eq!(high_timeout.timeout_secs(), 600);
+
+        // Full config JSON roundtrip
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "verify": {
+                    "review": {
+                        "mode": "enforce",
+                        "command": "custom-reviewer --json",
+                        "timeoutSecs": 90,
+                        "riskTiers": ["security_or_concurrency"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let parsed_review = cfg.verify.as_ref().unwrap().review();
+        assert_eq!(parsed_review.mode(), ReviewMode::Enforce);
+        assert_eq!(parsed_review.command(), Some("custom-reviewer --json"));
+        assert_eq!(parsed_review.timeout_secs(), 90);
+        assert_eq!(parsed_review.risk_tiers(), vec!["security_or_concurrency"]);
+
+        // Unknown fields inside `verify.review` must be rejected
+        let bad = serde_json::from_str::<Config>(
+            r#"{"verify": {"review": {"mode": "advisory", "unknownKey": true}}}"#,
+        );
+        assert!(bad.is_err());
     }
 }

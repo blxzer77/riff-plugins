@@ -9,8 +9,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Prefixes excluded from `workspace_digest` so writing verification evidence
-/// or ephemeral build caches never invalidates the receipt just written.
+/// Prefixes excluded from `workspace_digest` so writing verification evidence,
+/// ephemeral task contracts, or build caches never invalidates the receipt just written.
 const EXCLUDED_PREFIXES: &[&str] = &[
     ".riff/evidence/",
     ".riff/tmp/",
@@ -27,6 +27,7 @@ pub fn is_excluded_rel_path(rel: &str) -> bool {
     let normalized = rel.trim_start_matches("./").replace('\\', "/");
     if normalized == ".riff/evidence"
         || normalized == ".riff/tmp"
+        || normalized == ".riff/task-contract.toml"
         || normalized == ".git"
         || normalized == ".workspace"
         || normalized == "target"
@@ -1183,5 +1184,88 @@ mod tests {
         assert!(!glob_matches("flaskr/*", "flaskr/sub/mod.py"));
         assert!(glob_matches("*.toml", "Cargo.toml"));
         assert!(glob_matches(".riff/contract.toml", ".riff/contract.toml"));
+    }
+
+    #[test]
+    fn task_contract_edits_do_not_change_workspace_digest() {
+        assert!(is_excluded_rel_path(".riff/task-contract.toml"));
+        assert!(is_excluded_rel_path("./.riff/task-contract.toml"));
+        assert!(is_excluded_rel_path(".riff\\task-contract.toml"));
+        assert!(!is_excluded_rel_path(".riff/contract.toml"));
+        assert!(!is_excluded_rel_path(".riff/task-contract.toml.bak"));
+
+        // 1. Git repository: creating, editing, and removing `.riff/task-contract.toml`
+        //    must keep `compute_digest()` identical and omit it from `changed_paths`.
+        let git_dir = crate::test_env::scratch_dir("ws-task-contract-git");
+        init_git_repo(&git_dir);
+        std::fs::write(git_dir.join("src.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        Command::new("git")
+            .args(["add", "src.rs"])
+            .current_dir(&git_dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&git_dir)
+            .status()
+            .unwrap();
+
+        let base = compute_digest(&git_dir).unwrap();
+        std::fs::create_dir_all(git_dir.join(".riff")).unwrap();
+        std::fs::write(
+            git_dir.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"task 1\"\n",
+        )
+        .unwrap();
+        let after_create = compute_digest(&git_dir).unwrap();
+        assert_eq!(base.digest, after_create.digest);
+        assert!(after_create.changed_paths.is_empty());
+        assert!(after_create.untracked_paths.is_empty());
+
+        std::fs::write(
+            git_dir.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"task 2 with extra rules\"\n",
+        )
+        .unwrap();
+        let after_edit = compute_digest(&git_dir).unwrap();
+        assert_eq!(base.digest, after_edit.digest);
+
+        std::fs::remove_file(git_dir.join(".riff/task-contract.toml")).unwrap();
+        let after_remove = compute_digest(&git_dir).unwrap();
+        assert_eq!(base.digest, after_remove.digest);
+
+        // Baseline `.riff/contract.toml` is NOT excluded and must affect digest.
+        std::fs::write(
+            git_dir.join(".riff/contract.toml"),
+            "version = 1\ngoal = \"baseline\"\n",
+        )
+        .unwrap();
+        let with_baseline = compute_digest(&git_dir).unwrap();
+        assert_ne!(base.digest, with_baseline.digest);
+        assert!(
+            with_baseline
+                .changed_paths
+                .contains(&".riff/contract.toml".to_string())
+        );
+
+        // 2. Non-git workspace walk: `.riff/task-contract.toml` is also excluded.
+        let non_git = crate::test_env::scratch_dir("ws-task-contract-nongit");
+        std::fs::create_dir_all(non_git.join(".riff")).unwrap();
+        std::fs::write(non_git.join("main.py"), "print(1)\n").unwrap();
+        let walk_base = compute_digest(&non_git).unwrap();
+        assert!(!walk_base.is_git);
+
+        std::fs::write(
+            non_git.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"ephemeral\"\n",
+        )
+        .unwrap();
+        let walk_with_task = compute_digest(&non_git).unwrap();
+        assert_eq!(walk_base.digest, walk_with_task.digest);
+        assert!(
+            !walk_with_task
+                .changed_paths
+                .contains(&".riff/task-contract.toml".to_string())
+        );
     }
 }
