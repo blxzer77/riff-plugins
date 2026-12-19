@@ -26,6 +26,25 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "riff hook posttooluse --agent antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "riff hook userpromptsubmit --agent antigravity",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",

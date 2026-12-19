@@ -2,9 +2,11 @@
 //! with partial-staging rejection on `pre-commit` and a dual bounded
 //! loop-breaker on host `Stop` hooks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use riff_core::settings::GateMode;
@@ -17,10 +19,19 @@ use riff_core::workspace::{
     diff_against_base, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
-use crate::contract::{contract_toml_path, evaluate_contract_with_receipt_error};
+use crate::contract::{
+    contract_allows_trivial_docs_fast_path, contract_toml_path,
+    evaluate_contract_with_receipt_error,
+};
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::harness::verify_toml_path;
 use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
+
+/// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
+/// (well below host spilling thresholds such as Codex's 2,500-token hook cap).
+pub const MAX_HOOK_REASON_BYTES: usize = 1_200;
+
+const MAX_REASON_PATHS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -57,6 +68,8 @@ pub struct GateSessionState {
     pub total_stop_blocks: u32,
     pub per_digest_blocks: BTreeMap<String, u32>,
     pub degraded: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub degraded_digests: BTreeSet<String>,
     pub updated_at: u64,
 }
 
@@ -96,6 +109,7 @@ pub fn clear_gate_blocks_on_pass(session_id: &SessionId, workspace_root: &Path) 
             total_stop_blocks: 0,
             per_digest_blocks: BTreeMap::new(),
             degraded: false,
+            degraded_digests: BTreeSet::new(),
             updated_at: unix_now(),
         };
         let _ = locked.store();
@@ -106,6 +120,11 @@ pub fn clear_gate_blocks_on_pass(session_id: &SessionId, workspace_root: &Path) 
 pub struct GateOptions {
     pub require_harness: bool,
     pub check_staging: bool,
+    /// Three-state session mutation attribution:
+    /// - `Some(true)`: session mutated workspace in the current turn
+    /// - `Some(false)`: read-only session turn (`Stop` allows with `read_only_session`)
+    /// - `None`: unknown / legacy fallback
+    pub session_mutated: Option<bool>,
 }
 
 impl Default for GateOptions {
@@ -113,6 +132,7 @@ impl Default for GateOptions {
         Self {
             require_harness: false,
             check_staging: true,
+            session_mutated: None,
         }
     }
 }
@@ -130,6 +150,7 @@ pub fn evaluate_gate(
         GateOptions {
             require_harness,
             check_staging: true,
+            session_mutated: None,
         },
     )
 }
@@ -207,6 +228,41 @@ pub fn evaluate_gate_with_options(
         (None, None) => (false, None, None),
     };
 
+    // Read-only session attribution: on `Stop` ONLY, when this session performed
+    // zero workspace mutations in the current turn (and no trusted harness was
+    // tampered/deleted), allow immediately so unrelated dirty files never trigger
+    // Stop loops or circuit breakers. `PreCommit` and `Ci` are NEVER skipped.
+    if stage == GateStage::Stop
+        && opts.session_mutated == Some(false)
+        && verify_trust_violation.is_none()
+    {
+        if verify_active || contract_locked_or_present || require_harness {
+            let sid = SessionId::resolve(
+                session_override,
+                &workspace_root,
+                std::time::SystemTime::now(),
+            );
+            record_event(TelemetryEvent {
+                timestamp_unix: unix_now(),
+                kind: EventKind::GateCheck,
+                workspace_hash: workspace_id(&workspace_root),
+                workspace_digest: Some(snapshot.digest.clone()),
+                session_id: Some(sid.as_str().to_string()),
+                verdict: "ALLOW".into(),
+                failed_items: Vec::new(),
+                tags: vec![
+                    "read_only_session".into(),
+                    format!("stage:{}", stage.as_str()),
+                ],
+                duration_ms: None,
+                note: None,
+            });
+        }
+        return GateDecision::Allow {
+            note: "read-only session: no workspace mutations in this turn".into(),
+        };
+    }
+
     // Unconfigured repositories (and untrusted harnesses on `Stop`) are never broken
     // by global host hooks unless `--require-harness` or `--stage ci` is requested.
     // On dirty git diffs, explicit test skip/ignore markers still block while heuristic
@@ -264,15 +320,42 @@ pub fn evaluate_gate_with_options(
         };
     }
 
-    // Docs-only fast path when no contract requires probe criteria and only trivial docs changed.
-    if !contract_locked_or_present
+    // Docs-only fast path on `Stop`/`PreCommit` (never `Ci`), including repos with a
+    // baseline `.riff/contract.toml` when contract lock & boundaries pass, `docs_fast_path`
+    // is enabled (default `true`), no `.riff/**` files changed, and all changes are `TrivialDocs`.
+    let has_riff_path = snapshot
+        .changed_paths
+        .iter()
+        .any(|p| p == ".riff" || p.starts_with(".riff/"));
+    if stage != GateStage::Ci
         && verify_trust_violation.is_none()
         && !snapshot.changed_paths.is_empty()
+        && !has_riff_path
         && classify_risk_tier_deterministic(&snapshot.changed_paths) == RiskTier::TrivialDocs
-        && stage != GateStage::Ci
+        && (!contract_locked_or_present || contract_allows_trivial_docs_fast_path(&snapshot))
     {
+        let sid = SessionId::resolve(
+            session_override,
+            &workspace_root,
+            std::time::SystemTime::now(),
+        );
+        record_event(TelemetryEvent {
+            timestamp_unix: unix_now(),
+            kind: EventKind::GateCheck,
+            workspace_hash: workspace_id(&workspace_root),
+            workspace_digest: Some(snapshot.digest.clone()),
+            session_id: Some(sid.as_str().to_string()),
+            verdict: "ALLOW".into(),
+            failed_items: Vec::new(),
+            tags: vec![
+                "fast_path:trivial_docs".into(),
+                format!("stage:{}", stage.as_str()),
+            ],
+            duration_ms: None,
+            note: None,
+        });
         return GateDecision::Allow {
-            note: "only documentation paths changed (`trivial_docs`)".into(),
+            note: "only documentation paths changed (`fast_path:trivial_docs`)".into(),
         };
     }
 
@@ -296,8 +379,8 @@ pub fn evaluate_gate_with_options(
         if !snapshot.partially_staged_paths.is_empty() {
             tags.push("partial_staging".into());
             reasons.push(format!(
-                "partially staged files {:?} differ between Git index and working tree; stage all verified hunks (`git add`) or stash unstaged edits and re-run `riff verify`",
-                snapshot.partially_staged_paths
+                "partially staged files ({}) differ between Git index and working tree; stage verified hunks (`git add <file>`) or stash unstaged edits and re-run `riff verify`",
+                format_path_list(&snapshot.partially_staged_paths, MAX_REASON_PATHS)
             ));
         }
         let unrelated_unstaged: Vec<&String> = snapshot
@@ -308,15 +391,15 @@ pub fn evaluate_gate_with_options(
         if !unrelated_unstaged.is_empty() {
             advisory_tags.push("unstaged_files_warn".into());
             advisory_warnings.push(format!(
-                "unstaged tracked changes remain in {:?} (not included in this commit)",
-                unrelated_unstaged
+                "unstaged tracked changes remain in {} (not included in this commit)",
+                format_path_list(&unrelated_unstaged, MAX_REASON_PATHS)
             ));
         }
         if !snapshot.untracked_paths.is_empty() {
             advisory_tags.push("untracked_files_warn".into());
             advisory_warnings.push(format!(
-                "untracked files {:?} are present in the workspace (not included in this commit)",
-                snapshot.untracked_paths
+                "untracked files {} are present in the workspace (not included in this commit)",
+                format_path_list(&snapshot.untracked_paths, MAX_REASON_PATHS)
             ));
         }
     }
@@ -328,9 +411,15 @@ pub fn evaluate_gate_with_options(
         VerifiedReceipt::Tampered(err) => (None, Some(err.as_str())),
     };
 
+    let mut reported_missing_receipt = false;
+    let mut reported_tampered_receipt = false;
+    let mut reported_stale_receipt = false;
+    let mut reported_failed_verdict = false;
+
     if verify_active || require_harness || stage == GateStage::Ci {
         match &verified_receipt {
             VerifiedReceipt::Missing => {
+                reported_missing_receipt = true;
                 tags.push("missing_evidence".into());
                 reasons.push(
                     "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing"
@@ -338,6 +427,7 @@ pub fn evaluate_gate_with_options(
                 );
             }
             VerifiedReceipt::Tampered(err) => {
+                reported_tampered_receipt = true;
                 tags.push("tampered_evidence".into());
                 reasons.push(err.clone());
             }
@@ -345,6 +435,7 @@ pub fn evaluate_gate_with_options(
                 if let Some(ref exp_sha) = expected_harness_sha
                     && rec.harness_sha256 != *exp_sha
                 {
+                    reported_stale_receipt = true;
                     tags.push("stale_evidence".into());
                     reasons.push(
                         "verification receipt was produced for an older `.riff/verify.toml`; re-run `riff verify`"
@@ -352,14 +443,16 @@ pub fn evaluate_gate_with_options(
                     );
                 }
                 if rec.workspace_digest != snapshot.digest {
+                    reported_stale_receipt = true;
                     tags.push("stale_evidence".into());
                     reasons.push(format!(
                         "verification receipt is stale for current workspace edits (receipt={}, current={}); re-run `riff verify`",
-                        &rec.workspace_digest[..rec.workspace_digest.len().min(22)],
-                        &snapshot.digest[..snapshot.digest.len().min(22)]
+                        short_digest(&rec.workspace_digest),
+                        short_digest(&snapshot.digest)
                     ));
                 }
                 if rec.verdict != Verdict::Pass {
+                    reported_failed_verdict = true;
                     tags.push(format!(
                         "verdict_{}",
                         rec.verdict.as_str().to_ascii_lowercase()
@@ -371,9 +464,9 @@ pub fn evaluate_gate_with_options(
                         .map(|p| p.id.as_str())
                         .collect();
                     reasons.push(format!(
-                        "latest verification verdict is `{}` (failed probes: {:?}); fix the failure and re-run `riff verify`",
+                        "latest verification verdict is `{}` (failed probes: {}); fix the failure and re-run `riff verify`",
                         rec.verdict.as_str(),
-                        failed
+                        format_path_list(&failed, MAX_REASON_PATHS)
                     ));
                 }
             }
@@ -384,11 +477,21 @@ pub fn evaluate_gate_with_options(
         let report =
             evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
         if !report.passed {
-            tags.push("contract_violation".into());
+            let deduped = compact_contract_violations(
+                report.violations,
+                reported_missing_receipt,
+                reported_tampered_receipt,
+                reported_stale_receipt,
+                reported_failed_verdict,
+                receipt_tamper_err,
+            );
             if !report.weakening_findings.is_empty() {
                 tags.push("test_weakening".into());
             }
-            reasons.extend(report.violations);
+            if !deduped.is_empty() {
+                tags.push("contract_violation".into());
+                reasons.extend(deduped);
+            }
         }
     } else if snapshot.is_git
         && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
@@ -437,7 +540,7 @@ pub fn evaluate_gate_with_options(
         return GateDecision::Allow {
             note: format!(
                 "fresh PASS verification receipt matches `{}`",
-                &snapshot.digest[..snapshot.digest.len().min(22)]
+                short_digest(&snapshot.digest)
             ),
         };
     }
@@ -453,6 +556,121 @@ pub fn evaluate_gate_with_options(
         reasons,
         tags,
     )
+}
+
+fn short_digest(raw: &str) -> String {
+    let hex = raw.strip_prefix("ws-sha256:").unwrap_or(raw);
+    hex.chars().take(12).collect()
+}
+
+fn shorten_hashes_in_text(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?:ws-sha256:)?([0-9a-f]{12})[0-9a-f]{52}\b").expect("hash shorten regex")
+    });
+    re.replace_all(text, "$1").into_owned()
+}
+
+fn format_path_list<S: AsRef<str>>(paths: &[S], max: usize) -> String {
+    if paths.is_empty() {
+        return "none".into();
+    }
+    let shown: Vec<String> = paths
+        .iter()
+        .take(max)
+        .map(|p| format!("`{}`", p.as_ref()))
+        .collect();
+    if paths.len() > max {
+        format!("{} (+ {} more)", shown.join(", "), paths.len() - max)
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= 3 {
+        return ".".repeat(max_bytes);
+    }
+    let limit = max_bytes - 3;
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn compact_contract_violations(
+    violations: Vec<String>,
+    reported_missing: bool,
+    reported_tampered: bool,
+    reported_stale: bool,
+    reported_verdict: bool,
+    receipt_tamper_err: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut forbidden_paths = Vec::new();
+    let mut outside_allowed_paths = Vec::new();
+
+    for v in violations {
+        if reported_missing && v.starts_with("no verified receipt ") {
+            continue;
+        }
+        if reported_tampered && receipt_tamper_err.is_some_and(|err| v == err) {
+            continue;
+        }
+        if reported_stale && v.starts_with("stale verification receipt:") {
+            continue;
+        }
+        if reported_verdict && v.starts_with("latest verification verdict is ") {
+            continue;
+        }
+        if let Some(rest) = v.strip_prefix("changed path `")
+            && let Some((path, suffix)) = rest.split_once('`')
+        {
+            if suffix.starts_with(" matches forbidden_globs") {
+                forbidden_paths.push(path.to_string());
+                continue;
+            }
+            if suffix.starts_with(" is outside allowed_globs") {
+                outside_allowed_paths.push(path.to_string());
+                continue;
+            }
+        }
+        out.push(v);
+    }
+
+    if !forbidden_paths.is_empty() {
+        out.push(format!(
+            "changed paths {} match forbidden_globs in `.riff/contract.toml`",
+            format_path_list(&forbidden_paths, MAX_REASON_PATHS)
+        ));
+    }
+    if !outside_allowed_paths.is_empty() {
+        out.push(format!(
+            "changed paths {} are outside allowed_globs in `.riff/contract.toml`",
+            format_path_list(&outside_allowed_paths, MAX_REASON_PATHS)
+        ));
+    }
+    out
+}
+
+fn dedup_and_shorten_reasons(reasons: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in reasons {
+        let shortened = shorten_hashes_in_text(&raw);
+        if seen.insert(shortened.clone()) {
+            out.push(shortened);
+        }
+    }
+    out
 }
 
 fn split_contractless_weakening(weakening: &[WeakeningFinding]) -> (Vec<String>, Vec<String>) {
@@ -479,7 +697,13 @@ fn emit_advisory_warn(
     warnings: Vec<String>,
     mut tags: Vec<String>,
 ) -> GateDecision {
-    let summary = warnings.join("; ");
+    let clean = dedup_and_shorten_reasons(warnings);
+    let raw_summary = clean.join("; ");
+    let summary = if matches!(stage, GateStage::Stop | GateStage::PreCommit) {
+        truncate_utf8_bytes(&raw_summary, MAX_HOOK_REASON_BYTES)
+    } else {
+        raw_summary
+    };
     let sid = SessionId::resolve(
         session_override,
         workspace_root,
@@ -514,6 +738,7 @@ fn finalize_failure(
     mut tags: Vec<String>,
 ) -> GateDecision {
     tags.push(format!("stage:{}", stage.as_str()));
+    let reasons = dedup_and_shorten_reasons(reasons);
     let summary = reasons.join("; ");
     let sid = SessionId::resolve(
         session_override,
@@ -522,6 +747,7 @@ fn finalize_failure(
     );
 
     if mode == GateMode::Warn && matches!(stage, GateStage::Stop | GateStage::PreCommit) {
+        let reason = truncate_utf8_bytes(&summary, MAX_HOOK_REASON_BYTES);
         record_event(TelemetryEvent {
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
@@ -532,9 +758,9 @@ fn finalize_failure(
             failed_items: Vec::new(),
             tags,
             duration_ms: None,
-            note: Some(summary.clone()),
+            note: Some(reason.clone()),
         });
-        return GateDecision::Warn { reason: summary };
+        return GateDecision::Warn { reason };
     }
 
     // Dual bounded circuit-breaker applies ONLY to host `Stop` hooks;
@@ -547,6 +773,50 @@ fn finalize_failure(
             .unwrap_or("")
             .to_string();
         if let Ok(mut locked) = Locked::<GateSessionState>::open(state_path) {
+            let already_degraded_for_digest = locked.value.degraded
+                && (locked.value.degraded_digests.contains(digest)
+                    || locked
+                        .value
+                        .per_digest_blocks
+                        .get(digest)
+                        .copied()
+                        .unwrap_or(0)
+                        > max_per_digest);
+
+            if already_degraded_for_digest {
+                let per_digest_now = locked
+                    .value
+                    .per_digest_blocks
+                    .get(digest)
+                    .copied()
+                    .unwrap_or(max_per_digest.saturating_add(1));
+                let total_now = locked.value.total_stop_blocks;
+                locked.value.updated_at = unix_now();
+                let _ = locked.store();
+                drop(locked);
+                prune_state_dir(&gates_dir(), &stem, SESSION_RETENTION);
+
+                tags.push("circuit_breaker_repeat".into());
+                let raw_warning = format!(
+                    "riff delivery gate circuit-breaker active (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); turn stop allowed, `git commit` / CI remains blocked until `riff verify` passes: {summary}",
+                    short_digest(digest)
+                );
+                let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
+                record_event(TelemetryEvent {
+                    timestamp_unix: unix_now(),
+                    kind: EventKind::GateCheck,
+                    workspace_hash: workspace_id(workspace_root),
+                    workspace_digest: Some(digest.to_string()),
+                    session_id: Some(sid.as_str().to_string()),
+                    verdict: "DEGRADED_ALLOW".into(),
+                    failed_items: Vec::new(),
+                    tags,
+                    duration_ms: None,
+                    note: Some(warning.clone()),
+                });
+                return GateDecision::DegradedAllow { warning };
+            }
+
             locked.value.total_stop_blocks = locked.value.total_stop_blocks.saturating_add(1);
             let digest_count = locked
                 .value
@@ -560,14 +830,17 @@ fn finalize_failure(
 
             if per_digest_now > max_per_digest || total_now > max_total {
                 locked.value.degraded = true;
+                locked.value.degraded_digests.insert(digest.to_string());
                 let _ = locked.store();
                 drop(locked);
                 prune_state_dir(&gates_dir(), &stem, SESSION_RETENTION);
 
                 tags.push("stop_gate_circuit_breaker".into());
-                let warning = format!(
-                    "riff delivery gate circuit-breaker tripped (digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); allowing turn stop so the session does not loop, but `git commit` / CI remains blocked until `riff verify` passes: {summary}"
+                let raw_warning = format!(
+                    "riff delivery gate circuit-breaker tripped (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); allowing turn stop so the session does not loop, but `git commit` / CI remains blocked until `riff verify` passes: {summary}",
+                    short_digest(digest)
                 );
+                let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
                 record_event(TelemetryEvent {
                     timestamp_unix: unix_now(),
                     kind: EventKind::GateCheck,
@@ -587,6 +860,15 @@ fn finalize_failure(
         prune_state_dir(&gates_dir(), &stem, SESSION_RETENTION);
     }
 
+    let raw_reason = format!(
+        "riff delivery gate blocked: {summary} (run `riff verify` to produce a fresh PASS receipt)"
+    );
+    let reason = if matches!(stage, GateStage::Stop | GateStage::PreCommit) {
+        truncate_utf8_bytes(&raw_reason, MAX_HOOK_REASON_BYTES)
+    } else {
+        raw_reason
+    };
+
     record_event(TelemetryEvent {
         timestamp_unix: unix_now(),
         kind: EventKind::GateCheck,
@@ -597,15 +879,10 @@ fn finalize_failure(
         failed_items: Vec::new(),
         tags,
         duration_ms: None,
-        note: Some(summary.clone()),
+        note: Some(reason.clone()),
     });
 
-    GateDecision::Block {
-        reason: format!(
-            "riff delivery gate blocked: {summary} (run `riff verify` to produce a fresh PASS receipt)"
-        ),
-        reasons,
-    }
+    GateDecision::Block { reason, reasons }
 }
 
 pub const PRE_COMMIT_MARKER: &str = "# riff-verify-pre-commit:v1";
@@ -1004,6 +1281,7 @@ forbid_assertion_reduction = true
             GateOptions {
                 require_harness: false,
                 check_staging: false,
+                session_mutated: None,
             },
         );
         assert!(
@@ -1044,6 +1322,388 @@ forbid_assertion_reduction = true
         assert!(
             evaluate_gate(&ws, GateStage::Ci, Some("s1"), false).is_blocking(),
             "gate.mode=off must keep Ci blocking"
+        );
+    }
+
+    #[test]
+    fn readonly_session_allows_stop_only_while_precommit_ci_mutated_and_tampered_harness_block() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-readonly");
+        let ws = scratch_dir("gate-readonly-ws");
+        init_repo(&ws);
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // Dirty unverified code edit from another session.
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 99 }\n").unwrap();
+
+        // 1. Read-only session (`Some(false)`) allows Stop with `read_only_session` tag.
+        let stop_ro = evaluate_gate_with_options(
+            &ws,
+            GateStage::Stop,
+            Some("s-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            matches!(stop_ro, GateDecision::Allow { .. }),
+            "read-only session must allow Stop: {stop_ro:?}"
+        );
+        let events = riff_core::telemetry::read_events(None);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.verdict == "ALLOW" && e.tags.iter().any(|t| t == "read_only_session")),
+            "expected `read_only_session` telemetry tag: {events:?}"
+        );
+
+        // 2. PreCommit and Ci MUST NEVER skip even when `session_mutated == Some(false)`.
+        let pre_ro = evaluate_gate_with_options(
+            &ws,
+            GateStage::PreCommit,
+            Some("s-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: false,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            pre_ro.is_blocking(),
+            "PreCommit must still enforce on read-only session: {pre_ro:?}"
+        );
+        let ci_ro = evaluate_gate_with_options(
+            &ws,
+            GateStage::Ci,
+            Some("s-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: false,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            ci_ro.is_blocking(),
+            "Ci must still enforce on read-only session: {ci_ro:?}"
+        );
+
+        // 3. Mutated session (`Some(true)`) blocks Stop.
+        let stop_mut = evaluate_gate_with_options(
+            &ws,
+            GateStage::Stop,
+            Some("s-mut"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(true),
+            },
+        );
+        assert!(
+            stop_mut.is_blocking(),
+            "mutated session must block Stop: {stop_mut:?}"
+        );
+
+        // 4. Tampered/deleted trusted harness STILL blocks Stop even for `Some(false)`.
+        std::fs::remove_file(ws.join(".riff/verify.toml")).unwrap();
+        let stop_tampered = evaluate_gate_with_options(
+            &ws,
+            GateStage::Stop,
+            Some("s-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            stop_tampered.is_blocking(),
+            "deleted trusted harness must block Stop even when session_mutated == Some(false): {stop_tampered:?}"
+        );
+    }
+
+    #[test]
+    fn stop_circuit_breaker_deduplicates_repeat_logging_for_same_digest() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-cb-dedup");
+        let ws = scratch_dir("gate-cb-dedup-ws");
+        init_repo(&ws);
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 7 }\n").unwrap();
+
+        // Default max_stop_blocks_per_digest = 2:
+        // Stops 1 & 2 block; Stop 3 trips (`stop_gate_circuit_breaker`);
+        // Stops 4 & 5 repeat on the same digest and log `circuit_breaker_repeat` instead.
+        assert!(evaluate_gate(&ws, GateStage::Stop, Some("s-cb"), false).is_blocking());
+        assert!(evaluate_gate(&ws, GateStage::Stop, Some("s-cb"), false).is_blocking());
+        assert!(matches!(
+            evaluate_gate(&ws, GateStage::Stop, Some("s-cb"), false),
+            GateDecision::DegradedAllow { .. }
+        ));
+        assert!(matches!(
+            evaluate_gate(&ws, GateStage::Stop, Some("s-cb"), false),
+            GateDecision::DegradedAllow { .. }
+        ));
+        assert!(matches!(
+            evaluate_gate(&ws, GateStage::Stop, Some("s-cb"), false),
+            GateDecision::DegradedAllow { .. }
+        ));
+
+        let events = riff_core::telemetry::read_events(None);
+        let trip_count = events
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == "stop_gate_circuit_breaker"))
+            .count();
+        let repeat_count = events
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == "circuit_breaker_repeat"))
+            .count();
+        assert_eq!(
+            trip_count, 1,
+            "same digest must log `stop_gate_circuit_breaker` only once: {events:?}"
+        );
+        assert_eq!(
+            repeat_count, 2,
+            "subsequent degraded stops on same digest must log `circuit_breaker_repeat`: {events:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_contract_trivial_docs_fast_path_respects_opt_out_boundaries_and_ci() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-docs-fp");
+        let ws = scratch_dir("gate-docs-fp-ws");
+        init_repo(&ws);
+
+        let contract = r#"version = 1
+goal = "Baseline repo contract"
+
+[boundaries]
+allowed_globs = []
+forbidden_globs = ["docs/secret/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "check probe passes"
+probes = ["check"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "add contract"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // 1. Docs-only edit (`README.md`) with baseline contract allows Stop & PreCommit with `fast_path:trivial_docs`.
+        std::fs::write(ws.join("README.md"), "# Updated docs\n").unwrap();
+        let stop_docs = evaluate_gate(&ws, GateStage::Stop, Some("s-docs"), false);
+        assert!(
+            matches!(stop_docs, GateDecision::Allow { .. }),
+            "baseline contract must allow trivial_docs on Stop: {stop_docs:?}"
+        );
+        let pre_docs = evaluate_gate(&ws, GateStage::PreCommit, Some("s-docs"), false);
+        assert!(
+            matches!(pre_docs, GateDecision::Allow { .. }),
+            "baseline contract must allow trivial_docs on PreCommit: {pre_docs:?}"
+        );
+        let events = riff_core::telemetry::read_events(None);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.tags.iter().any(|t| t == "fast_path:trivial_docs")),
+            "expected `fast_path:trivial_docs` telemetry tag: {events:?}"
+        );
+
+        // 2. `Ci` NEVER takes the trivial_docs fast-path.
+        assert!(
+            evaluate_gate(&ws, GateStage::Ci, Some("s-docs"), false).is_blocking(),
+            "Ci must still enforce full verification on docs changes"
+        );
+
+        // 3. `forbidden_globs` MUST still block even for `.md` files!
+        std::fs::create_dir_all(ws.join("docs/secret")).unwrap();
+        std::fs::write(ws.join("docs/secret/key.md"), "do not edit\n").unwrap();
+        let forbidden = evaluate_gate(&ws, GateStage::Stop, Some("s-forb"), false);
+        assert!(
+            forbidden.is_blocking(),
+            "forbidden_globs must still block docs fast-path: {forbidden:?}"
+        );
+        std::fs::remove_dir_all(ws.join("docs")).unwrap();
+
+        // 4. Editing `.riff/*.md` must NOT take the docs fast-path.
+        std::fs::write(ws.join(".riff/notes.md"), "internal\n").unwrap();
+        let riff_doc = evaluate_gate(&ws, GateStage::Stop, Some("s-riff"), false);
+        assert!(
+            riff_doc.is_blocking(),
+            "changes under .riff/** must never take trivial_docs fast-path: {riff_doc:?}"
+        );
+        std::fs::remove_file(ws.join(".riff/notes.md")).unwrap();
+
+        // 5. Explicit `docs_fast_path = false` opt-out blocks docs-only edits.
+        let strict_contract = r#"version = 1
+goal = "No docs fast path"
+
+[boundaries]
+docs_fast_path = false
+
+[[criteria]]
+id = "C1"
+requirement = "check probe passes"
+probes = ["check"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), strict_contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "opt out docs fast path"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let opt_out = evaluate_gate(&ws, GateStage::Stop, Some("s-optout"), false);
+        assert!(
+            opt_out.is_blocking(),
+            "docs_fast_path = false must disable trivial_docs fast-path: {opt_out:?}"
+        );
+
+        // 6. `allowed_globs` restriction MUST still block docs outside allowed scope even when `docs_fast_path` is true!
+        let scoped_contract = r#"version = 1
+goal = "Only src/** allowed"
+
+[boundaries]
+allowed_globs = ["src/**"]
+docs_fast_path = true
+
+[[criteria]]
+id = "C1"
+requirement = "check probe passes"
+probes = ["check"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), scoped_contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "scoped allowed_globs"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        let outside_allowed = evaluate_gate(&ws, GateStage::Stop, Some("s-scope"), false);
+        assert!(
+            outside_allowed.is_blocking(),
+            "allowed_globs must still block docs outside allowed scope: {outside_allowed:?}"
+        );
+
+        // 7. Missing-evidence dedup check: when both verify.toml and contract.toml are active with no receipt,
+        //    missing_evidence is reported once (not duplicated by contract.rs).
+        let GateDecision::Block { reasons, .. } = outside_allowed else {
+            panic!("expected Block");
+        };
+        let missing_mentions = reasons
+            .iter()
+            .filter(|r| r.contains("no verification receipt") || r.contains("no verified receipt"))
+            .count();
+        assert_eq!(
+            missing_mentions, 1,
+            "missing_evidence must not be duplicated between gate.rs and contract.rs: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn gate_dedups_stale_evidence_shortens_hashes_caps_paths_and_caps_hook_reason_bytes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-hygiene");
+        let ws = scratch_dir("gate-hygiene-ws");
+        init_repo(&ws);
+
+        let contract = r#"version = 1
+goal = "Check message dedup and caps"
+
+[boundaries]
+allowed_globs = ["app.rs"]
+forbidden_globs = ["bad/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "check passes"
+probes = ["check"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "contract"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+        run_verification(&ws, &RunOptions::default()).unwrap();
+
+        // Now edit app.rs (making receipt stale) AND create 12 forbidden files with long names.
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 42 }\n").unwrap();
+        std::fs::create_dir_all(ws.join("bad")).unwrap();
+        for i in 0..12 {
+            std::fs::write(
+                ws.join(format!("bad/very_long_forbidden_module_filename_{i:02}.rs")),
+                "pub fn bad() {}\n",
+            )
+            .unwrap();
+        }
+
+        let decision = evaluate_gate(&ws, GateStage::Stop, Some("s-hygiene"), false);
+        let GateDecision::Block { reason, reasons } = decision else {
+            panic!("expected Block, got: {decision:?}");
+        };
+
+        // 1. Stale receipt reported ONCE (not duplicated between gate.rs and contract.rs).
+        let stale_mentions = reasons
+            .iter()
+            .filter(|r| r.to_ascii_lowercase().contains("stale"))
+            .count();
+        assert_eq!(
+            stale_mentions, 1,
+            "stale_evidence must not be duplicated between gate.rs and contract.rs: {reasons:?}"
+        );
+
+        // 2. No 64-char sha256 hashes remain in reason (all shortened to 12 chars).
+        let long_hex = Regex::new(r"[0-9a-f]{20,}").unwrap();
+        assert!(
+            !long_hex.is_match(&reason),
+            "hashes in gate reason must be shortened to 12 chars: {reason}"
+        );
+
+        // 3. Path lists capped at 5 with `(+ 7 more)`.
+        assert!(
+            reason.contains("(+ 7 more)"),
+            "expected path list cap `(+ 7 more)` in reason: {reason}"
+        );
+
+        // 4. Hook reason strictly <= 1,200 bytes.
+        assert!(
+            reason.len() <= MAX_HOOK_REASON_BYTES,
+            "Stop hook reason exceeded {MAX_HOOK_REASON_BYTES} bytes (got {}): {reason}",
+            reason.len()
         );
     }
 }

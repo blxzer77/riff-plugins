@@ -6,9 +6,15 @@
 //!   acceptance contract exists (skipping staging-state checks because `git add`
 //!   / `-a` has not executed yet; `git push` is not intercepted here).
 //! - `sessionstart` (`claude-code`) delegates to `riff_web::cli::hook`.
+//! - `userpromptsubmit` / `preinvocation` (`claude-code`, `codex`, `antigravity`)
+//!   silently records the turn baseline workspace digest (never emitting
+//!   `systemMessage` or mutating the prompt prefix).
+//! - `posttooluse` (`claude-code`, `codex`, `antigravity`) marks write tools
+//!   immediately and detects workspace-mutating shell commands for per-turn
+//!   session attribution.
 //! - `stop` / `afteragent` (`claude-code`, `codex`, `antigravity`) evaluate the
-//!   deterministic Delivery Gate (`riff_verify::gate::evaluate_gate`) against
-//!   the active workspace and emit the host's native block/allow JSON payload.
+//!   deterministic Delivery Gate (`riff_verify::gate::evaluate_gate_with_options`)
+//!   against the active workspace and emit the host's native block/allow JSON payload.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -17,23 +23,30 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use riff_verify::gate::{
-    GateDecision, GateOptions, GateStage, evaluate_gate, evaluate_gate_with_options,
+use riff_verify::gate::{GateDecision, GateOptions, GateStage, evaluate_gate_with_options};
+use riff_verify::session_mutations::{
+    query_session_mutated, record_post_tool_use, record_turn_baseline,
 };
 
 pub const HELP: &str = "\
 Usage: riff hook pretooluse --agent <claude-code|codex|antigravity>
+       riff hook posttooluse --agent <claude-code|codex|antigravity>
+       riff hook userpromptsubmit --agent <claude-code|codex|antigravity>
        riff hook sessionstart --agent claude-code
        riff hook stop --agent <claude-code|codex|antigravity>
        riff hook afteragent --agent antigravity
 
 Events:
-  pretooluse    Intercepts built-in web tools (`riff web`) and guards `git commit`
-                with the PreCommit delivery gate when `.riff/verify.toml` or `.riff/contract.toml` is active
-  sessionstart  Exports RIFF_SESSION via CLAUDE_ENV_FILE and resets session state on /clear
-  stop          Delivery gate: blocks premature task completion when `.riff/verify.toml` or
-                `.riff/contract.toml` lacks a fresh PASS receipt for the current workspace digest
-  afteragent    Alias of `stop` for Antigravity's AfterAgent lifecycle hook
+  pretooluse        Intercepts built-in web tools (`riff web`) and guards `git commit`
+                    with the PreCommit delivery gate when `.riff/verify.toml` or `.riff/contract.toml` is active
+  posttooluse       Records per-turn workspace mutations (write tools immediately; shell
+                    commands via digest comparison, fast-skipping obvious read-only commands)
+  userpromptsubmit  Silently records the turn baseline digest for session mutation attribution
+                    (for Antigravity `PreInvocation`, only records when `invocationNum == 0`)
+  sessionstart      Exports RIFF_SESSION via CLAUDE_ENV_FILE and resets session state on /clear
+  stop              Delivery gate: blocks premature task completion when `.riff/verify.toml` or
+                    `.riff/contract.toml` lacks a fresh PASS receipt for the current workspace digest
+  afteragent        Alias of `stop` for Antigravity's AfterAgent lifecycle hook
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +93,12 @@ pub fn run(args: &[String]) -> i32 {
     match extract_event(args) {
         Some("sessionstart") => riff_web::cli::hook::run(args),
         Some("pretooluse") => run_pretooluse_hook(args),
+        Some("posttooluse") => run_posttooluse_hook(args),
+        Some("userpromptsubmit" | "preinvocation") => run_userpromptsubmit_hook(args),
         Some("stop" | "afteragent") => run_stop_hook(args),
         _ => {
             eprintln!(
-                "riff hook: expected `pretooluse|sessionstart|stop|afteragent --agent <host>`\n\n{HELP}"
+                "riff hook: expected `pretooluse|posttooluse|userpromptsubmit|sessionstart|stop|afteragent --agent <host>`\n\n{HELP}"
             );
             2
         }
@@ -173,6 +188,7 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
                 GateOptions {
                     require_harness: false,
                     check_staging: false,
+                    session_mutated: None,
                 },
             );
             if let GateDecision::Block { reason, .. } = decision {
@@ -248,6 +264,158 @@ fn format_pretooluse_allow(host: StopHost) -> Option<Value> {
     }
 }
 
+fn format_silent_hook_ok(host: StopHost) -> Option<Value> {
+    match host {
+        StopHost::ClaudeCode | StopHost::Codex => None,
+        StopHost::Antigravity => Some(json!({})),
+    }
+}
+
+fn read_hook_stdin(hook_name: &str) -> Result<Value, String> {
+    let mut raw = String::new();
+    match std::io::stdin().read_to_string(&mut raw) {
+        Ok(_) if raw.trim().is_empty() => Ok(Value::Object(Default::default())),
+        Ok(_) => serde_json::from_str::<Value>(&raw)
+            .map_err(|err| format!("riff hook {hook_name}: invalid JSON on stdin ({err})")),
+        Err(err) => Err(format!("riff hook {hook_name}: stdin read error ({err})")),
+    }
+}
+
+fn run_userpromptsubmit_hook(args: &[String]) -> i32 {
+    let host = match parse_host_flag(args, &["userpromptsubmit", "preinvocation"]) {
+        Ok(h) => h,
+        Err(msg) => {
+            eprintln!("riff hook userpromptsubmit: {msg}\n\n{HELP}");
+            return 2;
+        }
+    };
+
+    let input = match read_hook_stdin("userpromptsubmit") {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}; continuing silently");
+            return emit(format_silent_hook_ok(host));
+        }
+    };
+
+    emit(handle_userpromptsubmit_payload(host, &input))
+}
+
+/// Silently records the turn baseline digest for session mutation attribution.
+///
+/// For Antigravity `PreInvocation`, only records when `invocationNum == 0`
+/// (or omitted), and NEVER emits `systemMessage` or modifies the prompt prefix.
+pub fn handle_userpromptsubmit_payload(host: StopHost, input: &Value) -> Option<Value> {
+    if host == StopHost::Antigravity
+        && let Some(num) = input.get("invocationNum").and_then(Value::as_u64)
+        && num != 0
+    {
+        return format_silent_hook_ok(host);
+    }
+
+    let cwd = extract_cwd(input)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let session = extract_session_id(host, input);
+    let turn_key = extract_turn_key(host, input);
+    let _ = record_turn_baseline(&cwd, session.as_deref(), turn_key.as_deref());
+    format_silent_hook_ok(host)
+}
+
+fn run_posttooluse_hook(args: &[String]) -> i32 {
+    let host = match parse_host_flag(args, &["posttooluse"]) {
+        Ok(h) => h,
+        Err(msg) => {
+            eprintln!("riff hook posttooluse: {msg}\n\n{HELP}");
+            return 2;
+        }
+    };
+
+    let input = match read_hook_stdin("posttooluse") {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}; continuing silently");
+            return emit(format_silent_hook_ok(host));
+        }
+    };
+
+    emit(handle_posttooluse_payload(host, &input))
+}
+
+/// Records write-tool or workspace-mutating shell activity in `$RIFF_HOME/state/session_activity/`.
+/// Always returns silently (never emits `systemMessage`).
+pub fn handle_posttooluse_payload(host: StopHost, input: &Value) -> Option<Value> {
+    let tool_name = input
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .or_else(|| input.get("tool_name"))
+        .or_else(|| input.get("toolName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if tool_name.is_empty() {
+        return format_silent_hook_ok(host);
+    }
+
+    let cwd = extract_cwd(input)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let session = extract_session_id(host, input);
+    let turn_key = extract_turn_key(host, input);
+    let touched_path = extract_touched_file_path(input);
+    let shell_command = extract_shell_command(input);
+
+    let _ = record_post_tool_use(
+        &cwd,
+        session.as_deref(),
+        turn_key.as_deref(),
+        tool_name,
+        touched_path.as_deref(),
+        shell_command.as_deref(),
+    );
+    format_silent_hook_ok(host)
+}
+
+fn extract_touched_file_path(input: &Value) -> Option<String> {
+    let tool_input = input
+        .get("toolCall")
+        .and_then(|tc| tc.get("args"))
+        .or_else(|| input.get("tool_input"))
+        .or_else(|| input.get("toolInput"))
+        .or_else(|| input.get("input"))?;
+    for key in [
+        "file_path",
+        "filePath",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "notebook_path",
+    ] {
+        if let Some(s) = tool_input.get(key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_turn_key(host: StopHost, input: &Value) -> Option<String> {
+    let keys: &[&str] = match host {
+        StopHost::ClaudeCode => &["prompt_id", "turn_id"],
+        StopHost::Codex => &["turn_id", "prompt_id"],
+        StopHost::Antigravity => &["turnId", "invocationId", "conversationId", "prompt_id"],
+    };
+    for key in keys {
+        if let Some(s) = input.get(*key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
 fn run_stop_hook(args: &[String]) -> i32 {
     let host = match parse_host_flag(args, &["stop", "afteragent"]) {
         Ok(h) => h,
@@ -261,18 +429,10 @@ fn run_stop_hook(args: &[String]) -> i32 {
         riff_core::runtime::set_config(Some(cfg));
     }
 
-    let mut raw = String::new();
-    let input = match std::io::stdin().read_to_string(&mut raw) {
-        Ok(_) if raw.trim().is_empty() => Value::Object(Default::default()),
-        Ok(_) => match serde_json::from_str::<Value>(&raw) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("riff hook stop: invalid JSON on stdin ({err}); allowing stop");
-                return emit(format_stop_allow(host, None));
-            }
-        },
-        Err(err) => {
-            eprintln!("riff hook stop: stdin read error ({err}); allowing stop");
+    let input = match read_hook_stdin("stop") {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}; allowing stop");
             return emit(format_stop_allow(host, None));
         }
     };
@@ -281,7 +441,14 @@ fn run_stop_hook(args: &[String]) -> i32 {
 }
 
 pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
+    // Respect host re-entry guard flags so a continuation turn never loops indefinitely.
+    if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        return format_stop_allow(host, None);
+    }
     if host == StopHost::Antigravity {
+        if input.get("continuationActive").and_then(Value::as_bool) == Some(true) {
+            return format_stop_allow(host, None);
+        }
         if let Some(reason) = input.get("terminationReason").and_then(Value::as_str)
             && !reason.is_empty()
             && reason != "NO_TOOL_CALL"
@@ -297,8 +464,18 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let session = extract_session_id(host, input);
+    let session_mutated = query_session_mutated(&cwd, session.as_deref());
 
-    let decision = evaluate_gate(&cwd, GateStage::Stop, session.as_deref(), false);
+    let decision = evaluate_gate_with_options(
+        &cwd,
+        GateStage::Stop,
+        session.as_deref(),
+        GateOptions {
+            require_harness: false,
+            check_staging: true,
+            session_mutated,
+        },
+    );
     format_stop_decision(host, &decision)
 }
 
@@ -636,6 +813,181 @@ mod tests {
         assert_eq!(
             unverified_commit["hookSpecificOutput"]["permissionDecision"],
             "deny"
+        );
+    }
+
+    #[test]
+    fn multi_host_session_attribution_and_reentry_flags() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-attribution");
+        let ws = scratch_dir("hook-attribution-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = "version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n";
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        std::fs::write(ws.join("app.py"), "print(1)\n").unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        riff_verify::trust::trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        // Pre-existing dirty edit from another session before our sessions start.
+        std::fs::write(ws.join("app.py"), "print(2)\n").unwrap();
+
+        // 1. Claude Code: UserPromptSubmit is silent (no systemMessage), read-only Bash keeps Stop open,
+        //    PreCommit git commit still denies, then Edit flips Stop to block, and stop_hook_active allows.
+        let cc_prompt = handle_userpromptsubmit_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-ro", "prompt_id": "p1", "cwd": ws }),
+        );
+        assert!(
+            cc_prompt.is_none(),
+            "Claude UserPromptSubmit must stay completely silent: {cc_prompt:?}"
+        );
+        assert!(
+            handle_posttooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-ro", "prompt_id": "p1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git status" } }),
+            )
+            .is_none()
+        );
+        assert!(
+            handle_stop_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-ro", "cwd": ws }),
+            )
+            .is_none(),
+            "read-only Claude session must allow Stop despite pre-existing dirty files"
+        );
+        let cc_precommit = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-ro", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git commit -m 'wip'" } }),
+        )
+        .expect("PreCommit must still deny even for read-only session");
+        assert_eq!(
+            cc_precommit["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // Now Claude edits app.py -> Stop blocks!
+        assert!(
+            handle_posttooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-ro", "prompt_id": "p1", "cwd": ws, "tool_name": "Edit", "tool_input": { "file_path": ws.join("app.py") } }),
+            )
+            .is_none()
+        );
+        let cc_blocked = handle_stop_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-ro", "cwd": ws }),
+        )
+        .expect("mutated Claude session must block Stop");
+        assert_eq!(cc_blocked["decision"], "block");
+
+        // Claude `stop_hook_active: true` prevents infinite re-entry.
+        assert!(
+            handle_stop_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-ro", "cwd": ws, "stop_hook_active": true }),
+            )
+            .is_none(),
+            "stop_hook_active=true must allow Stop without re-entry loop"
+        );
+
+        // 2. Codex: UserPromptSubmit silent -> read-only Stop allowed -> apply_patch marks mutated -> Stop blocks.
+        assert!(
+            handle_userpromptsubmit_payload(
+                StopHost::Codex,
+                &json!({ "session_id": "cx-1", "turn_id": "t1", "cwd": ws }),
+            )
+            .is_none()
+        );
+        assert!(
+            handle_stop_payload(StopHost::Codex, &json!({ "session_id": "cx-1", "cwd": ws }))
+                .is_none()
+        );
+        assert!(
+            handle_posttooluse_payload(
+                StopHost::Codex,
+                &json!({ "session_id": "cx-1", "turn_id": "t1", "cwd": ws, "tool_name": "apply_patch", "tool_input": {} }),
+            )
+            .is_none()
+        );
+        let cx_blocked =
+            handle_stop_payload(StopHost::Codex, &json!({ "session_id": "cx-1", "cwd": ws }))
+                .expect("mutated Codex session must block Stop");
+        assert_eq!(cx_blocked["decision"], "block");
+
+        // 3. Antigravity: PreInvocation(invocationNum==0) returns silent `{}` (NO systemMessage!),
+        //    write_file marks mutated, PreInvocation(invocationNum==1) MUST NOT reset mutated state,
+        //    Stop blocks (`continue`), and continuationActive=true allows (`stop`).
+        let ag_p0 = handle_userpromptsubmit_payload(
+            StopHost::Antigravity,
+            &json!({ "conversationId": "ag-attr", "invocationNum": 0, "workspacePaths": [ws] }),
+        )
+        .expect("antigravity silent {}");
+        assert_eq!(ag_p0, json!({}));
+        assert!(ag_p0.get("systemMessage").is_none());
+
+        let ag_ro = handle_stop_payload(
+            StopHost::Antigravity,
+            &json!({ "conversationId": "ag-attr", "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true }),
+        )
+        .unwrap();
+        assert_eq!(ag_ro["decision"], "stop");
+
+        let ag_post = handle_posttooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-attr",
+                "workspacePaths": [ws],
+                "toolCall": { "name": "write_file", "args": { "Path": ws.join("app.py") } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ag_post, json!({}));
+
+        // Mid-turn model step (`invocationNum == 1`) MUST NOT reset `mutated_workspace`!
+        let ag_p1 = handle_userpromptsubmit_payload(
+            StopHost::Antigravity,
+            &json!({ "conversationId": "ag-attr", "invocationNum": 1, "workspacePaths": [ws] }),
+        )
+        .unwrap();
+        assert_eq!(ag_p1, json!({}));
+
+        let ag_blocked = handle_stop_payload(
+            StopHost::Antigravity,
+            &json!({ "conversationId": "ag-attr", "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            ag_blocked["decision"], "continue",
+            "invocationNum==1 must not clear turn mutation flag: {ag_blocked:?}"
+        );
+
+        let ag_cont = handle_stop_payload(
+            StopHost::Antigravity,
+            &json!({ "conversationId": "ag-attr", "workspacePaths": [ws], "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "continuationActive": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            ag_cont["decision"], "stop",
+            "continuationActive=true must allow Stop: {ag_cont:?}"
         );
     }
 }

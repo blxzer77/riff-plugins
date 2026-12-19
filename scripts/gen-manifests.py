@@ -61,7 +61,7 @@ def claude_hooks(source: dict) -> str:
                 }
             ]
         }
-        if spec["matcher"]:
+        if spec.get("matcher"):
             entry = {"matcher": spec["matcher"], **entry}
         events[event] = [entry]
     return json.dumps({"hooks": events}, indent=2, ensure_ascii=False) + "\n"

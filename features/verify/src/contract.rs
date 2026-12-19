@@ -2,13 +2,14 @@
 //! convergence, file-scope enforcement, anti-test-weakening, and criteria
 //! mapping to live probe receipts.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use riff_core::workspace::{
-    WeakeningFinding, WorkspaceSnapshot, diff_against_base, glob_matches, is_test_path,
-    scan_diff_for_test_weakening, validate_git_ref,
+    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
+    diff_against_base, glob_matches, is_test_path, scan_diff_for_test_weakening, validate_git_ref,
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
@@ -46,6 +47,14 @@ pub struct BoundaryRules {
     pub forbid_test_skips: bool,
     #[serde(default = "default_true")]
     pub forbid_assertion_reduction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_fast_path: Option<bool>,
+}
+
+impl BoundaryRules {
+    pub fn docs_fast_path_enabled(&self) -> bool {
+        self.docs_fast_path.unwrap_or(true)
+    }
 }
 
 impl Default for BoundaryRules {
@@ -56,6 +65,7 @@ impl Default for BoundaryRules {
             allow_test_modifications: true,
             forbid_test_skips: true,
             forbid_assertion_reduction: true,
+            docs_fast_path: None,
         }
     }
 }
@@ -298,6 +308,83 @@ pub fn evaluate_contract_with_receipt_error(
         violations,
         weakening_findings: weakening,
     }
+}
+
+/// Checks whether a present or locked `.riff/contract.toml` permits the
+/// `trivial_docs` fast-path for `snapshot`.
+///
+/// Requires contract lock integrity, valid contract syntax, `docs_fast_path`
+/// enabled (default `true`), every changed path against `base_ref` to be
+/// `RiskTier::TrivialDocs` (none under `.riff/**`), and zero boundary rule
+/// violations (`forbidden_globs`, `allowed_globs`, `allow_test_modifications`).
+pub fn contract_allows_trivial_docs_fast_path(snapshot: &WorkspaceSnapshot) -> bool {
+    let path = contract_toml_path(&snapshot.root);
+    let raw_bytes = std::fs::read(&path).ok();
+
+    if check_contract_lock(&snapshot.root, raw_bytes.as_deref()).is_err() {
+        return false;
+    }
+
+    let Some(bytes) = raw_bytes else {
+        return true;
+    };
+
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(contract) = parse_contract(&text) else {
+        return false;
+    };
+    if !contract.boundaries.docs_fast_path_enabled() {
+        return false;
+    }
+
+    let base_ref = contract.base_ref.as_deref().unwrap_or("HEAD");
+    let Ok((diff_paths, _)) = diff_against_base(&snapshot.root, base_ref) else {
+        return false;
+    };
+
+    let mut combined: BTreeSet<String> = snapshot.changed_paths.iter().cloned().collect();
+    combined.extend(diff_paths);
+    if combined.is_empty() {
+        return false;
+    }
+
+    let effective_paths: Vec<String> = combined.into_iter().collect();
+    if effective_paths
+        .iter()
+        .any(|p| p == ".riff" || p.starts_with(".riff/"))
+    {
+        return false;
+    }
+    if classify_risk_tier_deterministic(&effective_paths) != RiskTier::TrivialDocs {
+        return false;
+    }
+
+    for rel in &effective_paths {
+        if contract
+            .boundaries
+            .forbidden_globs
+            .iter()
+            .any(|pat| glob_matches(pat, rel))
+        {
+            return false;
+        }
+        if !contract.boundaries.allowed_globs.is_empty()
+            && !contract
+                .boundaries
+                .allowed_globs
+                .iter()
+                .any(|pat| glob_matches(pat, rel))
+        {
+            return false;
+        }
+        if !contract.boundaries.allow_test_modifications && is_test_path(rel) {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub fn starter_contract(goal: &str) -> String {

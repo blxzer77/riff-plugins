@@ -20,6 +20,200 @@ interface GateResponse {
   warning?: string;
 }
 
+const WRITE_TOOL_NAMES = new Set([
+  "write",
+  "edit",
+  "multi_edit",
+  "multiedit",
+  "write_file",
+  "edit_file",
+  "apply_patch",
+  "notebook_edit",
+]);
+
+const READ_ONLY_BINS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "ls",
+  "ll",
+  "la",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "pwd",
+  "which",
+  "type",
+  "file",
+  "stat",
+  "readlink",
+  "realpath",
+  "basename",
+  "dirname",
+  "echo",
+  "printf",
+  "true",
+  "false",
+  "test",
+  "[",
+  "cut",
+  "tr",
+  "nl",
+  "bat",
+  "du",
+  "df",
+  "free",
+  "uname",
+  "whoami",
+  "id",
+  "date",
+  "printenv",
+  "ps",
+  "pgrep",
+]);
+
+const READ_ONLY_GIT_SUBS = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "rev-parse",
+  "ls-files",
+  "blame",
+  "describe",
+  "shortlog",
+  "grep",
+  "cat-file",
+  "merge-base",
+]);
+
+function isObviousReadOnlyShellCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed) return true;
+  if (/[><`;\n\r&]|\$\(/.test(trimmed)) return false;
+
+  const segments: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (const ch of trimmed) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inSingle && !inDouble) {
+      const seg = current.trim();
+      if (!seg) return false;
+      segments.push(seg);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (inSingle || inDouble || escaped) return false;
+  const tail = current.trim();
+  if (!tail) return false;
+  segments.push(tail);
+
+  for (const seg of segments) {
+    const tokens = seg.split(/\s+/).filter(Boolean);
+    let idx = 0;
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+      idx++;
+    }
+    if (idx >= tokens.length) return false;
+    const bin = tokens[idx];
+    const args = tokens.slice(idx + 1);
+    if (bin === "git") {
+      let j = 0;
+      while (j < args.length && args[j].startsWith("-")) {
+        if (args[j] === "-c" || args[j].startsWith("-c")) {
+          return false;
+        }
+        if (args[j] === "-C" || args[j] === "--git-dir" || args[j] === "--work-tree") {
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      const sub = args[j];
+      if (!sub || !READ_ONLY_GIT_SUBS.has(sub)) return false;
+      if (args.slice(j + 1).some((a) => a === "-o" || a === "--output" || a.startsWith("--output="))) {
+        return false;
+      }
+      continue;
+    }
+    if (bin === "riff") {
+      const sub = args[0];
+      if (!sub) continue;
+      if (["doctor", "web", "insights", "version", "--version", "-V", "--help", "-h"].includes(sub)) {
+        continue;
+      }
+      if (sub === "verify" && args[1] !== "init" && args[1] !== "trust") {
+        continue;
+      }
+      if (sub === "contract" && (args[1] === "check" || args[1] === "--help" || args[1] === "-h")) {
+        continue;
+      }
+      return false;
+    }
+    if (bin === "env") {
+      if (args.length > 0) return false;
+      continue;
+    }
+    if (bin === "tree") {
+      if (args.some((a) => a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output="))) {
+        return false;
+      }
+      continue;
+    }
+    if (bin === "sort") {
+      if (args.some((a) => a === "-o" || a === "--output" || a.startsWith("--output="))) {
+        return false;
+      }
+      continue;
+    }
+    if (bin === "find") {
+      if (
+        args.some((a) =>
+          ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a),
+        )
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (bin === "fd") {
+      if (args.some((a) => a === "-x" || a === "-X" || a === "--exec" || a === "--exec-batch")) {
+        return false;
+      }
+      continue;
+    }
+    if (READ_ONLY_BINS.has(bin)) continue;
+    return false;
+  }
+  return true;
+}
+
 async function execRiff(
   pi: ExtensionAPI,
   args: string[],
@@ -55,6 +249,31 @@ async function execRiff(
 }
 
 export default function (pi: ExtensionAPI) {
+  let trackedTurn = false;
+  let turnMutated = false;
+
+  pi.on("before_agent_start", async () => {
+    trackedTurn = true;
+    turnMutated = false;
+  });
+
+  pi.on("tool_result", async (event) => {
+    if (turnMutated) return;
+    const rawName = (event as { toolName?: unknown }).toolName;
+    const name = typeof rawName === "string" ? rawName.toLowerCase() : "";
+    if (WRITE_TOOL_NAMES.has(name)) {
+      turnMutated = true;
+      return;
+    }
+    if (name === "bash" || name === "shell") {
+      const input = (event as { input?: Record<string, unknown> }).input;
+      const cmd = typeof input?.command === "string" ? input.command : "";
+      if (!isObviousReadOnlyShellCommand(cmd)) {
+        turnMutated = true;
+      }
+    }
+  });
+
   pi.registerTool({
     name: "verify_run",
     label: "Run deterministic verification",
@@ -142,6 +361,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     if (event.outcome !== "completed") return;
+    if (trackedTurn && !turnMutated) return;
     const session = ctx.sessionManager.getSessionId();
     let result: ExecResult;
     try {
