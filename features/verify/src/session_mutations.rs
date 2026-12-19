@@ -425,13 +425,25 @@ fn is_readonly_pipeline_segment(seg: &str) -> bool {
     match bin {
         "git" => is_readonly_git_command(args),
         "riff" => is_readonly_riff_command(args),
+        "env" => args.is_empty(),
+        "tree" => !args.iter().any(|a| {
+            *a == "-o" || a.starts_with("-o") || *a == "--output" || a.starts_with("--output=")
+        }),
         "sort" => !args
             .iter()
             .any(|a| *a == "-o" || *a == "--output" || a.starts_with("--output=")),
         "find" => !args.iter().any(|a| {
             matches!(
                 *a,
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fls"
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
             )
         }),
         "fd" => !args
@@ -439,9 +451,9 @@ fn is_readonly_pipeline_segment(seg: &str) -> bool {
             .any(|a| *a == "-x" || *a == "-X" || *a == "--exec" || *a == "--exec-batch"),
         "rg" | "grep" | "egrep" | "fgrep" | "ls" | "ll" | "la" | "cat" | "head" | "tail" | "wc"
         | "pwd" | "which" | "type" | "file" | "stat" | "readlink" | "realpath" | "basename"
-        | "dirname" | "echo" | "printf" | "true" | "false" | "test" | "[" | "tree" | "uniq"
-        | "cut" | "tr" | "less" | "more" | "nl" | "bat" | "du" | "df" | "free" | "uname"
-        | "whoami" | "id" | "date" | "env" | "printenv" | "ps" | "pgrep" => true,
+        | "dirname" | "echo" | "printf" | "true" | "false" | "test" | "[" | "cut" | "tr" | "nl"
+        | "bat" | "du" | "df" | "free" | "uname" | "whoami" | "id" | "date" | "printenv" | "ps"
+        | "pgrep" => true,
         _ => false,
     }
 }
@@ -449,7 +461,10 @@ fn is_readonly_pipeline_segment(seg: &str) -> bool {
 fn is_readonly_git_command(args: &[&str]) -> bool {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
-        if matches!(args[i], "-C" | "-c" | "--git-dir" | "--work-tree") {
+        if args[i] == "-c" || args[i].starts_with("-c") {
+            return false;
+        }
+        if matches!(args[i], "-C" | "--git-dir" | "--work-tree") {
             i += 2;
         } else {
             i += 1;
@@ -543,6 +558,8 @@ mod tests {
             "grep -n pattern file.rs",
             "ls -la",
             "cat README.md | tail -n 20",
+            "env",
+            "tree -L 2",
             "riff doctor",
             "riff verify status",
             "riff web search -- rust",
@@ -562,6 +579,15 @@ mod tests {
             "python3 -c 'open(\"app.rs\", \"w\").write(\"x\")'",
             "echo $(touch evil)",
             "find . -delete",
+            "find . -fprintf out.txt %p",
+            "find . -fprint0 out.txt",
+            "env rm -f app.rs",
+            "env FOO=1 python3 fix.py",
+            "tree -o out.txt",
+            "tree -oout.txt",
+            "uniq a.txt b.txt",
+            "less -o out.txt app.rs",
+            "git -c core.pager=tee diff",
             "riff verify init",
             "git commit -m 'hi'",
             "cargo fmt",

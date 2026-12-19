@@ -58,12 +58,8 @@ const READ_ONLY_BINS = new Set([
   "false",
   "test",
   "[",
-  "tree",
-  "uniq",
   "cut",
   "tr",
-  "less",
-  "more",
   "nl",
   "bat",
   "du",
@@ -73,7 +69,6 @@ const READ_ONLY_BINS = new Set([
   "whoami",
   "id",
   "date",
-  "env",
   "printenv",
   "ps",
   "pgrep",
@@ -151,7 +146,10 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
     if (bin === "git") {
       let j = 0;
       while (j < args.length && args[j].startsWith("-")) {
-        if (args[j] === "-C" || args[j] === "-c" || args[j] === "--git-dir" || args[j] === "--work-tree") {
+        if (args[j] === "-c" || args[j].startsWith("-c")) {
+          return false;
+        }
+        if (args[j] === "-C" || args[j] === "--git-dir" || args[j] === "--work-tree") {
           j += 2;
         } else {
           j += 1;
@@ -178,6 +176,16 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
       }
       return false;
     }
+    if (bin === "env") {
+      if (args.length > 0) return false;
+      continue;
+    }
+    if (bin === "tree") {
+      if (args.some((a) => a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output="))) {
+        return false;
+      }
+      continue;
+    }
     if (bin === "sort") {
       if (args.some((a) => a === "-o" || a === "--output" || a.startsWith("--output="))) {
         return false;
@@ -185,7 +193,11 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
       continue;
     }
     if (bin === "find") {
-      if (args.some((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"].includes(a))) {
+      if (
+        args.some((a) =>
+          ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a),
+        )
+      ) {
         return false;
       }
       continue;
