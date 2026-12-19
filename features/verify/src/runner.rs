@@ -262,6 +262,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // Always redact before both disk persistence AND returning to CLI stdout / MCP responses.
     let receipt = receipt.redacted();
 
+    // Persist per-probe raw logs under `.riff/evidence/runs/<run_id>/probes/<sanitized_id>.log`
+    // for probes that failed, blocked, or produced non-empty raw output so `build_failure_packet`
+    // and `render_cli_summary` immediately discover `log_path`.
+    persist_probe_logs(&workspace_root, &receipt);
+
     // Persist receipt: partial `--probe` runs write only under `runs/<run_id>/receipt.json`
     // so running one trivial probe can never overwrite `latest.json` to bypass delivery gates.
     if is_full_suite {
@@ -449,6 +454,55 @@ fn execute_plan(
         probe_receipts: receipts_by_idx.into_values().collect(),
         service_logs_tail: tails,
         startup_failure: None,
+    }
+}
+
+fn persist_probe_logs(workspace_root: &Path, receipt: &EvidenceReceipt) {
+    let run_rel = Path::new(crate::evidence::EVIDENCE_DIR_REL)
+        .join("runs")
+        .join(&receipt.run_id);
+    let Ok(run_dir) = ensure_no_symlink_components(workspace_root, &run_rel) else {
+        return;
+    };
+    for probe in &receipt.probes {
+        if probe.skipped {
+            continue;
+        }
+        let has_output = probe
+            .stderr_excerpt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if probe.passed && !probe.blocked && !has_output {
+            continue;
+        }
+        let status = if probe.blocked {
+            "BLOCKED"
+        } else if probe.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        let header = format!(
+            "[{status}] {} ({}, {} ms)\nsummary: {}\n",
+            probe.id, probe.kind, probe.duration_ms, probe.summary
+        );
+        let (stdout, stderr) = match probe.stderr_excerpt.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                if let Some(after_err) = raw.strip_prefix("[stderr]\n") {
+                    if let Some((err_part, out_part)) = after_err.split_once("\n[stdout]\n") {
+                        (format!("{header}\n{out_part}"), err_part.to_string())
+                    } else {
+                        (header, after_err.to_string())
+                    }
+                } else if let Some(after_out) = raw.strip_prefix("[stdout]\n") {
+                    (format!("{header}\n{after_out}"), String::new())
+                } else {
+                    (header, raw.to_string())
+                }
+            }
+            _ => (header, String::new()),
+        };
+        let _ = crate::feedback::save_probe_log(&run_dir, &probe.id, &stdout, &stderr);
     }
 }
 

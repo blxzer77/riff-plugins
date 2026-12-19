@@ -310,20 +310,19 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
         "verify_run" => {
             let cwd = arg_cwd(args);
             let probe = args.get("probe").and_then(Value::as_str);
-            match riff_verify::cli::mcp_verify_run(&cwd, probe) {
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            match riff_verify::cli::mcp_verify_run_with_options(&cwd, probe, full) {
                 Ok(receipt_val) => {
                     let is_err = receipt_val
                         .get("verdict")
                         .and_then(Value::as_str)
                         .is_some_and(|v| v != "PASS");
-                    let text = if !is_err {
-                        summarize_verify_run_pass(&receipt_val)
-                    } else {
-                        let rendered = serde_json::from_value(receipt_val.clone())
-                            .map(|r| riff_verify::cli::render_receipt_markdown(&r))
-                            .unwrap_or_else(|_| summarize_verify_run_pass(&receipt_val));
-                        truncate_bytes(&rendered, 3_500)
-                    };
+                    let root = riff_core::workspace::resolve_workspace_root(&cwd);
+                    let text = serde_json::from_value::<riff_verify::evidence::EvidenceReceipt>(
+                        receipt_val.clone(),
+                    )
+                    .map(|r| riff_verify::feedback::render_cli_summary(&r, Some(&root)))
+                    .unwrap_or_else(|_| summarize_verify_run_pass(&receipt_val));
                     json!({
                         "content": [{ "type": "text", "text": text }],
                         "structuredContent": receipt_val,
@@ -853,21 +852,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn truncate_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let suffix = "\n...[truncated]";
-    let budget = max_bytes.saturating_sub(suffix.len());
-    let mut end = budget.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_string();
-    out.push_str(suffix);
-    out
-}
-
 fn tool_definitions() -> Value {
     json!([
         {
@@ -904,7 +888,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "cwd": { "type": "string" },
-                    "probe": { "type": "string", "description": "Single probe ID" }
+                    "probe": { "type": "string", "description": "Single probe ID" },
+                    "full": { "type": "boolean", "default": false, "description": "Run all probes" }
                 }
             }
         },
@@ -1086,7 +1071,7 @@ mod tests {
                 &["query", "allowed_domains", "blocked_domains", "max_results"][..],
             ),
             ("web_fetch", &["url", "query", "range"][..]),
-            ("verify_run", &["cwd", "probe"][..]),
+            ("verify_run", &["cwd", "probe", "full"][..]),
             ("verify_status", &["cwd", "verbose"][..]),
             ("contract_check", &["cwd"][..]),
             ("doctor", &[][..]),
@@ -1232,5 +1217,112 @@ mod tests {
         assert!(text.contains("digest 0123456789ab"), "{text}");
         assert!(text.contains("api, chrome"), "{text}");
         assert_eq!(short_digest("sha256:fedcba9876543210"), "fedcba987654");
+    }
+
+    #[test]
+    fn mcp_verify_run_supports_full_flag_and_surfaces_failure_repro_tail_and_log_path() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("mcp-full-fail");
+        let ws = scratch_dir("mcp-full-fail-ws");
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .expect("git");
+            assert!(out.status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/a.txt"), "v1\n").unwrap();
+
+        let manifest = r#"
+version = 1
+
+[[probes]]
+id = "fast-pass"
+kind = "command"
+cmd = "printf fast-ok"
+when_changed = ["src/**"]
+stdout_contains = ["fast-ok"]
+
+[[probes]]
+id = "full-fail"
+kind = "command"
+tier = "full"
+cmd = "printf 'AssertionError: full suite boom\n' >&2; exit 1"
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        // Edit `src/a.txt`: incremental `verify_run` (`full: false`) skips `full-fail` and passes (<= 400B)!
+        // Then `verify_run` (`full: true`) executes `full-fail`, persists raw log, and surfaces
+        // `riff verify --probe full-fail`, tail excerpt, and `.log` path within <= 3,500B!
+        std::fs::write(ws.join("src/a.txt"), "v2\n").unwrap();
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_run","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_run","arguments":{"cwd": ws,"full":true}}}),
+        );
+        let mut reader = Cursor::new(reqs.into_bytes());
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+
+        // 1. Incremental PASS <= 400B
+        assert_eq!(resps[0]["result"]["isError"], false);
+        assert_eq!(resps[0]["result"]["structuredContent"]["incremental"], true);
+        let pass_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            pass_text.len() <= 400,
+            "MCP PASS text exceeded 400B ({}B): {pass_text}",
+            pass_text.len()
+        );
+        assert!(pass_text.contains("1 skipped"), "{pass_text}");
+
+        // 2. Full run executes `full-fail` and returns actionable failure packet <= 3,500B
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert!(
+            resps[1]["result"]["structuredContent"]
+                .get("incremental")
+                .is_none(),
+            "full run must not set incremental=true"
+        );
+        let run_id = resps[1]["result"]["structuredContent"]["runId"]
+            .as_str()
+            .unwrap();
+        let expected_log = format!(".riff/evidence/runs/{run_id}/probes/full-fail.log");
+        assert!(ws.join(&expected_log).is_file());
+
+        let fail_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            fail_text.len() <= 3_500,
+            "MCP FAIL text exceeded 3,500B ({}B): {fail_text}",
+            fail_text.len()
+        );
+        assert!(
+            fail_text.contains("riff verify --probe full-fail"),
+            "missing repro cmd: {fail_text}"
+        );
+        assert!(
+            fail_text.contains("AssertionError: full suite boom"),
+            "missing tail excerpt: {fail_text}"
+        );
+        assert!(
+            fail_text.contains(&expected_log),
+            "missing persisted log path: {fail_text}"
+        );
     }
 }

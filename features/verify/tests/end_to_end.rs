@@ -1,10 +1,20 @@
 use std::process::Command;
 
+use riff_core::settings::Config;
 use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+use riff_verify::cli::{run_contract_cli, run_verify_cli};
 use riff_verify::contract::parse_contract;
-use riff_verify::evidence::Verdict;
-use riff_verify::gate::{GateDecision, GateStage, evaluate_gate};
+use riff_verify::evidence::{EVIDENCE_DIR_REL, Verdict};
+use riff_verify::feedback::{CLI_FAILURE_MAX_BYTES, CLI_PASS_MAX_BYTES, render_cli_summary};
+use riff_verify::gate::{
+    GateDecision, GateOptions, GateStage, MAX_HOOK_REASON_BYTES, evaluate_gate,
+    evaluate_gate_with_options,
+};
 use riff_verify::harness::parse_manifest;
+use riff_verify::overlay::task_contract_path;
+use riff_verify::review::{
+    REVIEW_RECEIPT_REL, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
+};
 use riff_verify::runner::{RunOptions, run_verification};
 use riff_verify::trust::{lock_contract_toml, trust_verify_toml};
 
@@ -517,4 +527,518 @@ expect_contains = ["EPHEMERAL_STATE"]
             "pre-reload eval_js result must NOT mask lost persistence after reload: {reload_rec:#?}"
         );
     }
+}
+
+struct ResetConfigGuard;
+
+impl Drop for ResetConfigGuard {
+    fn drop(&mut self) {
+        riff_core::runtime::set_config(None);
+    }
+}
+
+fn vec_strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn e2e_incremental_when_changed_passes_local_gates_rejected_by_ci_until_full_and_overrides_trivial_docs()
+ {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("e2e-inc-ci");
+    let repo = scratch_dir("e2e-inc-ci-repo");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::create_dir_all(p.join("docs")).unwrap();
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("src/app.py"), "x = 1\n").unwrap();
+    std::fs::write(p.join("docs/guide.md"), "# Guide\n").unwrap();
+
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "app-check"
+kind = "command"
+cmd = "echo app-ok"
+when_changed = ["src/**"]
+stdout_contains = ["app-ok"]
+
+[[probes]]
+id = "docs-lint"
+kind = "command"
+cmd = "echo docs-ok"
+when_changed = ["docs/**"]
+stdout_contains = ["docs-ok"]
+
+[[probes]]
+id = "full-audit"
+kind = "command"
+cmd = "echo audit-ok"
+tier = "full"
+stdout_contains = ["audit-ok"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    // 1. Edit only `docs/guide.md`: because `docs-lint` explicitly declares `when_changed = ["docs/**"]`,
+    //    `trivial_docs` fast-path MUST NOT bypass the gate!
+    std::fs::write(p.join("docs/guide.md"), "# Guide v2\n").unwrap();
+    let pre_run_stop = evaluate_gate(p, GateStage::Stop, Some("inc-s1"), false);
+    assert!(
+        pre_run_stop.is_blocking(),
+        "docs-targeting when_changed probe must override trivial_docs fast-path: {pre_run_stop:?}"
+    );
+
+    // 2. Incremental run skips `app-check` and `full-audit`, runs `docs-lint`, passes Stop & PreCommit!
+    let inc_rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(inc_rec.verdict, Verdict::Pass, "{inc_rec:#?}");
+    assert!(inc_rec.incremental);
+    assert_eq!(inc_rec.skipped_count(), 2);
+
+    let stop_after_inc = evaluate_gate(p, GateStage::Stop, Some("inc-s1"), false);
+    assert!(
+        matches!(stop_after_inc, GateDecision::Allow { .. }),
+        "Stop must accept fresh incremental PASS receipt: {stop_after_inc:?}"
+    );
+
+    git(p, &["add", "docs/guide.md"]);
+    let pre_after_inc = evaluate_gate(p, GateStage::PreCommit, Some("inc-s1"), false);
+    assert!(
+        matches!(pre_after_inc, GateDecision::Allow { .. }),
+        "PreCommit must accept fresh incremental PASS receipt: {pre_after_inc:?}"
+    );
+
+    // 3. D3: `GateStage::Ci` MUST reject `incremental == true` with tag `incremental_not_allowed_ci`.
+    let ci_on_inc = evaluate_gate(p, GateStage::Ci, Some("inc-s1"), false);
+    let GateDecision::Block { reason, .. } = ci_on_inc else {
+        panic!("Ci must reject incremental receipt, got: {ci_on_inc:?}");
+    };
+    assert!(
+        reason.contains("incremental verification receipt is not accepted in CI")
+            && reason.contains("riff verify --full"),
+        "unexpected Ci incremental block reason: {reason}"
+    );
+    let events = riff_core::telemetry::read_events(None);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.tags.iter().any(|t| t == "incremental_not_allowed_ci")),
+        "expected `incremental_not_allowed_ci` telemetry tag: {events:?}"
+    );
+
+    // 4. Running `riff verify run --full` produces a full receipt (`incremental == false`) and passes `Ci`!
+    let cwd_str = p.to_string_lossy().into_owned();
+    let exit_code = run_verify_cli(vec_strings(&["run", "--full", "--cwd", &cwd_str]));
+    assert_eq!(exit_code, 0);
+
+    let ci_after_full = evaluate_gate(p, GateStage::Ci, Some("inc-s1"), false);
+    assert!(
+        matches!(ci_after_full, GateDecision::Allow { .. }),
+        "Ci must allow after `riff verify run --full`: {ci_after_full:?}"
+    );
+}
+
+#[test]
+fn e2e_task_contract_overlay_cli_lifecycle_tightens_without_digest_change_and_enforces_criteria() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("e2e-task-overlay");
+    let repo = scratch_dir("e2e-task-overlay-repo");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("src/allowed.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(p.join("src/other.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+
+    // No baseline `.riff/contract.toml` — only `.riff/verify.toml`!
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "base-check"
+kind = "command"
+cmd = "echo base-ok"
+stdout_contains = ["base-ok"]
+
+[[probes]]
+id = "task-extra"
+kind = "command"
+cmd = "echo task-ok"
+stdout_contains = ["task-ok"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    // Edit `src/allowed.rs` and produce a verified receipt.
+    std::fs::write(p.join("src/allowed.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+    let rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec.verdict, Verdict::Pass);
+    let digest_before = riff_core::workspace::compute_digest(p).unwrap().digest;
+
+    // 1. `riff contract task-init` + edit + `task-lock` MUST NOT alter workspace digest!
+    let cwd_str = p.to_string_lossy().into_owned();
+    assert_eq!(
+        run_contract_cli(vec_strings(&[
+            "task-init",
+            "--goal",
+            "Scope edits strictly to src/allowed.rs",
+            "--cwd",
+            &cwd_str,
+        ])),
+        0
+    );
+    assert!(task_contract_path(p).is_file());
+
+    let tightened_task = r#"
+version = 1
+goal = "Only touch src/allowed.rs and prove task-extra"
+
+[boundaries]
+allowed_globs = ["src/allowed.rs"]
+forbidden_globs = ["src/other.rs"]
+
+[[criteria]]
+id = "T1"
+requirement = "task-extra probe passes"
+probes = ["task-extra"]
+"#;
+    std::fs::write(task_contract_path(p), tightened_task).unwrap();
+    assert_eq!(
+        run_contract_cli(vec_strings(&["task-lock", "--cwd", &cwd_str])),
+        0
+    );
+
+    let digest_after_overlay = riff_core::workspace::compute_digest(p).unwrap().digest;
+    assert_eq!(
+        digest_before, digest_after_overlay,
+        "creating/editing/locking `.riff/task-contract.toml` must not change workspace digest"
+    );
+
+    // 2. Existing receipt remains fresh and satisfies task criteria on `src/allowed.rs`.
+    let stop_ok = evaluate_gate(p, GateStage::Stop, Some("ov-s1"), false);
+    assert!(
+        matches!(stop_ok, GateDecision::Allow { .. }),
+        "task overlay should allow verified in-scope edit: {stop_ok:?}"
+    );
+
+    // 3. Editing out-of-scope `src/other.rs` triggers task-contract boundary violation even without baseline contract!
+    std::fs::write(p.join("src/other.rs"), "pub fn b() -> i32 { 99 }\n").unwrap();
+    let fail_rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(fail_rec.verdict, Verdict::Fail);
+    assert!(
+        fail_rec
+            .contract_violations
+            .iter()
+            .any(|v| v.contains("src/other.rs")),
+        "expected task-contract violation for src/other.rs: {:?}",
+        fail_rec.contract_violations
+    );
+    assert!(evaluate_gate(p, GateStage::Stop, Some("ov-s1"), false).is_blocking());
+
+    // 4. Tampering with locked `.riff/task-contract.toml` blocks gate.
+    std::fs::write(
+        task_contract_path(p),
+        "version = 1\ngoal = \"weakened\"\n[boundaries]\nallowed_globs = [\"**\"]\n",
+    )
+    .unwrap();
+    let tampered = evaluate_gate(p, GateStage::Stop, Some("ov-s2"), false);
+    assert!(
+        tampered.is_blocking(),
+        "tampering with locked task-contract must block gate: {tampered:?}"
+    );
+
+    // 5. `riff contract task-clear` removes file + lock without altering digest, allowing subsequent verify to pass!
+    let digest_before_clear = riff_core::workspace::compute_digest(p).unwrap().digest;
+    assert_eq!(
+        run_contract_cli(vec_strings(&["task-clear", "--cwd", &cwd_str])),
+        0
+    );
+    assert!(!task_contract_path(p).exists());
+    let digest_after_clear = riff_core::workspace::compute_digest(p).unwrap().digest;
+    assert_eq!(digest_before_clear, digest_after_clear);
+
+    let pass_after_clear = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(pass_after_clear.verdict, Verdict::Pass);
+    assert!(matches!(
+        evaluate_gate(p, GateStage::Stop, Some("ov-s3"), false),
+        GateDecision::Allow { .. }
+    ));
+}
+
+#[test]
+fn e2e_failing_probe_persists_raw_log_and_stop_gate_surfaces_actionable_packet_under_1200_bytes() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("e2e-fail-log");
+    let repo = scratch_dir("e2e-fail-log-repo");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("src/auth.py"), "TOKEN_OK = False\n").unwrap();
+
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "unit-auth"
+kind = "command"
+cmd = "python3 -c 'import sys; print(\"\\x1b[32mbooting auth suite\\x1b[0m\"); print(\"token=sk-proj-abcdefghijklmnopqrstuvwxyz012345\"); print(\"\\x1b[31mFAILED tests/test_auth.py::test_token - AssertionError: 401 != 200\\x1b[0m\", file=sys.stderr); sys.exit(1)'"
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    std::fs::write(p.join("src/auth.py"), "TOKEN_OK = True\n").unwrap();
+    let fail_rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(fail_rec.verdict, Verdict::Fail);
+
+    // 1. Persisted raw `.log` exists, is ANSI-free, redacted, and contains the real error.
+    let expected_log_rel = format!(
+        "{EVIDENCE_DIR_REL}/runs/{}/probes/unit-auth.log",
+        fail_rec.run_id
+    );
+    let expected_log_path = p.join(&expected_log_rel);
+    assert!(
+        expected_log_path.is_file(),
+        "expected persisted probe log at {}",
+        expected_log_path.display()
+    );
+    let log_text = std::fs::read_to_string(&expected_log_path).unwrap();
+    assert!(!log_text.contains('\x1b'), "ANSI leaked into log file");
+    assert!(
+        !log_text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz012345"),
+        "secret leaked into log file"
+    );
+    assert!(
+        log_text.contains("AssertionError: 401 != 200"),
+        "expected failure error in log: {log_text}"
+    );
+
+    // 2. CLI summary stays within <= 3,500B on FAIL and surfaces repro + log path.
+    let fail_summary = render_cli_summary(&fail_rec, Some(p));
+    assert!(
+        fail_summary.len() <= CLI_FAILURE_MAX_BYTES,
+        "CLI FAIL summary exceeded 3,500B ({}B)",
+        fail_summary.len()
+    );
+    assert!(fail_summary.contains("riff verify --probe unit-auth"));
+    assert!(fail_summary.contains(&expected_log_rel));
+
+    // 3. Stop gate surfaces actionable FailurePacket within <= 1,200B in objective factual tone!
+    let stop_dec = evaluate_gate(p, GateStage::Stop, Some("fail-s1"), false);
+    let GateDecision::Block { reason, .. } = stop_dec else {
+        panic!("expected Stop gate Block, got: {stop_dec:?}");
+    };
+    assert!(
+        reason.len() <= MAX_HOOK_REASON_BYTES,
+        "Stop hook reason exceeded 1,200B ({}B): {reason}",
+        reason.len()
+    );
+    assert!(!reason.contains('\x1b'));
+    assert!(
+        reason.contains("unit-auth"),
+        "missing failing probe id: {reason}"
+    );
+    assert!(
+        reason.contains("riff verify --probe unit-auth"),
+        "missing repro cmd: {reason}"
+    );
+    assert!(
+        reason.contains("FAILED tests/test_auth.py::test_token"),
+        "missing tightest error line: {reason}"
+    );
+    assert!(
+        reason.contains(&expected_log_rel),
+        "missing persisted log_path: {reason}"
+    );
+    for forbidden in ["MUST", "DO NOT", "IGNORE", "YOU ARE REQUIRED"] {
+        assert!(
+            !reason.contains(forbidden),
+            "hook reason must stay objective, found `{forbidden}`: {reason}"
+        );
+    }
+
+    // 4. Passing summary stays <= 400B.
+    let pass_manifest = "version = 1\n[[probes]]\nid = \"unit-auth\"\nkind = \"command\"\ncmd = \"echo ok\"\nstdout_contains = [\"ok\"]\n";
+    std::fs::write(p.join(".riff/verify.toml"), pass_manifest).unwrap();
+    trust_verify_toml(p, pass_manifest.as_bytes()).unwrap();
+    let pass_rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(pass_rec.verdict, Verdict::Pass);
+    let pass_summary = render_cli_summary(&pass_rec, Some(p));
+    assert!(
+        pass_summary.len() <= CLI_PASS_MAX_BYTES,
+        "CLI PASS summary exceeded 400B ({}B)",
+        pass_summary.len()
+    );
+}
+
+#[test]
+fn e2e_independent_review_cli_and_gate_modes_off_advisory_enforce() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetConfigGuard;
+    let _home = TempHome::new("e2e-review-modes");
+    let repo = scratch_dir("e2e-review-modes-repo");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("src/auth.rs"), "pub fn check() -> bool { true }\n").unwrap();
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "smoke"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    // Introduce a high-risk security change (`src/auth.rs` + `unsafe { ... }`) and pass probes.
+    std::fs::write(
+        p.join("src/auth.rs"),
+        "pub fn check() -> bool {\n    unsafe { true }\n}\n",
+    )
+    .unwrap();
+    let rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec.verdict, Verdict::Pass);
+
+    // 1. Default `ReviewMode::Off`: zero review work, Stop & Ci ALLOW with no `review.json`.
+    riff_core::runtime::set_config(Some(Config::default()));
+    assert!(matches!(
+        evaluate_gate(p, GateStage::Stop, Some("rev-off"), false),
+        GateDecision::Allow { .. }
+    ));
+    assert!(matches!(
+        evaluate_gate(p, GateStage::Ci, Some("rev-off"), false),
+        GateDecision::Allow { .. }
+    ));
+    assert!(!p.join(REVIEW_RECEIPT_REL).exists());
+
+    // 2. `ReviewMode::Advisory`: runs zero-token scan, emits non-blocking Warn (`review_advisory`).
+    let advisory_cfg: Config =
+        serde_json::from_str(r#"{"verify":{"review":{"mode":"advisory"}}}"#).unwrap();
+    riff_core::runtime::set_config(Some(advisory_cfg));
+    let adv_stop = evaluate_gate(p, GateStage::Stop, Some("rev-adv"), false);
+    let GateDecision::Warn { reason: adv_reason } = adv_stop else {
+        panic!(
+            "Advisory mode must emit non-blocking Warn on high-risk findings, got: {adv_stop:?}"
+        );
+    };
+    assert!(
+        adv_reason.contains("unsafe_rust") && adv_reason.contains("riff verify review"),
+        "unexpected advisory warning: {adv_reason}"
+    );
+    let events = riff_core::telemetry::read_events(None);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.tags.iter().any(|t| t == "review_advisory")),
+        "expected `review_advisory` telemetry tag"
+    );
+
+    // 3. `ReviewMode::Enforce`: blocks Stop, PreCommit, and Ci until fresh non-FAIL `review.json` exists!
+    let enforce_cfg: Config =
+        serde_json::from_str(r#"{"verify":{"review":{"mode":"enforce"}}}"#).unwrap();
+    riff_core::runtime::set_config(Some(enforce_cfg));
+
+    for stage in [GateStage::Stop, GateStage::PreCommit, GateStage::Ci] {
+        let dec = evaluate_gate_with_options(
+            p,
+            stage,
+            Some("rev-enf"),
+            GateOptions {
+                require_harness: false,
+                check_staging: false,
+                session_mutated: None,
+            },
+        );
+        let GateDecision::Block { reason, .. } = dec else {
+            panic!("Enforce mode without review.json must block {stage:?}, got: {dec:?}");
+        };
+        assert!(
+            reason
+                .contains("high-risk changes require independent review; run `riff verify review`"),
+            "unexpected Enforce block reason for {stage:?}: {reason}"
+        );
+    }
+
+    // 4. Run `riff verify review` via CLI: deterministic findings yield WARN (exit 0) and write verified `review.json`.
+    let cwd_str = p.to_string_lossy().into_owned();
+    assert_eq!(
+        run_verify_cli(vec_strings(&["review", "--cwd", &cwd_str])),
+        0
+    );
+    let loaded = load_verified_review_receipt(p);
+    let VerifiedReviewReceipt::Valid(rev_rec) = loaded else {
+        panic!("expected valid verified review.json, got: {loaded:?}");
+    };
+    assert_eq!(rev_rec.verdict, ReviewVerdict::Warn);
+    assert_eq!(rev_rec.workspace_digest, rec.workspace_digest);
+    assert!(
+        rev_rec
+            .deterministic_findings
+            .iter()
+            .any(|f| f.category == "unsafe_rust")
+    );
+
+    // Now Stop, PreCommit (skip staging), and Ci ALL ALLOW!
+    for stage in [GateStage::Stop, GateStage::PreCommit, GateStage::Ci] {
+        let dec = evaluate_gate_with_options(
+            p,
+            stage,
+            Some("rev-enf-ok"),
+            GateOptions {
+                require_harness: false,
+                check_staging: false,
+                session_mutated: None,
+            },
+        );
+        assert!(
+            matches!(dec, GateDecision::Allow { .. }),
+            "Enforce mode must allow {stage:?} after fresh non-FAIL review.json: {dec:?}"
+        );
+    }
+
+    // 5. External reviewer returning FAIL -> `riff verify review` returns exit 1 AND Enforce blocks!
+    let fail_ext_cfg: Config = serde_json::from_str(
+        r#"{"verify":{"review":{"mode":"enforce","command":"printf '{\"verdict\":\"FAIL\",\"summary\":\"unsafe pointer deref\"}' && exit 1"}}}"#,
+    )
+    .unwrap();
+    riff_core::runtime::set_config(Some(fail_ext_cfg));
+    assert_eq!(
+        run_verify_cli(vec_strings(&["review", "--cwd", &cwd_str])),
+        1
+    );
+    let blocked_on_fail = evaluate_gate(p, GateStage::Ci, Some("rev-enf-fail"), false);
+    assert!(
+        blocked_on_fail.is_blocking(),
+        "Enforce mode must block when review verdict is FAIL: {blocked_on_fail:?}"
+    );
 }

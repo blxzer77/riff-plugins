@@ -13,15 +13,21 @@ use crate::contract::{
     starter_contract,
 };
 use crate::evidence::{EvidenceReceipt, Verdict, VerifiedReceipt, load_verified_latest_receipt};
+use crate::feedback::render_cli_summary;
 use crate::gate::{
     GateDecision, GateOptions, GateStage, evaluate_gate_with_options, install_git_pre_commit_hook,
 };
 use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
 use crate::insights::{build_insights, render_insights_markdown};
+use crate::overlay::{
+    TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
+    task_contract_locked_or_present,
+};
+use crate::review::{ReviewVerdict, render_review_summary, run_independent_review};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
 use crate::trust::{
-    check_contract_lock, check_verify_trust, lock_contract_toml, trust_verify_toml,
-    unlock_contract_toml,
+    check_contract_lock, check_verify_trust, lock_contract_toml, lock_task_contract,
+    trust_verify_toml, unlock_contract_toml,
 };
 
 pub const VERIFY_HELP: &str = "\
@@ -30,13 +36,16 @@ Usage: riff verify [subcommand] [options]
 Subcommands:
   run                Run `.riff/verify.toml` services & probes and record receipt (default)
   status             Show current workspace digest vs latest verification receipt
+  review             Run risk-gated deterministic checklist & optional external reviewer
   gate               Check delivery gate (`--stage stop|pre-commit|ci`)
   init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
   install-git-hook   Install `riff verify gate --stage pre-commit` into `.git/hooks/pre-commit`
 
 Options:
+  --full             Disable incremental skipping and run all probes & services
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
+  --verbose          Include full probe details & changed paths in `status` output
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
   --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
@@ -54,9 +63,14 @@ Subcommands:
   check              Verify file-scope boundaries, anti-weakening rules, and criteria proofs
   lock               Lock `.riff/contract.toml` content hash in $RIFF_HOME against agent tampering
   unlock             Clear the contract hash lock in $RIFF_HOME
+  task-init          Generate ephemeral `.riff/task-contract.toml` (`--goal <text>`, `--lock`, `--force`)
+  task-lock          Lock `.riff/task-contract.toml` content hash in $RIFF_HOME
+  task-clear         Remove `.riff/task-contract.toml` and clear its hash lock in $RIFF_HOME
 
 Options:
-  --goal <text>      Goal statement for `riff contract init`
+  --goal <text>      Goal statement for `riff contract init` or `task-init`
+  --lock             Immediately lock the contract hash in $RIFF_HOME
+  --force, -f        Overwrite an existing contract file on `init` / `task-init`
   --cwd <dir>        Target workspace directory
   --json             Emit machine-readable JSON
   --help, -h         Print this help
@@ -103,8 +117,9 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
                 Err(e) => (true, false, Some(e.to_string()), None),
             },
         };
-    let contract_present =
-        contract_toml_path(&root).is_file() || check_contract_lock(&root, None).is_err();
+    let contract_present = contract_toml_path(&root).is_file()
+        || check_contract_lock(&root, None).is_err()
+        || task_contract_locked_or_present(&root);
     let (latest, receipt_error) = match load_verified_latest_receipt(&root) {
         VerifiedReceipt::Valid(r) => (Some(*r), None),
         VerifiedReceipt::Missing => (None, None),
@@ -154,7 +169,8 @@ pub fn run_verify_cli(args: Vec<String>) -> i32 {
 
     match sub {
         "run" => cmd_verify_run(&cwd, &flags),
-        "status" => cmd_verify_status(&cwd, flags.json),
+        "status" => cmd_verify_status(&cwd, flags.json, flags.verbose),
+        "review" => cmd_verify_review(&cwd, flags.json),
         "gate" => cmd_verify_gate(&cwd, &flags),
         "init" => cmd_verify_init(&cwd, &flags),
         "trust" => cmd_verify_trust(&cwd, flags.json),
@@ -270,6 +286,119 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                 1
             }
         },
+        "task-init" => {
+            let path = match ensure_no_symlink_components(&root, Path::new(TASK_CONTRACT_REL_PATH))
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("riff contract task-init: {e}");
+                    return 1;
+                }
+            };
+            if std::fs::symlink_metadata(&path).is_ok() && !flags.force {
+                eprintln!(
+                    "riff contract task-init: {} already exists (pass `--force` to overwrite)",
+                    path.display()
+                );
+                return 1;
+            }
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                eprintln!("riff contract task-init: {e}");
+                return 1;
+            }
+            let goal = flags
+                .goal
+                .as_deref()
+                .unwrap_or("Deliver task-scoped verified behavior matching acceptance criteria");
+            let content = starter_task_contract(goal);
+            if let Err(e) = std::fs::write(&path, content.as_bytes()) {
+                eprintln!(
+                    "riff contract task-init: cannot write {}: {e}",
+                    path.display()
+                );
+                return 1;
+            }
+            if flags.lock {
+                match lock_task_contract(&root, content.as_bytes()) {
+                    Ok(sha) => println!("wrote and locked {} (sha256={sha})", path.display()),
+                    Err(e) => {
+                        eprintln!("riff contract task-init: wrote file, failed to lock: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                println!(
+                    "wrote {} (run `riff contract task-lock` once task criteria are finalized)",
+                    path.display()
+                );
+            }
+            0
+        }
+        "task-lock" => {
+            let path = match ensure_no_symlink_components(&root, Path::new(TASK_CONTRACT_REL_PATH))
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("riff contract task-lock: {e}");
+                    return 1;
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "riff contract task-lock: cannot read {}: {e}",
+                        path.display()
+                    );
+                    return 1;
+                }
+            };
+            let text = match String::from_utf8(bytes.clone()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("riff contract task-lock: invalid UTF-8: {e}");
+                    return 1;
+                }
+            };
+            if let Err(e) = parse_task_contract(&text) {
+                eprintln!("riff contract task-lock: {e}");
+                return 2;
+            }
+            match lock_task_contract(&root, &bytes) {
+                Ok(sha) => {
+                    println!("locked {} (sha256={sha})", path.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("riff contract task-lock: {e}");
+                    1
+                }
+            }
+        }
+        "task-clear" => match clear_task_contract(&root) {
+            Ok(true) => {
+                println!(
+                    "cleared {} and removed task contract lock for {}",
+                    TASK_CONTRACT_REL_PATH,
+                    root.display()
+                );
+                0
+            }
+            Ok(false) => {
+                println!(
+                    "no {} present; ensured task contract lock is cleared for {}",
+                    TASK_CONTRACT_REL_PATH,
+                    root.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("riff contract task-clear: {e}");
+                1
+            }
+        },
         "check" => {
             let snap = match compute_digest(&root) {
                 Ok(s) => s,
@@ -334,17 +463,18 @@ pub fn run_insights_cli(args: Vec<String>) -> i32 {
 }
 
 fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
+    let root = resolve_workspace_root(cwd);
     let opts = RunOptions {
         probe_filter: flags.probe.clone(),
         session_override: flags.session.clone(),
-        force_full: false,
+        force_full: flags.full,
     };
     match run_verification(cwd, &opts) {
         Ok(receipt) => {
             if flags.json {
                 println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
             } else {
-                print!("{}", render_receipt_markdown(&receipt));
+                print!("{}", render_cli_summary(&receipt, Some(&root)));
             }
             match receipt.verdict {
                 Verdict::Pass => 0,
@@ -376,11 +506,69 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
     }
 }
 
-fn cmd_verify_status(cwd: &Path, as_json: bool) -> i32 {
+fn compact_verify_status_json(st: &VerifyStatusPayload) -> Value {
+    let mut passed_probes = 0usize;
+    let mut failed_probes = 0usize;
+    let mut skipped_probes = 0usize;
+    let mut failed_probe_ids: Vec<String> = Vec::new();
+    if let Some(ref rec) = st.latest_receipt {
+        for p in &rec.probes {
+            if p.skipped {
+                skipped_probes += 1;
+            } else if p.passed && !p.blocked {
+                passed_probes += 1;
+            } else {
+                failed_probes += 1;
+                if failed_probe_ids.len() < 10 {
+                    failed_probe_ids.push(p.id.clone());
+                }
+            }
+        }
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("workspaceRoot".into(), json!(st.workspace_root));
+    map.insert("workspaceDigest".into(), json!(st.workspace_digest));
+    map.insert("changedPathCount".into(), json!(st.changed_paths.len()));
+    map.insert("harnessPresent".into(), json!(st.harness_present));
+    map.insert("harnessTrusted".into(), json!(st.harness_trusted));
+    if let Some(ref err) = st.harness_trust_error {
+        map.insert("harnessTrustError".into(), json!(err));
+    }
+    map.insert("contractPresent".into(), json!(st.contract_present));
+    map.insert("receiptFresh".into(), json!(st.receipt_fresh));
+    if let Some(ref err) = st.receipt_error {
+        map.insert("receiptError".into(), json!(err));
+    }
+    if let Some(ref rec) = st.latest_receipt {
+        map.insert("verdict".into(), json!(rec.verdict));
+        map.insert("runId".into(), json!(rec.run_id));
+        map.insert("durationMs".into(), json!(rec.duration_ms));
+        if rec.incremental {
+            map.insert("incremental".into(), json!(true));
+        }
+    } else {
+        map.insert("verdict".into(), Value::Null);
+    }
+    map.insert("passedProbes".into(), json!(passed_probes));
+    map.insert("failedProbes".into(), json!(failed_probes));
+    map.insert("skippedProbes".into(), json!(skipped_probes));
+    map.insert("failedProbeIds".into(), json!(failed_probe_ids));
+    Value::Object(map)
+}
+
+fn cmd_verify_status(cwd: &Path, as_json: bool, verbose: bool) -> i32 {
     match build_verify_status(cwd) {
         Ok(st) => {
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                if verbose {
+                    println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&compact_verify_status_json(&st)).unwrap()
+                    );
+                }
             } else {
                 println!("Workspace: {}", st.workspace_root);
                 println!("Digest:    {}", st.workspace_digest);
@@ -394,14 +582,52 @@ fn cmd_verify_status(cwd: &Path, as_json: bool) -> i32 {
                         "present (UNTRUSTED — run `riff verify trust`)"
                     }
                 );
+                if st.contract_present {
+                    println!("Contract:  present");
+                }
                 match &st.latest_receipt {
                     None => println!("Evidence:  none (run `riff verify`)"),
-                    Some(rec) => println!(
-                        "Evidence:  {} ({}, run {})",
-                        rec.verdict.as_str(),
-                        if st.receipt_fresh { "FRESH" } else { "STALE" },
-                        rec.run_id
-                    ),
+                    Some(rec) => {
+                        let skipped = rec.skipped_count();
+                        let passed = rec
+                            .probes
+                            .iter()
+                            .filter(|p| !p.skipped && p.passed && !p.blocked)
+                            .count();
+                        let failed = rec
+                            .probes
+                            .iter()
+                            .filter(|p| !p.skipped && (!p.passed || p.blocked))
+                            .count();
+                        let inc_label = if rec.incremental { ", incremental" } else { "" };
+                        println!(
+                            "Evidence:  {} ({}{inc_label}, {passed} passed, {failed} failed, {skipped} skipped, run {})",
+                            rec.verdict.as_str(),
+                            if st.receipt_fresh { "FRESH" } else { "STALE" },
+                            rec.run_id
+                        );
+                        if verbose {
+                            println!("Changed:   {} path(s)", st.changed_paths.len());
+                            for path in &st.changed_paths {
+                                println!("  - {path}");
+                            }
+                            for p in &rec.probes {
+                                let badge = if p.skipped {
+                                    "SKIP"
+                                } else if p.blocked {
+                                    "BLOCKED"
+                                } else if p.passed {
+                                    "PASS"
+                                } else {
+                                    "FAIL"
+                                };
+                                println!(
+                                    "  [{badge}] {} ({}, {} ms): {}",
+                                    p.id, p.kind, p.duration_ms, p.summary
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if st.receipt_fresh || !st.harness_present {
@@ -412,6 +638,41 @@ fn cmd_verify_status(cwd: &Path, as_json: bool) -> i32 {
         }
         Err(e) => {
             eprintln!("riff verify status: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_verify_review(cwd: &Path, as_json: bool) -> i32 {
+    let root = resolve_workspace_root(cwd);
+    let review_settings = riff_core::runtime::config()
+        .and_then(|c| c.verify.as_ref().map(|v| v.review()))
+        .unwrap_or_default();
+    match run_independent_review(&root, &review_settings) {
+        Ok(receipt) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+            } else {
+                print!("{}", render_review_summary(&receipt));
+            }
+            match receipt.verdict {
+                ReviewVerdict::Fail => 1,
+                ReviewVerdict::Pass | ReviewVerdict::Warn => 0,
+            }
+        }
+        Err(e) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": e,
+                        "exitCode": 1,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff verify review: {e}");
+            }
             1
         }
     }
@@ -604,13 +865,21 @@ pub fn render_receipt_markdown(receipt: &EvidenceReceipt) -> String {
 
 /// Used by `riff mcp` to execute `verify_run`, `verify_status`, or `contract_check`.
 pub fn mcp_verify_run(cwd: &Path, probe: Option<&str>) -> Result<Value, String> {
+    mcp_verify_run_with_options(cwd, probe, false)
+}
+
+pub fn mcp_verify_run_with_options(
+    cwd: &Path,
+    probe: Option<&str>,
+    force_full: bool,
+) -> Result<Value, String> {
     let _ = load_optional_config();
     let receipt = run_verification(
         cwd,
         &RunOptions {
             probe_filter: probe.map(str::to_string),
             session_override: None,
-            force_full: false,
+            force_full,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -660,6 +929,8 @@ struct CommonFlags {
     session: Option<String>,
     goal: Option<String>,
     json: bool,
+    full: bool,
+    verbose: bool,
     trust: bool,
     lock: bool,
     force: bool,
@@ -682,6 +953,8 @@ impl CommonFlags {
             let a = args[i].as_str();
             match a {
                 "--json" => self.json = true,
+                "--full" => self.full = true,
+                "--verbose" => self.verbose = true,
                 "--trust" => self.trust = true,
                 "--lock" => self.lock = true,
                 "--force" | "-f" => self.force = true,
@@ -749,5 +1022,46 @@ impl CommonFlags {
             i += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trust::trust_verify_toml;
+    use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+    #[test]
+    fn compact_verify_status_json_omits_probes_while_verbose_payload_preserves_them() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-status-compact");
+        let ws = scratch_dir("cli-status-compact-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = r#"
+version = 1
+[[probes]]
+id = "p1"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+        run_verification(&ws, &RunOptions::default()).unwrap();
+
+        let status = build_verify_status(&ws).unwrap();
+        let compact = compact_verify_status_json(&status);
+        let verbose = serde_json::to_value(&status).unwrap();
+
+        assert_eq!(compact["receiptFresh"], true);
+        assert_eq!(compact["verdict"], "PASS");
+        assert_eq!(compact["passedProbes"], 1);
+        assert_eq!(compact["failedProbes"], 0);
+        assert_eq!(compact["skippedProbes"], 0);
+        assert!(compact.get("latestReceipt").is_none());
+        assert_eq!(
+            verbose["latestReceipt"]["probes"].as_array().unwrap().len(),
+            1
+        );
     }
 }

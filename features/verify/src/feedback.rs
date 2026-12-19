@@ -79,14 +79,15 @@ pub fn build_failure_packet(
     let mut passed_count = 0usize;
     let mut failed_count = 0usize;
     let mut blocked_count = 0usize;
-    // W6 integration: wire to `receipt.skipped_count()` once incremental `ProbeReceipt::skipped` lands.
-    let skipped_count = 0usize;
+    let mut skipped_count = 0usize;
 
     let mut failed_probes: Vec<&ProbeReceipt> = Vec::new();
     let mut blocked_probes: Vec<&ProbeReceipt> = Vec::new();
 
     for probe in &receipt.probes {
-        if probe.blocked {
+        if probe.skipped {
+            skipped_count += 1;
+        } else if probe.blocked {
             blocked_count += 1;
             blocked_probes.push(probe);
         } else if probe.passed {
@@ -435,7 +436,7 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
         out.push_str(&meta);
         if !item.tail_excerpt.is_empty() && budget >= 24 {
             let fence = choose_code_fence(&item.tail_excerpt);
-            let framing_len = fence.len() * 2 + 2; // "<fence>\n...\n<fence>\n"
+            let framing_len = fence.len() * 2 + 3; // "<fence>\n...\n<fence>\n"
             if budget > framing_len + 8 {
                 let inner_budget = budget - framing_len;
                 let trimmed = tail_utf8_bytes(&item.tail_excerpt, inner_budget);
@@ -934,7 +935,7 @@ fn render_contract_violations_section(violations: &[String], max_bytes: usize) -
 fn render_service_log_section(tail: &str, max_bytes: usize) -> String {
     let header = "\n### Service log tail\n";
     let fence = choose_code_fence(tail);
-    let framing = header.len() + fence.len() * 2 + 2;
+    let framing = header.len() + fence.len() * 2 + 3;
     if max_bytes <= framing + 8 {
         return String::new();
     }

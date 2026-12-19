@@ -9,14 +9,15 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use riff_core::settings::GateMode;
+use riff_core::settings::{GateMode, ReviewMode};
 use riff_core::state::{
     Locked, SESSION_RETENTION, SessionId, gates_dir, prune_state_dir, unix_now,
 };
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
 use riff_core::workspace::{
-    RiskTier, WeakeningFinding, classify_risk_tier_deterministic, compute_digest,
-    diff_against_base, resolve_workspace_root, scan_diff_for_test_weakening,
+    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
+    compute_digest, diff_against_base, ensure_no_symlink_components, glob_matches,
+    resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
 use crate::contract::{
@@ -24,7 +25,13 @@ use crate::contract::{
     evaluate_contract_with_receipt_error,
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
-use crate::harness::verify_toml_path;
+use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
+use crate::harness::{parse_manifest, verify_toml_path};
+use crate::overlay::task_contract_locked_or_present;
+use crate::review::{
+    ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
+    scan_high_risk_diff,
+};
 use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
@@ -187,8 +194,17 @@ pub fn evaluate_gate_with_options(
     let prior_trusted_sha = trusted_harness_sha256(&workspace_root);
     let contract_path = contract_toml_path(&workspace_root);
     let contract_bytes = std::fs::read(&contract_path).ok();
-    let contract_locked_or_present =
-        contract_bytes.is_some() || check_contract_lock(&workspace_root, None).is_err();
+    let contract_locked_or_present = contract_bytes.is_some()
+        || check_contract_lock(&workspace_root, None).is_err()
+        || task_contract_locked_or_present(&workspace_root);
+
+    let review_settings = riff_core::runtime::config()
+        .and_then(|c| c.verify.as_ref().map(|v| v.review()))
+        .unwrap_or_default();
+    let risk_tier = classify_risk_tier_deterministic(&snapshot.changed_paths);
+    let review_applicable = review_settings.mode() != ReviewMode::Off
+        && !snapshot.changed_paths.is_empty()
+        && review_settings.matches_risk_tier(risk_tier);
 
     // Trust-aware harness activation:
     // - An untrusted `.riff/verify.toml` from a freshly cloned repo never blocks `Stop`
@@ -236,7 +252,7 @@ pub fn evaluate_gate_with_options(
         && opts.session_mutated == Some(false)
         && verify_trust_violation.is_none()
     {
-        if verify_active || contract_locked_or_present || require_harness {
+        if verify_active || contract_locked_or_present || require_harness || review_applicable {
             let sid = SessionId::resolve(
                 session_override,
                 &workspace_root,
@@ -267,7 +283,12 @@ pub fn evaluate_gate_with_options(
     // by global host hooks unless `--require-harness` or `--stage ci` is requested.
     // On dirty git diffs, explicit test skip/ignore markers still block while heuristic
     // assertion-count drops downgrade to non-blocking `Warn` (no contract opts in).
-    if !verify_active && !contract_locked_or_present && !require_harness && stage != GateStage::Ci {
+    if !verify_active
+        && !contract_locked_or_present
+        && !require_harness
+        && stage != GateStage::Ci
+        && !review_applicable
+    {
         if snapshot.is_git
             && !snapshot.changed_paths.is_empty()
             && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
@@ -284,6 +305,8 @@ pub fn evaluate_gate_with_options(
                     gate_cfg.max_total_stop_blocks(),
                     session_override,
                     blocking,
+                    Vec::new(),
+                    None,
                     vec!["test_weakening".into()],
                 );
             }
@@ -321,17 +344,24 @@ pub fn evaluate_gate_with_options(
     }
 
     // Docs-only fast path on `Stop`/`PreCommit` (never `Ci`), including repos with a
-    // baseline `.riff/contract.toml` when contract lock & boundaries pass, `docs_fast_path`
-    // is enabled (default `true`), no `.riff/**` files changed, and all changes are `TrivialDocs`.
+    // baseline `.riff/contract.toml` or `.riff/task-contract.toml` when contract lock
+    // & boundaries pass, `docs_fast_path` is enabled (default `true`), no `.riff/**`
+    // files changed, all changes are `TrivialDocs`, and no trusted `.riff/verify.toml`
+    // probe explicitly targets a changed docs file via `when_changed`.
     let has_riff_path = snapshot
         .changed_paths
         .iter()
         .any(|p| p == ".riff" || p.starts_with(".riff/"));
+    let review_enforces_docs = review_settings.mode() == ReviewMode::Enforce
+        && review_settings.matches_risk_tier(RiskTier::TrivialDocs);
     if stage != GateStage::Ci
         && verify_trust_violation.is_none()
         && !snapshot.changed_paths.is_empty()
         && !has_riff_path
-        && classify_risk_tier_deterministic(&snapshot.changed_paths) == RiskTier::TrivialDocs
+        && !review_enforces_docs
+        && risk_tier == RiskTier::TrivialDocs
+        && !(verify_active
+            && any_probe_when_changed_matches(verify_bytes.as_deref(), &snapshot.changed_paths))
         && (!contract_locked_or_present || contract_allows_trivial_docs_fast_path(&snapshot))
     {
         let sid = SessionId::resolve(
@@ -360,12 +390,14 @@ pub fn evaluate_gate_with_options(
     }
 
     let mut reasons = Vec::new();
+    let mut non_verdict_reasons = Vec::new();
     let mut tags = Vec::new();
     let mut advisory_warnings = Vec::new();
     let mut advisory_tags = Vec::new();
 
     if let Some(trust_err) = verify_trust_violation {
         tags.push("harness_trust_violation".into());
+        non_verdict_reasons.push(trust_err.clone());
         reasons.push(trust_err);
     }
 
@@ -378,10 +410,12 @@ pub fn evaluate_gate_with_options(
     if stage == GateStage::PreCommit && opts.check_staging && snapshot.is_git {
         if !snapshot.partially_staged_paths.is_empty() {
             tags.push("partial_staging".into());
-            reasons.push(format!(
+            let msg = format!(
                 "partially staged files ({}) differ between Git index and working tree; stage verified hunks (`git add <file>`) or stash unstaged edits and re-run `riff verify`",
                 format_path_list(&snapshot.partially_staged_paths, MAX_REASON_PATHS)
-            ));
+            );
+            non_verdict_reasons.push(msg.clone());
+            reasons.push(msg);
         }
         let unrelated_unstaged: Vec<&String> = snapshot
             .unstaged_tracked_paths
@@ -415,20 +449,21 @@ pub fn evaluate_gate_with_options(
     let mut reported_tampered_receipt = false;
     let mut reported_stale_receipt = false;
     let mut reported_failed_verdict = false;
+    let mut failure_packet: Option<FailurePacket> = None;
 
     if verify_active || require_harness || stage == GateStage::Ci {
         match &verified_receipt {
             VerifiedReceipt::Missing => {
                 reported_missing_receipt = true;
                 tags.push("missing_evidence".into());
-                reasons.push(
-                    "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing"
-                        .into(),
-                );
+                let msg = "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing".to_string();
+                non_verdict_reasons.push(msg.clone());
+                reasons.push(msg);
             }
             VerifiedReceipt::Tampered(err) => {
                 reported_tampered_receipt = true;
                 tags.push("tampered_evidence".into());
+                non_verdict_reasons.push(err.clone());
                 reasons.push(err.clone());
             }
             VerifiedReceipt::Valid(rec) => {
@@ -437,19 +472,26 @@ pub fn evaluate_gate_with_options(
                 {
                     reported_stale_receipt = true;
                     tags.push("stale_evidence".into());
-                    reasons.push(
-                        "verification receipt was produced for an older `.riff/verify.toml`; re-run `riff verify`"
-                            .into(),
-                    );
+                    let msg = "verification receipt was produced for an older `.riff/verify.toml`; re-run `riff verify`".to_string();
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
                 }
                 if rec.workspace_digest != snapshot.digest {
                     reported_stale_receipt = true;
                     tags.push("stale_evidence".into());
-                    reasons.push(format!(
+                    let msg = format!(
                         "verification receipt is stale for current workspace edits (receipt={}, current={}); re-run `riff verify`",
                         short_digest(&rec.workspace_digest),
                         short_digest(&snapshot.digest)
-                    ));
+                    );
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
+                }
+                if stage == GateStage::Ci && rec.incremental {
+                    tags.push("incremental_not_allowed_ci".into());
+                    let msg = "incremental verification receipt is not accepted in CI; run `riff verify --full`".to_string();
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
                 }
                 if rec.verdict != Verdict::Pass {
                     reported_failed_verdict = true;
@@ -457,6 +499,7 @@ pub fn evaluate_gate_with_options(
                         "verdict_{}",
                         rec.verdict.as_str().to_ascii_lowercase()
                     ));
+                    failure_packet = Some(build_failure_packet(rec, Some(&workspace_root)));
                     let failed: Vec<&str> = rec
                         .probes
                         .iter()
@@ -490,6 +533,7 @@ pub fn evaluate_gate_with_options(
             }
             if !deduped.is_empty() {
                 tags.push("contract_violation".into());
+                non_verdict_reasons.extend(deduped.iter().cloned());
                 reasons.extend(deduped);
             }
         }
@@ -500,12 +544,45 @@ pub fn evaluate_gate_with_options(
         let (blocking, advisory) = split_contractless_weakening(&weakening);
         if !blocking.is_empty() {
             tags.push("test_weakening".into());
+            non_verdict_reasons.extend(blocking.iter().cloned());
             reasons.extend(blocking);
         }
         if !advisory.is_empty() {
             advisory_tags.push("assertion_reduction_warn".into());
             advisory_warnings.extend(advisory);
         }
+    }
+
+    // Risk-gated independent review integration (zero overhead when `ReviewMode::Off`).
+    if review_applicable {
+        match review_settings.mode() {
+            ReviewMode::Off => {}
+            ReviewMode::Advisory => {
+                evaluate_review_advisory(
+                    &workspace_root,
+                    &snapshot,
+                    &mut advisory_warnings,
+                    &mut advisory_tags,
+                );
+            }
+            ReviewMode::Enforce => {
+                if let Some((tag, msg)) = evaluate_review_enforce(&workspace_root, &snapshot) {
+                    tags.push(tag);
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
+                }
+            }
+        }
+    }
+
+    // If a FAIL/BLOCKED receipt has zero failing probes (e.g. contract-only FAIL) and no
+    // other gate reasons were collected, surface the receipt's own contract violations.
+    if let Some(ref pkt) = failure_packet
+        && pkt.items.is_empty()
+        && non_verdict_reasons.is_empty()
+        && let Some(rec) = receipt_opt
+    {
+        non_verdict_reasons.extend(rec.contract_violations.iter().cloned());
     }
 
     if reasons.is_empty() {
@@ -554,8 +631,198 @@ pub fn evaluate_gate_with_options(
         gate_cfg.max_total_stop_blocks(),
         session_override,
         reasons,
+        non_verdict_reasons,
+        failure_packet.as_ref(),
         tags,
     )
+}
+
+fn any_probe_when_changed_matches(verify_bytes: Option<&[u8]>, changed_paths: &[String]) -> bool {
+    if changed_paths.is_empty() {
+        return false;
+    }
+    let Some(bytes) = verify_bytes else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(manifest) = parse_manifest(text) else {
+        return false;
+    };
+    let normalized: Vec<String> = changed_paths
+        .iter()
+        .map(|p| p.trim_start_matches("./").replace('\\', "/"))
+        .collect();
+    manifest.probes.iter().any(|probe| {
+        let globs = probe.when_changed();
+        !globs.is_empty()
+            && globs
+                .iter()
+                .any(|pat| normalized.iter().any(|path| glob_matches(pat, path)))
+    })
+}
+
+fn evaluate_review_advisory(
+    workspace_root: &Path,
+    snapshot: &WorkspaceSnapshot,
+    advisory_warnings: &mut Vec<String>,
+    advisory_tags: &mut Vec<String>,
+) {
+    if let VerifiedReviewReceipt::Valid(rev) = load_verified_review_receipt(workspace_root)
+        && rev.workspace_digest == snapshot.digest
+    {
+        if rev.total_findings() > 0 || rev.verdict != ReviewVerdict::Pass {
+            advisory_tags.push("review_advisory".into());
+            advisory_warnings.push(format_review_advisory_from_receipt(&rev));
+        }
+        return;
+    }
+
+    let mut diff_text = if snapshot.is_git {
+        diff_against_base(workspace_root, "HEAD")
+            .map(|(_, diff)| diff)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    append_untracked_diffs_for_review(workspace_root, &snapshot.untracked_paths, &mut diff_text);
+
+    let findings = scan_high_risk_diff(&diff_text);
+    if findings.is_empty() {
+        return;
+    }
+    advisory_tags.push("review_advisory".into());
+    let first = &findings[0];
+    let loc = match first.line {
+        Some(line) => format!("{}:{line}", first.file),
+        None => first.file.clone(),
+    };
+    let more = if findings.len() > 1 {
+        format!(" (+{} more)", findings.len() - 1)
+    } else {
+        String::new()
+    };
+    advisory_warnings.push(format!(
+        "high-risk review advisory ({} finding(s)): {} [{}] {}{more}; run `riff verify review`",
+        findings.len(),
+        loc,
+        first.category,
+        first.message
+    ));
+}
+
+fn format_review_advisory_from_receipt(rev: &ReviewReceipt) -> String {
+    let total = rev.total_findings();
+    if let Some(first) = rev
+        .external_findings
+        .first()
+        .or_else(|| rev.deterministic_findings.first())
+    {
+        let loc = match first.line {
+            Some(line) => format!("{}:{line}", first.file),
+            None => first.file.clone(),
+        };
+        let more = if total > 1 {
+            format!(" (+{} more)", total - 1)
+        } else {
+            String::new()
+        };
+        format!(
+            "high-risk review advisory ({}, {total} finding(s)): {} [{}] {}{more}",
+            rev.verdict.as_str(),
+            loc,
+            first.category,
+            first.message
+        )
+    } else if let Some(ref ext_sum) = rev.external_summary {
+        format!(
+            "high-risk review advisory ({}): {ext_sum}",
+            rev.verdict.as_str()
+        )
+    } else {
+        format!(
+            "high-risk review advisory ({} for digest `{}`)",
+            rev.verdict.as_str(),
+            short_digest(&rev.workspace_digest)
+        )
+    }
+}
+
+fn evaluate_review_enforce(
+    workspace_root: &Path,
+    snapshot: &WorkspaceSnapshot,
+) -> Option<(String, String)> {
+    match load_verified_review_receipt(workspace_root) {
+        VerifiedReviewReceipt::Valid(rev) => {
+            if rev.workspace_digest != snapshot.digest {
+                Some((
+                    "review_stale".into(),
+                    "high-risk changes require independent review; run `riff verify review` (existing review receipt is stale for current workspace edits)".into(),
+                ))
+            } else if rev.verdict == ReviewVerdict::Fail {
+                Some((
+                    "review_failed".into(),
+                    "high-risk changes require independent review; run `riff verify review` (latest review verdict is FAIL)".into(),
+                ))
+            } else {
+                None
+            }
+        }
+        VerifiedReviewReceipt::Missing => Some((
+            "review_required".into(),
+            "high-risk changes require independent review; run `riff verify review`".into(),
+        )),
+        VerifiedReviewReceipt::Tampered(_) => Some((
+            "review_tampered".into(),
+            "high-risk changes require independent review; run `riff verify review` (review receipt is invalid or tampered)".into(),
+        )),
+    }
+}
+
+fn append_untracked_diffs_for_review(
+    root: &Path,
+    untracked_paths: &[String],
+    diff_text: &mut String,
+) {
+    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    let mut budget: usize = 512 * 1024;
+    for rel in untracked_paths {
+        if budget == 0 {
+            break;
+        }
+        let Ok(full) = ensure_no_symlink_components(root, Path::new(rel)) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        budget = budget.saturating_sub(text.len());
+        let line_count = text.lines().count();
+        if !diff_text.is_empty() && !diff_text.ends_with('\n') {
+            diff_text.push('\n');
+        }
+        diff_text.push_str(&format!(
+            "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+        ));
+        for line in text.lines() {
+            diff_text.push('+');
+            diff_text.push_str(line);
+            diff_text.push('\n');
+        }
+    }
 }
 
 fn short_digest(raw: &str) -> String {
@@ -735,11 +1002,17 @@ fn finalize_failure(
     max_total: u32,
     session_override: Option<&str>,
     reasons: Vec<String>,
+    non_verdict_reasons: Vec<String>,
+    failure_packet: Option<&FailurePacket>,
     mut tags: Vec<String>,
 ) -> GateDecision {
     tags.push(format!("stage:{}", stage.as_str()));
     let reasons = dedup_and_shorten_reasons(reasons);
+    let other_reasons = dedup_and_shorten_reasons(non_verdict_reasons);
     let summary = reasons.join("; ");
+    let packet_hook_reason =
+        failure_packet.map(|pkt| render_hook_reason(pkt, &other_reasons, MAX_HOOK_REASON_BYTES));
+    let detail = packet_hook_reason.as_deref().unwrap_or(&summary);
     let sid = SessionId::resolve(
         session_override,
         workspace_root,
@@ -747,7 +1020,8 @@ fn finalize_failure(
     );
 
     if mode == GateMode::Warn && matches!(stage, GateStage::Stop | GateStage::PreCommit) {
-        let reason = truncate_utf8_bytes(&summary, MAX_HOOK_REASON_BYTES);
+        let reason = packet_hook_reason
+            .unwrap_or_else(|| truncate_utf8_bytes(&summary, MAX_HOOK_REASON_BYTES));
         record_event(TelemetryEvent {
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
@@ -798,7 +1072,7 @@ fn finalize_failure(
 
                 tags.push("circuit_breaker_repeat".into());
                 let raw_warning = format!(
-                    "riff delivery gate circuit-breaker active (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); turn stop allowed, `git commit` / CI remains blocked until `riff verify` passes: {summary}",
+                    "riff delivery gate circuit-breaker active (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); turn stop allowed, `git commit` / CI remains blocked until `riff verify` passes: {detail}",
                     short_digest(digest)
                 );
                 let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
@@ -837,7 +1111,7 @@ fn finalize_failure(
 
                 tags.push("stop_gate_circuit_breaker".into());
                 let raw_warning = format!(
-                    "riff delivery gate circuit-breaker tripped (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); allowing turn stop so the session does not loop, but `git commit` / CI remains blocked until `riff verify` passes: {summary}",
+                    "riff delivery gate circuit-breaker tripped (digest={}, digest_blocks={per_digest_now}/{max_per_digest}, total_blocks={total_now}/{max_total}); allowing turn stop so the session does not loop, but `git commit` / CI remains blocked until `riff verify` passes: {detail}",
                     short_digest(digest)
                 );
                 let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
@@ -860,13 +1134,21 @@ fn finalize_failure(
         prune_state_dir(&gates_dir(), &stem, SESSION_RETENTION);
     }
 
-    let raw_reason = format!(
-        "riff delivery gate blocked: {summary} (run `riff verify` to produce a fresh PASS receipt)"
-    );
-    let reason = if matches!(stage, GateStage::Stop | GateStage::PreCommit) {
-        truncate_utf8_bytes(&raw_reason, MAX_HOOK_REASON_BYTES)
+    let reason = if let Some(hook_reason) = packet_hook_reason {
+        hook_reason
     } else {
-        raw_reason
+        let raw_reason = if summary.contains("riff verify") {
+            format!("riff delivery gate blocked: {summary}")
+        } else {
+            format!(
+                "riff delivery gate blocked: {summary} (run `riff verify` to produce a fresh PASS receipt)"
+            )
+        };
+        if matches!(stage, GateStage::Stop | GateStage::PreCommit) {
+            truncate_utf8_bytes(&raw_reason, MAX_HOOK_REASON_BYTES)
+        } else {
+            raw_reason
+        }
     };
 
     record_event(TelemetryEvent {
