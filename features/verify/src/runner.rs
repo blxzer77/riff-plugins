@@ -23,7 +23,7 @@ use crate::contract::evaluate_contract;
 use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
-use crate::probe::{ProbeContext, execute_probe};
+use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
 use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan};
 use crate::trust::{TrustError, check_verify_trust};
@@ -152,6 +152,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let start = Instant::now();
     let ProbeRunOutput {
         mut probe_receipts,
+        raw_probe_outputs,
         mut service_logs_tail,
         startup_failure,
     } = execute_plan(
@@ -262,10 +263,10 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // Always redact before both disk persistence AND returning to CLI stdout / MCP responses.
     let receipt = receipt.redacted();
 
-    // Persist per-probe raw logs under `.riff/evidence/runs/<run_id>/probes/<sanitized_id>.log`
-    // for probes that failed, blocked, or produced non-empty raw output so `build_failure_packet`
+    // Persist per-probe untruncated raw logs under `.riff/evidence/runs/<run_id>/probes/<sanitized_id>.log`
+    // for probes that failed, blocked, or produced non-empty output so `build_failure_packet`
     // and `render_cli_summary` immediately discover `log_path`.
-    persist_probe_logs(&workspace_root, &receipt);
+    persist_probe_logs(&workspace_root, &receipt, &raw_probe_outputs);
 
     // Persist receipt: partial `--probe` runs write only under `runs/<run_id>/receipt.json`
     // so running one trivial probe can never overwrite `latest.json` to bypass delivery gates.
@@ -335,8 +336,23 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
 
 struct ProbeRunOutput {
     probe_receipts: Vec<ProbeReceipt>,
+    raw_probe_outputs: BTreeMap<String, (String, String)>,
     service_logs_tail: BTreeMap<String, String>,
     startup_failure: Option<(String, String)>,
+}
+
+fn collect_probe_outputs(
+    entries: BTreeMap<usize, (ProbeReceipt, Option<(String, String)>)>,
+) -> (Vec<ProbeReceipt>, BTreeMap<String, (String, String)>) {
+    let mut receipts = Vec::with_capacity(entries.len());
+    let mut raw_outputs = BTreeMap::new();
+    for (_, (receipt, raw)) in entries {
+        if let Some(streams) = raw {
+            raw_outputs.insert(receipt.id.clone(), streams);
+        }
+        receipts.push(receipt);
+    }
+    (receipts, raw_outputs)
 }
 
 fn execute_plan(
@@ -361,7 +377,7 @@ fn execute_plan(
             cookie_jars: &mut empty_cookie_jars,
             default_timeout,
         };
-        execute_probe(&manifest.probes[idx], &mut ctx)
+        execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx)
     });
 
     // Record skipped unaffected probes at their exact manifest positions.
@@ -376,17 +392,20 @@ fn execute_plan(
             if let Some(&idx) = id_to_idx.get(skipped.id.as_str()) {
                 receipts_by_idx.insert(
                     idx,
-                    ProbeReceipt {
-                        id: skipped.id.clone(),
-                        kind: skipped.kind.clone(),
-                        passed: true,
-                        blocked: false,
-                        skipped: true,
-                        skip_reason: Some(skipped.reason.clone()),
-                        duration_ms: 0,
-                        summary: format!("skipped: {}", skipped.reason),
-                        stderr_excerpt: None,
-                    },
+                    (
+                        ProbeReceipt {
+                            id: skipped.id.clone(),
+                            kind: skipped.kind.clone(),
+                            passed: true,
+                            blocked: false,
+                            skipped: true,
+                            skip_reason: Some(skipped.reason.clone()),
+                            duration_ms: 0,
+                            summary: format!("skipped: {}", skipped.reason),
+                            stderr_excerpt: None,
+                        },
+                        None,
+                    ),
                 );
             }
         }
@@ -411,8 +430,11 @@ fn execute_plan(
                 Ok(s) => s,
                 Err(e) => {
                     let tails = collect_service_tails(&mut services);
+                    let (probe_receipts, raw_probe_outputs) =
+                        collect_probe_outputs(receipts_by_idx);
                     return ProbeRunOutput {
-                        probe_receipts: receipts_by_idx.into_values().collect(),
+                        probe_receipts,
+                        raw_probe_outputs,
                         service_logs_tail: tails,
                         startup_failure: Some((svc_spec.name.clone(), e.to_string())),
                     };
@@ -424,8 +446,10 @@ fn execute_plan(
                 if !this_tail.is_empty() {
                     tails.insert(svc_spec.name.clone(), this_tail);
                 }
+                let (probe_receipts, raw_probe_outputs) = collect_probe_outputs(receipts_by_idx);
                 return ProbeRunOutput {
-                    probe_receipts: receipts_by_idx.into_values().collect(),
+                    probe_receipts,
+                    raw_probe_outputs,
                     service_logs_tail: tails,
                     startup_failure: Some((svc_spec.name.clone(), err)),
                 };
@@ -445,19 +469,28 @@ fn execute_plan(
             default_timeout,
         };
         for &idx in &plan.phase2_ordered {
-            receipts_by_idx.insert(idx, execute_probe(&manifest.probes[idx], &mut ctx));
+            receipts_by_idx.insert(
+                idx,
+                execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx),
+            );
         }
     }
 
     let tails = collect_service_tails(&mut services);
+    let (probe_receipts, raw_probe_outputs) = collect_probe_outputs(receipts_by_idx);
     ProbeRunOutput {
-        probe_receipts: receipts_by_idx.into_values().collect(),
+        probe_receipts,
+        raw_probe_outputs,
         service_logs_tail: tails,
         startup_failure: None,
     }
 }
 
-fn persist_probe_logs(workspace_root: &Path, receipt: &EvidenceReceipt) {
+fn persist_probe_logs(
+    workspace_root: &Path,
+    receipt: &EvidenceReceipt,
+    raw_probe_outputs: &BTreeMap<String, (String, String)>,
+) {
     let run_rel = Path::new(crate::evidence::EVIDENCE_DIR_REL)
         .join("runs")
         .join(&receipt.run_id);
@@ -468,10 +501,13 @@ fn persist_probe_logs(workspace_root: &Path, receipt: &EvidenceReceipt) {
         if probe.skipped {
             continue;
         }
-        let has_output = probe
-            .stderr_excerpt
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let raw_entry = raw_probe_outputs.get(&probe.id);
+        let has_output = raw_entry
+            .is_some_and(|(out, err)| !out.trim().is_empty() || !err.trim().is_empty())
+            || probe
+                .stderr_excerpt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
         if probe.passed && !probe.blocked && !has_output {
             continue;
         }
@@ -486,23 +522,25 @@ fn persist_probe_logs(workspace_root: &Path, receipt: &EvidenceReceipt) {
             "[{status}] {} ({}, {} ms)\nsummary: {}\n",
             probe.id, probe.kind, probe.duration_ms, probe.summary
         );
-        let (stdout, stderr) = match probe.stderr_excerpt.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
-                if let Some(after_err) = raw.strip_prefix("[stderr]\n") {
-                    if let Some((err_part, out_part)) = after_err.split_once("\n[stdout]\n") {
-                        (format!("{header}\n{out_part}"), err_part.to_string())
-                    } else {
-                        (header, after_err.to_string())
-                    }
-                } else if let Some(after_out) = raw.strip_prefix("[stdout]\n") {
-                    (format!("{header}\n{after_out}"), String::new())
+        let (stdout, stderr) = match raw_entry {
+            Some((raw_out, raw_err)) => {
+                let out_section = if raw_out.trim().is_empty() {
+                    header
                 } else {
-                    (header, raw.to_string())
-                }
+                    format!("{header}\n{raw_out}")
+                };
+                (out_section, raw_err.as_str())
             }
-            _ => (header, String::new()),
+            None => (
+                header,
+                probe
+                    .stderr_excerpt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(""),
+            ),
         };
-        let _ = crate::feedback::save_probe_log(&run_dir, &probe.id, &stdout, &stderr);
+        let _ = crate::feedback::save_probe_log(&run_dir, &probe.id, &stdout, stderr);
     }
 }
 

@@ -20,6 +20,12 @@ interface GateResponse {
   warning?: string;
 }
 
+interface WorkspaceStatusSnapshot {
+  workspaceRoot?: string;
+  workspaceDigest?: string;
+  changedPathCount?: number;
+}
+
 const WRITE_TOOL_NAMES = new Set([
   "write",
   "edit",
@@ -29,7 +35,117 @@ const WRITE_TOOL_NAMES = new Set([
   "edit_file",
   "apply_patch",
   "notebook_edit",
+  "notebookedit",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
 ]);
+
+const PATH_INPUT_KEYS = [
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "TargetFile",
+  "target_file",
+  "notebook_path",
+] as const;
+
+function extractTouchedPath(input?: Record<string, unknown>): string | undefined {
+  if (!input) return undefined;
+  for (const key of PATH_INPUT_KEYS) {
+    const val = input[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function isAbsolutePath(p: string): boolean {
+  return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+function normalizePath(raw: string): string {
+  const unified = raw.replace(/\\/g, "/");
+  let prefix = "";
+  let rest = unified;
+  const drive = /^[A-Za-z]:\//.exec(unified);
+  if (drive) {
+    prefix = drive[0].toLowerCase();
+    rest = unified.slice(3);
+  } else if (unified.startsWith("/")) {
+    prefix = "/";
+    rest = unified.slice(1);
+  }
+
+  const stack: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push("..");
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+
+  const joined = stack.join("/");
+  if (!prefix) return joined || ".";
+  return joined ? `${prefix}${joined}` : prefix;
+}
+
+function resolveTargetPath(baseDir: string, targetPath: string): string {
+  if (isAbsolutePath(targetPath)) {
+    return normalizePath(targetPath);
+  }
+  return normalizePath(`${baseDir}/${targetPath}`);
+}
+
+function isPathInsideDir(resolvedPath: string, dirPath: string): boolean {
+  const normDir = normalizePath(dirPath);
+  if (resolvedPath === normDir) return true;
+  if (normDir === "/" || /^[a-z]:\/$/.test(normDir)) {
+    return resolvedPath.startsWith(normDir);
+  }
+  return resolvedPath.startsWith(`${normDir}/`);
+}
+
+function isTargetInsideWorkspace(
+  targetPath: string,
+  cwd: string,
+  workspaceRoot?: string,
+): boolean {
+  const resolved = resolveTargetPath(cwd, targetPath);
+  if (isPathInsideDir(resolved, cwd)) return true;
+  if (workspaceRoot && isPathInsideDir(resolved, workspaceRoot)) return true;
+  return false;
+}
+
+async function fetchWorkspaceStatus(
+  pi: ExtensionAPI,
+  cwd: string,
+): Promise<WorkspaceStatusSnapshot | undefined> {
+  try {
+    const result = await pi.exec("riff", ["verify", "status", "--cwd", cwd, "--json"], {
+      timeout: 10_000,
+      signal: undefined,
+    });
+    const raw = result.stdout.trim();
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as WorkspaceStatusSnapshot;
+    if (typeof parsed.workspaceDigest !== "string" || !parsed.workspaceDigest) {
+      return undefined;
+    }
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
 
 const READ_ONLY_BINS = new Set([
   "rg",
@@ -251,24 +367,51 @@ async function execRiff(
 export default function (pi: ExtensionAPI) {
   let trackedTurn = false;
   let turnMutated = false;
+  let baselineDigest: string | undefined;
+  let baselineRoot: string | undefined;
 
-  pi.on("before_agent_start", async () => {
+  pi.on("before_agent_start", async (_event, ctx) => {
     trackedTurn = true;
     turnMutated = false;
+    baselineDigest = undefined;
+    baselineRoot = ctx.cwd;
+    const status = await fetchWorkspaceStatus(pi, ctx.cwd);
+    if (status) {
+      baselineDigest = status.workspaceDigest;
+      if (typeof status.workspaceRoot === "string" && status.workspaceRoot.length > 0) {
+        baselineRoot = status.workspaceRoot;
+      }
+    }
   });
 
-  pi.on("tool_result", async (event) => {
+  pi.on("tool_result", async (event, ctx) => {
     if (turnMutated) return;
     const rawName = (event as { toolName?: unknown }).toolName;
     const name = typeof rawName === "string" ? rawName.toLowerCase() : "";
+    const input = (event as { input?: Record<string, unknown> }).input;
     if (WRITE_TOOL_NAMES.has(name)) {
-      turnMutated = true;
+      const targetPath = extractTouchedPath(input);
+      if (!targetPath || isTargetInsideWorkspace(targetPath, ctx.cwd, baselineRoot)) {
+        turnMutated = true;
+      }
       return;
     }
-    if (name === "bash" || name === "shell") {
-      const input = (event as { input?: Record<string, unknown> }).input;
+    if (name === "bash" || name === "shell" || name === "powershell") {
       const cmd = typeof input?.command === "string" ? input.command : "";
-      if (!isObviousReadOnlyShellCommand(cmd)) {
+      if (isObviousReadOnlyShellCommand(cmd)) {
+        return;
+      }
+      const current = await fetchWorkspaceStatus(pi, ctx.cwd);
+      if (baselineDigest && current?.workspaceDigest) {
+        if (current.workspaceDigest !== baselineDigest) {
+          turnMutated = true;
+        }
+      } else if (current && current.changedPathCount === 0) {
+        baselineDigest = current.workspaceDigest;
+        if (typeof current.workspaceRoot === "string" && current.workspaceRoot.length > 0) {
+          baselineRoot = current.workspaceRoot;
+        }
+      } else {
         turnMutated = true;
       }
     }
@@ -282,12 +425,14 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       cwd: Type.Optional(Type.String({ description: "Target workspace directory (defaults to session cwd)" })),
       probe: Type.Optional(Type.String({ description: "Optional single probe id for inner-loop debugging" })),
+      full: Type.Optional(Type.Boolean({ description: "Run full probe suite instead of incremental selection" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionToolContext) {
       const session = ctx.sessionManager.getSessionId();
       const targetCwd = params.cwd ?? ctx.cwd;
       const args = ["verify", "run", "--cwd", targetCwd, "--session", session];
       if (params.probe) args.push("--probe", params.probe);
+      if (params.full) args.push("--full");
       return execRiff(pi, args, 180_000);
     },
   });

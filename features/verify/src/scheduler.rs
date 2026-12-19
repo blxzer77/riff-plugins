@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use riff_core::workspace::glob_matches;
 
-use crate::evidence::ProbeReceipt;
 use crate::harness::{ProbeSpec, ProbeTier, VerifyManifest, extract_placeholder_vars};
 
 /// Manifest/contract paths whose modification always forces a full suite run.
@@ -351,8 +350,7 @@ pub fn select_plan(
                     && (uses_scratch
                         || first_service_probe_idx.is_some_and(|first| idx > first)))
                     || (matches!(probe, ProbeSpec::Command { .. })
-                        && uses_scratch
-                        && (any_required_service_uses_scratch
+                        && ((uses_scratch && any_required_service_uses_scratch)
                             || first_service_probe_idx.is_some_and(|first| idx > first)))))
             || (required_services.is_empty()
                 && probe.parallel() != Some(true)
@@ -415,13 +413,14 @@ pub fn select_plan(
 
 /// Executes Phase 1 topological waves with bounded concurrency (`1..=4`) using
 /// `std::thread::scope` (zero external runtime or thread-pool crates).
-pub fn execute_phase1_waves<F>(
+pub fn execute_phase1_waves<T, F>(
     waves: &[Vec<usize>],
     max_parallel: usize,
     run_probe: F,
-) -> BTreeMap<usize, ProbeReceipt>
+) -> BTreeMap<usize, T>
 where
-    F: Fn(usize) -> ProbeReceipt + Sync,
+    T: Send,
+    F: Fn(usize) -> T + Sync,
 {
     let concurrency = max_parallel.clamp(1, 4);
     let mut out = BTreeMap::new();
@@ -438,8 +437,7 @@ where
         }
 
         let next = AtomicUsize::new(0);
-        let collected: Mutex<Vec<(usize, ProbeReceipt)>> =
-            Mutex::new(Vec::with_capacity(wave.len()));
+        let collected: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::with_capacity(wave.len()));
         let worker_count = wave.len().min(concurrency);
 
         std::thread::scope(|scope| {
@@ -646,6 +644,7 @@ fn expand_env_vars(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::ProbeReceipt;
     use crate::harness::parse_manifest;
 
     fn sample_incremental_manifest() -> VerifyManifest {
@@ -746,26 +745,24 @@ tier = "full"
         let skipped_ids: Vec<&str> = plan.skipped.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(skipped_ids, vec!["frontend-lint", "nightly-soak"]);
 
-        // Phase 1 has topological waves: wave 0 runs `build-shared`, `always-security`,
-        // `legacy-unannotated`; wave 1 runs `backend-unit` (depends_on `build-shared`).
+        // Phase 1 runs pre-service static commands in topological waves (`build-shared`
+        // -> `backend-unit`); unannotated command probes declared after the first service
+        // probe (`api-health`) stay in Phase 2 in declaration order unless `parallel = true`.
         let wave_ids: Vec<Vec<&str>> = plan
             .phase1_waves
             .iter()
             .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
             .collect();
-        assert_eq!(
-            wave_ids,
-            vec![
-                vec!["build-shared", "always-security", "legacy-unannotated"],
-                vec!["backend-unit"],
-            ]
-        );
+        assert_eq!(wave_ids, vec![vec!["build-shared"], vec!["backend-unit"]]);
         let phase2_ids: Vec<&str> = plan
             .phase2_ordered
             .iter()
             .map(|&i| m.probes[i].id())
             .collect();
-        assert_eq!(phase2_ids, vec!["api-health"]);
+        assert_eq!(
+            phase2_ids,
+            vec!["api-health", "always-security", "legacy-unannotated"]
+        );
     }
 
     #[test]
@@ -950,6 +947,103 @@ depends_on = ["hit-api"]
             .map(|&i| m.probes[i].id())
             .collect();
         assert_eq!(p2, vec!["hit-api", "post-cmd"]);
+    }
+
+    #[test]
+    fn wb_go_kv_ttl_post_service_command_stays_in_phase2_in_order() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "kv-daemon"
+command = "exec \"${RIFF_VERIFY_SCRATCH}/kvserver\" --addr 127.0.0.1:${KV_PORT}"
+auto_port_var = "KV_PORT"
+ready_url = "http://127.0.0.1:${KV_PORT}/healthz"
+
+[[probes]]
+id = "go-race-tests"
+kind = "command"
+cmd = "go test -race ./..."
+
+[[probes]]
+id = "put-permanent"
+kind = "http"
+method = "PUT"
+url = "http://127.0.0.1:${KV_PORT}/kv/perm"
+
+[[probes]]
+id = "put-short-ttl"
+kind = "http"
+method = "PUT"
+url = "http://127.0.0.1:${KV_PORT}/kv/temp"
+
+[[probes]]
+id = "wait-expiry"
+kind = "command"
+cmd = "sleep 0.5"
+
+[[probes]]
+id = "temp-expired-before-restart"
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${KV_PORT}/kv/temp"
+
+[[probes]]
+id = "restart-kv"
+kind = "restart_service"
+service = "kv-daemon"
+
+[[probes]]
+id = "perm-survives-restart"
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${KV_PORT}/kv/perm"
+
+[[probes]]
+id = "temp-stays-gone-after-restart"
+kind = "http"
+method = "GET"
+url = "http://127.0.0.1:${KV_PORT}/kv/temp"
+
+[[probes]]
+id = "explicit-parallel-lint"
+kind = "command"
+cmd = "true"
+parallel = true
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, false);
+        let p1: Vec<&str> = plan
+            .phase1_waves
+            .iter()
+            .flatten()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        let p2: Vec<&str> = plan
+            .phase2_ordered
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+
+        // Pre-service static command and explicit `parallel = true` command run in Phase 1.
+        assert_eq!(p1, vec!["go-race-tests", "explicit-parallel-lint"]);
+        // Unannotated post-service `wait-expiry` stays in Phase 2 strictly between
+        // `put-short-ttl` and `temp-expired-before-restart`.
+        assert_eq!(
+            p2,
+            vec![
+                "put-permanent",
+                "put-short-ttl",
+                "wait-expiry",
+                "temp-expired-before-restart",
+                "restart-kv",
+                "perm-survives-restart",
+                "temp-stays-gone-after-restart",
+            ]
+        );
     }
 
     #[test]
