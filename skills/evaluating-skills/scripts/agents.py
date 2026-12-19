@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import HarnessError, is_within, read_frontmatter
-from sandbox import resolve_confinement, wrap_confined
+from sandbox import resolve_confinement, unshare_available, wrap_confined
 
 _SKILL_PATH = re.compile(r"""(?:^|[/\\\s"'`=])([^/\\\s"'`=]+)[/\\]SKILL\.md""")
 # Agent Skills names: lowercase letters, digits, single hyphens, at most 64 characters.
@@ -59,6 +59,62 @@ class RunResult:
     cache_read_tokens: int | None = None
     thinking_tokens: int | None = None
     num_turns: int | None = None
+    # Unified cross-family token & timing accounting (additive).
+    uncached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    context_input_tokens: int | None = None
+    effective_cost_tokens: float | None = None
+    model_duration_ms: int | None = None
+    # Observed tool invocations and per-turn responses (for tool-less guards & multi-turn evals).
+    tool_calls: list[dict] = field(default_factory=list)
+    turn_responses: list[str] = field(default_factory=list)
+
+
+def compute_token_accounting(
+    uncached_input_tokens: int | None,
+    cache_read_tokens: int | None,
+    cache_write_tokens: int | None,
+    output_tokens: int | None,
+) -> tuple[int | None, float | None]:
+    """Compute unified `(context_input_tokens, effective_cost_tokens)`.
+
+    - `context_input_tokens = uncached + cache_read + cache_write`
+    - `effective_cost_tokens = uncached + 0.1*cache_read + 1.25*cache_write + 4.0*output`
+    """
+    has_input = any(v is not None for v in (uncached_input_tokens, cache_read_tokens, cache_write_tokens))
+    u = uncached_input_tokens or 0
+    cr = cache_read_tokens or 0
+    cw = cache_write_tokens or 0
+    out = output_tokens or 0
+    context_input = (u + cr + cw) if has_input else None
+    effective_cost = (
+        round(u + 0.1 * cr + 1.25 * cw + 4.0 * out, 2)
+        if (has_input or output_tokens is not None)
+        else None
+    )
+    return context_input, effective_cost
+
+
+def token_timing_fields(result: RunResult, proc: Process | None = None) -> dict:
+    """Return normalized token & latency fields for JSON timing/report artifacts."""
+    fields: dict = {}
+    if proc is not None:
+        fields["wall_ms"] = proc.duration_ms
+    for key, val in (
+        ("model_duration_ms", result.model_duration_ms),
+        ("input_tokens", result.input_tokens),
+        ("uncached_input_tokens", result.uncached_input_tokens),
+        ("cache_read_tokens", result.cache_read_tokens),
+        ("cache_write_tokens", result.cache_write_tokens),
+        ("output_tokens", result.output_tokens),
+        ("thinking_tokens", result.thinking_tokens),
+        ("context_input_tokens", result.context_input_tokens),
+        ("effective_cost_tokens", result.effective_cost_tokens),
+        ("num_turns", result.num_turns),
+    ):
+        if val is not None:
+            fields[key] = val
+    return fields
 
 
 @dataclass
@@ -84,11 +140,22 @@ _SEARCH_TOOLS = {"glob", "grep", "grep_search", "ls", "list", "list_dir", "list_
                  "search", "find", "find_files", "find_by_name"}
 _SHELL_TOOLS = {"bash", "shell", "sh", "exec", "command", "run", "run_command", "terminal",
                 "command_execution"}
-_READ_COMMAND = re.compile(
+_READ_SEGMENT = re.compile(
     r"(?:^|[;&|(`]\s*|\$\(\s*|\bsudo\s+)"
-    r"(?:cat|head|tail|less|more|bat|batcat|sed|awk|nl|type|get-content|gc)\b[^;&|]*?"
-    r"(?:^|[/\\\s\"'`=])([^/\\\s\"'`=;&|]+)[/\\]SKILL\.md",
+    r"(?:cat|head|tail|less|more|bat|batcat|sed|awk|nl|type|get-content|gc)\b([^;&|\n]*)",
     re.IGNORECASE,
+)
+_SCRIPT_RUNNER = re.compile(r"\b(?:python3?|pypy3?|node|nodejs|ruby|perl|bun|deno)\b", re.IGNORECASE)
+_SCRIPT_READ_OP = re.compile(
+    r"(?:\bopen\s*\(|\bread_text\s*\(|\bread_bytes\s*\(|\breadFileSync\s*\(|"
+    r"\breadFile\s*\(|\bFile\.read\b|\bIO\.read\b|\bPath\.read_text\b)"
+)
+_PATH_JOIN_SKILL = re.compile(
+    r"\bPath\s*\([^)\n]*?(?:^|[/\\\s\"'`=,(])([^/\\\s\"'`=;&|(),]+)[\"']\s*\)\s*/\s*[\"']SKILL\.md[\"']"
+)
+_SHELL_REDIR_READ = re.compile(
+    r"(?:\$\(\s*<\s*|\bread\b[^;&|\n]*<\s*)[\"']?[^\"'\s;&|)]*?"
+    r"(?:^|[/\\\s\"'`=])([^/\\\s\"'`=;&|()]+)[/\\]SKILL\.md"
 )
 # Tools that pause the run to ask the user something. In a non-interactive run the
 # request is aborted and the agent exits with an error.
@@ -112,7 +179,16 @@ def skill_loads(tool: str, args) -> set[str]:
     else:
         command = args
     if isinstance(command, str) and (name in _SHELL_TOOLS or not name):
-        return set(_READ_COMMAND.findall(command))
+        found: set[str] = set()
+        for match in _READ_SEGMENT.finditer(command):
+            found |= skill_names_in(match.group(1))
+        found.update(_SHELL_REDIR_READ.findall(command))
+        if _SCRIPT_READ_OP.search(command):
+            found |= skill_names_in(command)
+            found.update(_PATH_JOIN_SKILL.findall(command))
+        elif _SCRIPT_RUNNER.search(command) and "SKILL.md" in command and re.search(r"\b-(?:pe|ne|0777)\b", command):
+            found |= skill_names_in(command)
+        return found
     return set()
 
 
@@ -215,7 +291,8 @@ def scan_transcript_escapes(transcript_lines: list[str], workdir: Path,
 
 
 def execute(argv, stdin_text, cwd, timeout, env=None, on_line=None,
-            confinement: str = "none", extra_ro_dirs: list[Path] | None = None) -> Process:
+            confinement: str = "none", extra_ro_dirs: list[Path] | None = None,
+            readonly_workdir: bool = False) -> Process:
     """Run a command, enforcing a wall-clock timeout on its whole process group.
 
     `on_line(line) -> bool` sees each stdout line as it arrives; returning True
@@ -228,7 +305,10 @@ def execute(argv, stdin_text, cwd, timeout, env=None, on_line=None,
     env.pop("OLDPWD", None)
     active_confinement = resolve_confinement(confinement)
     if active_confinement == "unshare":
-        argv, cwd, env = wrap_confined(list(argv), Path(cwd), env, extra_ro_dirs=extra_ro_dirs)
+        argv, cwd, env = wrap_confined(
+            list(argv), Path(cwd), env,
+            extra_ro_dirs=extra_ro_dirs, readonly_workdir=readonly_workdir,
+        )
     start = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -254,26 +334,65 @@ def execute(argv, stdin_text, cwd, timeout, env=None, on_line=None,
     timer = threading.Timer(timeout, on_timeout)
     timer.start()
     err_chunks: list[str] = []
-    err_thread = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            err_chunks.append(proc.stderr.read())
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
     err_thread.start()
+
+    stdin_thread = None
     if stdin_text is not None:
         def feed():
+            if proc.stdin is None:
+                return
             try:
                 proc.stdin.write(stdin_text)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
+            except (BrokenPipeError, OSError, ValueError):
                 pass
-        threading.Thread(target=feed, daemon=True).start()
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        stdin_thread = threading.Thread(target=feed, daemon=True)
+        stdin_thread.start()
 
     out_lines, stopped = [], False
-    for line in proc.stdout:
-        out_lines.append(line)
-        if on_line is not None and not stopped and on_line(line):
-            stopped = True
-            kill()
-    proc.wait()
-    timer.cancel()
-    err_thread.join(timeout=5)
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                out_lines.append(line)
+                if on_line is not None and not stopped and on_line(line):
+                    stopped = True
+                    kill()
+    except BaseException:
+        kill()
+        raise
+    finally:
+        timer.cancel()
+        try:
+            proc.wait()
+        finally:
+            err_thread.join(timeout=5)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=2)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
     return Process(
         stdout="".join(out_lines), stderr="".join(err_chunks),
         exit_code=None if (state["timed_out"] or stopped) else proc.returncode,
@@ -390,7 +509,7 @@ class Adapter:
         raise NotImplementedError
 
     def _complete_with(self, argv, stdin_text, timeout) -> Process:
-        with tempfile.TemporaryDirectory(prefix="riff-complete-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="proj-") as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
             proc = execute(argv, stdin_text, work, timeout, self.env())
@@ -481,16 +600,49 @@ class PiAdapter(Adapter):
 
     def parse(self, stdout, workdir):
         text, tokens, seen_usage, read, error = "", 0, False, set(), None
+        uncached = cache_read = cache_write = output_tok = thinking_tok = 0
+        seen_granular = False
+        turns = 0
+        tool_calls: list[dict] = []
         for event in _json_lines(stdout):
             kind = event.get("type")
             if kind == "tool_execution_start":
-                read |= skill_loads(event.get("toolName", ""), event.get("args", {}))
+                tname = str(event.get("toolName", ""))
+                targs = event.get("args", {})
+                read |= skill_loads(tname, targs)
+                tool_calls.append({"name": tname, "parameters": targs if isinstance(targs, dict) else {}})
             elif kind == "turn_end":
+                turns += 1
                 message = event.get("message") or {}
                 usage = message.get("usage") or {}
                 if isinstance(usage.get("totalTokens"), int):
                     tokens += usage["totalTokens"]
                     seen_usage = True
+                for k in ("input", "inputTokens", "input_tokens"):
+                    if isinstance(usage.get(k), int):
+                        uncached += usage[k]
+                        seen_granular = True
+                        break
+                for k in ("cacheRead", "cacheReadTokens", "cache_read_tokens"):
+                    if isinstance(usage.get(k), int):
+                        cache_read += usage[k]
+                        seen_granular = True
+                        break
+                for k in ("cacheWrite", "cacheWriteTokens", "cache_write_tokens"):
+                    if isinstance(usage.get(k), int):
+                        cache_write += usage[k]
+                        seen_granular = True
+                        break
+                for k in ("output", "outputTokens", "output_tokens"):
+                    if isinstance(usage.get(k), int):
+                        output_tok += usage[k]
+                        seen_granular = True
+                        break
+                for k in ("thinking", "thinkingTokens", "thinking_tokens"):
+                    if isinstance(usage.get(k), int):
+                        thinking_tok += usage[k]
+                        seen_granular = True
+                        break
                 parts = [c.get("text", "") for c in message.get("content") or []
                          if c.get("type") == "text"]
                 if any(p.strip() for p in parts):
@@ -500,7 +652,20 @@ class PiAdapter(Adapter):
                 last = (event.get("messages") or [{}])[-1]
                 error = (str(last.get("errorMessage") or "agent ended with an error")[:300]
                          if last.get("stopReason") == "error" else None)
-        return RunResult(text, tokens if seen_usage else None, stdout.splitlines(), read, error)
+        u_in = uncached if seen_granular else None
+        c_rd = cache_read if seen_granular else None
+        c_wr = cache_write if seen_granular else None
+        out_t = output_tok if seen_granular else None
+        thk_t = thinking_tok if seen_granular else None
+        ctx_in, eff_cost = compute_token_accounting(u_in, c_rd, c_wr, out_t)
+        return RunResult(
+            text, tokens if seen_usage else None, stdout.splitlines(), read, error,
+            input_tokens=u_in, output_tokens=out_t, cache_read_tokens=c_rd,
+            thinking_tokens=thk_t, num_turns=turns or None,
+            uncached_input_tokens=u_in, cache_write_tokens=c_wr,
+            context_input_tokens=ctx_in, effective_cost_tokens=eff_cost,
+            tool_calls=tool_calls,
+        )
 
     def tool_log(self, transcript_lines):
         starts, steps = {}, []
@@ -585,19 +750,40 @@ class ClaudeCodeAdapter(Adapter):
     def parse(self, stdout, workdir):
         obj = self._result(stdout)
         usage = obj.get("usage") or {}
-        keys = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
-                "cache_read_input_tokens")
-        counts = [usage[k] for k in keys if isinstance(usage.get(k), int)]
+        uncached = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else None
+        output_tok = usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else None
+        cache_write = (usage.get("cache_creation_input_tokens")
+                       if isinstance(usage.get("cache_creation_input_tokens"), int) else None)
+        cache_read = (usage.get("cache_read_input_tokens")
+                      if isinstance(usage.get("cache_read_input_tokens"), int) else None)
+        counts = [v for v in (uncached, output_tok, cache_write, cache_read) if v is not None]
         tokens = sum(counts) if counts else None
+        if uncached is not None:
+            cache_read = cache_read or 0
+            cache_write = cache_write or 0
+        ctx_in, eff_cost = compute_token_accounting(uncached, cache_read, cache_write, output_tok)
+        model_duration_ms = (
+            int(obj["duration_api_ms"]) if isinstance(obj.get("duration_api_ms"), (int, float))
+            else int(obj["duration_ms"]) if isinstance(obj.get("duration_ms"), (int, float))
+            else None
+        )
+        num_turns = obj.get("num_turns") if isinstance(obj.get("num_turns"), int) else None
         response = obj.get("result") if isinstance(obj.get("result"), str) else ""
         error = None
         if obj.get("is_error") or (obj.get("subtype") not in (None, "success")):
             error = f"{obj.get('subtype') or 'error'}: {response[:300]}"
         path = self._transcript(obj.get("session_id"), Path(workdir))
         if path is None:
-            return RunResult(response, tokens, stdout.splitlines(), set(), error)
+            return RunResult(
+                response, tokens, stdout.splitlines(), set(), error,
+                input_tokens=uncached, output_tokens=output_tok, cache_read_tokens=cache_read,
+                num_turns=num_turns, uncached_input_tokens=uncached,
+                cache_write_tokens=cache_write, context_input_tokens=ctx_in,
+                effective_cost_tokens=eff_cost, model_duration_ms=model_duration_ms,
+            )
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         read, invoked, asked = set(), set(), False
+        tool_calls: list[dict] = []
         for entry in _json_lines("\n".join(lines)):
             content = (entry.get("message") or {}).get("content")
             if not isinstance(content, list):
@@ -606,16 +792,25 @@ class ClaudeCodeAdapter(Adapter):
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
                 payload = block.get("input") or {}
-                if block.get("name") == "Skill" and isinstance(payload.get("skill"), str):
+                bname = str(block.get("name") or "")
+                tool_calls.append({"name": bname, "parameters": payload if isinstance(payload, dict) else {}})
+                if bname == "Skill" and isinstance(payload.get("skill"), str):
                     skill = payload["skill"].split(":")[-1]
                     read.add(skill)
                     invoked.add(skill)
-                elif block.get("name") in ASK_USER_TOOLS:
+                elif bname in ASK_USER_TOOLS:
                     asked = True
                 else:
-                    read |= skill_loads(block.get("name", ""), payload)
+                    read |= skill_loads(bname, payload)
         self._remove_session(path, Path(workdir))
-        return RunResult(response, tokens, lines, read, error, invoked, asked)
+        return RunResult(
+            response, tokens, lines, read, error, invoked, asked,
+            input_tokens=uncached, output_tokens=output_tok, cache_read_tokens=cache_read,
+            num_turns=num_turns, uncached_input_tokens=uncached,
+            cache_write_tokens=cache_write, context_input_tokens=ctx_in,
+            effective_cost_tokens=eff_cost, model_duration_ms=model_duration_ms,
+            tool_calls=tool_calls,
+        )
 
     def tool_log(self, transcript_lines):
         calls, steps = {}, []
@@ -686,22 +881,46 @@ class CodexAdapter(Adapter):
 
     def parse(self, stdout, workdir):
         text, tokens, seen_usage, read, error = "", 0, False, set(), None
+        in_tok = out_tok = cache_rd = 0
+        turns = 0
+        tool_calls: list[dict] = []
         for event in _json_lines(stdout):
             kind = str(event.get("type", ""))
             if kind.startswith("item."):
                 read |= self._item_reads(event)
                 item = event.get("item") or {}
+                if kind == "item.completed" and item.get("type") == "command_execution":
+                    tool_calls.append({"name": "command_execution",
+                                       "parameters": {"command": str(item.get("command", ""))}})
                 if kind == "item.completed" and item.get("type") == "agent_message":
                     text = item.get("text", "")
             elif kind == "turn.completed":
+                turns += 1
                 usage = event.get("usage") or {}
                 parts = [usage.get(k) for k in ("input_tokens", "output_tokens")]
                 if all(isinstance(p, int) for p in parts):
+                    in_tok += parts[0]
+                    out_tok += parts[1]
                     tokens += sum(parts)
                     seen_usage = True
+                if isinstance(usage.get("cached_input_tokens"), int):
+                    cache_rd += usage["cached_input_tokens"]
             elif kind in ("turn.failed", "error"):
                 error = str(event.get("error") or event.get("message") or kind)[:300]
-        return RunResult(text, tokens if seen_usage else None, stdout.splitlines(), read, error)
+        # Codex/OpenAI reports input_tokens inclusive of cached_input_tokens.
+        uncached = max(0, in_tok - cache_rd) if seen_usage else None
+        c_rd = cache_rd if seen_usage else None
+        c_wr = 0 if seen_usage else None
+        o_t = out_tok if seen_usage else None
+        ctx_in, eff_cost = compute_token_accounting(uncached, c_rd, c_wr, o_t)
+        return RunResult(
+            text, tokens if seen_usage else None, stdout.splitlines(), read, error,
+            input_tokens=in_tok if seen_usage else None, output_tokens=o_t,
+            cache_read_tokens=c_rd, num_turns=turns or None,
+            uncached_input_tokens=uncached, cache_write_tokens=c_wr,
+            context_input_tokens=ctx_in, effective_cost_tokens=eff_cost,
+            tool_calls=tool_calls,
+        )
 
     def tool_log(self, transcript_lines):
         steps = []
@@ -755,7 +974,7 @@ class CommandAdapter(Adapter):
         return RunResult(stdout.strip(), None, stdout.splitlines(), skill_names_in(stdout))
 
     def complete(self, prompt, model, timeout=600):
-        with tempfile.TemporaryDirectory(prefix="riff-complete-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="proj-") as tmp:
             work = Path(tmp) / "work"
             work.mkdir()
             argv, _ = self.command(prompt, work, model, [])
@@ -772,6 +991,8 @@ class AntigravityAdapter(Adapter):
     only a mode-0600 copy of `antigravity-oauth-token`, so global rules
     (`~/.gemini/AGENTS.md`), plugins (`~/.gemini/config/plugins/`), global skills,
     and host conversation databases never leak into baseline or treatment runs.
+    Optional `global_prompt_file` injects an explicit candidate `~/.gemini/AGENTS.md`
+    ONLY when requested (e.g., Suite D global-prompt evals).
     Streams prompts over stdin via `--input-format stream-json` (zero ARG_MAX limit).
     """
 
@@ -780,10 +1001,23 @@ class AntigravityAdapter(Adapter):
     skills_subdir = ".agents/skills"
     streams_events = True
     _base = ["--input-format", "stream-json", "--output-format", "stream-json"]
+    _NO_TOOL_PREAMBLE = (
+        "SYSTEM INSTRUCTION (STRICT): Do NOT invoke any tools, shell commands, file operations, "
+        "or external actions. Answer strictly from the text inside this prompt and output only "
+        "the requested format.\n\n"
+    )
+    _COMPLETE_TOOL_RETRIES = 2
 
-    def __init__(self, bin=None, home=None):
+    def __init__(self, bin=None, home=None, global_prompt_file: Path | str | None = None):
         super().__init__(bin or "agy")
         self.home_override = home
+        if global_prompt_file is not None:
+            gp = Path(global_prompt_file).expanduser().resolve()
+            if not gp.is_file():
+                raise HarnessError(f"global prompt file not found: {gp}")
+            self.global_prompt_file: Path | None = gp
+        else:
+            self.global_prompt_file = None
 
     def _source_oauth_token(self) -> Path | None:
         candidates: list[Path] = []
@@ -800,7 +1034,9 @@ class AntigravityAdapter(Adapter):
                 return cand
         return None
 
-    def _prepare_isolated_home(self, target_home: Path) -> dict[str, str]:
+    def _prepare_isolated_home(
+        self, target_home: Path, *, inject_global_prompt: bool = True
+    ) -> dict[str, str]:
         cli_dir = target_home / ".gemini" / "antigravity-cli"
         cli_dir.mkdir(parents=True, exist_ok=True)
         token_src = self._source_oauth_token()
@@ -811,6 +1047,12 @@ class AntigravityAdapter(Adapter):
                 os.chmod(token_dst, 0o600)
             except OSError:
                 pass
+        if inject_global_prompt and self.global_prompt_file is not None:
+            agents_md = target_home / ".gemini" / "AGENTS.md"
+            agents_md.write_text(
+                self.global_prompt_file.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
         env = dict(os.environ)
         for leaked in ("ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CODEX_SESSION_ID",
                        "RIFF_SESSION", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
@@ -834,6 +1076,19 @@ class AntigravityAdapter(Adapter):
             argv += ["--model", model]
         return argv, self._stream_prompt(prompt)
 
+    def command_multi_turn(
+        self,
+        prompts: list[str],
+        workdir: Path,
+        model: str | None,
+        extra_args: list[str] | None = None,
+    ) -> tuple[list[str], str]:
+        argv = [self.bin, *self._base, "--dangerously-skip-permissions", *(extra_args or [])]
+        if model:
+            argv += ["--model", model]
+        stdin_text = "".join(self._stream_prompt(p) for p in prompts)
+        return argv, stdin_text
+
     def detect_line(self, line):
         line = line.strip()
         if '"step_update"' not in line or '"tool"' not in line:
@@ -851,13 +1106,43 @@ class AntigravityAdapter(Adapter):
         tool_name = str(su.get("tool_name") or ti.get("name") or "")
         return skill_loads(tool_name, ti.get("parameters") or {})
 
+    @staticmethod
+    def _extract_agy_usage(usage: dict) -> tuple[int | None, int | None, int | None, int | None, int | None, int | None]:
+        """Extract normalized usage fields from an `agy` result usage dict.
+
+        `agy` reports `input_tokens` as cumulative uncached input tokens (separate from
+        `cache_read_tokens`) for both Gemini and Claude models, and `total_tokens` as
+        `input_tokens + output_tokens`.
+        """
+        total = usage.get("total_tokens") if isinstance(usage.get("total_tokens"), int) else None
+        in_tok = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else None
+        out_tok = usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else None
+        cache_rd = usage.get("cache_read_tokens") if isinstance(usage.get("cache_read_tokens"), int) else None
+        cache_wr = None
+        for k in ("cache_write_tokens", "cache_creation_tokens", "cache_creation_input_tokens"):
+            if isinstance(usage.get(k), int):
+                cache_wr = usage[k]
+                break
+        thinking = usage.get("thinking_tokens") if isinstance(usage.get("thinking_tokens"), int) else None
+        if in_tok is not None:
+            if cache_rd is None:
+                cache_rd = 0
+            if cache_wr is None:
+                cache_wr = 0
+        return total, in_tok, out_tok, cache_rd, cache_wr, thinking
+
     def parse(self, stdout, workdir):
         text = ""
-        tokens = input_tokens = output_tokens = cache_read_tokens = thinking_tokens = num_turns = None
+        tokens = input_tokens = output_tokens = cache_read_tokens = cache_write_tokens = None
+        thinking_tokens = num_turns = model_duration_ms = None
         read: set[str] = set()
         asked = False
         error: str | None = None
         seen_result = False
+        turn_responses: list[str] = []
+        tool_calls_by_idx: dict[tuple[int | None, str], dict] = {}
+        extra_tool_calls: list[dict] = []
+
         for event in _json_lines(stdout):
             kind = event.get("event")
             if kind == "step_update":
@@ -865,15 +1150,33 @@ class AntigravityAdapter(Adapter):
                 if su.get("step_type") == "tool":
                     ti = su.get("tool_info") or {}
                     tname = str(su.get("tool_name") or ti.get("name") or "")
+                    params = ti.get("parameters") or {}
+                    idx = su.get("step_index")
+                    state = su.get("state")
+                    record = {
+                        "step_index": idx,
+                        "name": tname,
+                        "state": state,
+                        "parameters": params if isinstance(params, dict) else {},
+                        "output": _result_text(ti.get("output") or "") if state == "DONE" else "",
+                        "is_error": ti.get("error") is not None if state == "DONE" else False,
+                    }
+                    if isinstance(idx, int):
+                        prev = tool_calls_by_idx.get((idx, tname))
+                        if prev is None or state == "DONE":
+                            tool_calls_by_idx[(idx, tname)] = record
+                    else:
+                        extra_tool_calls.append(record)
                     if tname in ASK_USER_TOOLS:
                         asked = True
                     else:
-                        read |= skill_loads(tname, ti.get("parameters") or {})
+                        read |= skill_loads(tname, params)
             elif kind == "result":
                 seen_result = True
                 res = event.get("result") or {}
                 if isinstance(res.get("response"), str):
                     text = res["response"]
+                    turn_responses.append(text)
                 status = str(res.get("status") or "")
                 if status and status != "SUCCESS":
                     err_detail = str(res.get("error") or status)[:300]
@@ -882,44 +1185,60 @@ class AntigravityAdapter(Adapter):
                     error = str(res["error"])[:300]
                 if isinstance(res.get("num_turns"), int):
                     num_turns = res["num_turns"]
+                if isinstance(res.get("duration_seconds"), (int, float)):
+                    model_duration_ms = round(float(res["duration_seconds"]) * 1000)
                 usage = res.get("usage") or {}
-                if isinstance(usage.get("total_tokens"), int):
-                    tokens = usage["total_tokens"]
-                if isinstance(usage.get("input_tokens"), int):
-                    input_tokens = usage["input_tokens"]
-                if isinstance(usage.get("output_tokens"), int):
-                    output_tokens = usage["output_tokens"]
-                if isinstance(usage.get("cache_read_tokens"), int):
-                    cache_read_tokens = usage["cache_read_tokens"]
-                if isinstance(usage.get("thinking_tokens"), int):
-                    thinking_tokens = usage["thinking_tokens"]
+                if usage:
+                    (tokens, input_tokens, output_tokens, cache_read_tokens,
+                     cache_write_tokens, thinking_tokens) = self._extract_agy_usage(usage)
             elif "status" in event and "response" in event:
                 # Also handle single-envelope `--output-format json` gracefully.
                 seen_result = True
                 text = str(event.get("response") or "")
+                turn_responses.append(text)
                 if event.get("status") != "SUCCESS":
                     error = str(event.get("error") or event.get("status"))[:300]
+                if isinstance(event.get("duration_seconds"), (int, float)):
+                    model_duration_ms = round(float(event["duration_seconds"]) * 1000)
                 usage = event.get("usage") or {}
-                if isinstance(usage.get("total_tokens"), int):
-                    tokens = usage["total_tokens"]
-                if isinstance(usage.get("input_tokens"), int):
-                    input_tokens = usage["input_tokens"]
-                if isinstance(usage.get("output_tokens"), int):
-                    output_tokens = usage["output_tokens"]
-                if isinstance(usage.get("cache_read_tokens"), int):
-                    cache_read_tokens = usage["cache_read_tokens"]
-                if isinstance(usage.get("thinking_tokens"), int):
-                    thinking_tokens = usage["thinking_tokens"]
+                if usage:
+                    (tokens, input_tokens, output_tokens, cache_read_tokens,
+                     cache_write_tokens, thinking_tokens) = self._extract_agy_usage(usage)
                 if isinstance(event.get("num_turns"), int):
                     num_turns = event["num_turns"]
+            else:
+                # Also flag any raw Anthropic-style tool_use blocks if emitted.
+                content = (event.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            extra_tool_calls.append({
+                                "step_index": None,
+                                "name": str(block.get("name") or ""),
+                                "state": "DONE",
+                                "parameters": block.get("input") or {},
+                                "output": "",
+                                "is_error": False,
+                            })
+
         if not seen_result and not text and error is None and stdout.strip():
             error = "antigravity stream ended without a terminal result event"
+        ordered_tools = [
+            v for _, v in sorted(tool_calls_by_idx.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1]))
+        ] + extra_tool_calls
+        uncached = input_tokens
+        ctx_in, eff_cost = compute_token_accounting(
+            uncached, cache_read_tokens, cache_write_tokens, output_tokens
+        )
         return RunResult(
             response=text, tokens=tokens, transcript_lines=stdout.splitlines(),
             read_skill=read, error=error, asked_user=asked,
             input_tokens=input_tokens, output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens, thinking_tokens=thinking_tokens,
-            num_turns=num_turns,
+            num_turns=num_turns, uncached_input_tokens=uncached,
+            cache_write_tokens=cache_write_tokens, context_input_tokens=ctx_in,
+            effective_cost_tokens=eff_cost, model_duration_ms=model_duration_ms,
+            tool_calls=ordered_tools, turn_responses=turn_responses,
         )
 
     def tool_log(self, transcript_lines):
@@ -951,23 +1270,57 @@ class AntigravityAdapter(Adapter):
         return format_steps(steps)
 
     def complete(self, prompt, model, timeout=600):
-        argv = [self.bin, *self._base, "--disable-slash-commands"]
+        argv = [self.bin, *self._base, "--dangerously-skip-permissions",
+                "--disable-slash-commands"]
         if model:
             argv += ["--model", model]
-        with tempfile.TemporaryDirectory(prefix="riff-agy-complete-") as tmp:
-            base = Path(tmp)
-            work = base / "work"
-            work.mkdir()
-            env = self._prepare_isolated_home(base / "u-home")
-            proc = execute(argv, self._stream_prompt(prompt), work, timeout, env)
-        if proc.exit_code != 0:
-            tail = (proc.stderr or proc.stdout)[-800:]
-            raise HarnessError(f"{self.name} completion failed (exit {proc.exit_code}, "
-                               f"timed_out={proc.timed_out}): {tail}")
-        parsed = self.parse(proc.stdout, Path("."))
-        if parsed.error:
-            raise HarnessError(f"{self.name} completion error: {parsed.error}")
-        return parsed.response
+        confinement = "unshare" if unshare_available() else "none"
+        last_tool_names: list[str] = []
+
+        for attempt in range(self._COMPLETE_TOOL_RETRIES):
+            extra_reminder = (
+                "WARNING: Your previous attempt invoked a tool, which is strictly forbidden. "
+                "Do NOT invoke any tool on this retry; reply directly as plain text.\n\n"
+                if attempt > 0 else ""
+            )
+            full_prompt = self._NO_TOOL_PREAMBLE + extra_reminder + prompt
+            with tempfile.TemporaryDirectory(prefix="proj-") as tmp:
+                base = Path(tmp)
+                work = base / "work"
+                work.mkdir()
+                env = self._prepare_isolated_home(base / "u-home", inject_global_prompt=False)
+                if confinement == "none":
+                    try:
+                        os.chmod(work, 0o555)
+                    except OSError:
+                        pass
+                try:
+                    proc = execute(
+                        argv, self._stream_prompt(full_prompt), work, timeout, env,
+                        confinement=confinement, readonly_workdir=True,
+                    )
+                finally:
+                    if confinement == "none":
+                        try:
+                            os.chmod(work, 0o755)
+                        except OSError:
+                            pass
+            if proc.exit_code != 0:
+                tail = (proc.stderr or proc.stdout)[-800:]
+                raise HarnessError(f"{self.name} completion failed (exit {proc.exit_code}, "
+                                   f"timed_out={proc.timed_out}): {tail}")
+            parsed = self.parse(proc.stdout, Path("."))
+            if parsed.error:
+                raise HarnessError(f"{self.name} completion error: {parsed.error}")
+            if parsed.tool_calls:
+                last_tool_names = [tc.get("name", "?") for tc in parsed.tool_calls]
+                continue
+            return parsed.response
+
+        raise HarnessError(
+            f"{self.name} completion attempted forbidden tool call(s) after "
+            f"{self._COMPLETE_TOOL_RETRIES} attempts: {', '.join(last_tool_names)}"
+        )
 
 
 ADAPTERS = {cls.name: cls for cls in (
@@ -977,12 +1330,17 @@ ADAPTER_ALIASES = {"agy": "antigravity"}
 
 
 def get_adapter(name: str, bin: str | None = None, home: str | None = None,
-                cmd: str | None = None, skills_dir: str | None = None) -> Adapter:
+                cmd: str | None = None, skills_dir: str | None = None,
+                global_prompt_file: Path | str | None = None) -> Adapter:
     canonical = ADAPTER_ALIASES.get(name, name)
     if canonical not in ADAPTERS:
         raise HarnessError(f"unknown agent '{name}'; choose from {', '.join(sorted(ADAPTERS))}")
     if canonical == "command":
         return CommandAdapter(bin, home, cmd=cmd, skills_dir=skills_dir)
+    if canonical == "antigravity":
+        return AntigravityAdapter(bin, home, global_prompt_file=global_prompt_file)
+    if global_prompt_file is not None:
+        raise HarnessError(f"--global-prompt-file is not supported for adapter '{canonical}'")
     return ADAPTERS[canonical](bin, home)
 
 

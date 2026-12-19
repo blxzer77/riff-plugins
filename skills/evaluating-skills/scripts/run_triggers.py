@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import statistics
 import sys
 import tempfile
 import time
@@ -29,13 +30,21 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from agents import add_agent_args, adapter_from_args, execute  # noqa: E402
-from common import (HarnessError, die, evals_dir, read_frontmatter, read_json,  # noqa: E402
-                    replace_description, write_json)
+from common import (HarnessError, die, evals_dir, load_stats_module, read_frontmatter,  # noqa: E402
+                    read_json, replace_description, write_json)
 from sandbox import DEFAULT_ROOT, resolve_confinement, sandbox
 
 # The spec allows 1024 characters, but some clients cut descriptions in their skill
 # list at about this length.
 SHORT_DESCRIPTION = 300
+
+
+def _mean_opt(values: list[int | float | None], digits: int = 2) -> float | int | None:
+    clean = [v for v in values if v is not None]
+    if not clean:
+        return None
+    avg = statistics.fmean(clean)
+    return round(avg) if digits == 0 else round(avg, digits)
 
 
 def run_query(query: str, skill_dir: Path, name: str, adapter, model, timeout, root,
@@ -47,11 +56,11 @@ def run_query(query: str, skill_dir: Path, name: str, adapter, model, timeout, r
     for attempt in range(max(0, retries) + 1):
         if attempt:
             time.sleep(backoff * attempt)
-        triggered, failed, proc, error = _run_once(query, skill_dir, name, adapter, model,
-                                                   timeout, root, fixture, confinement)
+        triggered, failed, proc, result = _run_once(query, skill_dir, name, adapter, model,
+                                                    timeout, root, fixture, confinement)
         if not failed or proc.timed_out:
             break
-    return triggered, failed, proc, error, attempt
+    return triggered, failed, proc, result, attempt
 
 
 def _run_once(query, skill_dir, name, adapter, model, timeout, root, fixture,
@@ -78,7 +87,7 @@ def _run_once(query, skill_dir, name, adapter, model, timeout, root, fixture,
     # chose to ask without loading the skill, so it counts as a run, not an error.
     failed = not triggered and not proc.stopped_early and not result.asked_user and (
         proc.timed_out or proc.exit_code != 0 or result.error is not None)
-    return triggered, failed, proc, result.error
+    return triggered, failed, proc, result
 
 
 def main() -> int:
@@ -158,8 +167,14 @@ def main() -> int:
         if args.description_file:
             replace_description(tested / "SKILL.md", description)
 
-        counts = {i: {"triggers": 0, "runs": 0, "stopped_early": 0, "errors": 0}
-                  for i in range(len(queries))}
+        counts = {i: {
+            "triggers": 0, "runs": 0, "stopped_early": 0, "errors": 0,
+            "wall_ms": [], "model_duration_ms": [],
+            "context_input_tokens": [], "effective_cost_tokens": [],
+            "uncached_input_tokens": [], "cache_read_tokens": [],
+            "cache_write_tokens": [], "output_tokens": [],
+            "thinking_tokens": [], "total_tokens": [],
+        } for i in range(len(queries))}
         infra_errors = retried_runs = 0
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futures = {pool.submit(run_query, q["query"], tested, name, adapter, args.model,
@@ -169,7 +184,7 @@ def main() -> int:
             for future in as_completed(futures):
                 i = futures[future]
                 try:
-                    triggered, failed, proc, agent_error, retries = future.result()
+                    triggered, failed, proc, result, retries = future.result()
                 except HarnessError as exc:
                     infra_errors += 1
                     print(f"error: {exc}", file=sys.stderr)
@@ -178,20 +193,32 @@ def main() -> int:
                 if failed:
                     infra_errors += 1
                     counts[i]["errors"] += 1
-                    detail = agent_error or proc.stderr.strip()[-300:]
+                    detail = result.error or proc.stderr.strip()[-300:]
                     print(f"error: query {i} exit={proc.exit_code} timed_out={proc.timed_out}: "
                           f"{detail[:300]}", file=sys.stderr)
                     continue
                 counts[i]["runs"] += 1
                 counts[i]["triggers"] += int(triggered)
                 counts[i]["stopped_early"] += int(proc.stopped_early)
+                counts[i]["wall_ms"].append(proc.duration_ms)
+                counts[i]["model_duration_ms"].append(result.model_duration_ms)
+                counts[i]["context_input_tokens"].append(result.context_input_tokens)
+                counts[i]["effective_cost_tokens"].append(result.effective_cost_tokens)
+                counts[i]["uncached_input_tokens"].append(result.uncached_input_tokens)
+                counts[i]["cache_read_tokens"].append(result.cache_read_tokens)
+                counts[i]["cache_write_tokens"].append(result.cache_write_tokens)
+                counts[i]["output_tokens"].append(result.output_tokens)
+                counts[i]["thinking_tokens"].append(result.thinking_tokens)
+                counts[i]["total_tokens"].append(result.tokens)
 
     if all(c["runs"] == 0 for c in counts.values()):
         die("every run failed; no results written", code=2)
 
+    stats = load_stats_module()
     results = []
     for i, q in enumerate(queries):
-        runs, triggers = counts[i]["runs"], counts[i]["triggers"]
+        c = counts[i]
+        runs, triggers = c["runs"], c["triggers"]
         rate = triggers / runs if runs else None
         if rate is None:
             passed = None
@@ -199,19 +226,47 @@ def main() -> int:
             passed = rate >= args.threshold
         else:
             passed = rate < args.threshold
-        results.append({"query": q["query"], "should_trigger": q["should_trigger"],
-                        "set": q.get("set"), "triggers": triggers, "runs": runs,
-                        "errors": counts[i]["errors"],
-                        "stopped_early_runs": counts[i]["stopped_early"],
-                        "trigger_rate": None if rate is None else round(rate, 2),
-                        "passed": passed})
+        entry = {"query": q["query"], "should_trigger": q["should_trigger"],
+                 "set": q.get("set"), "triggers": triggers, "runs": runs,
+                 "errors": c["errors"],
+                 "stopped_early_runs": c["stopped_early"],
+                 "trigger_rate": None if rate is None else round(rate, 2),
+                 "passed": passed,
+                 "wall_ms": _mean_opt(c["wall_ms"], 0),
+                 "model_duration_ms": _mean_opt(c["model_duration_ms"], 0),
+                 "context_input_tokens": _mean_opt(c["context_input_tokens"], 0),
+                 "effective_cost_tokens": _mean_opt(c["effective_cost_tokens"], 2)}
+        for extra_k in ("uncached_input_tokens", "cache_read_tokens", "cache_write_tokens",
+                        "output_tokens", "thinking_tokens", "total_tokens"):
+            val = _mean_opt(c[extra_k], 0)
+            if val is not None:
+                entry[extra_k] = val
+        results.append(entry)
     fn = sum(1 for r in results if r["should_trigger"] and r["passed"] is False)
     fp = sum(1 for r in results if not r["should_trigger"] and r["passed"] is False)
     passed = sum(1 for r in results if r["passed"])
+    all_wall = [v for c in counts.values() for v in c["wall_ms"]]
+    all_model_ms = [v for c in counts.values() for v in c["model_duration_ms"]]
+    all_ctx = [v for c in counts.values() for v in c["context_input_tokens"]]
+    all_eff = [v for c in counts.values() for v in c["effective_cost_tokens"]]
+    pos_runs = sum(r["runs"] for r in results if r["should_trigger"])
+    pos_hits = sum(r["triggers"] for r in results if r["should_trigger"])
+    neg_runs = sum(r["runs"] for r in results if not r["should_trigger"])
+    neg_hits = sum(r["triggers"] for r in results if not r["should_trigger"])
     summary = {"total": len(results), "passed": passed, "failed": fn + fp,
                "false_negatives": fn, "false_positives": fp,
                "infra_errors": infra_errors, "retried_runs": retried_runs,
-               "stopped_early_runs": sum(r["stopped_early_runs"] for r in results)}
+               "stopped_early_runs": sum(r["stopped_early_runs"] for r in results),
+               "positive_runs": pos_runs, "positive_triggers": pos_hits,
+               "negative_runs": neg_runs, "negative_triggers": neg_hits,
+               "recall": round(pos_hits / pos_runs, 4) if pos_runs else None,
+               "recall_wilson_95": [round(x, 4) for x in stats.wilson_ci(pos_hits, pos_runs)] if pos_runs else None,
+               "false_positive_rate": round(neg_hits / neg_runs, 4) if neg_runs else None,
+               "false_positive_wilson_95": [round(x, 4) for x in stats.wilson_ci(neg_hits, neg_runs)] if neg_runs else None,
+               "mean_wall_ms": _mean_opt(all_wall, 0),
+               "mean_model_duration_ms": _mean_opt(all_model_ms, 0),
+               "mean_context_input_tokens": _mean_opt(all_ctx, 0),
+               "mean_effective_cost_tokens": _mean_opt(all_eff, 2)}
     errored = sum(1 for r in results if r["passed"] is None)
     if errored:
         summary["errored"] = errored

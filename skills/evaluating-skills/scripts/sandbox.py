@@ -157,14 +157,15 @@ def wrap_confined(
     cwd: Path,
     env: dict[str, str],
     extra_ro_dirs: list[Path] | None = None,
+    readonly_workdir: bool = False,
 ) -> tuple[list[str], Path, dict[str, str]]:
     """Wrap `argv` inside a private Linux mount+PID namespace (`unshare`).
 
     Masks `/root`, `/tmp`, `/var/tmp`, and `/home` with fresh empty `tmpfs` mounts,
     then exposes ONLY:
-      - `cwd` -> `/srv/app` (rw)
+      - `cwd` -> `/tmp/app` (rw, or ro when `readonly_workdir=True`)
       - `env["HOME"]` -> `/home/dev` (rw)
-      - read-only binary/toolchain directories -> `/opt/t/<n>` (ro)
+      - read-only binary/toolchain directories -> `/var/tmp/t/<n>` (ro)
 
     Creates zero directories on the host filesystem (stages on a private tmpfs
     mounted over `/mnt` inside the child mount namespace).
@@ -211,8 +212,21 @@ def wrap_confined(
     resolved_bin = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
     mapped_argv = [map_arg(resolved_bin)] + [map_arg(a) for a in argv[1:]]
 
-    # Build confined PATH: ro tool dirs + standard system paths.
+    # Build confined PATH: sandbox-local PATH overrides (inside host_home/host_cwd),
+    # then ro tool dirs, then standard system paths.
     path_parts: list[str] = []
+    for raw_entry in env.get("PATH", "").split(":"):
+        if not raw_entry:
+            continue
+        try:
+            resolved_entry = str(Path(raw_entry).resolve())
+        except OSError:
+            continue
+        mapped_entry = _rewrite_prefix(resolved_entry, str(host_home), CONFINED_HOME)
+        if mapped_entry == resolved_entry:
+            mapped_entry = _rewrite_prefix(resolved_entry, str(host_cwd), CONFINED_WORKDIR)
+        if mapped_entry != resolved_entry and mapped_entry not in path_parts:
+            path_parts.append(mapped_entry)
     for _, target_dir, on_path in ro_map:
         if on_path and target_dir not in path_parts:
             path_parts.append(target_dir)
@@ -259,8 +273,10 @@ def wrap_confined(
         "mount -t tmpfs tmpfs /mnt",
         "mkdir -p /mnt/w /mnt/h",
         f"mount --bind {shlex.quote(str(host_cwd))} /mnt/w",
-        f"mount --bind {shlex.quote(str(host_home))} /mnt/h",
     ]
+    if readonly_workdir:
+        lines.append("mount -o remount,ro,bind /mnt/w")
+    lines.append(f"mount --bind {shlex.quote(str(host_home))} /mnt/h")
     for idx, (host_dir, _, _) in enumerate(ro_map):
         lines.append(f"mkdir -p /mnt/t{idx}")
         lines.append(f"mount --bind {shlex.quote(str(host_dir))} /mnt/t{idx}")
@@ -320,7 +336,18 @@ def sandbox(root: Path, fixture: Path | None = None):
     The state the agent starts from (fixture plus setup) is then recorded in a git
     directory outside the working directory; see `diff_against_fixture`.
     """
-    base = Path(root).expanduser() / uuid.uuid4().hex[:12]
+    root_dir = Path(root).expanduser()
+    root_dir.mkdir(parents=True, exist_ok=True)
+    for _ in range(8):
+        base = root_dir / f"proj-{uuid.uuid4().hex[:8]}"
+        try:
+            base.mkdir(exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    else:
+        base = root_dir / f"proj-{uuid.uuid4().hex[:12]}"
+        base.mkdir(parents=True, exist_ok=True)
     workdir = base / "work"
     workdir.mkdir(parents=True)
     try:

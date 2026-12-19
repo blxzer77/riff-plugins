@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -95,7 +96,65 @@ def _close_brackets(text: str) -> str:
     return text if in_str else text + "".join(reversed(stack))
 
 
-def extract_json(text: str) -> dict | None:
+_FENCE_RE = re.compile(r"```[^\n]*\n.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+def normalize_markdown_for_judge(text: str) -> str:
+    """Normalize decorative Markdown styling to reduce LLM-as-judge style bias
+    (Judging the Judges, arXiv:2604.23178) while preserving code blocks and inline code."""
+    if not text:
+        return ""
+    fences: list[str] = []
+
+    def _stash_fence(m: re.Match) -> str:
+        idx = len(fences)
+        # Strip optional language banner adornment while keeping code verbatim.
+        body = m.group(0)
+        nl = body.find("\n")
+        clean_block = "```\n" + body[nl + 1:] if nl != -1 else body
+        fences.append(clean_block)
+        return f"@@CODEBLOCK_{idx}@@"
+
+    out = _FENCE_RE.sub(_stash_fence, text)
+
+    inlines: list[str] = []
+
+    def _stash_inline(m: re.Match) -> str:
+        idx = len(inlines)
+        inlines.append(m.group(0))
+        return f"@@INLINECODE_{idx}@@"
+
+    out = _INLINE_CODE_RE.sub(_stash_inline, out)
+
+    cleaned_lines: list[str] = []
+    for line in out.splitlines():
+        # Drop decorative horizontal rules.
+        if re.match(r"^\s*(?:[-*_]\s*){3,}$", line):
+            continue
+        # Strip blockquote markers.
+        line = re.sub(r"^\s*>\s?", "", line)
+        # Strip ATX heading hashes (`### Title` -> `Title`).
+        line = re.sub(r"^\s*#{1,6}\s+", "", line)
+        # Normalize unordered list bullets (`* `, `+ `, `• ` -> `- `).
+        line = re.sub(r"^(\s*)[*+•]\s+", r"\1- ", line)
+        # Strip bold/italic emphasis wrappers without touching identifiers with underscores.
+        line = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", line)
+        line = re.sub(r"__([^_\n]+)__", r"\1", line)
+        line = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", line)
+        cleaned_lines.append(line.rstrip())
+
+    out = "\n".join(cleaned_lines)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+
+    for idx, snippet in enumerate(inlines):
+        out = out.replace(f"@@INLINECODE_{idx}@@", snippet)
+    for idx, block in enumerate(fences):
+        out = out.replace(f"@@CODEBLOCK_{idx}@@", block)
+    return out
+
+
+def _extract_json_from_slice(text: str) -> dict | None:
     decoder = json.JSONDecoder()
     for i, char in enumerate(text):
         if char != "{":
@@ -108,6 +167,17 @@ def extract_json(text: str) -> dict | None:
             if isinstance(obj, dict) and isinstance(obj.get("assertion_results"), list):
                 return obj
     return None
+
+
+def extract_json(text: str) -> dict | None:
+    # Prefer JSON emitted after a CoT-first `</analysis>` block when present.
+    marker = "</analysis>"
+    pos = text.lower().rfind(marker)
+    if pos != -1:
+        after = _extract_json_from_slice(text[pos + len(marker):])
+        if after is not None:
+            return after
+    return _extract_json_from_slice(text)
 
 
 def section(title: str, body: str) -> str:
@@ -127,8 +197,9 @@ def tool_log(run_adapter, outputs: Path) -> str:
 def grader_prompt(instructions: str, meta: dict, specs: list[dict], run_dir: Path,
                   run_adapter=None) -> str:
     outputs = run_dir / "outputs"
-    response = (outputs / "response.md").read_text(encoding="utf-8", errors="replace") \
+    raw_response = (outputs / "response.md").read_text(encoding="utf-8", errors="replace") \
         if (outputs / "response.md").is_file() else ""
+    response = normalize_markdown_for_judge(raw_response)
     patch = (outputs / "changes.patch").read_text(encoding="utf-8", errors="replace") \
         if (outputs / "changes.patch").is_file() else ""
     actions = tool_log(run_adapter, outputs)
@@ -142,17 +213,26 @@ def grader_prompt(instructions: str, meta: dict, specs: list[dict], run_dir: Pat
         "attempts", "error", "skill_load_evidence")}, ensure_ascii=False, indent=2)
     return "\n".join([
         instructions.strip(), "",
+        "# Grading protocol (CoT-first, artifact-anchored, style-neutral)", "",
+        "- The agent's final response below has been Markdown-normalized; ignore stylistic "
+        "polish or length and judge strictly on concrete evidence.",
+        "- Do NOT perform position swapping on assertions or adversarial cases; evaluate each "
+        "assertion independently in the exact order listed.",
+        "- FIRST write a brief `<analysis>...</analysis>` block that checks `outputs/changes.patch`, "
+        "the chronological tool call log, and the final working directory files BEFORE weighing "
+        "claims in `response.md`. Cite concrete diff lines or tool calls for every assertion ID.",
+        "- IMMEDIATELY AFTER `</analysis>`, emit one JSON verdict object matching the schema below.", "",
         "# Run metadata (do not infer missing evidence)", "", run_meta, "",
         "# Material to grade", "",
         section("Task prompt given to the agent", meta.get("prompt", "")),
         section("Expected output", meta.get("expected_output", "")),
         section("Assertions to grade (stable IDs)", numbered),
-        section("Agent's final response (outputs/response.md)", response),
+        section("Changes the agent made to the working directory (outputs/changes.patch)", patch),
         section("Tool calls the agent made, in order, with clipped results", actions
                 or "(not available for this agent)"),
-        section("Changes the agent made to the working directory (outputs/changes.patch)", patch),
         section("Files in the final working directory", "\n".join(files[:300])),
-        "Reply with one JSON object and nothing else, shaped like:",
+        section("Agent's final response (Markdown-normalized outputs/response.md)", response),
+        "Respond with `<analysis>...</analysis>` followed by one JSON object shaped like:",
         '{"assertion_results": [{"id": "<stable assertion id>", "passed": true, '
         '"evidence": "<quote or concrete reference>"}], "claims": [], '
         '"eval_feedback": {"suggestions": [], "overall": ""}}',
@@ -225,10 +305,15 @@ def grade_run(run_dir, eval_dir, specs, skill_dir, adapter, model, instructions,
             filter(None, [extras.get("grading_error"),
                           f"checks could not run: {', '.join(map(str, broken))}"]))
     passed = sum(1 for r in graded if r["passed"])
+    timing = read_json(run_dir / "timing.json") if (run_dir / "timing.json").is_file() else {}
     data = {"status": extras.pop("status", "valid"),
             "assertion_results": graded,
             "summary": {"passed": passed, "failed": len(graded) - passed, "total": len(graded),
                         "pass_rate": round(passed / len(graded), 4) if graded else None}}
+    if timing.get("treatment_status") is not None:
+        data["treatment_status"] = timing["treatment_status"]
+    if llm_specs:
+        data["grading_protocol"] = "cot_first_normalized_md"
     data.update(extras)
     write_json(run_dir / "grading.json", data)
     return data["summary"]
@@ -242,6 +327,9 @@ def main() -> int:
                         help="skill whose evals/<skill-name>/evals.json holds the assertions")
     parser.add_argument("--only-scripts", action="store_true",
                         help="grade script assertions only (skip LLM-graded ones)")
+    parser.add_argument("--skip-untreated", action="store_true",
+                        help="skip grading with-skill runs that did not load the skill "
+                             "(default: grade them too so aggregate.py can report both ITT and TOT)")
     parser.add_argument("--grader-instructions", type=Path, default=DEFAULT_GRADER,
                         help="grader instructions file (default: references/grader.md)")
     parser.add_argument("--jobs", type=int, default=2, help="parallel grading runs")
@@ -278,15 +366,16 @@ def main() -> int:
                       "not graded (re-run it)", file=sys.stderr)
                 (run_dir / "grading.json").unlink(missing_ok=True)
                 continue
-            if timing.get("treatment_status") == "not_treated":
+            if timing.get("treatment_status") == "not_treated" and args.skip_untreated:
                 write_json(run_dir / "grading.json", {
                     "status": "not_treated",
+                    "treatment_status": "not_treated",
                     "summary": {"passed": None, "failed": None, "total": 0,
                                 "pass_rate": None},
                     "reason": "with-skill run did not load the skill",
                 })
                 print(f"warning: {run_dir.relative_to(iter_dir)} did not load the skill; "
-                      "excluded from treatment grading", file=sys.stderr)
+                      "excluded from treatment grading (--skip-untreated)", file=sys.stderr)
                 continue
             work.append((run_dir, eval_dir, specs))
     if not work:

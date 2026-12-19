@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import math
 import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 _KEY = re.compile(r"^([A-Za-z0-9_-]+):(?:\s+(.*)|\s*)$")
 
@@ -204,3 +207,76 @@ def is_within(path: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+_STATS_CACHE = None
+
+
+def load_stats_module():
+    """Return `scripts/eval_lib/stats.py` when present in the repository, or a small
+    stdlib fallback when `evaluating-skills` is installed standalone."""
+    global _STATS_CACHE
+    if _STATS_CACHE is not None:
+        return _STATS_CACHE
+
+    # 1. Try direct import if `scripts/` is already on sys.path.
+    try:
+        from eval_lib import stats as repo_stats  # type: ignore
+        _STATS_CACHE = repo_stats
+        return _STATS_CACHE
+    except ImportError:
+        pass
+
+    # 2. Load from repo-relative `scripts/eval_lib/stats.py` if present.
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 4:
+        cand = here.parents[3] / "scripts" / "eval_lib" / "stats.py"
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_riff_eval_stats", cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _STATS_CACHE = mod
+                return _STATS_CACHE
+
+    # 3. Minimal standalone fallback (Wilson CI + exact McNemar + wilcoxon_min_p).
+    def _wilson_ci(successes: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+        if n <= 0:
+            return (0.0, 1.0)
+        p = successes / n
+        z2 = z * z
+        denom = 1.0 + z2 / n
+        center = (p + z2 / (2.0 * n)) / denom
+        half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+        return (0.0 if successes == 0 else max(0.0, center - half),
+                1.0 if successes == n else min(1.0, center + half))
+
+    def _wilson_pass_pow_k_ci(successes: int, n: int, k: int,
+                              z: float = 1.959963984540054) -> tuple[float, float]:
+        lo, hi = _wilson_ci(successes, n, z=z)
+        return (lo ** k, hi ** k)
+
+    def _exact_mcnemar_p(b: int, c: int) -> float:
+        n = b + c
+        if n <= 0:
+            return 1.0
+        k = min(b, c)
+        log_half_n = -n * math.log(2.0)
+        lgamma_n1 = math.lgamma(n + 1)
+        tail = sum(math.exp(lgamma_n1 - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n)
+                   for i in range(k + 1))
+        return min(1.0, 2.0 * tail)
+
+    def _wilcoxon_min_p(n_tasks: int) -> float:
+        return 1.0 if n_tasks <= 0 else min(1.0, 2.0 / (2 ** n_tasks))
+
+    _STATS_CACHE = SimpleNamespace(
+        wilson_ci=_wilson_ci,
+        wilson_pass_pow_k_ci=_wilson_pass_pow_k_ci,
+        exact_mcnemar_p=_exact_mcnemar_p,
+        paired_bootstrap_bca=None,
+        holm_bonferroni=None,
+        pareto_dominance=None,
+        wilcoxon_min_p=_wilcoxon_min_p,
+    )
+    return _STATS_CACHE
