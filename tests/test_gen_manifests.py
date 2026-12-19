@@ -81,6 +81,13 @@ class GeneratedManifests(unittest.TestCase):
         self.assertIn("PreToolUse", cc_hooks)
         self.assertEqual(cc_hooks["PreToolUse"][0]["matcher"], "Bash")
         self.assertIn("riff hook pretooluse --agent claude-code", cc_hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("PostToolUse", cc_hooks)
+        self.assertIn("Edit|Write", cc_hooks["PostToolUse"][0]["matcher"])
+        self.assertIn("Bash", cc_hooks["PostToolUse"][0]["matcher"])
+        self.assertIn("riff hook posttooluse --agent claude-code", cc_hooks["PostToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("UserPromptSubmit", cc_hooks)
+        self.assertNotIn("matcher", cc_hooks["UserPromptSubmit"][0])
+        self.assertIn("riff hook userpromptsubmit --agent claude-code", cc_hooks["UserPromptSubmit"][0]["hooks"][0]["command"])
 
         mcp = json.loads(gen_manifests.claude_mcp(verify))["mcpServers"]
         self.assertEqual(mcp["riff"], {"command": "riff", "args": ["mcp"]})
@@ -92,6 +99,18 @@ class GeneratedManifests(unittest.TestCase):
         self.assertEqual(set(merged_ag), {"riff-web", "riff-verify"})
         self.assertEqual(merged_ag["riff-verify"]["Stop"][0]["command"], "riff hook stop --agent antigravity")
         self.assertEqual(merged_ag["riff-verify"]["PreToolUse"][0]["matcher"], "run_command")
+        self.assertIn("PostToolUse", merged_ag["riff-verify"])
+        self.assertIn("write_file", merged_ag["riff-verify"]["PostToolUse"][0]["matcher"])
+        self.assertIn("run_command", merged_ag["riff-verify"]["PostToolUse"][0]["matcher"])
+        self.assertEqual(
+            merged_ag["riff-verify"]["PostToolUse"][0]["hooks"][0]["command"],
+            "riff hook posttooluse --agent antigravity",
+        )
+        self.assertIn("PreInvocation", merged_ag["riff-verify"])
+        self.assertEqual(
+            merged_ag["riff-verify"]["PreInvocation"][0]["command"],
+            "riff hook userpromptsubmit --agent antigravity",
+        )
 
         merged_ag_mcp = json.loads(gen_manifests.antigravity_mcp(gen_manifests.load_all()))
         self.assertEqual(merged_ag_mcp["mcpServers"]["riff"], {"command": "riff", "args": ["mcp"]})

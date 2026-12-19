@@ -44,11 +44,20 @@ Options:
 
 pub(crate) const CLAUDE_STOP_CMD: &str = "riff hook stop --agent claude-code";
 pub(crate) const CLAUDE_PRETOOL_CMD: &str = "riff hook pretooluse --agent claude-code";
+pub(crate) const CLAUDE_POSTTOOL_CMD: &str = "riff hook posttooluse --agent claude-code";
+pub(crate) const CLAUDE_PROMPT_CMD: &str = "riff hook userpromptsubmit --agent claude-code";
+pub(crate) const CLAUDE_POSTTOOL_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
 pub(crate) const CODEX_STOP_CMD: &str = "riff hook stop --agent codex";
 pub(crate) const CODEX_PRETOOL_CMD: &str = "riff hook pretooluse --agent codex";
+pub(crate) const CODEX_POSTTOOL_CMD: &str = "riff hook posttooluse --agent codex";
+pub(crate) const CODEX_PROMPT_CMD: &str = "riff hook userpromptsubmit --agent codex";
+pub(crate) const CODEX_POSTTOOL_MATCHER: &str = "apply_patch|Edit|Write|Bash";
 pub(crate) const AG_STOP_CMD: &str = "riff hook stop --agent antigravity";
 pub(crate) const AG_AFTERAGENT_CMD: &str = "riff hook afteragent --agent antigravity";
 pub(crate) const AG_PRETOOL_CMD: &str = "riff hook pretooluse --agent antigravity";
+pub(crate) const AG_POSTTOOL_CMD: &str = "riff hook posttooluse --agent antigravity";
+pub(crate) const AG_PREINVOCATION_CMD: &str = "riff hook userpromptsubmit --agent antigravity";
+pub(crate) const AG_POSTTOOL_MATCHER: &str = "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -624,13 +633,16 @@ pub(crate) fn setup_global(
                 false,
                 dry_run,
                 actions,
-                "wire global Claude Code Stop delivery gate + PreToolUse hook",
+                "wire global Claude Code Stop delivery gate + PreToolUse/PostToolUse/UserPromptSubmit hooks",
                 |doc| {
                     apply_claude_or_codex_hooks(
                         doc,
                         CLAUDE_STOP_CMD,
                         CLAUDE_PRETOOL_CMD,
                         pretool_matcher,
+                        CLAUDE_POSTTOOL_CMD,
+                        CLAUDE_POSTTOOL_MATCHER,
+                        CLAUDE_PROMPT_CMD,
                     )
                 },
             )?;
@@ -673,7 +685,17 @@ pub(crate) fn setup_global(
                 dry_run,
                 actions,
                 hook_detail,
-                |doc| apply_claude_or_codex_hooks(doc, CODEX_STOP_CMD, CODEX_PRETOOL_CMD, "Bash"),
+                |doc| {
+                    apply_claude_or_codex_hooks(
+                        doc,
+                        CODEX_STOP_CMD,
+                        CODEX_PRETOOL_CMD,
+                        "Bash",
+                        CODEX_POSTTOOL_CMD,
+                        CODEX_POSTTOOL_MATCHER,
+                        CODEX_PROMPT_CMD,
+                    )
+                },
             )?;
             merge_codex_mcp_toml(
                 &codex_dir,
@@ -799,13 +821,16 @@ pub fn setup_project(
             false,
             dry_run,
             actions,
-            "wire Claude Code Stop delivery gate + PreToolUse web/commit hooks",
+            "wire Claude Code Stop delivery gate + PreToolUse/PostToolUse/UserPromptSubmit hooks",
             |doc| {
                 apply_claude_or_codex_hooks(
                     doc,
                     CLAUDE_STOP_CMD,
                     CLAUDE_PRETOOL_CMD,
                     "WebSearch|WebFetch|Bash",
+                    CLAUDE_POSTTOOL_CMD,
+                    CLAUDE_POSTTOOL_MATCHER,
+                    CLAUDE_PROMPT_CMD,
                 )
             },
         )?;
@@ -819,7 +844,17 @@ pub fn setup_project(
             dry_run,
             actions,
             "wire Codex Stop delivery gate + PreToolUse commit gate",
-            |doc| apply_claude_or_codex_hooks(doc, CODEX_STOP_CMD, CODEX_PRETOOL_CMD, "Bash"),
+            |doc| {
+                apply_claude_or_codex_hooks(
+                    doc,
+                    CODEX_STOP_CMD,
+                    CODEX_PRETOOL_CMD,
+                    "Bash",
+                    CODEX_POSTTOOL_CMD,
+                    CODEX_POSTTOOL_MATCHER,
+                    CODEX_PROMPT_CMD,
+                )
+            },
         )?;
         merge_codex_mcp_toml(
             root,
@@ -887,6 +922,9 @@ fn apply_claude_or_codex_hooks(
     stop_cmd: &str,
     pretool_cmd: &str,
     pretool_matcher: &str,
+    posttool_cmd: &str,
+    posttool_matcher: &str,
+    prompt_cmd: &str,
 ) -> Result<(), String> {
     let hooks = doc
         .as_object_mut()
@@ -921,6 +959,31 @@ fn apply_claude_or_codex_hooks(
             }]
         }),
     )?;
+    upsert_hook_entry(
+        hmap,
+        "PostToolUse",
+        posttool_cmd,
+        json!({
+            "matcher": posttool_matcher,
+            "hooks": [{
+                "type": "command",
+                "command": posttool_cmd,
+                "timeout": 10
+            }]
+        }),
+    )?;
+    upsert_hook_entry(
+        hmap,
+        "UserPromptSubmit",
+        prompt_cmd,
+        json!({
+            "hooks": [{
+                "type": "command",
+                "command": prompt_cmd,
+                "timeout": 10
+            }]
+        }),
+    )?;
     Ok(())
 }
 
@@ -934,11 +997,24 @@ fn apply_antigravity_hooks(doc: &mut Value, pretool_matcher: &str) -> Result<(),
                 "command": AG_STOP_CMD,
                 "timeout": 15
             }],
+            "PreInvocation": [{
+                "type": "command",
+                "command": AG_PREINVOCATION_CMD,
+                "timeout": 10
+            }],
             "PreToolUse": [{
                 "matcher": pretool_matcher,
                 "hooks": [{
                     "type": "command",
                     "command": AG_PRETOOL_CMD,
+                    "timeout": 10
+                }]
+            }],
+            "PostToolUse": [{
+                "matcher": AG_POSTTOOL_MATCHER,
+                "hooks": [{
+                    "type": "command",
+                    "command": AG_POSTTOOL_CMD,
                     "timeout": 10
                 }]
             }]
@@ -1416,6 +1492,16 @@ model = \"gpt-5-mini\"
         .unwrap();
         assert_eq!(cc_settings["theme"], "dark");
         assert_eq!(cc_settings["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert!(claude_or_codex_hooks_has_command(
+            &cc_settings,
+            "PostToolUse",
+            CLAUDE_POSTTOOL_CMD
+        ));
+        assert!(claude_or_codex_hooks_has_command(
+            &cc_settings,
+            "UserPromptSubmit",
+            CLAUDE_PROMPT_CMD
+        ));
         let cc_mcp: Value =
             serde_json::from_str(&std::fs::read_to_string(uhome.join(".claude.json")).unwrap())
                 .unwrap();
@@ -1449,6 +1535,16 @@ model = \"gpt-5-mini\"
             "PreToolUse",
             CODEX_PRETOOL_CMD
         ));
+        assert!(claude_or_codex_hooks_has_command(
+            &cx_hooks,
+            "PostToolUse",
+            CODEX_POSTTOOL_CMD
+        ));
+        assert!(claude_or_codex_hooks_has_command(
+            &cx_hooks,
+            "UserPromptSubmit",
+            CODEX_PROMPT_CMD
+        ));
 
         // Antigravity preserved custom hook group and registered MCP.
         let ag_hooks: Value = serde_json::from_str(
@@ -1460,6 +1556,16 @@ model = \"gpt-5-mini\"
             &ag_hooks,
             "Stop",
             AG_STOP_CMD
+        ));
+        assert!(antigravity_hooks_has_command(
+            &ag_hooks,
+            "PostToolUse",
+            AG_POSTTOOL_CMD
+        ));
+        assert!(antigravity_hooks_has_command(
+            &ag_hooks,
+            "PreInvocation",
+            AG_PREINVOCATION_CMD
         ));
         let ag_mcp: Value = serde_json::from_str(
             &std::fs::read_to_string(uhome.join(".gemini/config/mcp_config.json")).unwrap(),

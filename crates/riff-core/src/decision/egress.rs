@@ -60,8 +60,11 @@ fn rules() -> &'static Rules {
         // `KEY=value`, `key: value`, `"api_key": "value"` where the key name
         // names a credential. The value run stops at whitespace, quotes, and
         // the usual punctuation so surrounding prose survives.
+        // Note: bare `pass` is matched only as a standalone or separator-delimited
+        // identifier (`pass=`, `db_pass:`, `smtp-pass=`), not English words like
+        // `passes:` or `bypass:`.
         assignment: Regex::new(
-            r#"(?i)\b[A-Z0-9_.-]*(?:api[_-]?key|access[_-]?(?:key|token)|auth(?:orization)?[_-]?token|token|secret|pass(?:word|wd)?|credentials?|client[_-]?secret|private[_-]?key)[A-Z0-9_.-]*\b["']?\s*[=:]\s*["']?[^\s"',;]{8,}["']?"#,
+            r#"(?i)\b(?:[A-Z0-9_.-]*(?:api[_-]?key|access[_-]?(?:key|token)|auth(?:orization)?[_-]?token|token|secret|pass(?:word|wd|phrase)|credentials?|client[_-]?secret|private[_-]?key)[A-Z0-9_.-]*|(?:[A-Z0-9_.-]*[_.-])?pass[0-9]*(?:[_.-][A-Z0-9_.-]*)?)\b["']?\s*[=:]\s*["']?[^\s"',;]{8,}["']?"#,
         )
         .expect("assignment rule"),
     })
@@ -121,7 +124,7 @@ pub fn is_credential_key(key: &str) -> bool {
     static KEY: OnceLock<Regex> = OnceLock::new();
     KEY.get_or_init(|| {
         Regex::new(
-            r"(?i)(api[_-]?key|access[_-]?(key|token)|auth(?:orization)?[_-]?token|token|secret|pass(?:word|wd)|credentials?|client[_-]?secret|private[_-]?key)",
+            r"(?i)(api[_-]?key|access[_-]?(key|token)|auth(?:orization)?[_-]?token|token|secret|pass(?:word|wd|phrase)|credentials?|client[_-]?secret|private[_-]?key)",
         )
         .expect("credential-key rule")
     })
@@ -252,8 +255,30 @@ mod tests {
             "sk-learn is a Python library",
             "password reset flow is broken",
             "const API_KEY_ENV: &str = \"ANTHROPIC_API_KEY\";",
+            "until `riff verify` passes: verification receipt is stale",
+            "bypass: disabled_for_local_dev",
+            "passed: all_unit_tests",
         ] {
             assert_eq!(redact_text(text), text, "changed: {text}");
+        }
+    }
+
+    #[test]
+    fn password_passwd_and_pass_assignments_are_redacted() {
+        for secret_line in [
+            "password=secretvalue",
+            "passwd: secretvalue",
+            "pass=secretvalue",
+            "pass: secretvalue",
+            "DB_PASS=secretvalue",
+            "smtp-pass: secretvalue",
+            "passphrase=mysecretphrase",
+        ] {
+            let redacted = redact_text(secret_line);
+            assert_eq!(
+                redacted, REDACTED,
+                "not redacted: {secret_line} -> {redacted}"
+            );
         }
     }
 

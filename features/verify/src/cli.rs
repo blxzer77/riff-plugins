@@ -435,6 +435,7 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
         GateOptions {
             require_harness: flags.require_harness,
             check_staging: !flags.skip_staging_check,
+            session_mutated: None,
         },
     );
 
