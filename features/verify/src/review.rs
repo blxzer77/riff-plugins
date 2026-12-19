@@ -376,6 +376,196 @@ fn strip_strings_and_slash_comments(line: &str) -> String {
     out
 }
 
+/// Strips trailing unquoted inline `#` / `//` comments while preserving string
+/// literal contents (needed for JSON/regex checks like `"verify_signature"` and
+/// URLs like `"https://example.com#frag"`), Rust lifetimes (`'a`), and Rust/C
+/// preprocessor or attribute syntax (`#[cfg(...)]`, `#include`).
+fn strip_unquoted_inline_comments<'a>(line: &'a str, file: &str) -> &'a str {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let ext_str = ext.as_deref().unwrap_or("");
+    let is_rust = ext_str == "rs";
+    let is_slash_only = matches!(
+        ext_str,
+        "rs" | "go"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "java"
+            | "kt"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+    );
+    let is_hash_only = matches!(
+        ext_str,
+        "py" | "pyi"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "rb"
+            | "pl"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "cfg"
+    );
+    let strip_hash = !is_slash_only;
+    let strip_slash = !is_hash_only;
+
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && (q != b'`' || ext_str != "go") {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                quote = Some(b'"');
+                i += 1;
+            }
+            b'`' if is_slash_only => {
+                quote = Some(b'`');
+                i += 1;
+            }
+            b'\'' => {
+                if is_rust {
+                    // Skip Rust char literals (`'x'`, `'中'`, `'\n'`) without letting
+                    // lifetimes (`'a`, `'static`) open an unclosed quote.
+                    let rest = &line[i + 1..];
+                    let mut chars = rest.char_indices();
+                    let char_lit_end = match chars.next() {
+                        Some((_, '\\')) => chars
+                            .next()
+                            .and_then(|_| chars.next())
+                            .and_then(|(end_off, ch)| (ch == '\'').then_some(i + 1 + end_off + 1)),
+                        Some((_, _)) => chars
+                            .next()
+                            .and_then(|(end_off, ch)| (ch == '\'').then_some(i + 1 + end_off + 1)),
+                        None => None,
+                    };
+                    if let Some(next_i) = char_lit_end {
+                        i = next_i;
+                    } else {
+                        i += 1;
+                    }
+                } else if bytes[i + 1..].contains(&b'\'') {
+                    quote = Some(b'\'');
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'#' if strip_hash => return &line[..i],
+            b'/' if strip_slash && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                return &line[..i];
+            }
+            _ => i += 1,
+        }
+    }
+
+    line
+}
+
+/// Computes net parenthesis depth (`(` minus `)`) outside quoted strings.
+fn net_paren_depth(s: &str) -> isize {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth: isize = 0;
+
+    for &b in bytes {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Returns `true` when `verify=False` appears inside a function/method call
+/// (single-line or multi-line), excluding Python `def`/`async def`/`class`/`lambda`
+/// signatures and bare non-call boolean assignments (`verify = False`, `self.verify = False`).
+fn is_verify_false_call_hazard(
+    code_line: &str,
+    prev_added: &[AddedHunkLine<'_>],
+    file: &str,
+    verify_false_re: &Regex,
+) -> bool {
+    static DEF_OR_CLASS_RE: OnceLock<Regex> = OnceLock::new();
+    let def_or_class_re = DEF_OR_CLASS_RE
+        .get_or_init(|| Regex::new(r"^\s*(?:(?:async\s+)?def|class)\b").expect("def/class regex"));
+    static LAMBDA_VERIFY_RE: OnceLock<Regex> = OnceLock::new();
+    let lambda_verify_re = LAMBDA_VERIFY_RE.get_or_init(|| {
+        Regex::new(r"\blambda\b[^:]*\bverify\s*=\s*False\b").expect("lambda regex")
+    });
+
+    let Some(m) = verify_false_re.find(code_line) else {
+        return false;
+    };
+    if def_or_class_re.is_match(code_line) || lambda_verify_re.is_match(code_line) {
+        return false;
+    }
+
+    // Single-line call: unclosed `(` appears before `verify=False` on this line.
+    let before = &code_line[..m.start()];
+    let mut balance = net_paren_depth(before);
+    if balance > 0 {
+        return true;
+    }
+
+    // Multi-line call: walk backward through preceding added lines in the hunk
+    // to locate an enclosing unclosed `(`, excluding multi-line `def`/`class` headers.
+    for prev in prev_added.iter().rev().take(6) {
+        let prev_trim = prev.text.trim();
+        if is_comment_only_line(prev_trim) {
+            continue;
+        }
+        let prev_code = strip_unquoted_inline_comments(prev_trim, file).trim_end();
+        balance += net_paren_depth(prev_code);
+        if balance > 0 {
+            return !def_or_class_re.is_match(prev_code);
+        }
+    }
+
+    false
+}
+
 fn flush_hunk_added(
     file: Option<&str>,
     added_lines: &[AddedHunkLine<'_>],
@@ -484,9 +674,15 @@ fn flush_hunk_added(
             }
         }
 
+        // Strip unquoted trailing `#`/`//` comments before auth/TLS matching
+        // while keeping string literals intact (e.g. `"verify_signature"`, URLs).
+        let code_line = strip_unquoted_inline_comments(trimmed, file).trim_end();
+        let verify_false_call =
+            is_verify_false_call_hazard(code_line, &added_lines[..idx], file, verify_false_re);
+
         // 2. Auth / JWT signature bypass
         let mut matched_jwt_verify_false = false;
-        if let Some(m) = auth_bypass_re.find(trimmed) {
+        if let Some(m) = auth_bypass_re.find(code_line) {
             let token = normalize_single_line(m.as_str());
             push_deterministic_finding(
                 out,
@@ -496,7 +692,7 @@ fn flush_hunk_added(
                 FindingSeverity::High,
                 format!("auth/JWT signature check bypassed (`{token}`)"),
             );
-        } else if verify_false_re.is_match(trimmed) && jwt_line_re.is_match(trimmed) {
+        } else if verify_false_call && jwt_line_re.is_match(code_line) {
             matched_jwt_verify_false = true;
             push_deterministic_finding(
                 out,
@@ -510,7 +706,7 @@ fn flush_hunk_added(
 
         // 3. TLS certificate / hostname verification disable
         let mut tls_hit: Option<String> = None;
-        if let Some(caps) = danger_cert_re.captures(trimmed) {
+        if let Some(caps) = danger_cert_re.captures(code_line) {
             let arg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let is_explicit_false = if !arg.is_empty() {
                 arg.trim_end_matches([',', ')'])
@@ -523,7 +719,9 @@ fn flush_hunk_added(
                     .map(|next| next.text.trim())
                     .find(|t| !is_comment_only_line(t))
                     .is_some_and(|t| {
-                        t.trim_end_matches([',', ')', ';'])
+                        strip_unquoted_inline_comments(t, file)
+                            .trim()
+                            .trim_end_matches([',', ')', ';'])
                             .eq_ignore_ascii_case("false")
                     })
             };
@@ -534,11 +732,11 @@ fn flush_hunk_added(
             }
         }
         if tls_hit.is_none()
-            && let Some(m) = tls_other_re.find(trimmed)
+            && let Some(m) = tls_other_re.find(code_line)
         {
             tls_hit = Some(normalize_single_line(m.as_str()));
         }
-        if tls_hit.is_none() && !matched_jwt_verify_false && verify_false_re.is_match(trimmed) {
+        if tls_hit.is_none() && !matched_jwt_verify_false && verify_false_call {
             tls_hit = Some("verify=False".into());
         }
         if let Some(token) = tls_hit {
@@ -1311,6 +1509,66 @@ mod tests {
             findings.is_empty(),
             "benign code/docs/test fixtures produced false positives: {findings:?}"
         );
+    }
+
+    #[test]
+    fn scan_high_risk_diff_ignores_inline_comments_def_signatures_and_bare_verify_false() {
+        let benign_diff = "\
+--- a/app/sync.py
++++ b/app/sync.py
+@@ -1,0 +2,14 @@
++run()  # do not use verify=False
++claims = jwt.decode(tok, key)  # never pass options={\"verify_signature\": False}
++def sync(verify=False):
++    return verify
++async def fetch_items(url: str, verify=False):
++    return url
++def multiline_sig(
++    url,
++    verify=False,
++):
++    return url
++verify = False
++self.verify = False
++fn_cb = lambda url, verify=False: url
+--- a/pkg/tls.go
++++ b/pkg/tls.go
+@@ -1,0 +2,2 @@
++cfg := &tls.Config{InsecureSkipVerify: false} // do not set InsecureSkipVerify: true
++other := true // never use rejectUnauthorized: false
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1,0 +2,2 @@
++fn check<'a>(url: &'a str) -> bool { !url.is_empty() } // danger_accept_invalid_certs(true)
++let ok = true; // insecure_disable_signature_validation()
+";
+        let benign_findings = scan_high_risk_diff(benign_diff);
+        assert!(
+            benign_findings.is_empty(),
+            "inline comments, def signatures, and bare assignments must produce 0 findings: {benign_findings:?}"
+        );
+
+        let hazard_diff = "\
+--- a/app/http.py
++++ b/app/http.py
+@@ -1,0 +2,6 @@
++resp = requests.get(url, verify=False)
++resp2 = requests.get(\"https://example.com/api#frag\", verify=False)  # temp workaround
++resp3 = requests.post(
++    url,
++    verify=False,
++)
+";
+        let hazard_findings = scan_high_risk_diff(hazard_diff);
+        assert_eq!(
+            hazard_findings.len(),
+            3,
+            "expected all 3 real verify=False calls to flag High: {hazard_findings:?}"
+        );
+        for f in &hazard_findings {
+            assert_eq!(f.category, "tls_verification_disabled");
+            assert_eq!(f.severity, FindingSeverity::High);
+        }
     }
 
     #[test]

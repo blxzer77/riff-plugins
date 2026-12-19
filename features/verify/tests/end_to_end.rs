@@ -1042,3 +1042,107 @@ stdout_contains = ["ok"]
         "Enforce mode must block when review verdict is FAIL: {blocked_on_fail:?}"
     );
 }
+
+#[test]
+fn e2e_large_failing_probe_persists_untruncated_raw_log_with_separated_streams() {
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("e2e-large-raw-log");
+    let repo = scratch_dir("e2e-large-raw-log-repo");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "large-suite"
+kind = "command"
+cmd = '''python3 -c 'import sys; print("\x1b[32m" + "HEAD_" + "START_MARKER\x1b[0m"); [print(f"middle_case_{i:03d}: " + "x" * 40) for i in range(120)]; print("MIDDLE_" + "SENTINEL_LINE_42 token=sk-proj-" + "abcdefghijklmnopqrstuvwxyz012345"); [print(f"after_case_{i:03d}: " + "y" * 40) for i in range(40)]; print("\x1b[31m" + "TAIL_" + "STDOUT_SUMMARY: 1 failed\x1b[0m"); print("\x1b[31m" + "STDERR_" + "TRACEBACK: AssertionError: expected 200 got 500\x1b[0m", file=sys.stderr); sys.exit(1)' '''
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    let rec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec.verdict, Verdict::Fail);
+
+    // 1. `latest.json` preserves compact 200+1,200 char head+tail excerpt with `[omitted`.
+    let latest_raw = std::fs::read_to_string(p.join(EVIDENCE_DIR_REL).join("latest.json")).unwrap();
+    let latest_json: serde_json::Value = serde_json::from_str(&latest_raw).unwrap();
+    let json_excerpt = latest_json["probes"][0]["stderrExcerpt"]
+        .as_str()
+        .expect("stderrExcerpt present in latest.json");
+    assert!(
+        json_excerpt.contains("HEAD_START_MARKER"),
+        "latest.json excerpt missing head: {json_excerpt}"
+    );
+    assert!(
+        json_excerpt.contains("... [omitted "),
+        "latest.json excerpt must stay compactly truncated: {json_excerpt}"
+    );
+    assert!(
+        !json_excerpt.contains("MIDDLE_SENTINEL_LINE_42"),
+        "latest.json excerpt should elide middle lines: {json_excerpt}"
+    );
+    assert!(
+        json_excerpt.contains("STDERR_TRACEBACK: AssertionError: expected 200 got 500"),
+        "latest.json excerpt missing tail: {json_excerpt}"
+    );
+
+    // 2. Persisted `.log` holds untruncated raw stdout + stderr cleanly separated, ANSI-free, redacted, 0600.
+    let log_path = p.join(format!(
+        "{EVIDENCE_DIR_REL}/runs/{}/probes/large-suite.log",
+        rec.run_id
+    ));
+    assert!(
+        log_path.is_file(),
+        "expected probe log at {}",
+        log_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "probe log must be 0600");
+    }
+
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_text.len() > 5_000,
+        "expected >5 KB raw persisted log, got {} bytes",
+        log_text.len()
+    );
+    assert!(
+        !log_text.contains("[omitted"),
+        "persisted raw log must NOT contain `[omitted`: {log_text}"
+    );
+    assert!(!log_text.contains('\x1b'), "ANSI leaked into persisted log");
+    assert!(
+        !log_text.contains("sk-proj-abcdefghijklmnopqrstuvwxyz012345"),
+        "secret leaked into persisted log"
+    );
+
+    let (stdout_sec, stderr_sec) = log_text
+        .split_once("=== stderr ===\n")
+        .expect("persisted log must separate `=== stdout ===` and `=== stderr ===` sections");
+    assert!(
+        stdout_sec.contains("=== stdout ===\n")
+            && stdout_sec.contains("HEAD_START_MARKER")
+            && stdout_sec.contains("MIDDLE_SENTINEL_LINE_42")
+            && stdout_sec.contains("TAIL_STDOUT_SUMMARY: 1 failed"),
+        "stdout section missing full untruncated lines"
+    );
+    assert!(
+        !stdout_sec.contains("STDERR_TRACEBACK"),
+        "stderr text leaked into stdout section"
+    );
+    assert!(
+        stderr_sec.contains("STDERR_TRACEBACK: AssertionError: expected 200 got 500"),
+        "stderr section missing traceback: {stderr_sec}"
+    );
+}

@@ -602,6 +602,9 @@ fn compact_verify_status(val: &Value) -> Value {
         if let Some(duration_ms) = rec.get("durationMs") {
             out.insert("durationMs".into(), duration_ms.clone());
         }
+        if rec.get("incremental").and_then(Value::as_bool) == Some(true) {
+            out.insert("incremental".into(), json!(true));
+        }
     } else {
         out.insert("verdict".into(), Value::Null);
     }
@@ -653,10 +656,15 @@ fn summarize_verify_status(val: &Value, verbose: bool) -> String {
             .and_then(Value::as_str)
             .unwrap_or("UNKNOWN");
         let dur = rec.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+        let incremental = rec
+            .get("incremental")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let counts = count_probes(Some(rec));
         let mut s = format!(
-            "verify_status: {verdict} ({}, {} passed, {} failed, {} skipped, {dur}ms, digest {digest}, {changed} changed, {harness_state}{}).",
+            "verify_status: {verdict} ({}{}, {} passed, {} failed, {} skipped, {dur}ms, digest {digest}, {changed} changed, {harness_state}{}).",
             if fresh { "fresh" } else { "stale" },
+            if incremental { ", incremental" } else { "" },
             counts.passed,
             counts.failed,
             counts.skipped,
@@ -1217,6 +1225,52 @@ mod tests {
         assert!(text.contains("digest 0123456789ab"), "{text}");
         assert!(text.contains("api, chrome"), "{text}");
         assert_eq!(short_digest("sha256:fedcba9876543210"), "fedcba987654");
+    }
+
+    #[test]
+    fn compact_verify_status_forwards_incremental_flag_and_summary_marker() {
+        let base = |incremental: bool| {
+            json!({
+                "workspaceRoot": "/repo",
+                "workspaceDigest": "ws-sha256:0123456789abcdef0123456789abcdef",
+                "changedPaths": ["src/a.rs"],
+                "harnessPresent": true,
+                "harnessTrusted": true,
+                "contractPresent": false,
+                "receiptFresh": true,
+                "latestReceipt": {
+                    "runId": "r-inc",
+                    "verdict": "PASS",
+                    "incremental": incremental,
+                    "durationMs": 120,
+                    "probes": [
+                        {"id": "fast", "passed": true, "blocked": false, "skipped": false},
+                        {"id": "slow", "passed": true, "blocked": false, "skipped": true}
+                    ]
+                }
+            })
+        };
+
+        let inc_raw = base(true);
+        let inc_compact = compact_verify_status(&inc_raw);
+        let inc_text = summarize_verify_status(&inc_raw, false);
+        assert_eq!(inc_compact["incremental"], true);
+        assert!(
+            inc_text.contains("incremental"),
+            "summarize_verify_status must indicate incremental receipts: {inc_text}"
+        );
+
+        let full_raw = base(false);
+        let full_compact = compact_verify_status(&full_raw);
+        let full_text = summarize_verify_status(&full_raw, false);
+        assert!(
+            full_compact.get("incremental").is_none(),
+            "non-incremental receipt must omit `incremental` key: {full_compact}"
+        );
+        assert!(
+            !full_text.contains("incremental"),
+            "non-incremental summary must not mention incremental: {full_text}"
+        );
     }
 
     #[test]

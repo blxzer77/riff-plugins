@@ -29,6 +29,13 @@ pub struct ProbeContext<'a> {
 }
 
 pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeReceipt {
+    execute_probe_with_raw_output(spec, ctx).0
+}
+
+pub(crate) fn execute_probe_with_raw_output(
+    spec: &ProbeSpec,
+    ctx: &mut ProbeContext<'_>,
+) -> (ProbeReceipt, Option<(String, String)>) {
     let start = Instant::now();
     let id = spec.id().to_string();
     let kind = spec.kind_name().to_string();
@@ -183,39 +190,71 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
 
     let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     match result {
-        ProbeOutcome::Pass { summary } => ProbeReceipt {
-            id,
-            kind,
-            passed: true,
-            blocked: false,
-            skipped: false,
-            skip_reason: None,
-            duration_ms,
+        ProbeOutcome::Pass { summary } => (
+            ProbeReceipt {
+                id,
+                kind,
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms,
+                summary,
+                stderr_excerpt: None,
+            },
+            None,
+        ),
+        ProbeOutcome::Fail { summary, stderr } => (
+            ProbeReceipt {
+                id,
+                kind,
+                passed: false,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms,
+                summary,
+                stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
+            },
+            None,
+        ),
+        ProbeOutcome::FailWithRaw {
             summary,
-            stderr_excerpt: None,
-        },
-        ProbeOutcome::Fail { summary, stderr } => ProbeReceipt {
-            id,
-            kind,
-            passed: false,
-            blocked: false,
-            skipped: false,
-            skip_reason: None,
-            duration_ms,
-            summary,
-            stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
-        },
-        ProbeOutcome::Blocked { reason } => ProbeReceipt {
-            id,
-            kind,
-            passed: false,
-            blocked: true,
-            skipped: false,
-            skip_reason: None,
-            duration_ms,
-            summary: reason,
-            stderr_excerpt: None,
-        },
+            stderr,
+            raw_stdout,
+            raw_stderr,
+        } => {
+            let raw = (!raw_stdout.trim().is_empty() || !raw_stderr.trim().is_empty())
+                .then_some((raw_stdout, raw_stderr));
+            (
+                ProbeReceipt {
+                    id,
+                    kind,
+                    passed: false,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms,
+                    summary,
+                    stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
+                },
+                raw,
+            )
+        }
+        ProbeOutcome::Blocked { reason } => (
+            ProbeReceipt {
+                id,
+                kind,
+                passed: false,
+                blocked: true,
+                skipped: false,
+                skip_reason: None,
+                duration_ms,
+                summary: reason,
+                stderr_excerpt: None,
+            },
+            None,
+        ),
     }
 }
 
@@ -226,6 +265,12 @@ enum ProbeOutcome {
     Fail {
         summary: String,
         stderr: Option<String>,
+    },
+    FailWithRaw {
+        summary: String,
+        stderr: Option<String>,
+        raw_stdout: String,
+        raw_stderr: String,
     },
     Blocked {
         reason: String,
@@ -281,49 +326,59 @@ fn exec_command(
     };
 
     if outcome.timed_out {
-        return ProbeOutcome::Fail {
+        return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "command timed out after {}ms: `{expanded_cmd}`",
                 timeout.as_millis()
             ),
             stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+            raw_stdout: outcome.stdout,
+            raw_stderr: outcome.stderr,
         };
     }
 
     let actual_exit = outcome.exit_code.unwrap_or(-1);
     if actual_exit != expect_exit {
-        return ProbeOutcome::Fail {
+        return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "exit code {actual_exit} != expected {expect_exit} for `{expanded_cmd}`"
             ),
             stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+            raw_stdout: outcome.stdout,
+            raw_stderr: outcome.stderr,
         };
     }
 
     for needle in stdout_contains {
         let exp = interpolate(needle, &merged_env);
         if !outcome.stdout.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("stdout missing expected substring `{exp}`"),
                 stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                raw_stdout: outcome.stdout,
+                raw_stderr: outcome.stderr,
             };
         }
     }
     for needle in stdout_not_contains {
         let exp = interpolate(needle, &merged_env);
         if outcome.stdout.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("stdout contained forbidden substring `{exp}`"),
                 stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                raw_stdout: outcome.stdout,
+                raw_stderr: outcome.stderr,
             };
         }
     }
     for needle in stderr_not_contains {
         let exp = interpolate(needle, &merged_env);
         if outcome.stderr.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("stderr contained forbidden substring `{exp}`"),
                 stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                raw_stdout: outcome.stdout,
+                raw_stderr: outcome.stderr,
             };
         }
     }
@@ -542,31 +597,37 @@ fn exec_http(
     let _ = build_loopback_http_client;
 
     if status_code != expect_status {
-        return ProbeOutcome::Fail {
+        return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "HTTP status {status_code} != expected {expect_status} ({method_str} `{expanded_url}`)"
             ),
             stderr: Some(truncate_str(&resp_text, 1024)),
+            raw_stdout: resp_text,
+            raw_stderr: String::new(),
         };
     }
 
     for needle in body_contains {
         let exp = interpolate(needle, ctx.vars);
         if !resp_text.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("HTTP body missing `{exp}` ({method_str} `{expanded_url}`)"),
                 stderr: Some(truncate_str(&resp_text, 1024)),
+                raw_stdout: resp_text,
+                raw_stderr: String::new(),
             };
         }
     }
     for needle in body_not_contains {
         let exp = interpolate(needle, ctx.vars);
         if resp_text.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!(
                     "HTTP body contained forbidden `{exp}` ({method_str} `{expanded_url}`)"
                 ),
                 stderr: Some(truncate_str(&resp_text, 1024)),
+                raw_stdout: resp_text,
+                raw_stderr: String::new(),
             };
         }
     }
@@ -575,21 +636,25 @@ fn exec_http(
         let parsed: Value = match serde_json::from_str(&resp_text) {
             Ok(v) => v,
             Err(e) => {
-                return ProbeOutcome::Fail {
+                return ProbeOutcome::FailWithRaw {
                     summary: format!("HTTP body is not valid JSON: {e}"),
                     stderr: Some(truncate_str(&resp_text, 1024)),
+                    raw_stdout: resp_text,
+                    raw_stderr: String::new(),
                 };
             }
         };
         for (ptr, expected_val) in json_pointer_equals {
             let actual = parsed.pointer(ptr);
             if actual != Some(expected_val) {
-                return ProbeOutcome::Fail {
+                return ProbeOutcome::FailWithRaw {
                     summary: format!(
                         "JSON pointer `{ptr}` = {:?}, expected {expected_val}",
                         actual
                     ),
                     stderr: Some(truncate_str(&resp_text, 1024)),
+                    raw_stdout: resp_text,
+                    raw_stderr: String::new(),
                 };
             }
         }
@@ -674,14 +739,16 @@ fn exec_tcp(
         }
         let text = String::from_utf8_lossy(&collected);
         if !text.contains(&exp) || (exp.is_empty() && read_err.is_some()) {
-            let detail = match read_err {
-                Some(err) if text.is_empty() => err,
+            let detail = match &read_err {
+                Some(err) if text.is_empty() => err.clone(),
                 Some(err) => format!("{err}; received: {}", truncate_str(&text, 512)),
                 None => truncate_str(&text, 512),
             };
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("TCP response from `{expanded_addr}` missing `{exp}`"),
                 stderr: Some(detail),
+                raw_stdout: text.into_owned(),
+                raw_stderr: read_err.unwrap_or_default(),
             };
         }
     }
@@ -893,19 +960,23 @@ for row in rows:
     };
 
     if out.timed_out {
-        return ProbeOutcome::Fail {
+        return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "SQLite query timed out after {}ms on `{expanded_db}`",
                 ctx.default_timeout.as_millis()
             ),
             stderr: Some(excerpt(&out.stderr, &out.stdout)),
+            raw_stdout: out.stdout,
+            raw_stderr: out.stderr,
         };
     }
 
     if out.exit_code != Some(0) {
-        return ProbeOutcome::Fail {
+        return ProbeOutcome::FailWithRaw {
             summary: format!("SQLite query failed on `{expanded_db}`"),
             stderr: Some(excerpt(&out.stderr, &out.stdout)),
+            raw_stdout: out.stdout,
+            raw_stderr: out.stderr,
         };
     }
 
@@ -913,18 +984,22 @@ for row in rows:
     if let Some(eq) = expect_equals {
         let exp = interpolate(eq, ctx.vars);
         if stdout != exp {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("SQLite result `{stdout}` != expected `{exp}`"),
                 stderr: None,
+                raw_stdout: out.stdout,
+                raw_stderr: out.stderr,
             };
         }
     }
     for needle in expect_contains {
         let exp = interpolate(needle, ctx.vars);
         if !stdout.contains(&exp) {
-            return ProbeOutcome::Fail {
+            return ProbeOutcome::FailWithRaw {
                 summary: format!("SQLite result `{stdout}` missing `{exp}`"),
                 stderr: None,
+                raw_stdout: out.stdout,
+                raw_stderr: out.stderr,
             };
         }
     }
@@ -996,12 +1071,15 @@ fn exec_browser_dom(
             console_errors,
         } => {
             if forbid_console_errors && !console_errors.is_empty() {
-                return ProbeOutcome::Fail {
+                let err_text = console_errors.join("\n");
+                return ProbeOutcome::FailWithRaw {
                     summary: format!(
                         "browser console/runtime reported {} error(s) on `{expanded_url}`",
                         console_errors.len()
                     ),
-                    stderr: Some(console_errors.join("\n")),
+                    stderr: Some(err_text.clone()),
+                    raw_stdout: String::new(),
+                    raw_stderr: err_text,
                 };
             }
 
@@ -1022,22 +1100,26 @@ fn exec_browser_dom(
             for needle in expect_contains {
                 let exp = interpolate(needle, ctx.vars);
                 if !combined_surface.contains(&exp) {
-                    return ProbeOutcome::Fail {
+                    return ProbeOutcome::FailWithRaw {
                         summary: format!(
                             "rendered DOM/JS output on `{expanded_url}` missing `{exp}`"
                         ),
                         stderr: Some(truncate_str(&combined_surface, 1024)),
+                        raw_stdout: combined_surface,
+                        raw_stderr: String::new(),
                     };
                 }
             }
             for needle in expect_not_contains {
                 let exp = interpolate(needle, ctx.vars);
                 if combined_surface.contains(&exp) {
-                    return ProbeOutcome::Fail {
+                    return ProbeOutcome::FailWithRaw {
                         summary: format!(
                             "rendered DOM/JS output on `{expanded_url}` contained forbidden `{exp}`"
                         ),
                         stderr: Some(truncate_str(&combined_surface, 1024)),
+                        raw_stdout: combined_surface,
+                        raw_stderr: String::new(),
                     };
                 }
             }
@@ -1164,9 +1246,11 @@ fn exec_tla(
         },
         Ok(out) => {
             if out.timed_out {
-                return ProbeOutcome::Fail {
+                return ProbeOutcome::FailWithRaw {
                     summary: format!("TLC timed out after {} ms", timeout.as_millis()),
                     stderr: Some(excerpt(&out.stderr, &out.stdout)),
+                    raw_stdout: out.stdout,
+                    raw_stderr: out.stderr,
                 };
             }
             let combined = format!("{}\n{}", out.stdout, out.stderr);
@@ -1177,9 +1261,11 @@ fn exec_tla(
                     summary: format!("TLC verified `{spec_rel}` with zero errors"),
                 }
             } else {
-                ProbeOutcome::Fail {
+                ProbeOutcome::FailWithRaw {
                     summary: format!("TLC failed on `{spec_rel}` (exit {:?})", out.exit_code),
                     stderr: Some(excerpt(&out.stderr, &out.stdout)),
+                    raw_stdout: out.stdout,
+                    raw_stderr: out.stderr,
                 }
             }
         }
