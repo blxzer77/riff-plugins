@@ -1,6 +1,6 @@
 ---
 name: reviewing-code
-description: Reviews a code change for verified, high-signal defects it introduces. Use when checking a diff, PR, branch or staged changes for bugs, regressions, security or project-rule violations, or if it's safe to merge. Not for applying fixes or review comments, whole-repo audits, adding tests or designs.
+description: Reviews changes for verified defects. Use when checking a diff, PR, branch, or staged code for bugs, regressions, security, or merge safety. Not for fixing, repo audits, or designs.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"

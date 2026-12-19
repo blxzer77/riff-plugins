@@ -1,6 +1,6 @@
 ---
 name: evaluating-skills
-description: Evaluates Agent Skills with static review, trigger tests and with/without benchmarks, then improves them. Use when testing, benchmarking or reviewing a skill, comparing its versions, tuning its triggering, or asking if it helps or is worth its tokens. Not for writing a new skill (authoring-skills).
+description: Evaluates Agent Skills via review, trigger tests, and benchmarks. Use when testing, benchmarking, comparing versions, or tuning triggers/value. Not for authoring-skills.
 license: Apache-2.0
 metadata:
   verified-on: "2026-11-16"

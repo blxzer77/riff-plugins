@@ -1,6 +1,6 @@
 ---
 name: fanning-out-work
-description: "Splits work into independent slices or competing attempts, runs them in parallel or in turn, and merges one report you can trust. Use when checking many packages, files, patches, commits or services, or racing alternatives to pick one. Not for a single change, or debugging one failure."
+description: Fans out independent slices or competing attempts into one report. Use when checking many packages, files, PRs, commits, or services, or racing options. Not for single edits.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"

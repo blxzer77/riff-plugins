@@ -1,6 +1,6 @@
 ---
 name: authoring-skills
-description: Creates and revises Agent Skills (scope, frontmatter, body, references, scripts, evals). Use when writing a skill, turning a workflow or recurring correction into one, restructuring or shortening a skill, or fixing a description that doesn't trigger. Not for measuring a skill (evaluating-skills).
+description: Creates and revises Agent Skills. Use when writing a skill, turning workflows/corrections into one, trimming a skill, or fixing triggers. Not for evaluating-skills.
 license: Apache-2.0
 metadata:
   verified-on: "2026-11-16"

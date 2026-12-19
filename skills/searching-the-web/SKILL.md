@@ -1,6 +1,6 @@
 ---
 name: searching-the-web
-description: "Searches the web and reads pages with the riff command, citing only what was actually read. Use when a task needs current or external information: docs, release notes, error messages, versions, prices, or a given URL. Not for searching the local codebase or files."
+description: Searches the web and reads pages via riff, citing read sources. Use when needing current external info (docs, releases, errors, versions, prices, CVEs, URLs). Not for local files.
 license: Apache-2.0
 compatibility: Requires the riff command on PATH, configured in ~/.riff/config.json.
 metadata:

@@ -6,10 +6,12 @@
 //! hosts (`claude`, `codex`, `pi`, `agy`) strictly read-only without mutating disk.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use riff_core::home::ConfigError;
 
@@ -193,8 +195,9 @@ pub fn collect_report() -> DoctorReport {
         },
     });
 
-    // 3. Global prompt shadowing, duplicate-skill, and global delivery-gate diagnostics
-    let user_home = user_home_dir();
+    // 3. Global prompt shadowing, per-host duplicate-skill matrix, and delivery-gate diagnostics
+    let host_env = crate::setup::HostEnv::from_process();
+    let user_home = host_env.home.clone().or_else(user_home_dir);
     if let Some(ref uhome) = user_home {
         let shadows = detect_prompt_shadowing(uhome);
         checks.push(DoctorCheck {
@@ -212,26 +215,14 @@ pub fn collect_report() -> DoctorReport {
             },
         });
 
-        let dupes = detect_duplicate_skills(uhome);
+        let cwd = std::env::current_dir().ok();
+        let host_dupes = detect_duplicate_skills_by_host(&host_env, cwd.as_deref());
         checks.push(DoctorCheck {
             category: "hosts",
             name: "skill_duplicates".into(),
-            ok: dupes.is_empty(),
+            ok: host_dupes.is_empty(),
             required: false,
-            detail: if dupes.is_empty() {
-                "no duplicate skills across `.agents/skills` and plugin caches".into()
-            } else {
-                format!(
-                    "{} double-loaded skill(s): {}",
-                    dupes.len(),
-                    dupes
-                        .iter()
-                        .take(5)
-                        .map(|(name, srcs)| format!("{name} ({})", srcs.join(" & ")))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )
-            },
+            detail: format_duplicate_skills_detail(&host_dupes),
         });
     }
 
@@ -258,7 +249,6 @@ pub fn collect_report() -> DoctorReport {
         });
     }
 
-    let host_env = crate::setup::HostEnv::from_process();
     checks.extend(collect_global_wiring_checks(&host_env, &detected_bins));
 
     let healthy = checks.iter().all(|c| !c.required || c.ok);
@@ -428,55 +418,386 @@ fn detect_prompt_shadowing(user_home: &Path) -> Vec<String> {
     shadows
 }
 
-fn detect_duplicate_skills(user_home: &Path) -> Vec<(String, Vec<String>)> {
-    let mut skill_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillDuplicate {
+    name: String,
+    sources: Vec<String>,
+    wasted_desc_chars: usize,
+}
 
-    // 1. Generic `.agents/skills` (user-level and current working directory)
-    record_skills_under(
-        &user_home.join(".agents/skills"),
-        "~/.agents/skills",
-        &mut skill_sources,
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        record_skills_under(
-            &cwd.join(".agents/skills"),
-            ".agents/skills",
-            &mut skill_sources,
-        );
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostSkillDuplicates {
+    host: &'static str,
+    duplicates: Vec<SkillDuplicate>,
+    total_duplicate_desc_chars: usize,
+    estimated_wasted_tokens: usize,
+    remediation_hint: String,
+}
 
-    // 2. Antigravity plugins (`~/.gemini/config/plugins/<plugin>/skills`)
-    let ag_plugins = user_home.join(".gemini/config/plugins");
-    if let Ok(entries) = std::fs::read_dir(&ag_plugins) {
-        for entry in entries.flatten() {
-            let skills_dir = entry.path().join("skills");
-            let label = format!("antigravity:{}", entry.file_name().to_string_lossy());
-            record_skills_under(&skills_dir, &label, &mut skill_sources);
+#[derive(Default)]
+struct HostSkillCollector {
+    seen_roots: BTreeSet<PathBuf>,
+    // skill_name -> source_label -> desc_chars
+    skills: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl HostSkillCollector {
+    fn record_skills_dir(&mut self, dir: &Path, source_label: &str) {
+        if !dir.is_dir() {
+            return;
+        }
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !self.seen_roots.insert(canon) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            let Some(fname) = path.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if fname == "evals" || fname.starts_with('.') {
+                continue;
+            }
+            let skill_md = path.join("SKILL.md");
+            if skill_md.is_file() {
+                let desc_chars = extract_skill_description_chars(&skill_md);
+                self.skills
+                    .entry(fname.to_string())
+                    .or_default()
+                    .entry(source_label.to_string())
+                    .or_insert(desc_chars);
+            }
         }
     }
 
-    // 3. Claude Code plugin cache (`~/.claude/plugins/cache/<mkt>/<plugin>/<ver>/skills`)
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home.join(".claude"));
-    let cache_root = claude_dir.join("plugins/cache");
-    if let Ok(mkts) = std::fs::read_dir(&cache_root) {
-        for mkt in mkts.flatten() {
-            if let Ok(plugs) = std::fs::read_dir(mkt.path()) {
-                for plug in plugs.flatten() {
-                    if let Ok(vers) = std::fs::read_dir(plug.path()) {
-                        for ver in vers.flatten() {
-                            let label = format!(
-                                "claude-plugin:{}/{}",
-                                mkt.file_name().to_string_lossy(),
-                                plug.file_name().to_string_lossy()
-                            );
-                            record_skills_under(
-                                &ver.path().join("skills"),
-                                &label,
-                                &mut skill_sources,
-                            );
+    fn record_skill_or_dir(&mut self, path: &Path, source_label: &str) {
+        if !path.is_dir() {
+            return;
+        }
+        let skill_md = path.join("SKILL.md");
+        if skill_md.is_file() {
+            let Some(fname) = path.file_name().and_then(OsStr::to_str) else {
+                return;
+            };
+            if fname == "evals" || fname.starts_with('.') {
+                return;
+            }
+            let desc_chars = extract_skill_description_chars(&skill_md);
+            self.skills
+                .entry(fname.to_string())
+                .or_default()
+                .entry(source_label.to_string())
+                .or_insert(desc_chars);
+        } else {
+            self.record_skills_dir(path, source_label);
+        }
+    }
+
+    fn into_host_duplicates(self, host: &'static str) -> Option<HostSkillDuplicates> {
+        let mut duplicates = Vec::new();
+        let mut total_duplicate_desc_chars = 0usize;
+        let mut pair_counts: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+
+        for (name, srcs) in self.skills {
+            if srcs.len() <= 1 {
+                continue;
+            }
+            let sources: Vec<String> = srcs.keys().cloned().collect();
+            let mut lens: Vec<usize> = srcs.values().copied().collect();
+            lens.sort_unstable();
+            // Keep one loaded copy; every additional copy wastes its description tokens per turn.
+            let wasted_desc_chars: usize = lens.iter().skip(1).sum();
+            total_duplicate_desc_chars =
+                total_duplicate_desc_chars.saturating_add(wasted_desc_chars);
+            *pair_counts.entry(sources.clone()).or_insert(0) += 1;
+            duplicates.push(SkillDuplicate {
+                name,
+                sources,
+                wasted_desc_chars,
+            });
+        }
+
+        if duplicates.is_empty() {
+            return None;
+        }
+
+        let dominant_pair = pair_counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(pair, _)| pair)
+            .unwrap_or_default();
+        let remediation_hint = build_remediation_hint(host, &dominant_pair);
+        Some(HostSkillDuplicates {
+            host,
+            duplicates,
+            total_duplicate_desc_chars,
+            estimated_wasted_tokens: total_duplicate_desc_chars / 4,
+            remediation_hint,
+        })
+    }
+}
+
+fn detect_duplicate_skills_by_host(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Vec<HostSkillDuplicates> {
+    let mut results = Vec::new();
+    if let Some(d) = scan_antigravity_duplicates(env, cwd) {
+        results.push(d);
+    }
+    if let Some(d) = scan_claude_duplicates(env, cwd) {
+        results.push(d);
+    }
+    if let Some(d) = scan_codex_duplicates(env, cwd) {
+        results.push(d);
+    }
+    if let Some(d) = scan_pi_duplicates(env) {
+        results.push(d);
+    }
+    results
+}
+
+fn scan_antigravity_duplicates(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    if let Some(home) = env.home.as_deref() {
+        col.record_skills_dir(&home.join(".agents/skills"), "~/.agents/skills");
+    }
+    if let Some(cwd) = cwd {
+        let local = cwd.join(".agents/skills");
+        if !path_has_evals_component(cwd) {
+            col.record_skills_dir(&local, ".agents/skills");
+        }
+    }
+    if let Some(ag_dir) = env.antigravity_dir() {
+        let plugins_dir = ag_dir.join("config/plugins");
+        if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+            let mut plugins: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            plugins.sort();
+            for pdir in plugins {
+                let Some(pname) = pdir.file_name().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                if pname == "evals" || pname.starts_with('.') {
+                    continue;
+                }
+                let skills_dir = pdir.join("skills");
+                let label = format!("antigravity:{pname}");
+                col.record_skills_dir(&skills_dir, &label);
+            }
+        }
+    }
+    col.into_host_duplicates("antigravity")
+}
+
+fn scan_claude_duplicates(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    if let Some(claude_dir) = env.claude_dir() {
+        col.record_skills_dir(&claude_dir.join("skills"), "~/.claude/skills");
+        scan_claude_enabled_plugins(&claude_dir, cwd, &mut col);
+    }
+    if let Some(cwd) = cwd
+        && !path_has_evals_component(cwd)
+    {
+        col.record_skills_dir(&cwd.join(".claude/skills"), ".claude/skills");
+    }
+    if let Some(home) = env.home.as_deref() {
+        col.record_skills_dir(&home.join(".agents/skills"), "~/.agents/skills");
+    }
+    col.into_host_duplicates("claude-code")
+}
+
+fn scan_claude_enabled_plugins(
+    claude_dir: &Path,
+    cwd: Option<&Path>,
+    col: &mut HostSkillCollector,
+) {
+    let settings_path = claude_dir.join("settings.json");
+    let Some(settings) = read_json_silent(&settings_path) else {
+        return;
+    };
+    let Some(enabled_map) = settings.get("enabledPlugins").and_then(Value::as_object) else {
+        return;
+    };
+    let enabled_keys: BTreeSet<&str> = enabled_map
+        .iter()
+        .filter_map(|(k, v)| (v.as_bool() == Some(true)).then_some(k.as_str()))
+        .collect();
+    if enabled_keys.is_empty() {
+        return;
+    }
+
+    let installed_doc = read_json_silent(&claude_dir.join("plugins/installed_plugins.json"));
+    let installed_plugins = installed_doc
+        .as_ref()
+        .and_then(|d| d.get("plugins"))
+        .and_then(Value::as_object);
+
+    for plugin_key in enabled_keys {
+        let Some((plugin_name, marketplace)) = plugin_key.split_once('@') else {
+            continue;
+        };
+        let label = format!("claude-plugin:{plugin_key}");
+        let mut matched_installed = false;
+
+        if let Some(entries) = installed_plugins
+            .and_then(|m| m.get(plugin_key))
+            .and_then(Value::as_array)
+        {
+            for entry in entries {
+                if let Some(scope) = entry.get("scope").and_then(Value::as_str)
+                    && scope == "project"
+                {
+                    let matches_cwd = entry
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pp| cwd_matches_project(cwd, Path::new(pp)));
+                    if !matches_cwd {
+                        continue;
+                    }
+                }
+
+                let install_root = entry
+                    .get("installPath")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .or_else(|| {
+                        entry
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .filter(|v| !v.is_empty())
+                            .map(|ver| {
+                                claude_dir
+                                    .join("plugins/cache")
+                                    .join(marketplace)
+                                    .join(plugin_name)
+                                    .join(ver)
+                            })
+                            .filter(|p| p.is_dir())
+                    });
+
+                if let Some(root) = install_root {
+                    matched_installed = true;
+                    let declared = entry
+                        .get("entryDeclarations")
+                        .and_then(|d| d.get("skills"))
+                        .and_then(Value::as_array);
+                    if let Some(skill_paths) = declared
+                        && !skill_paths.is_empty()
+                    {
+                        for raw in skill_paths.iter().filter_map(Value::as_str) {
+                            if let Some(resolved) = resolve_safe_relative(&root, raw) {
+                                col.record_skill_or_dir(&resolved, &label);
+                            }
+                        }
+                    } else {
+                        col.record_skills_dir(&root.join("skills"), &label);
+                    }
+                }
+            }
+        }
+
+        // Fallback if installed_plugins.json has no matching entry for this enabled plugin:
+        // scan ONLY the single latest cached version dir, never all historical cache versions.
+        if !matched_installed {
+            let plugin_cache = claude_dir
+                .join("plugins/cache")
+                .join(marketplace)
+                .join(plugin_name);
+            if let Some(latest_ver) = latest_subdir(&plugin_cache) {
+                col.record_skills_dir(&latest_ver.join("skills"), &label);
+            }
+        }
+    }
+}
+
+fn scan_codex_duplicates(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    if let Some(codex_dir) = env.codex_dir() {
+        let label = if env.codex_home.is_some() {
+            "$CODEX_HOME/skills"
+        } else {
+            "~/.codex/skills"
+        };
+        col.record_skills_dir(&codex_dir.join("skills"), label);
+    }
+    if let Some(home) = env.home.as_deref() {
+        col.record_skills_dir(&home.join(".agents/skills"), "~/.agents/skills");
+    }
+    if let Some(cwd) = cwd
+        && !path_has_evals_component(cwd)
+    {
+        col.record_skills_dir(&cwd.join(".agents/skills"), ".agents/skills");
+    }
+    col.into_host_duplicates("codex")
+}
+
+fn scan_pi_duplicates(env: &crate::setup::HostEnv) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    let pi_dir = env.pi_dir()?;
+    let skills_label = if env.pi_agent_dir.is_some() {
+        "$PI_CODING_AGENT_DIR/skills"
+    } else {
+        "~/.pi/agent/skills"
+    };
+    col.record_skills_dir(&pi_dir.join("skills"), skills_label);
+
+    let git_dir = pi_dir.join("git");
+    if let Ok(hosts) = std::fs::read_dir(&git_dir) {
+        let mut host_dirs: Vec<PathBuf> = hosts.flatten().map(|e| e.path()).collect();
+        host_dirs.sort();
+        for host in host_dirs {
+            let Ok(owners) = std::fs::read_dir(&host) else {
+                continue;
+            };
+            let mut owner_dirs: Vec<PathBuf> = owners.flatten().map(|e| e.path()).collect();
+            owner_dirs.sort();
+            for owner in owner_dirs {
+                let Some(owner_name) = owner.file_name().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                let Ok(repos) = std::fs::read_dir(&owner) else {
+                    continue;
+                };
+                let mut repo_dirs: Vec<PathBuf> = repos.flatten().map(|e| e.path()).collect();
+                repo_dirs.sort();
+                for repo in repo_dirs {
+                    let Some(repo_name) = repo.file_name().and_then(OsStr::to_str) else {
+                        continue;
+                    };
+                    let pkg_json = repo.join("package.json");
+                    let Some(doc) = read_json_silent(&pkg_json) else {
+                        continue;
+                    };
+                    let Some(pi_skills) = doc.get("pi").and_then(|p| p.get("skills")) else {
+                        continue;
+                    };
+                    let declared: Vec<&str> = match pi_skills {
+                        Value::String(s) => vec![s.as_str()],
+                        Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                        _ => Vec::new(),
+                    };
+                    let label = format!("pi-pkg:{owner_name}/{repo_name}");
+                    for raw in declared {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('!') {
+                            continue;
+                        }
+                        if let Some(resolved) = resolve_safe_relative(&repo, trimmed) {
+                            col.record_skill_or_dir(&resolved, &label);
                         }
                     }
                 }
@@ -484,30 +805,229 @@ fn detect_duplicate_skills(user_home: &Path) -> Vec<(String, Vec<String>)> {
         }
     }
 
-    skill_sources
-        .into_iter()
-        .filter(|(_, srcs)| srcs.len() > 1)
-        .map(|(name, srcs)| (name, srcs.into_iter().collect()))
-        .collect()
+    col.into_host_duplicates("pi")
 }
 
-fn record_skills_under(
-    dir: &Path,
-    source_label: &str,
-    out: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.join("SKILL.md").is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            out.entry(name)
-                .or_default()
-                .insert(source_label.to_string());
+fn format_duplicate_skills_detail(host_dupes: &[HostSkillDuplicates]) -> String {
+    if host_dupes.is_empty() {
+        return "no same-host duplicate skills across antigravity, claude-code, codex, pi".into();
+    }
+    host_dupes
+        .iter()
+        .map(|h| {
+            let sample_names = h
+                .duplicates
+                .iter()
+                .take(3)
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut pair_set = BTreeSet::new();
+            for d in &h.duplicates {
+                pair_set.insert(d.sources.join(" & "));
+            }
+            let pairs = pair_set.into_iter().take(2).collect::<Vec<_>>().join("; ");
+            format!(
+                "{}: {} duplicate(s) (~{} tok/turn; {}; e.g. {}; hint: {})",
+                h.host,
+                h.duplicates.len(),
+                h.estimated_wasted_tokens,
+                pairs,
+                sample_names,
+                h.remediation_hint
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn build_remediation_hint(host: &str, sources: &[String]) -> String {
+    let has = |needle: &str| sources.iter().any(|s| s == needle);
+    match host {
+        "antigravity" => {
+            if let Some(plugin) = sources.iter().find_map(|s| s.strip_prefix("antigravity:"))
+                && has("~/.agents/skills")
+            {
+                return format!(
+                    "unlink duplicates in ~/.agents/skills or disable ~/.gemini/config/plugins/{plugin}"
+                );
+            }
+            if has("~/.agents/skills") && has(".agents/skills") {
+                return "remove duplicate skills from .agents/skills or ~/.agents/skills".into();
+            }
+            "unlink or disable one duplicate directory under ~/.agents/skills or ~/.gemini/config/plugins/".into()
+        }
+        "claude-code" => {
+            if let Some(plugin) = sources
+                .iter()
+                .find_map(|s| s.strip_prefix("claude-plugin:"))
+            {
+                return format!(
+                    "unlink duplicate dir or disable `{plugin}` in ~/.claude/settings.json"
+                );
+            }
+            "unlink duplicates in ~/.claude/skills, .claude/skills, or ~/.agents/skills".into()
+        }
+        "codex" => {
+            "unlink duplicate skills in ~/.codex/skills, ~/.agents/skills, or .agents/skills".into()
+        }
+        "pi" => {
+            if let Some(pkg) = sources.iter().find_map(|s| s.strip_prefix("pi-pkg:")) {
+                return format!(
+                    "unlink duplicates in ~/.pi/agent/skills or uninstall pi package `{pkg}`"
+                );
+            }
+            "unlink duplicate skills in ~/.pi/agent/skills or pi git packages".into()
+        }
+        _ => "unlink or disable one of the duplicate skill directories".into(),
+    }
+}
+
+fn read_json_silent(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn path_has_evals_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(s) if s == OsStr::new("evals")))
+}
+
+fn resolve_safe_relative(base: &Path, raw: &str) -> Option<PathBuf> {
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg == OsStr::new("evals") {
+                    return None;
+                }
+                clean.push(seg);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
+    Some(base.join(clean))
+}
+
+fn cwd_matches_project(cwd: Option<&Path>, project_path: &Path) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let c = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let p = std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    c.starts_with(p)
+}
+
+fn latest_subdir(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut dirs: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == "evals" || name.starts_with('.') {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, name, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    dirs.pop().map(|(_, _, p)| p)
+}
+
+fn extract_skill_description_chars(skill_md: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(skill_md) else {
+        return 0;
+    };
+    let text = text.replace("\r\n", "\n");
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return 0;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return 0;
+    };
+    let fm = &rest[..end];
+    let lines: Vec<&str> = fm.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(after) = line.strip_prefix("description:") {
+            let trimmed = after.trim();
+            if matches!(trimmed, "" | ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                let mut parts = Vec::new();
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i];
+                    if next.starts_with(' ') || next.starts_with('\t') {
+                        let t = next.trim();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                        i += 1;
+                    } else if next.trim().is_empty() {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return normalize_ws_char_count(&parts.join(" "));
+            }
+            let mut raw = trimmed.to_string();
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    raw.push(' ');
+                    raw.push_str(next.trim());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let unquoted = strip_yaml_quotes(raw.trim());
+            return normalize_ws_char_count(&unquoted);
+        }
+        i += 1;
+    }
+    0
+}
+
+fn strip_yaml_quotes(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_ws_char_count(s: &str) -> usize {
+    let mut chars = 0usize;
+    let mut first = true;
+    for word in s.split_whitespace() {
+        if !first {
+            chars += 1;
+        }
+        chars += word.chars().count();
+        first = false;
+    }
+    chars
 }
 
 fn which(binary: &str) -> Option<PathBuf> {
@@ -542,8 +1062,18 @@ mod tests {
     use super::*;
     use riff_core::test_env::{TEST_ENV_LOCK, scratch_dir};
 
+    fn write_skill(dir: &Path, name: &str, desc: &str) {
+        let p = dir.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: \"{desc}\"\n---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn doctor_detects_prompt_shadowing_and_duplicate_skills_without_mutating_disk() {
+    fn doctor_detects_prompt_shadowing_and_same_host_duplicate_skills_with_token_estimate() {
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -556,21 +1086,17 @@ mod tests {
         std::fs::create_dir_all(fake_home.join(".gemini")).unwrap();
         std::fs::write(fake_home.join(".gemini/GEMINI.md"), "# shadow\n").unwrap();
 
-        std::fs::create_dir_all(fake_home.join(".agents/skills/verifying-changes")).unwrap();
-        std::fs::write(
-            fake_home.join(".agents/skills/verifying-changes/SKILL.md"),
-            "---\nname: verifying-changes\n---\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(
-            fake_home.join(".gemini/config/plugins/riff-web/skills/verifying-changes"),
-        )
-        .unwrap();
-        std::fs::write(
-            fake_home.join(".gemini/config/plugins/riff-web/skills/verifying-changes/SKILL.md"),
-            "---\nname: verifying-changes\n---\n",
-        )
-        .unwrap();
+        let desc = "A".repeat(160);
+        write_skill(
+            &fake_home.join(".agents/skills"),
+            "verifying-changes",
+            &desc,
+        );
+        write_skill(
+            &fake_home.join(".gemini/config/plugins/riff-web/skills"),
+            "verifying-changes",
+            &desc,
+        );
 
         let shadows = detect_prompt_shadowing(&fake_home);
         assert!(
@@ -578,13 +1104,241 @@ mod tests {
             "{shadows:?}"
         );
 
-        let dupes = detect_duplicate_skills(&fake_home);
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let dupes = detect_duplicate_skills_by_host(&env, None);
+        assert_eq!(dupes.len(), 1, "{dupes:?}");
+        assert_eq!(dupes[0].host, "antigravity");
+        assert_eq!(dupes[0].duplicates.len(), 1);
+        assert_eq!(dupes[0].duplicates[0].name, "verifying-changes");
+        assert_eq!(dupes[0].total_duplicate_desc_chars, 160);
+        assert_eq!(dupes[0].estimated_wasted_tokens, 40);
+        let detail = format_duplicate_skills_detail(&dupes);
+        assert!(detail.contains("antigravity:"), "{detail}");
+        assert!(detail.contains("~40 tok/turn"), "{detail}");
+        assert!(detail.contains("hint:"), "{detail}");
         assert!(
-            dupes
-                .iter()
-                .any(|(name, srcs)| name == "verifying-changes" && srcs.len() >= 2),
-            "{dupes:?}"
+            detail.contains("~/.gemini/config/plugins/riff-web"),
+            "{detail}"
         );
+    }
+
+    #[test]
+    fn doctor_does_not_flag_cross_host_plugins_as_duplicates() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = scratch_dir("doctor-cross-host");
+        let _cleanup = Cleanup(fake_home.clone());
+
+        // Same skill installed once per host across Antigravity, Claude Code, Codex, and Pi.
+        write_skill(
+            &fake_home.join(".gemini/config/plugins/riff-web/skills"),
+            "verifying-changes",
+            "Verifies changes for Antigravity.",
+        );
+        let claude_ver = fake_home.join(".claude/plugins/cache/riff-plugins/riff/v2");
+        write_skill(
+            &claude_ver.join("skills"),
+            "verifying-changes",
+            "Verifies changes for Claude Code.",
+        );
+        std::fs::create_dir_all(fake_home.join(".claude/plugins")).unwrap();
+        std::fs::write(
+            fake_home.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"riff@riff-plugins":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake_home.join(".claude/plugins/installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "riff@riff-plugins": [{
+                        "scope": "user",
+                        "installPath": claude_ver,
+                        "version": "v2"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_skill(
+            &fake_home.join(".codex/skills"),
+            "verifying-changes",
+            "Verifies changes for Codex.",
+        );
+        let pi_repo = fake_home.join(".pi/agent/git/github.com/blxzer77/riff-plugins");
+        write_skill(
+            &pi_repo.join("skills"),
+            "verifying-changes",
+            "Verifies changes for Pi.",
+        );
+        // Also place an evals/ fixture skill inside Antigravity & Pi repos -> must be ignored!
+        write_skill(
+            &pi_repo.join("evals/creating-verification-harnesses/files/demo/.agents/skills"),
+            "verifying-changes",
+            "Eval fixture",
+        );
+        std::fs::write(
+            pi_repo.join("package.json"),
+            r#"{"name":"riff-plugins","pi":{"skills":["./skills","./evals/creating-verification-harnesses/files/demo/.agents/skills"]}}"#,
+        )
+        .unwrap();
+
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let dupes = detect_duplicate_skills_by_host(&env, None);
+        assert!(
+            dupes.is_empty(),
+            "cross-host plugin installs must never be flagged as duplicates: {dupes:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_ignores_disabled_and_historical_claude_cache_versions() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = scratch_dir("doctor-claude-cache");
+        let _cleanup = Cleanup(fake_home.clone());
+
+        // User has `legacy-skill` in ~/.agents/skills.
+        write_skill(
+            &fake_home.join(".agents/skills"),
+            "legacy-skill",
+            "Active in ~/.agents/skills.",
+        );
+        // Historical cache v1 had `legacy-skill`, current enabled v2 removed it.
+        let v1 = fake_home.join(".claude/plugins/cache/mkt/pkg/v1");
+        let v2 = fake_home.join(".claude/plugins/cache/mkt/pkg/v2");
+        write_skill(&v1.join("skills"), "legacy-skill", "Old v1 copy.");
+        write_skill(&v2.join("skills"), "current-skill", "Current v2 skill.");
+        // Another plugin has `legacy-skill`, but is disabled in enabledPlugins.
+        let disabled_v1 = fake_home.join(".claude/plugins/cache/mkt/disabled-pkg/v1");
+        write_skill(
+            &disabled_v1.join("skills"),
+            "legacy-skill",
+            "Disabled copy.",
+        );
+
+        std::fs::create_dir_all(fake_home.join(".claude/plugins")).unwrap();
+        std::fs::write(
+            fake_home.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"pkg@mkt":true,"disabled-pkg@mkt":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake_home.join(".claude/plugins/installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "pkg@mkt": [{"scope": "user", "installPath": v2, "version": "v2"}],
+                    "disabled-pkg@mkt": [{"scope": "user", "installPath": disabled_v1, "version": "v1"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let dupes = detect_duplicate_skills_by_host(&env, None);
+        assert!(
+            dupes.is_empty(),
+            "historical v1 and disabled plugins must not trigger duplicates: {dupes:?}"
+        );
+
+        // Now add `current-skill` to ~/.agents/skills -> real same-host Claude duplicate!
+        write_skill(
+            &fake_home.join(".agents/skills"),
+            "current-skill",
+            &"B".repeat(120),
+        );
+        let dupes2 = detect_duplicate_skills_by_host(&env, None);
+        assert_eq!(dupes2.len(), 1, "{dupes2:?}");
+        assert_eq!(dupes2[0].host, "claude-code");
+        assert_eq!(dupes2[0].duplicates[0].name, "current-skill");
+        assert!(dupes2[0].remediation_hint.contains("pkg@mkt"), "{dupes2:?}");
+    }
+
+    #[test]
+    fn doctor_detects_codex_and_pi_same_host_duplicates_and_multiline_descriptions() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fake_home = scratch_dir("doctor-codex-pi");
+        let _cleanup = Cleanup(fake_home.clone());
+
+        // Codex duplicate between $CODEX_HOME/skills and ~/.agents/skills.
+        let codex_home = fake_home.join("custom-codex");
+        write_skill(&codex_home.join("skills"), "shared-codex", &"C".repeat(80));
+        write_skill(
+            &fake_home.join(".agents/skills"),
+            "shared-codex",
+            &"C".repeat(80),
+        );
+
+        // Pi duplicate between ~/.pi/agent/skills and a git package's package.json,
+        // using a YAML folded block scalar description.
+        let pi_skill_dir = fake_home.join(".pi/agent/skills/shared-pi");
+        std::fs::create_dir_all(&pi_skill_dir).unwrap();
+        std::fs::write(
+            pi_skill_dir.join("SKILL.md"),
+            "---\nname: shared-pi\ndescription: >-\n  Handles multi-line\n  YAML descriptions.\n---\n",
+        )
+        .unwrap();
+        let pi_repo = fake_home.join(".pi/agent/git/github.com/org/pkg");
+        write_skill(
+            &pi_repo.join("skills"),
+            "shared-pi",
+            "Handles multi-line YAML descriptions.",
+        );
+        std::fs::write(
+            pi_repo.join("package.json"),
+            r#"{"name":"pkg","pi":{"skills":["./skills"]}}"#,
+        )
+        .unwrap();
+
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: Some(codex_home),
+            pi_agent_dir: None,
+        };
+        let dupes = detect_duplicate_skills_by_host(&env, None);
+        assert_eq!(dupes.len(), 2, "{dupes:?}");
+        assert_eq!(dupes[0].host, "codex");
+        assert_eq!(dupes[0].estimated_wasted_tokens, 20);
+        assert_eq!(dupes[1].host, "pi");
+        assert_eq!(dupes[1].duplicates[0].name, "shared-pi");
+        assert_eq!(dupes[1].total_duplicate_desc_chars, 37);
+        assert!(dupes[1].remediation_hint.contains("org/pkg"), "{dupes:?}");
     }
 
     #[test]

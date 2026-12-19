@@ -316,9 +316,14 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                         .get("verdict")
                         .and_then(Value::as_str)
                         .is_some_and(|v| v != "PASS");
-                    let text = serde_json::from_value(receipt_val.clone())
-                        .map(|r| riff_verify::cli::render_receipt_markdown(&r))
-                        .unwrap_or_else(|_| receipt_val.to_string());
+                    let text = if !is_err {
+                        summarize_verify_run_pass(&receipt_val)
+                    } else {
+                        let rendered = serde_json::from_value(receipt_val.clone())
+                            .map(|r| riff_verify::cli::render_receipt_markdown(&r))
+                            .unwrap_or_else(|_| summarize_verify_run_pass(&receipt_val));
+                        truncate_bytes(&rendered, 3_500)
+                    };
                     json!({
                         "content": [{ "type": "text", "text": text }],
                         "structuredContent": receipt_val,
@@ -330,15 +335,24 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
         }
         "verify_status" => {
             let cwd = arg_cwd(args);
+            let verbose = args
+                .get("verbose")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match riff_verify::cli::mcp_verify_status(&cwd) {
-                Ok(val) => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                    }],
-                    "structuredContent": val,
-                    "isError": false,
-                }),
+                Ok(val) => {
+                    let text = summarize_verify_status(&val, verbose);
+                    let structured = if verbose {
+                        val
+                    } else {
+                        compact_verify_status(&val)
+                    };
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": structured,
+                        "isError": false,
+                    })
+                }
                 Err(err) => tool_error(&err),
             }
         }
@@ -347,11 +361,9 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             match riff_verify::cli::mcp_contract_check(&cwd) {
                 Ok(val) => {
                     let passed = val.get("passed").and_then(Value::as_bool).unwrap_or(true);
+                    let text = summarize_contract_check(&val);
                     json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                        }],
+                        "content": [{ "type": "text", "text": text }],
                         "structuredContent": val,
                         "isError": !passed,
                     })
@@ -361,12 +373,10 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
         }
         "doctor" => {
             let report = crate::doctor::collect_report();
+            let text = summarize_doctor(&report);
             match serde_json::to_value(&report) {
                 Ok(val) => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                    }],
+                    "content": [{ "type": "text", "text": text }],
                     "structuredContent": val,
                     "isError": !report.healthy,
                 }),
@@ -381,14 +391,14 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             let cwd_buf = arg_cwd(args);
             let filter = workspace_only.then_some(cwd_buf.as_path());
             match riff_verify::cli::mcp_insights(filter) {
-                Ok(val) => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                    }],
-                    "structuredContent": val,
-                    "isError": false,
-                }),
+                Ok(val) => {
+                    let text = summarize_insights(&val);
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": val,
+                        "isError": false,
+                    })
+                }
                 Err(err) => tool_error(&err),
             }
         }
@@ -508,82 +518,420 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
+#[derive(Default)]
+struct ProbeCounts {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    failed_ids: Vec<String>,
+}
+
+fn count_probes(receipt: Option<&Value>) -> ProbeCounts {
+    let mut counts = ProbeCounts::default();
+    let Some(probes) = receipt
+        .and_then(|r| r.get("probes"))
+        .and_then(Value::as_array)
+    else {
+        return counts;
+    };
+    for p in probes {
+        let skipped = p.get("skipped").and_then(Value::as_bool).unwrap_or(false);
+        let blocked = p.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+        let passed = p.get("passed").and_then(Value::as_bool).unwrap_or(false);
+        if skipped {
+            counts.skipped += 1;
+        } else if passed && !blocked {
+            counts.passed += 1;
+        } else {
+            counts.failed += 1;
+            if counts.failed_ids.len() < 10
+                && let Some(id) = p.get("id").and_then(Value::as_str)
+            {
+                counts.failed_ids.push(id.to_string());
+            }
+        }
+    }
+    counts
+}
+
+fn short_digest(digest: &str) -> &str {
+    let hex = digest
+        .strip_prefix("ws-sha256:")
+        .or_else(|| digest.strip_prefix("sha256:"))
+        .unwrap_or(digest);
+    let end = hex
+        .char_indices()
+        .nth(12)
+        .map(|(i, _)| i)
+        .unwrap_or(hex.len());
+    &hex[..end]
+}
+
+fn compact_verify_status(val: &Value) -> Value {
+    let latest = val.get("latestReceipt").filter(|v| !v.is_null());
+    let counts = count_probes(latest);
+    let changed_path_count = val
+        .get("changedPaths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    let mut out = serde_json::Map::new();
+    for key in [
+        "workspaceRoot",
+        "workspaceDigest",
+        "harnessPresent",
+        "harnessTrusted",
+        "harnessTrustError",
+        "contractPresent",
+        "receiptFresh",
+        "receiptError",
+    ] {
+        if let Some(v) = val.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    out.insert("changedPathCount".into(), json!(changed_path_count));
+    if let Some(rec) = latest {
+        if let Some(verdict) = rec.get("verdict") {
+            out.insert("verdict".into(), verdict.clone());
+        }
+        if let Some(run_id) = rec.get("runId") {
+            out.insert("runId".into(), run_id.clone());
+        }
+        if let Some(duration_ms) = rec.get("durationMs") {
+            out.insert("durationMs".into(), duration_ms.clone());
+        }
+    } else {
+        out.insert("verdict".into(), Value::Null);
+    }
+    out.insert("passedProbes".into(), json!(counts.passed));
+    out.insert("failedProbes".into(), json!(counts.failed));
+    out.insert("skippedProbes".into(), json!(counts.skipped));
+    out.insert("failedProbeIds".into(), json!(counts.failed_ids));
+    Value::Object(out)
+}
+
+fn summarize_verify_status(val: &Value, verbose: bool) -> String {
+    let digest = val
+        .get("workspaceDigest")
+        .and_then(Value::as_str)
+        .map(short_digest)
+        .unwrap_or("unknown");
+    let harness_present = val
+        .get("harnessPresent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let harness_trusted = val
+        .get("harnessTrusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let contract_present = val
+        .get("contractPresent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fresh = val
+        .get("receiptFresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let changed = val
+        .get("changedPaths")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let latest = val.get("latestReceipt").filter(|v| !v.is_null());
+    let harness_state = if !harness_present {
+        "no harness"
+    } else if harness_trusted {
+        "harness trusted"
+    } else {
+        "harness UNTRUSTED"
+    };
+
+    let summary = if let Some(rec) = latest {
+        let verdict = rec
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN");
+        let dur = rec.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+        let counts = count_probes(Some(rec));
+        let mut s = format!(
+            "verify_status: {verdict} ({}, {} passed, {} failed, {} skipped, {dur}ms, digest {digest}, {changed} changed, {harness_state}{}).",
+            if fresh { "fresh" } else { "stale" },
+            counts.passed,
+            counts.failed,
+            counts.skipped,
+            if contract_present { ", contract" } else { "" }
+        );
+        if !counts.failed_ids.is_empty() {
+            s.push_str(&format!(" Failed: {}.", counts.failed_ids.join(", ")));
+        }
+        if !verbose {
+            s.push_str(" Use verbose:true for full probes.");
+        }
+        s
+    } else if let Some(err) = val.get("receiptError").and_then(Value::as_str) {
+        format!(
+            "verify_status: receipt error ({err}); digest {digest}, {changed} changed, {harness_state}."
+        )
+    } else {
+        format!(
+            "verify_status: no receipt (digest {digest}, {changed} changed, {harness_state}{}).",
+            if contract_present { ", contract" } else { "" }
+        )
+    };
+    truncate_chars(&summary, 400)
+}
+
+fn summarize_verify_run_pass(receipt_val: &Value) -> String {
+    let verdict = receipt_val
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("PASS");
+    let dur = receipt_val
+        .get("durationMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let digest = receipt_val
+        .get("workspaceDigest")
+        .and_then(Value::as_str)
+        .map(short_digest)
+        .unwrap_or("unknown");
+    let risk = receipt_val
+        .get("riskTier")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let counts = count_probes(Some(receipt_val));
+    truncate_chars(
+        &format!(
+            "verify_run: {verdict} ({} passed, {} skipped, {} failed, {dur}ms, digest {digest}, risk {risk}).",
+            counts.passed, counts.skipped, counts.failed
+        ),
+        400,
+    )
+}
+
+fn summarize_contract_check(val: &Value) -> String {
+    let present = val.get("present").and_then(Value::as_bool).unwrap_or(false);
+    if !present {
+        return "contract_check: none (.riff/contract.toml not present).".into();
+    }
+    let passed = val.get("passed").and_then(Value::as_bool).unwrap_or(false);
+    let locked = val.get("lockedSha256").is_some_and(|v| !v.is_null());
+    if passed {
+        return format!(
+            "contract_check: PASS (locked={}, 0 violations).",
+            if locked { "yes" } else { "no" }
+        );
+    }
+    let violations: Vec<&str> = val
+        .get("violations")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let weakening = val
+        .get("weakeningFindings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let sample = violations
+        .iter()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("; ");
+    let summary = if sample.is_empty() {
+        format!(
+            "contract_check: FAIL ({} violation(s), {weakening} weakening finding(s)).",
+            violations.len()
+        )
+    } else {
+        format!(
+            "contract_check: FAIL ({} violation(s), {weakening} weakening): {sample}",
+            violations.len()
+        )
+    };
+    truncate_chars(&summary, 400)
+}
+
+fn summarize_doctor(report: &crate::doctor::DoctorReport) -> String {
+    let total = report.checks.len();
+    let ok_count = report.checks.iter().filter(|c| c.ok).count();
+    let status = if report.healthy {
+        "healthy"
+    } else {
+        "UNHEALTHY"
+    };
+    let req_fails: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|c| !c.ok && c.required)
+        .map(|c| format!("{}: {}", c.name, truncate_chars(&c.detail, 80)))
+        .collect();
+    let opt_notes: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|c| !c.ok && !c.required)
+        .take(3)
+        .map(|c| format!("{}: {}", c.name, truncate_chars(&c.detail, 140)))
+        .collect();
+
+    let mut s = format!(
+        "riff doctor {} ({}): {status} ({ok_count}/{total} checks ok).",
+        report.version, report.riff_home
+    );
+    if !req_fails.is_empty() {
+        s.push_str(&format!(" Required failures: {}", req_fails.join("; ")));
+        if !s.ends_with('.') {
+            s.push('.');
+        }
+    }
+    if !opt_notes.is_empty() {
+        s.push_str(&format!(" Optional: {}", opt_notes.join("; ")));
+        if !s.ends_with('.') {
+            s.push('.');
+        }
+    }
+    truncate_chars(&s, 400)
+}
+
+fn summarize_insights(val: &Value) -> String {
+    let total = val.get("totalEvents").and_then(Value::as_u64).unwrap_or(0);
+    if total == 0 {
+        return "riff insights: 0 events recorded yet (run `riff verify`).".into();
+    }
+    let runs = val.get("verifyRuns").and_then(Value::as_u64).unwrap_or(0);
+    let passed = val.get("verifyPassed").and_then(Value::as_u64).unwrap_or(0);
+    let failed = val.get("verifyFailed").and_then(Value::as_u64).unwrap_or(0);
+    let blocked = val
+        .get("verifyBlocked")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let avg_ms = val
+        .get("avgVerifyDurationMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gate_checks = val.get("gateChecks").and_then(Value::as_u64).unwrap_or(0);
+    let gate_allow = val.get("gateAllowed").and_then(Value::as_u64).unwrap_or(0);
+    let gate_block = val.get("gateBlocked").and_then(Value::as_u64).unwrap_or(0);
+    let cb = val
+        .get("gateCircuitBreaks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let mut s = format!(
+        "riff insights ({total} events): {runs} verify ({passed} PASS, {failed} FAIL, {blocked} BLOCKED, avg {avg_ms}ms); {gate_checks} gate ({gate_allow} ALLOW, {gate_block} BLOCK, {cb} circuit-breaks)."
+    );
+    if let Some(top_probes) = val.get("topFailedProbes").and_then(Value::as_array)
+        && !top_probes.is_empty()
+    {
+        let items: Vec<String> = top_probes
+            .iter()
+            .take(2)
+            .filter_map(|p| {
+                let arr = p.as_array()?;
+                Some(format!(
+                    "{}({})",
+                    arr.first()?.as_str()?,
+                    arr.get(1)?.as_u64()?
+                ))
+            })
+            .collect();
+        if !items.is_empty() {
+            s.push_str(&format!(" Top failing probes: {}.", items.join(", ")));
+        }
+    }
+    truncate_chars(&s, 400)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let suffix = "\n...[truncated]";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(suffix);
+    out
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "web_search",
-            "description": "Search the web across all enabled riff providers and merge/rerank results. Results are leads; fetch a page before citing.",
+            "description": "Search enabled web providers; fetch pages before citing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "allowed_domains": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Restrict results to these domains"
-                    },
-                    "blocked_domains": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Exclude results from these domains"
-                    },
-                    "max_results": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 20,
-                        "description": "Maximum results (default 8)"
-                    }
+                    "query": { "type": "string" },
+                    "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                    "blocked_domains": { "type": "array", "items": { "type": "string" } },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "web_fetch",
-            "description": "Read a web page verbatim one segment at a time with DNS-pinned SSRF protection.",
+            "description": "Fetch a web page verbatim in segments (SSRF-safe).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL" },
-                    "query": { "type": "string", "description": "Optional topic or question" },
-                    "range": { "type": "string", "description": "Optional continuation range (chars:START-END or #heading)" }
+                    "url": { "type": "string" },
+                    "query": { "type": "string" },
+                    "range": { "type": "string", "description": "chars:START-END or #heading" }
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "verify_run",
-            "description": "Run deterministic end-to-end verification (`.riff/verify.toml` services, HTTP/SQLite/file/browser/TLA+ probes, and contract check) and record a diff-bound evidence receipt.",
+            "description": "Run .riff/verify.toml probes and contract check; write receipt.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (defaults to server cwd)" },
-                    "probe": { "type": "string", "description": "Optional single probe ID for inner-loop debugging" }
+                    "cwd": { "type": "string" },
+                    "probe": { "type": "string", "description": "Single probe ID" }
                 }
             }
         },
         {
             "name": "verify_status",
-            "description": "Check current workspace digest against the latest verification receipt and trust status.",
+            "description": "Check workspace digest vs latest receipt and trust.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (defaults to server cwd)" }
+                    "cwd": { "type": "string" },
+                    "verbose": { "type": "boolean", "default": false, "description": "Include full receipt" }
                 }
             }
         },
         {
             "name": "contract_check",
-            "description": "Verify `.riff/contract.toml` file-scope boundaries, anti-test-weakening rules, and criteria probe coverage.",
+            "description": "Check .riff/contract.toml scope, anti-weakening, and criteria.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace directory (defaults to server cwd)" }
+                    "cwd": { "type": "string" }
                 }
             }
         },
         {
             "name": "doctor",
-            "description": "Inspect riff configuration, verification toolchains, global prompt shadowing, and duplicate-skill conflict diagnostics (read-only).",
+            "description": "Inspect riff config, toolchains, and host conflicts (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -591,12 +939,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "insights",
-            "description": "Aggregate privacy-safe local verification & delivery-gate telemetry into failure patterns and recommendations.",
+            "description": "Aggregate local verify and gate telemetry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_only": { "type": "boolean", "description": "Limit insights to the target workspace (default false)" },
-                    "cwd": { "type": "string", "description": "Workspace directory (used when workspace_only is true)" }
+                    "workspace_only": { "type": "boolean", "default": false },
+                    "cwd": { "type": "string" }
                 }
             }
         }
@@ -705,5 +1053,184 @@ mod tests {
         let parsed: Value = serde_json::from_str(json_part).unwrap();
         assert_eq!(parsed["id"], 99);
         assert_eq!(parsed["result"]["structuredContent"]["receiptFresh"], true);
+        assert_eq!(parsed["result"]["structuredContent"]["passedProbes"], 1);
+        assert_eq!(parsed["result"]["structuredContent"]["failedProbes"], 0);
+        assert_eq!(parsed["result"]["structuredContent"]["skippedProbes"], 0);
+        assert_eq!(parsed["result"]["structuredContent"]["verdict"], "PASS");
+        assert!(
+            parsed["result"]["structuredContent"]
+                .get("latestReceipt")
+                .is_none(),
+            "compact verify_status must omit latestReceipt by default"
+        );
+    }
+
+    #[test]
+    fn mcp_tool_definitions_stay_compact_and_preserve_all_parameters() {
+        let tools = tool_definitions();
+        let compact_json = serde_json::to_string(&tools).unwrap();
+        assert!(
+            compact_json.len() <= 1_850,
+            "tools/list definitions exceeded 1,850B budget: {}B",
+            compact_json.len()
+        );
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 7);
+        let by_name: std::collections::BTreeMap<&str, &Value> = arr
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t))
+            .collect();
+        for (tool, expected_props) in [
+            (
+                "web_search",
+                &["query", "allowed_domains", "blocked_domains", "max_results"][..],
+            ),
+            ("web_fetch", &["url", "query", "range"][..]),
+            ("verify_run", &["cwd", "probe"][..]),
+            ("verify_status", &["cwd", "verbose"][..]),
+            ("contract_check", &["cwd"][..]),
+            ("doctor", &[][..]),
+            ("insights", &["workspace_only", "cwd"][..]),
+        ] {
+            let props = by_name[tool]["inputSchema"]["properties"]
+                .as_object()
+                .unwrap();
+            for p in expected_props {
+                assert!(props.contains_key(*p), "{tool} missing parameter `{p}`");
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_responses_use_concise_text_summary_and_verify_status_verbose_toggle() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("mcp-compact-test");
+        let ws = scratch_dir("mcp-compact-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let mut manifest = String::from("version = 1\n");
+        for i in 1..=6 {
+            manifest.push_str(&format!(
+                "[[probes]]\nid = \"p{i}\"\nkind = \"command\"\ncmd = \"printf ok-{i}\"\nstdout_contains = [\"ok-{i}\"]\n"
+            ));
+        }
+        std::fs::write(ws.join(".riff/verify.toml"), &manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_run","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_status","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verify_status","arguments":{"cwd": ws,"verbose":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"contract_check","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"doctor","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"insights","arguments":{}}}),
+        );
+        let mut reader = Cursor::new(reqs.into_bytes());
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+
+        for (idx, resp) in resps.iter().enumerate() {
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.chars().count() <= 400,
+                "response #{idx} text exceeded 400 chars ({}): {text}",
+                text.chars().count()
+            );
+            assert!(
+                !text.trim_start().starts_with('{'),
+                "response #{idx} must not dump raw JSON into content[0].text: {text}"
+            );
+            assert!(
+                resp["result"]["structuredContent"].is_object(),
+                "response #{idx} missing structuredContent"
+            );
+        }
+
+        let compact_rpc = serde_json::to_string(&resps[1]).unwrap();
+        let verbose_rpc = serde_json::to_string(&resps[2]).unwrap();
+        assert!(
+            compact_rpc.len() < 1_024,
+            "compact verify_status must be < 1KB, got {}B: {compact_rpc}",
+            compact_rpc.len()
+        );
+        assert!(
+            compact_rpc.len() < verbose_rpc.len(),
+            "compact ({}B) should be strictly smaller than verbose ({}B)",
+            compact_rpc.len(),
+            verbose_rpc.len()
+        );
+        let compact_sc = &resps[1]["result"]["structuredContent"];
+        assert_eq!(compact_sc["passedProbes"], 6);
+        assert_eq!(compact_sc["failedProbes"], 0);
+        assert_eq!(compact_sc["skippedProbes"], 0);
+        assert_eq!(compact_sc["failedProbeIds"], json!([]));
+        assert_eq!(compact_sc["verdict"], "PASS");
+        assert_eq!(compact_sc["receiptFresh"], true);
+        assert!(compact_sc["workspaceDigest"].as_str().is_some());
+        assert!(compact_sc.get("latestReceipt").is_none());
+
+        let verbose_sc = &resps[2]["result"]["structuredContent"];
+        assert_eq!(
+            verbose_sc["latestReceipt"]["probes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+
+    #[test]
+    fn compact_verify_status_handles_failed_and_skipped_probes_and_large_changed_paths() {
+        let mut big_paths = Vec::new();
+        for i in 0..120 {
+            big_paths.push(format!("crates/pkg/src/module_{i:03}/implementation.rs"));
+        }
+        let raw = json!({
+            "workspaceRoot": "/repo",
+            "workspaceDigest": "ws-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "changedPaths": big_paths,
+            "harnessPresent": true,
+            "harnessTrusted": true,
+            "contractPresent": true,
+            "receiptFresh": false,
+            "latestReceipt": {
+                "runId": "r-1",
+                "verdict": "FAIL",
+                "durationMs": 4200,
+                "probes": [
+                    {"id": "lint", "passed": true, "blocked": false, "durationMs": 100, "summary": "ok"},
+                    {"id": "docs", "passed": true, "blocked": false, "skipped": true, "durationMs": 0, "summary": "skipped"},
+                    {"id": "api", "passed": false, "blocked": false, "durationMs": 3000, "summary": "500 error", "stderrExcerpt": "E".repeat(1500)},
+                    {"id": "chrome", "passed": false, "blocked": true, "durationMs": 100, "summary": "blocked"}
+                ]
+            }
+        });
+        let compact = compact_verify_status(&raw);
+        let text = summarize_verify_status(&raw, false);
+        let envelope = json!({
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": compact,
+            "isError": false
+        });
+        let serialized = serde_json::to_string(&envelope).unwrap();
+        assert!(
+            serialized.len() < 1_024,
+            "compact verify_status with 120 changed paths must stay < 1KB, got {}B",
+            serialized.len()
+        );
+        assert_eq!(compact["passedProbes"], 1);
+        assert_eq!(compact["skippedProbes"], 1);
+        assert_eq!(compact["failedProbes"], 2);
+        assert_eq!(compact["failedProbeIds"], json!(["api", "chrome"]));
+        assert_eq!(compact["changedPathCount"], 120);
+        assert!(text.contains("digest 0123456789ab"), "{text}");
+        assert!(text.contains("api, chrome"), "{text}");
+        assert_eq!(short_digest("sha256:fedcba9876543210"), "fedcba987654");
     }
 }

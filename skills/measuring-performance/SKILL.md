@@ -1,6 +1,6 @@
 ---
 name: measuring-performance
-description: Measures before and after any speed or resource claim. Use when asked to make code faster or leaner, find a slowdown, check a benchmark or perf alert, or decide whether one implementation is faster than another. Not for load-test or monitoring setup, or tuning infrastructure you cannot measure here.
+description: Measures speed and resource claims before/after. Use when speeding up or slimming code, finding slowdowns, checking benchmarks/alerts, or comparing options. Not for load/monitoring.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"

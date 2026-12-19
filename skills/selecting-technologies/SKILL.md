@@ -1,6 +1,6 @@
 ---
 name: selecting-technologies
-description: Chooses technology against the project and current release/EOL facts. Use when adding a dependency, picking a library, version, image, datastore, service or model, replacing a framework, or asked which to use, even if told only to add or set up something. Not for work with existing dependencies.
+description: Chooses tech via project fit and EOL facts. Use when adding or picking libraries, versions, images, datastores, services, models, or frameworks. Not for existing dependencies.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-03"

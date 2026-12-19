@@ -1,6 +1,6 @@
 ---
 name: writing-typescript
-description: "Writes TypeScript the type checker can hold to account. Use when writing or changing TypeScript types: typing JSON or API data, removing any or casts, adding a status or union member, maybe-missing values, look-alike IDs, or porting JavaScript to TypeScript. Not for tests, build or lint setup."
+description: Writes strict TypeScript. Use when typing JSON/API data, removing any/casts, adding unions/statuses, handling missing values or IDs, or porting JS. Not for tests, build, or lint.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"

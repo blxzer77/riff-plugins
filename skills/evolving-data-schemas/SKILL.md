@@ -1,6 +1,6 @@
 ---
 name: evolving-data-schemas
-description: "Evolves database schemas, serialized files, and persistent state safely with expand-migrate-contract steps and legacy-data checks. Use when adding, renaming, splitting, or dropping columns, tables, keys, or on-disk formats, or backfilling existing rows. Not for greenfield schemas with no data."
+description: Evolves live schemas and persisted files safely. Use when adding, renaming, splitting, dropping, or backfilling columns, tables, keys, or formats. Not for greenfield schemas.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-13"
