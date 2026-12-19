@@ -30,8 +30,10 @@ REPO_FIELDS = {"name", "description", "license", "compatibility", "metadata"}
 RESERVED = ("anthropic", "claude", "openai", "codex", "gemini")
 MAX_BODY_LINES = 500
 # The spec allows 1024 characters; this repository keeps descriptions short because
-# some clients truncate or condense long ones in the skill list.
+# some clients truncate or condense long ones in the skill list, and every skill
+# description stays resident in every turn's prompt context.
 MAX_DESCRIPTION_CHARS = 300
+WARN_DESCRIPTION_CHARS = 200
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 LINK_RE = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
 # Backticked paths are checked only in SKILL.md, where they name the skill's own files;
@@ -116,6 +118,11 @@ def check_skill(skill_dir: Path, rep: Report) -> str | None:
             rep.error(where, f"description is {len(desc)} chars; maximum is 1024")
         elif len(desc) > MAX_DESCRIPTION_CHARS:
             rep.error(where, f"description is {len(desc)} chars; this repository's maximum is {MAX_DESCRIPTION_CHARS}")
+        elif len(desc) > WARN_DESCRIPTION_CHARS:
+            rep.warn(
+                where,
+                f"description is {len(desc)} chars; keep descriptions <= {WARN_DESCRIPTION_CHARS} chars to limit per-turn prompt overhead",
+            )
         if "<" in desc or ">" in desc:
             rep.error(where, "description must not contain angle brackets")
         if "Use when" not in desc:

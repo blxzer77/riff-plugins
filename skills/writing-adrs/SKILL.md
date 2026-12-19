@@ -1,6 +1,6 @@
 ---
 name: writing-adrs
-description: Writes, updates and supersedes architecture decision records (ADRs). Use when asked to write, backfill, update or supersede an ADR, set up a decision log, or record why a costly-to-reverse decision was made. Not for design docs, READMEs, or routine upgrades and code changes alone.
+description: Writes, updates, and supersedes ADRs. Use when writing, backfilling, or updating ADRs, decision logs, or costly-to-reverse choices. Not for design docs, READMEs, or minor edits.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-03"

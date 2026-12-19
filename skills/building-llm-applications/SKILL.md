@@ -1,6 +1,6 @@
 ---
 name: building-llm-applications
-description: Designs simple, hardened LLM features. Use when building anything that calls a model (extraction, RAG, tools, agents), or an AI feature is unreliable, slow, costly or hard to evaluate, even if only a framework or vector DB is named. Not for code with no model call or picking a vendor alone.
+description: Designs reliable LLM features. Use when building model calls (extraction, RAG, tools, agents) or fixing flaky, slow, costly, or unevaluated AI. Not for non-LLM code or vendor choice.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"

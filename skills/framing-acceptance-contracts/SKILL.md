@@ -1,6 +1,6 @@
 ---
 name: framing-acceptance-contracts
-description: "Turns ambiguous or multi-part requests into explicit scope boundaries, anti-weakening rules, and observable acceptance criteria before coding. Use when starting a multi-file feature, refactor, or unattended task where scope drift or partial completion is a risk. Not for trivial edits."
+description: Defines scope boundaries, anti-weakening rules, and acceptance criteria. Use when starting ambiguous, multi-file, or unattended tasks with drift risk. Not for trivial edits.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-13"

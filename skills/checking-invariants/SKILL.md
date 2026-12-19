@@ -1,6 +1,6 @@
 ---
 name: checking-invariants
-description: "Checks promises tests rarely reach by exploring every case in a bound, with a TLA+ model checker or by enumerating states. Use when races, retries, leases, event orderings, state machines or protocols must never fail, when asked if X can ever happen, or a model check fails. Not for routine tests."
+description: Checks invariants via TLA+ or state search. Use when races, retries, leases, state machines, or protocols must hold, asked if X can happen, or model checks fail. Not for routine tests.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-05"

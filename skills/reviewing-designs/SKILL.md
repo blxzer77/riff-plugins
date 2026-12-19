@@ -1,6 +1,6 @@
 ---
 name: reviewing-designs
-description: Reviews architecture proposals, ADRs, RFCs, plans and API change designs against the actual project. Use when asked to review a design, architecture, ADR, RFC or API migration, or sanity-check a plan before building, even in chat. Not for code diffs (reviewing-code).
+description: Reviews proposals, ADRs, RFCs, plans, and API designs against the repo. Use when reviewing or sanity-checking a design before building. Not for code diffs (reviewing-code).
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-05"
