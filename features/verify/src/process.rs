@@ -586,6 +586,7 @@ mod tests {
             ready_url: Some(format!("http://127.0.0.1:{port}/")),
             ready_tcp: None,
             ready_timeout_ms: Some(10_000),
+            when_changed: Vec::new(),
         };
 
         let mut svc = ManagedService::new(spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();

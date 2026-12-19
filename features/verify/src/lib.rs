@@ -12,4 +12,5 @@ pub mod insights;
 pub mod probe;
 pub mod process;
 pub mod runner;
+pub mod scheduler;
 pub mod trust;

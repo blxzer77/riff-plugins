@@ -337,6 +337,7 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
     let opts = RunOptions {
         probe_filter: flags.probe.clone(),
         session_override: flags.session.clone(),
+        force_full: false,
     };
     match run_verification(cwd, &opts) {
         Ok(receipt) => {
@@ -608,6 +609,7 @@ pub fn mcp_verify_run(cwd: &Path, probe: Option<&str>) -> Result<Value, String> 
         &RunOptions {
             probe_filter: probe.map(str::to_string),
             session_override: None,
+            force_full: false,
         },
     )
     .map_err(|e| e.to_string())?;

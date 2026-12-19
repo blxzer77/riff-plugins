@@ -1,6 +1,6 @@
 //! End-to-end verification orchestrator (`riff verify [run]`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use riff_core::decision::{
     Answer, DecisionPoint, DecisionProvider, DeterministicAnswer, Question, SafeAnswer, SafeSet,
 };
 use riff_core::runtime::AbortController;
+use riff_core::settings::VerifySettings;
 use riff_core::state::{SessionId, unix_now};
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
 use riff_core::workspace::{
@@ -24,6 +25,7 @@ use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
 use crate::probe::{ProbeContext, execute_probe};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
+use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan};
 use crate::trust::{TrustError, check_verify_trust};
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +44,7 @@ pub enum VerifyRunError {
 pub struct RunOptions {
     pub probe_filter: Option<String>,
     pub session_override: Option<String>,
+    pub force_full: bool,
 }
 
 struct ScratchCleanup(std::path::PathBuf);
@@ -105,6 +108,24 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     });
     let default_timeout = Duration::from_secs(default_timeout_secs);
 
+    let max_parallel = manifest
+        .max_parallel_probes
+        .or_else(|| {
+            riff_core::runtime::config()
+                .and_then(|c| c.verify.as_ref().map(|v| v.max_parallel_probes()))
+        })
+        .unwrap_or_else(|| VerifySettings::default().max_parallel_probes())
+        .clamp(1, 4);
+
+    let plan = select_plan(
+        &manifest,
+        &pre_snap.changed_paths,
+        opts.probe_filter.as_deref(),
+        opts.force_full,
+    );
+    let required_service_set: BTreeSet<&str> =
+        plan.required_services.iter().map(String::as_str).collect();
+
     let mut base_vars = BTreeMap::new();
     base_vars.insert("RIFF_VERIFY_RUN".into(), "1".into());
     base_vars.insert(
@@ -115,9 +136,12 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         "RIFF_WORKSPACE_ROOT".into(),
         workspace_root.to_string_lossy().into_owned(),
     );
-    // Allocate collision-free ephemeral loopback ports first so `[env]` can reference them.
+    // Allocate collision-free ephemeral loopback ports only for required services
+    // so `[env]` can reference them while static-only runs pay zero port overhead.
     for svc in &manifest.services {
-        if let Some(ref port_var) = svc.auto_port_var {
+        if required_service_set.contains(svc.name.as_str())
+            && let Some(ref port_var) = svc.auto_port_var
+        {
             let port = allocate_ephemeral_port()
                 .map_err(|e| VerifyRunError::Io(format!("cannot allocate loopback port: {e}")))?;
             base_vars.insert(port_var.clone(), port.to_string());
@@ -130,13 +154,14 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         mut probe_receipts,
         mut service_logs_tail,
         startup_failure,
-    } = execute_services_and_probes(
+    } = execute_plan(
         &manifest,
+        &plan,
         &workspace_root,
         &scratch_dir,
         &vars,
         default_timeout,
-        opts.probe_filter.as_deref(),
+        max_parallel,
     );
 
     if let Some((svc_name, err_msg)) = startup_failure {
@@ -147,6 +172,8 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                 kind: "service_startup".into(),
                 passed: false,
                 blocked: false,
+                skipped: false,
+                skip_reason: None,
                 duration_ms: start.elapsed().as_millis() as u64,
                 summary: err_msg,
                 stderr_excerpt: service_logs_tail.get(&svc_name).cloned(),
@@ -186,6 +213,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         } else {
             Verdict::Fail
         },
+        incremental: plan.is_incremental(),
         duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         probes: probe_receipts,
         service_logs_tail: BTreeMap::new(),
@@ -267,6 +295,10 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     if !is_full_suite {
         tags.push("partial_probe_run".into());
     }
+    if receipt.incremental {
+        tags.push("incremental:true".into());
+        tags.push(format!("skipped:{}", receipt.skipped_count()));
+    }
     if !receipt.weakening_findings.is_empty() {
         tags.push("test_weakening".into());
     }
@@ -302,49 +334,102 @@ struct ProbeRunOutput {
     startup_failure: Option<(String, String)>,
 }
 
-fn execute_services_and_probes(
+fn execute_plan(
     manifest: &VerifyManifest,
+    plan: &ExecutionPlan,
     workspace_root: &Path,
     scratch_dir: &Path,
     vars: &BTreeMap<String, String>,
     default_timeout: Duration,
-    probe_filter: Option<&str>,
+    max_parallel: usize,
 ) -> ProbeRunOutput {
-    let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
-    for svc_spec in &manifest.services {
-        let mut svc = match ManagedService::new(
-            svc_spec.clone(),
-            workspace_root.to_path_buf(),
-            vars.clone(),
+    // Phase 1 (`StaticParallel`): run stateless probes in bounded parallel
+    // topological waves BEFORE starting any services.
+    let mut receipts_by_idx = execute_phase1_waves(&plan.phase1_waves, max_parallel, |idx| {
+        let mut empty_services = BTreeMap::new();
+        let mut empty_cookie_jars = BTreeMap::new();
+        let mut ctx = ProbeContext {
+            workspace_root,
             scratch_dir,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let tails = collect_service_tails(&mut services);
+            vars,
+            services: &mut empty_services,
+            cookie_jars: &mut empty_cookie_jars,
+            default_timeout,
+        };
+        execute_probe(&manifest.probes[idx], &mut ctx)
+    });
+
+    // Record skipped unaffected probes at their exact manifest positions.
+    if !plan.skipped.is_empty() {
+        let id_to_idx: BTreeMap<&str, usize> = manifest
+            .probes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id(), i))
+            .collect();
+        for skipped in &plan.skipped {
+            if let Some(&idx) = id_to_idx.get(skipped.id.as_str()) {
+                receipts_by_idx.insert(
+                    idx,
+                    ProbeReceipt {
+                        id: skipped.id.clone(),
+                        kind: skipped.kind.clone(),
+                        passed: true,
+                        blocked: false,
+                        skipped: true,
+                        skip_reason: Some(skipped.reason.clone()),
+                        duration_ms: 0,
+                        summary: format!("skipped: {}", skipped.reason),
+                        stderr_excerpt: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // Phase 2 (`ServiceOrdered`): start ONLY required services, then run
+    // stateful/service-bound/serial probes strictly in declared order.
+    let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
+    if !plan.required_services.is_empty() {
+        let required_set: BTreeSet<&str> =
+            plan.required_services.iter().map(String::as_str).collect();
+        for svc_spec in &manifest.services {
+            if !required_set.contains(svc_spec.name.as_str()) {
+                continue;
+            }
+            let mut svc = match ManagedService::new(
+                svc_spec.clone(),
+                workspace_root.to_path_buf(),
+                vars.clone(),
+                scratch_dir,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let tails = collect_service_tails(&mut services);
+                    return ProbeRunOutput {
+                        probe_receipts: receipts_by_idx.into_values().collect(),
+                        service_logs_tail: tails,
+                        startup_failure: Some((svc_spec.name.clone(), e.to_string())),
+                    };
+                }
+            };
+            if let Err(err) = svc.start() {
+                let mut tails = collect_service_tails(&mut services);
+                let this_tail = svc.log_tail(4096);
+                if !this_tail.is_empty() {
+                    tails.insert(svc_spec.name.clone(), this_tail);
+                }
                 return ProbeRunOutput {
-                    probe_receipts: Vec::new(),
+                    probe_receipts: receipts_by_idx.into_values().collect(),
                     service_logs_tail: tails,
-                    startup_failure: Some((svc_spec.name.clone(), e.to_string())),
+                    startup_failure: Some((svc_spec.name.clone(), err)),
                 };
             }
-        };
-        if let Err(err) = svc.start() {
-            let mut tails = collect_service_tails(&mut services);
-            let this_tail = svc.log_tail(4096);
-            if !this_tail.is_empty() {
-                tails.insert(svc_spec.name.clone(), this_tail);
-            }
-            return ProbeRunOutput {
-                probe_receipts: Vec::new(),
-                service_logs_tail: tails,
-                startup_failure: Some((svc_spec.name.clone(), err)),
-            };
+            services.insert(svc_spec.name.clone(), svc);
         }
-        services.insert(svc_spec.name.clone(), svc);
     }
 
     let mut cookie_jars = BTreeMap::new();
-    let mut receipts = Vec::new();
     {
         let mut ctx = ProbeContext {
             workspace_root,
@@ -354,19 +439,14 @@ fn execute_services_and_probes(
             cookie_jars: &mut cookie_jars,
             default_timeout,
         };
-        for probe in &manifest.probes {
-            if let Some(only) = probe_filter
-                && probe.id() != only
-            {
-                continue;
-            }
-            receipts.push(execute_probe(probe, &mut ctx));
+        for &idx in &plan.phase2_ordered {
+            receipts_by_idx.insert(idx, execute_probe(&manifest.probes[idx], &mut ctx));
         }
     }
 
     let tails = collect_service_tails(&mut services);
     ProbeRunOutput {
-        probe_receipts: receipts,
+        probe_receipts: receipts_by_idx.into_values().collect(),
         service_logs_tail: tails,
         startup_failure: None,
     }
@@ -453,4 +533,322 @@ fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
         }
     }
     deterministic
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    use riff_core::telemetry::read_events;
+    use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+    use crate::trust::{lock_contract_toml, trust_verify_toml};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_git_repo(dir: &Path) {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+    }
+
+    #[test]
+    fn incremental_when_changed_depends_on_force_full_config_trigger_and_telemetry() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-inc");
+        let ws = scratch_dir("runner-inc-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("shared")).unwrap();
+        std::fs::create_dir_all(ws.join("backend")).unwrap();
+        std::fs::create_dir_all(ws.join("frontend")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("shared/types.txt"), "v1\n").unwrap();
+        std::fs::write(ws.join("backend/app.py"), "x = 1\n").unwrap();
+        std::fs::write(ws.join("frontend/ui.js"), "const y = 1;\n").unwrap();
+
+        let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "build-shared"
+kind = "command"
+cmd = "printf built > \"${RIFF_VERIFY_SCRATCH}/shared.ok\""
+when_changed = ["shared/**"]
+
+[[probes]]
+id = "backend-test"
+kind = "command"
+cmd = "test -f \"${RIFF_VERIFY_SCRATCH}/shared.ok\" && echo backend-ok"
+when_changed = ["backend/**"]
+depends_on = ["build-shared"]
+stdout_contains = ["backend-ok"]
+
+[[probes]]
+id = "frontend-test"
+kind = "command"
+cmd = "echo frontend-ok"
+when_changed = ["frontend/**"]
+stdout_contains = ["frontend-ok"]
+
+[[probes]]
+id = "full-soak"
+kind = "command"
+cmd = "echo soak-ok"
+tier = "full"
+stdout_contains = ["soak-ok"]
+"#;
+        let contract_toml = r#"
+version = 1
+goal = "All probes or legitimately skipped unaffected probes satisfy contract criteria"
+
+[[criteria]]
+id = "C1"
+requirement = "Backend and frontend criteria hold"
+probes = ["backend-test", "frontend-test", "full-soak"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        std::fs::write(ws.join(".riff/contract.toml"), contract_toml).unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+        lock_contract_toml(&ws, contract_toml.as_bytes()).unwrap();
+
+        // 1. Modify only `backend/app.py`:
+        //    - `backend-test` matches and pulls in `build-shared` via `depends_on` (wave 0 -> wave 1).
+        //    - `frontend-test` & `full-soak` are skipped as unaffected.
+        //    - Contract criteria still PASS via `receipt.probe_passed`.
+        std::fs::write(ws.join("backend/app.py"), "x = 2\n").unwrap();
+        let inc_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(inc_rec.verdict, Verdict::Pass, "{inc_rec:#?}");
+        assert!(inc_rec.incremental);
+        assert_eq!(inc_rec.skipped_count(), 2);
+        assert!(inc_rec.contract_violations.is_empty());
+
+        let ids: Vec<&str> = inc_rec.probes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["build-shared", "backend-test", "frontend-test", "full-soak"]
+        );
+        assert!(!inc_rec.probes[0].skipped);
+        assert!(!inc_rec.probes[1].skipped);
+        assert!(inc_rec.probes[2].skipped);
+        assert!(inc_rec.probes[2].passed);
+        assert!(inc_rec.probes[2].skip_reason.is_some());
+        assert!(inc_rec.probes[3].skipped);
+        assert!(inc_rec.probes[3].passed);
+        assert!(inc_rec.probe_passed("frontend-test"));
+        assert!(inc_rec.probe_passed("full-soak"));
+
+        // Verify telemetry tagged `incremental:true` and `skipped:2`.
+        let events = read_events(Some(&workspace_id(&ws)));
+        let last = events.last().expect("telemetry event recorded");
+        assert!(
+            last.tags.iter().any(|t| t == "incremental:true"),
+            "missing incremental:true tag: {:?}",
+            last.tags
+        );
+        assert!(
+            last.tags.iter().any(|t| t == "skipped:2"),
+            "missing skipped:2 tag: {:?}",
+            last.tags
+        );
+
+        // 2. `force_full: true` (`--full`) runs ALL 4 probes with zero skipped.
+        let full_rec = run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full_rec.verdict, Verdict::Pass, "{full_rec:#?}");
+        assert!(!full_rec.incremental);
+        assert_eq!(full_rec.skipped_count(), 0);
+        assert!(full_rec.probes.iter().all(|p| !p.skipped && p.passed));
+
+        // 3. Modifying `.riff/verify.toml` forces full run even when `force_full: false`.
+        let updated_verify = format!("{verify_toml}\n# comment change\n");
+        std::fs::write(ws.join(".riff/verify.toml"), &updated_verify).unwrap();
+        trust_verify_toml(&ws, updated_verify.as_bytes()).unwrap();
+        let cfg_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(cfg_rec.verdict, Verdict::Pass, "{cfg_rec:#?}");
+        assert!(!cfg_rec.incremental);
+        assert_eq!(cfg_rec.skipped_count(), 0);
+    }
+
+    #[test]
+    fn on_demand_service_startup_starts_zero_services_for_static_only_changes() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-ondemand-svc");
+        let ws = scratch_dir("runner-ondemand-svc-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("web")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("web/index.html"), "<h1>ok</h1>\n").unwrap();
+
+        let marker = ws.join("svc_started.marker");
+        let verify_toml = r#"
+version = 1
+
+[[services]]
+name = "web"
+command = "printf started > \"${RIFF_WORKSPACE_ROOT}/svc_started.marker\" && python3 -m http.server ${APP_PORT} --bind 127.0.0.1"
+auto_port_var = "APP_PORT"
+ready_url = "http://127.0.0.1:${APP_PORT}/"
+ready_timeout_ms = 5000
+
+[[probes]]
+id = "static-check"
+kind = "command"
+cmd = "echo static-ok"
+when_changed = ["src/**"]
+stdout_contains = ["static-ok"]
+
+[[probes]]
+id = "web-http"
+kind = "http"
+url = "http://127.0.0.1:${APP_PORT}/"
+when_changed = ["web/**"]
+uses_services = ["web"]
+expect_status = 200
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+
+        // Static-only change (`src/lib.rs`): `web-http` is skipped and `web` MUST NOT start!
+        std::fs::write(ws.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        let static_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(static_rec.verdict, Verdict::Pass, "{static_rec:#?}");
+        assert!(static_rec.incremental);
+        assert_eq!(static_rec.skipped_count(), 1);
+        assert!(
+            !marker.exists(),
+            "service `web` must NOT be started when only static probes match"
+        );
+
+        // Positive check ("nothing happened" needs a case where it happens):
+        // Editing `web/index.html` selects `web-http`, so `web` MUST start and create the marker!
+        std::fs::write(ws.join("web/index.html"), "<h1>updated</h1>\n").unwrap();
+        let web_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(web_rec.verdict, Verdict::Pass, "{web_rec:#?}");
+        assert!(!web_rec.incremental);
+        assert_eq!(web_rec.skipped_count(), 0);
+        assert!(
+            marker.exists(),
+            "service `web` must start when `web-http` is selected"
+        );
+    }
+
+    #[test]
+    fn two_phase_parallel_execution_speeds_up_static_probes_and_preserves_order() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-parallel");
+        let ws = scratch_dir("runner-parallel-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        let order_log = ws.join("phase2_order.log");
+        let make_manifest = |max_par: usize| -> String {
+            format!(
+                r#"
+version = 1
+max_parallel_probes = {max_par}
+
+[[probes]]
+id = "static-slow"
+kind = "command"
+cmd = "sleep 0.30 && printf p1 > \"${{RIFF_VERIFY_SCRATCH}}/p1.done\""
+
+[[probes]]
+id = "static-mid"
+kind = "command"
+cmd = "sleep 0.25 && printf p2 > \"${{RIFF_VERIFY_SCRATCH}}/p2.done\""
+
+[[probes]]
+id = "static-fast"
+kind = "command"
+cmd = "sleep 0.20 && printf p3 > \"${{RIFF_VERIFY_SCRATCH}}/p3.done\""
+
+[[probes]]
+id = "ordered-1"
+kind = "command"
+parallel = false
+cmd = "test -f \"${{RIFF_VERIFY_SCRATCH}}/p1.done\" && test -f \"${{RIFF_VERIFY_SCRATCH}}/p2.done\" && test -f \"${{RIFF_VERIFY_SCRATCH}}/p3.done\" && printf 'ord1\n' >> \"${{RIFF_WORKSPACE_ROOT}}/phase2_order.log\""
+
+[[probes]]
+id = "ordered-2"
+kind = "command"
+parallel = false
+cmd = "printf 'ord2\n' >> \"${{RIFF_WORKSPACE_ROOT}}/phase2_order.log\""
+"#
+            )
+        };
+
+        // Sequential baseline (`max_parallel_probes = 1`): 300 + 250 + 200 = >= 750ms.
+        let seq_toml = make_manifest(1);
+        std::fs::write(ws.join(".riff/verify.toml"), &seq_toml).unwrap();
+        trust_verify_toml(&ws, seq_toml.as_bytes()).unwrap();
+        let _ = std::fs::remove_file(&order_log);
+        let seq_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(seq_rec.verdict, Verdict::Pass, "{seq_rec:#?}");
+        assert_eq!(std::fs::read_to_string(&order_log).unwrap(), "ord1\nord2\n");
+
+        // Parallel execution (`max_parallel_probes = 3`): ~300ms + tiny overhead.
+        let par_toml = make_manifest(3);
+        std::fs::write(ws.join(".riff/verify.toml"), &par_toml).unwrap();
+        trust_verify_toml(&ws, par_toml.as_bytes()).unwrap();
+        let _ = std::fs::remove_file(&order_log);
+        let par_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(par_rec.verdict, Verdict::Pass, "{par_rec:#?}");
+        assert_eq!(
+            std::fs::read_to_string(&order_log).unwrap(),
+            "ord1\nord2\n",
+            "Phase 2 ServiceOrdered probes must execute strictly sequentially after Phase 1"
+        );
+
+        let expected_ids = vec![
+            "static-slow",
+            "static-mid",
+            "static-fast",
+            "ordered-1",
+            "ordered-2",
+        ];
+        let seq_ids: Vec<&str> = seq_rec.probes.iter().map(|p| p.id.as_str()).collect();
+        let par_ids: Vec<&str> = par_rec.probes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(seq_ids, expected_ids);
+        assert_eq!(
+            par_ids, expected_ids,
+            "receipt probe order must strictly match manifest declaration order even when faster probes finish first"
+        );
+
+        assert!(
+            seq_rec.duration_ms >= 700,
+            "expected sequential run >= 700ms, got {}ms",
+            seq_rec.duration_ms
+        );
+        assert!(
+            par_rec.duration_ms + 200 < seq_rec.duration_ms,
+            "expected parallel run ({}ms) to be >200ms faster than sequential ({}ms)",
+            par_rec.duration_ms,
+            seq_rec.duration_ms
+        );
+    }
 }

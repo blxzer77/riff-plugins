@@ -1,0 +1,1003 @@
+//! Incremental `when_changed` probe selection, on-demand service startup
+//! scoping, and bounded 2-phase parallel probe scheduling (`std::thread::scope`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use riff_core::workspace::glob_matches;
+
+use crate::evidence::ProbeReceipt;
+use crate::harness::{ProbeSpec, ProbeTier, VerifyManifest, extract_placeholder_vars};
+
+/// Manifest/contract paths whose modification always forces a full suite run.
+const FULL_TRIGGER_PATHS: &[&str] = &[
+    ".riff/verify.toml",
+    ".riff/contract.toml",
+    ".riff/task-contract.toml",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Full { reason: String },
+    Incremental,
+    SingleProbe { probe_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedUnaffected {
+    pub id: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionPlan {
+    pub mode: ExecutionMode,
+    /// Manifest indices of selected probes, in manifest declaration order.
+    pub selected_indices: Vec<usize>,
+    /// Phase 1 (`StaticParallel`): topological waves of stateless probe indices.
+    /// Probes inside one wave can execute concurrently (bounded by `max_parallel`);
+    /// wave `k + 1` starts only after wave `k` completes.
+    pub phase1_waves: Vec<Vec<usize>>,
+    /// Phase 2 (`ServiceOrdered`): service-bound / stateful / sequential probe
+    /// indices executed strictly sequentially after required services start.
+    pub phase2_ordered: Vec<usize>,
+    /// Unselected probes skipped as unaffected in incremental mode (in manifest order).
+    pub skipped: Vec<SkippedUnaffected>,
+    /// Service names (in manifest declaration order) required by selected probes.
+    pub required_services: Vec<String>,
+}
+
+impl ExecutionPlan {
+    /// Returns `true` when incremental selection actually skipped at least one probe.
+    pub fn is_incremental(&self) -> bool {
+        matches!(self.mode, ExecutionMode::Incremental) && !self.skipped.is_empty()
+    }
+}
+
+/// Computes a deterministic execution plan from a manifest, workspace changed
+/// paths, optional `--probe` filter, and `--full` flag.
+pub fn select_plan(
+    manifest: &VerifyManifest,
+    changed_paths: &[String],
+    probe_filter: Option<&str>,
+    force_full: bool,
+) -> ExecutionPlan {
+    let normalized_changed: Vec<String> = changed_paths.iter().map(|p| normalize_rel(p)).collect();
+
+    let env_direct = build_env_direct_refs(&manifest.env);
+    let port_var_to_service: BTreeMap<String, String> = manifest
+        .services
+        .iter()
+        .filter_map(|svc| {
+            svc.auto_port_var
+                .as_ref()
+                .map(|var| (var.clone(), svc.name.clone()))
+        })
+        .collect();
+
+    let service_transitive_vars: BTreeMap<&str, BTreeSet<String>> = manifest
+        .services
+        .iter()
+        .map(|svc| {
+            let direct = svc.referenced_env_vars();
+            (svc.name.as_str(), expand_env_vars(&direct, &env_direct))
+        })
+        .collect();
+
+    let probe_transitive_vars: Vec<BTreeSet<String>> = manifest
+        .probes
+        .iter()
+        .map(|probe| {
+            let direct = probe.referenced_env_vars();
+            expand_env_vars(&direct, &env_direct)
+        })
+        .collect();
+
+    let probe_port_services: Vec<BTreeSet<String>> = probe_transitive_vars
+        .iter()
+        .map(|vars| {
+            port_var_to_service
+                .iter()
+                .filter(|(port_var, _)| vars.contains(*port_var))
+                .map(|(_, svc_name)| svc_name.clone())
+                .collect()
+        })
+        .collect();
+
+    let probe_direct_services: Vec<BTreeSet<String>> = manifest
+        .probes
+        .iter()
+        .enumerate()
+        .map(|(i, probe)| {
+            let mut svcs = probe_port_services[i].clone();
+            for s in probe.uses_services() {
+                svcs.insert(s.clone());
+            }
+            if let ProbeSpec::RestartService { service, .. } = probe {
+                svcs.insert(service.clone());
+            }
+            svcs
+        })
+        .collect();
+
+    let service_when_changed_matches: BTreeMap<&str, Option<bool>> = manifest
+        .services
+        .iter()
+        .map(|svc| {
+            let m = if svc.when_changed.is_empty() {
+                None
+            } else {
+                Some(any_glob_matches(&svc.when_changed, &normalized_changed))
+            };
+            (svc.name.as_str(), m)
+        })
+        .collect();
+
+    let id_to_idx: BTreeMap<&str, usize> = manifest
+        .probes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id(), i))
+        .collect();
+
+    // 1. Determine execution mode & selected/skipped probe sets.
+    let (mode, selected_indices, skipped) = if let Some(only_id) = probe_filter {
+        let selected: Vec<usize> = id_to_idx.get(only_id).copied().into_iter().collect();
+        (
+            ExecutionMode::SingleProbe {
+                probe_id: only_id.to_string(),
+            },
+            selected,
+            Vec::new(),
+        )
+    } else if force_full {
+        (
+            ExecutionMode::Full {
+                reason: "forced full run".into(),
+            },
+            (0..manifest.probes.len()).collect(),
+            Vec::new(),
+        )
+    } else if normalized_changed.is_empty() {
+        (
+            ExecutionMode::Full {
+                reason: "no changed paths detected".into(),
+            },
+            (0..manifest.probes.len()).collect(),
+            Vec::new(),
+        )
+    } else if let Some(trigger_path) = normalized_changed
+        .iter()
+        .find(|p| FULL_TRIGGER_PATHS.contains(&p.as_str()))
+    {
+        (
+            ExecutionMode::Full {
+                reason: format!("verification config `{trigger_path}` changed"),
+            },
+            (0..manifest.probes.len()).collect(),
+            Vec::new(),
+        )
+    } else {
+        let mut selected_set = BTreeSet::new();
+        let mut skip_reasons: BTreeMap<usize, String> = BTreeMap::new();
+
+        for (i, probe) in manifest.probes.iter().enumerate() {
+            if probe.always_run() == Some(true) {
+                selected_set.insert(i);
+                continue;
+            }
+            if probe.tier() == ProbeTier::Full {
+                skip_reasons.insert(
+                    i,
+                    "tier=full (skipped in incremental run; pass --full to run)".into(),
+                );
+                continue;
+            }
+            if !probe.when_changed().is_empty() {
+                let probe_matched = any_glob_matches(probe.when_changed(), &normalized_changed);
+                let svc_matched = probe_direct_services[i]
+                    .iter()
+                    .any(|s| service_when_changed_matches.get(s.as_str()) == Some(&Some(true)));
+                if probe_matched || svc_matched {
+                    selected_set.insert(i);
+                } else {
+                    skip_reasons.insert(i, "unaffected by changed paths".into());
+                }
+            } else {
+                // Backward-compatible default: unannotated probes always run,
+                // unless every explicitly associated service defines `when_changed`
+                // and none of those services matched.
+                let associated = &probe_direct_services[i];
+                let all_associated_unaffected = !associated.is_empty()
+                    && associated.iter().all(|s| {
+                        service_when_changed_matches.get(s.as_str()) == Some(&Some(false))
+                    });
+                if all_associated_unaffected {
+                    skip_reasons.insert(i, "associated service unaffected by changed paths".into());
+                } else {
+                    selected_set.insert(i);
+                }
+            }
+        }
+
+        // Propagate selection transitively along `depends_on`.
+        let mut queue: VecDeque<usize> = selected_set.iter().copied().collect();
+        while let Some(u) = queue.pop_front() {
+            for dep in manifest.probes[u].depends_on() {
+                if let Some(&dep_idx) = id_to_idx.get(dep.as_str())
+                    && selected_set.insert(dep_idx)
+                {
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+
+        let mut selected = Vec::with_capacity(selected_set.len());
+        let mut skipped = Vec::new();
+        for (i, probe) in manifest.probes.iter().enumerate() {
+            if selected_set.contains(&i) {
+                selected.push(i);
+            } else {
+                skipped.push(SkippedUnaffected {
+                    id: probe.id().to_string(),
+                    kind: probe.kind_name().to_string(),
+                    reason: skip_reasons
+                        .remove(&i)
+                        .unwrap_or_else(|| "unaffected by changed paths".into()),
+                });
+            }
+        }
+        (ExecutionMode::Incremental, selected, skipped)
+    };
+
+    // 2. Compute on-demand required services for selected probes.
+    let mut needed_services: BTreeSet<String> = BTreeSet::new();
+    let any_service_scoped = manifest.services.iter().any(|s| !s.when_changed.is_empty());
+
+    for &i in &selected_indices {
+        let probe = &manifest.probes[i];
+        needed_services.extend(probe_direct_services[i].iter().cloned());
+
+        // Conservative fallback for legacy network probes without `uses_services`
+        // or `auto_port_var` references (e.g. fixed-port localhost servers).
+        if is_network_probe(probe)
+            && probe.uses_services().is_empty()
+            && probe_port_services[i].is_empty()
+            && !manifest.services.is_empty()
+        {
+            if !any_service_scoped || !matches!(mode, ExecutionMode::Incremental) {
+                for svc in &manifest.services {
+                    needed_services.insert(svc.name.clone());
+                }
+            } else {
+                let mut matched_any = false;
+                for svc in &manifest.services {
+                    if service_when_changed_matches.get(svc.name.as_str()) != Some(&Some(false)) {
+                        needed_services.insert(svc.name.clone());
+                        matched_any = true;
+                    }
+                }
+                if !matched_any {
+                    for svc in &manifest.services {
+                        needed_services.insert(svc.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate service-to-service `auto_port_var` dependencies.
+    let mut svc_queue: VecDeque<String> = needed_services.iter().cloned().collect();
+    while let Some(svc_name) = svc_queue.pop_front() {
+        if let Some(vars) = service_transitive_vars.get(svc_name.as_str()) {
+            for (port_var, dep_svc) in &port_var_to_service {
+                if vars.contains(port_var) && needed_services.insert(dep_svc.clone()) {
+                    svc_queue.push_back(dep_svc.clone());
+                }
+            }
+        }
+    }
+
+    // Preserve manifest declaration order for service startup.
+    let required_services: Vec<String> = manifest
+        .services
+        .iter()
+        .filter(|svc| needed_services.contains(&svc.name))
+        .map(|svc| svc.name.clone())
+        .collect();
+
+    // 3. Classify selected probes into Phase 1 (`StaticParallel`) vs Phase 2 (`ServiceOrdered`).
+    let selected_set: BTreeSet<usize> = selected_indices.iter().copied().collect();
+    let is_service_bound = |idx: usize| -> bool {
+        let probe = &manifest.probes[idx];
+        matches!(
+            probe,
+            ProbeSpec::Http { .. }
+                | ProbeSpec::Tcp { .. }
+                | ProbeSpec::BrowserDom { .. }
+                | ProbeSpec::RestartService { .. }
+        ) || !probe.uses_services().is_empty()
+            || !probe_port_services[idx].is_empty()
+    };
+
+    let first_service_probe_idx = selected_indices
+        .iter()
+        .copied()
+        .find(|&idx| is_service_bound(idx));
+
+    let any_required_service_uses_scratch = required_services.iter().any(|name| {
+        service_transitive_vars
+            .get(name.as_str())
+            .is_some_and(|vars| vars.contains("RIFF_VERIFY_SCRATCH"))
+    });
+
+    let first_scratch_cmd_idx = selected_indices.iter().copied().find(|&idx| {
+        matches!(manifest.probes[idx], ProbeSpec::Command { .. })
+            && probe_transitive_vars[idx].contains("RIFF_VERIFY_SCRATCH")
+    });
+
+    let mut phase2_set = BTreeSet::new();
+    for &idx in &selected_indices {
+        let probe = &manifest.probes[idx];
+        let uses_scratch = probe_transitive_vars[idx].contains("RIFF_VERIFY_SCRATCH");
+
+        let must_be_phase2 = is_service_bound(idx)
+            || probe.parallel() == Some(false)
+            || (!required_services.is_empty()
+                && probe.parallel() != Some(true)
+                && ((matches!(probe, ProbeSpec::File { .. } | ProbeSpec::Sqlite { .. })
+                    && (uses_scratch
+                        || first_service_probe_idx.is_some_and(|first| idx > first)))
+                    || (matches!(probe, ProbeSpec::Command { .. })
+                        && uses_scratch
+                        && (any_required_service_uses_scratch
+                            || first_service_probe_idx.is_some_and(|first| idx > first)))))
+            || (required_services.is_empty()
+                && probe.parallel() != Some(true)
+                && probe.depends_on().is_empty()
+                && matches!(probe, ProbeSpec::File { .. } | ProbeSpec::Sqlite { .. })
+                && uses_scratch
+                && first_scratch_cmd_idx.is_some_and(|first| idx > first));
+
+        if must_be_phase2 {
+            phase2_set.insert(idx);
+        }
+    }
+
+    // Any selected probe depending on a Phase 2 probe must also run in Phase 2
+    // because all Phase 1 waves finish before Phase 2 begins.
+    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &u in &selected_indices {
+        for dep in manifest.probes[u].depends_on() {
+            if let Some(&v) = id_to_idx.get(dep.as_str())
+                && selected_set.contains(&v)
+            {
+                dependents.entry(v).or_default().push(u);
+            }
+        }
+    }
+    let mut p2_queue: VecDeque<usize> = phase2_set.iter().copied().collect();
+    while let Some(v) = p2_queue.pop_front() {
+        if let Some(children) = dependents.get(&v) {
+            for &u in children {
+                if phase2_set.insert(u) {
+                    p2_queue.push_back(u);
+                }
+            }
+        }
+    }
+
+    let phase1_indices: Vec<usize> = selected_indices
+        .iter()
+        .copied()
+        .filter(|idx| !phase2_set.contains(idx))
+        .collect();
+    let phase2_indices: Vec<usize> = selected_indices
+        .iter()
+        .copied()
+        .filter(|idx| phase2_set.contains(idx))
+        .collect();
+
+    let phase1_waves = build_topological_waves(&phase1_indices, &manifest.probes, &id_to_idx);
+    let phase2_ordered = build_ordered_sequence(&phase2_indices, &manifest.probes, &id_to_idx);
+
+    ExecutionPlan {
+        mode,
+        selected_indices,
+        phase1_waves,
+        phase2_ordered,
+        skipped,
+        required_services,
+    }
+}
+
+/// Executes Phase 1 topological waves with bounded concurrency (`1..=4`) using
+/// `std::thread::scope` (zero external runtime or thread-pool crates).
+pub fn execute_phase1_waves<F>(
+    waves: &[Vec<usize>],
+    max_parallel: usize,
+    run_probe: F,
+) -> BTreeMap<usize, ProbeReceipt>
+where
+    F: Fn(usize) -> ProbeReceipt + Sync,
+{
+    let concurrency = max_parallel.clamp(1, 4);
+    let mut out = BTreeMap::new();
+
+    for wave in waves {
+        if wave.is_empty() {
+            continue;
+        }
+        if wave.len() == 1 || concurrency == 1 {
+            for &idx in wave {
+                out.insert(idx, run_probe(idx));
+            }
+            continue;
+        }
+
+        let next = AtomicUsize::new(0);
+        let collected: Mutex<Vec<(usize, ProbeReceipt)>> =
+            Mutex::new(Vec::with_capacity(wave.len()));
+        let worker_count = wave.len().min(concurrency);
+
+        std::thread::scope(|scope| {
+            let next_ref = &next;
+            let collected_ref = &collected;
+            let run_ref = &run_probe;
+
+            for _ in 0..worker_count {
+                scope.spawn(move || {
+                    loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= wave.len() {
+                            break;
+                        }
+                        let probe_idx = wave[pos];
+                        let receipt = run_ref(probe_idx);
+                        collected_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((probe_idx, receipt));
+                    }
+                });
+            }
+        });
+
+        for (idx, receipt) in collected.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            out.insert(idx, receipt);
+        }
+    }
+
+    out
+}
+
+fn build_topological_waves(
+    indices: &[usize],
+    probes: &[ProbeSpec],
+    id_to_idx: &BTreeMap<&str, usize>,
+) -> Vec<Vec<usize>> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let member_set: BTreeSet<usize> = indices.iter().copied().collect();
+    let mut in_degree: BTreeMap<usize, usize> = indices.iter().map(|&i| (i, 0)).collect();
+    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+    for &u in indices {
+        let mut seen_deps = BTreeSet::new();
+        for dep in probes[u].depends_on() {
+            if let Some(&v) = id_to_idx.get(dep.as_str())
+                && v != u
+                && member_set.contains(&v)
+                && seen_deps.insert(v)
+            {
+                *in_degree.entry(u).or_insert(0) += 1;
+                dependents.entry(v).or_default().push(u);
+            }
+        }
+    }
+
+    let mut waves = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut current: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|i| in_degree.get(i).copied().unwrap_or(0) == 0)
+        .collect();
+
+    while !current.is_empty() {
+        let mut next = Vec::new();
+        for &v in &current {
+            visited.insert(v);
+            if let Some(children) = dependents.get(&v) {
+                for &u in children {
+                    if let Some(deg) = in_degree.get_mut(&u) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            next.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        waves.push(current);
+        next.sort_unstable();
+        current = next;
+    }
+
+    // Defensive fallback if called directly on an unvalidated cyclic manifest.
+    let remaining: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|i| !visited.contains(i))
+        .collect();
+    if !remaining.is_empty() {
+        waves.push(remaining);
+    }
+    waves
+}
+
+/// Topologically orders Phase 2 probes while preserving exact manifest
+/// declaration order whenever no reverse-order `depends_on` edges exist.
+fn build_ordered_sequence(
+    indices: &[usize],
+    probes: &[ProbeSpec],
+    id_to_idx: &BTreeMap<&str, usize>,
+) -> Vec<usize> {
+    if indices.len() <= 1 {
+        return indices.to_vec();
+    }
+    let member_set: BTreeSet<usize> = indices.iter().copied().collect();
+    let mut in_degree: BTreeMap<usize, usize> = indices.iter().map(|&i| (i, 0)).collect();
+    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+    for &u in indices {
+        let mut seen_deps = BTreeSet::new();
+        for dep in probes[u].depends_on() {
+            if let Some(&v) = id_to_idx.get(dep.as_str())
+                && v != u
+                && member_set.contains(&v)
+                && seen_deps.insert(v)
+            {
+                *in_degree.entry(u).or_insert(0) += 1;
+                dependents.entry(v).or_default().push(u);
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<usize> = indices
+        .iter()
+        .copied()
+        .filter(|i| in_degree.get(i).copied().unwrap_or(0) == 0)
+        .collect();
+    let mut ordered = Vec::with_capacity(indices.len());
+    let mut visited = BTreeSet::new();
+
+    while let Some(v) = ready.pop_first() {
+        visited.insert(v);
+        ordered.push(v);
+        if let Some(children) = dependents.get(&v) {
+            for &u in children {
+                if let Some(deg) = in_degree.get_mut(&u) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(u);
+                    }
+                }
+            }
+        }
+    }
+
+    for &i in indices {
+        if !visited.contains(&i) {
+            ordered.push(i);
+        }
+    }
+    ordered
+}
+
+fn is_network_probe(probe: &ProbeSpec) -> bool {
+    matches!(
+        probe,
+        ProbeSpec::Http { .. } | ProbeSpec::Tcp { .. } | ProbeSpec::BrowserDom { .. }
+    )
+}
+
+fn normalize_rel(path: &str) -> String {
+    path.trim_start_matches("./").replace('\\', "/")
+}
+
+fn any_glob_matches(patterns: &[String], paths: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pat| paths.iter().any(|p| glob_matches(pat, p)))
+}
+
+fn build_env_direct_refs(env: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<String>> {
+    env.iter()
+        .map(|(k, v)| {
+            let mut refs = BTreeSet::new();
+            extract_placeholder_vars(v, &mut refs);
+            (k.clone(), refs)
+        })
+        .collect()
+}
+
+fn expand_env_vars(
+    initial: &BTreeSet<String>,
+    env_direct: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut all = initial.clone();
+    let mut queue: VecDeque<String> = initial.iter().cloned().collect();
+    while let Some(key) = queue.pop_front() {
+        if let Some(refs) = env_direct.get(&key) {
+            for next in refs {
+                if all.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::parse_manifest;
+
+    fn sample_incremental_manifest() -> VerifyManifest {
+        parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${API_PORT}"
+auto_port_var = "API_PORT"
+when_changed = ["backend/**"]
+
+[[services]]
+name = "ui"
+command = "python3 -m http.server ${UI_PORT}"
+auto_port_var = "UI_PORT"
+when_changed = ["frontend/**"]
+
+[[probes]]
+id = "build-shared"
+kind = "command"
+cmd = "true"
+when_changed = ["shared/**"]
+
+[[probes]]
+id = "backend-unit"
+kind = "command"
+cmd = "true"
+when_changed = ["backend/**"]
+depends_on = ["build-shared"]
+
+[[probes]]
+id = "frontend-lint"
+kind = "command"
+cmd = "true"
+when_changed = ["frontend/**"]
+
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/health"
+when_changed = ["backend/api/**"]
+uses_services = ["api"]
+
+[[probes]]
+id = "always-security"
+kind = "command"
+cmd = "true"
+when_changed = ["never-matches/**"]
+always_run = true
+
+[[probes]]
+id = "legacy-unannotated"
+kind = "command"
+cmd = "true"
+
+[[probes]]
+id = "nightly-soak"
+kind = "command"
+cmd = "true"
+tier = "full"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn incremental_selects_matching_probes_propagates_depends_on_and_skips_services() {
+        let m = sample_incremental_manifest();
+        let changed = vec!["backend/lib.py".to_string()];
+        let plan = select_plan(&m, &changed, None, false);
+
+        assert_eq!(plan.mode, ExecutionMode::Incremental);
+        assert!(plan.is_incremental());
+
+        let selected_ids: Vec<&str> = plan
+            .selected_indices
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        // `backend-unit` matched `backend/**` -> pulled in `build-shared` via `depends_on`!
+        // `api-health` matched via `api` service `when_changed = ["backend/**"]`!
+        // Wait: let's check a change that does NOT touch `backend/**` next for zero services!
+        assert_eq!(
+            selected_ids,
+            vec![
+                "build-shared",
+                "backend-unit",
+                "api-health",
+                "always-security",
+                "legacy-unannotated",
+            ]
+        );
+        // Only `api` is required (`ui` is NOT started!).
+        assert_eq!(plan.required_services, vec!["api"]);
+
+        let skipped_ids: Vec<&str> = plan.skipped.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(skipped_ids, vec!["frontend-lint", "nightly-soak"]);
+
+        // Phase 1 has topological waves: wave 0 runs `build-shared`, `always-security`,
+        // `legacy-unannotated`; wave 1 runs `backend-unit` (depends_on `build-shared`).
+        let wave_ids: Vec<Vec<&str>> = plan
+            .phase1_waves
+            .iter()
+            .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
+            .collect();
+        assert_eq!(
+            wave_ids,
+            vec![
+                vec!["build-shared", "always-security", "legacy-unannotated"],
+                vec!["backend-unit"],
+            ]
+        );
+        let phase2_ids: Vec<&str> = plan
+            .phase2_ordered
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(phase2_ids, vec!["api-health"]);
+    }
+
+    #[test]
+    fn static_only_change_starts_zero_services() {
+        let m = sample_incremental_manifest();
+        let changed = vec!["shared/types.rs".to_string()];
+        let plan = select_plan(&m, &changed, None, false);
+
+        assert_eq!(plan.mode, ExecutionMode::Incremental);
+        assert!(plan.required_services.is_empty());
+        assert!(plan.phase2_ordered.is_empty());
+
+        let selected_ids: Vec<&str> = plan
+            .selected_indices
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(
+            selected_ids,
+            vec!["build-shared", "always-security", "legacy-unannotated"]
+        );
+    }
+
+    #[test]
+    fn config_changes_empty_changed_paths_and_force_full_trigger_full_mode() {
+        let m = sample_incremental_manifest();
+
+        for trigger in [
+            ".riff/verify.toml",
+            ".riff/contract.toml",
+            ".riff/task-contract.toml",
+        ] {
+            let plan = select_plan(&m, &[trigger.to_string()], None, false);
+            assert!(
+                matches!(plan.mode, ExecutionMode::Full { .. }),
+                "{trigger} must force full mode"
+            );
+            assert!(!plan.is_incremental());
+            assert_eq!(plan.selected_indices.len(), m.probes.len());
+            assert!(plan.skipped.is_empty());
+        }
+
+        let empty_plan = select_plan(&m, &[], None, false);
+        assert!(matches!(empty_plan.mode, ExecutionMode::Full { .. }));
+        assert_eq!(empty_plan.selected_indices.len(), m.probes.len());
+
+        let forced_plan = select_plan(&m, &["shared/types.rs".to_string()], None, true);
+        assert!(matches!(forced_plan.mode, ExecutionMode::Full { .. }));
+        assert_eq!(forced_plan.selected_indices.len(), m.probes.len());
+        assert!(!forced_plan.is_incremental());
+    }
+
+    #[test]
+    fn conservative_service_fallback_preserves_legacy_fixed_port_manifests() {
+        let legacy = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "web"
+command = "python3 server.py"
+
+[[probes]]
+id = "lint"
+kind = "command"
+cmd = "true"
+when_changed = ["src/**"]
+
+[[probes]]
+id = "check-web"
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+when_changed = ["web/**"]
+"#,
+        )
+        .unwrap();
+
+        // Only `lint` matches -> ZERO services started.
+        let static_plan = select_plan(&legacy, &["src/lib.rs".to_string()], None, false);
+        assert!(static_plan.required_services.is_empty());
+
+        // `check-web` matches (fixed port, no `uses_services`) -> conservatively starts `web`.
+        let web_plan = select_plan(&legacy, &["web/app.py".to_string()], None, false);
+        assert_eq!(web_plan.required_services, vec!["web"]);
+    }
+
+    #[test]
+    fn post_service_sqlite_and_file_probes_stay_in_phase2_preserving_durability_order() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[env]
+DB_PATH = "${RIFF_VERIFY_SCRATCH}/items.sqlite3"
+
+[[services]]
+name = "web"
+command = "python3 app.py"
+auto_port_var = "APP_PORT"
+
+[[probes]]
+id = "unit"
+kind = "command"
+cmd = "true"
+
+[[probes]]
+id = "create-item"
+kind = "http"
+url = "http://127.0.0.1:${APP_PORT}/items"
+
+[[probes]]
+id = "restart"
+kind = "restart_service"
+service = "web"
+
+[[probes]]
+id = "check-db"
+kind = "sqlite"
+db_path = "${DB_PATH}"
+sql = "SELECT 1"
+
+[[probes]]
+id = "check-file"
+kind = "file"
+path = "${RIFF_VERIFY_SCRATCH}/export.json"
+
+[[probes]]
+id = "tla-check"
+kind = "tla"
+spec = "specs/A.tla"
+config = "specs/A.cfg"
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, false);
+        let p1: Vec<&str> = plan
+            .phase1_waves
+            .iter()
+            .flatten()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        let p2: Vec<&str> = plan
+            .phase2_ordered
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(p1, vec!["unit", "tla-check"]);
+        assert_eq!(p2, vec!["create-item", "restart", "check-db", "check-file"]);
+    }
+
+    #[test]
+    fn probe_depending_on_phase2_probe_is_promoted_to_phase2() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "api"
+command = "true"
+auto_port_var = "PORT"
+
+[[probes]]
+id = "hit-api"
+kind = "http"
+url = "http://127.0.0.1:${PORT}/"
+
+[[probes]]
+id = "post-cmd"
+kind = "command"
+cmd = "true"
+depends_on = ["hit-api"]
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, false);
+        assert!(plan.phase1_waves.is_empty());
+        let p2: Vec<&str> = plan
+            .phase2_ordered
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(p2, vec!["hit-api", "post-cmd"]);
+    }
+
+    #[test]
+    fn execute_phase1_waves_respects_concurrency_bound_and_wave_barriers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let wave0_finished = AtomicUsize::new(0);
+
+        let waves = vec![vec![0, 1, 2, 3, 4], vec![5]];
+        let receipts = execute_phase1_waves(&waves, 2, |idx| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            if idx == 5 {
+                assert_eq!(
+                    wave0_finished.load(Ordering::SeqCst),
+                    5,
+                    "wave 1 must not start until wave 0 finishes"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            active.fetch_sub(1, Ordering::SeqCst);
+            if idx < 5 {
+                wave0_finished.fetch_add(1, Ordering::SeqCst);
+            }
+            ProbeReceipt {
+                id: format!("p{idx}"),
+                kind: "command".into(),
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms: 30,
+                summary: "ok".into(),
+                stderr_excerpt: None,
+            }
+        });
+
+        assert_eq!(receipts.len(), 6);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "concurrency must not exceed max_parallel=2, observed peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            receipts.keys().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+    }
+}

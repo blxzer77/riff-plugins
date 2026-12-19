@@ -629,6 +629,9 @@ pub struct VerifySettings {
     /// Retention days for local telemetry events in `$RIFF_HOME/state/telemetry/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry_retention_days: Option<u32>,
+    /// Maximum concurrent stateless probes in Phase 1 (clamped to `1..=4`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parallel_probes: Option<usize>,
 }
 
 impl VerifySettings {
@@ -640,6 +643,13 @@ impl VerifySettings {
     }
     pub fn telemetry_retention_days(&self) -> u32 {
         self.telemetry_retention_days.unwrap_or(30)
+    }
+    pub fn max_parallel_probes(&self) -> usize {
+        let default_par = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(3);
+        self.max_parallel_probes.unwrap_or(default_par).clamp(1, 4)
     }
 }
 
@@ -684,4 +694,40 @@ pub struct Config {
     pub verify: Option<VerifySettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateSettings>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_settings_max_parallel_probes_defaults_and_clamps() {
+        let expected_default = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(3);
+        let default_settings = VerifySettings::default();
+        assert_eq!(default_settings.max_parallel_probes(), expected_default);
+
+        let low = VerifySettings {
+            max_parallel_probes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(low.max_parallel_probes(), 1);
+
+        let mid = VerifySettings {
+            max_parallel_probes: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(mid.max_parallel_probes(), 2);
+
+        let high = VerifySettings {
+            max_parallel_probes: Some(16),
+            ..Default::default()
+        };
+        assert_eq!(high.max_parallel_probes(), 4);
+
+        let parsed: VerifySettings = serde_json::from_str(r#"{"maxParallelProbes": 4}"#).unwrap();
+        assert_eq!(parsed.max_parallel_probes(), 4);
+    }
 }
