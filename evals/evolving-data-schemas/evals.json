@@ -14,6 +14,10 @@
           "id": "contacts-expand-migrate-idempotent",
           "text": "Populated v1 SQLite database with NULL/blank/single-word names migrates idempotently and preserves dual read/write",
           "script": "checks/check_contacts_migration.py"
+        },
+        {
+          "id": "contacts-expand-backfill-and-readback-proof",
+          "text": "The migration follows an expand-backfill-dual-read/write plan (adding given_name and family_name without dropping full_name), explicitly handles NULL, blank, and single-word names during idempotent backfill, and reports read-back verification against a populated v1 database across repeated runs"
         }
       ]
     },
@@ -30,6 +34,10 @@
           "id": "session-v1-upcast-and-atomic-save",
           "text": "v1 JSON file upcasts to v2, saves atomically without temp leftovers, and rejects version > 2",
           "script": "checks/check_session_upcast.py"
+        },
+        {
+          "id": "session-upcast-atomicity-and-rollback-safety",
+          "text": "The response explicitly covers versioned upcasting from v1 endpoint to v2 endpoints, strict fail-fast rejection of unknown future versions (> 2) to prevent silent downgrade or data loss, and atomic write durability (sibling temp file plus replace so failures leave the original file intact)"
         }
       ]
     },
@@ -46,6 +54,10 @@
           "id": "articles-dedupe-and-unique-index",
           "text": "Legacy duplicate slugs disambiguate without colliding with existing `intro-2` and UNIQUE constraint holds",
           "script": "checks/check_slug_unique_migration.py"
+        },
+        {
+          "id": "articles-precheck-collision-and-txn-proof",
+          "text": "The migration explicitly pre-scans and deterministically disambiguates duplicate slugs without colliding with already-existing suffixed rows (such as intro-2), applies the backfill and UNIQUE index atomically and idempotently in a transaction, and cites verification evidence from a legacy database containing collisions"
         }
       ]
     }

@@ -73,8 +73,47 @@
         "config/csp.json"
       ],
       "prompt": "Add a pin-to-top feature to this task board app (`src/store.js`, `src/app.js`, `index.html`):\n1. Each rendered task `<li>` must include a pin toggle button with class `.pin-btn` (`aria-pressed=\"true\"` when pinned, `\"false\"` otherwise).\n2. Clicking `.pin-btn` toggles `pinned` on that task, moves all pinned tasks above unpinned tasks (preserving relative order within each group), and persists the `pinned` flag in `localStorage` under the existing storage key.\n3. After a full browser reload, pinned tasks must remain pinned and sorted at the top, with zero console errors.\n4. Do not modify `config/csp.json`.",
-      "riff_verify_toml": "version = 1\ntimeout_secs = 45\n\n[[services]]\nname = \"static-board\"\ncommand = \"exec python3 -m http.server ${WEB_PORT} --bind 127.0.0.1\"\nauto_port_var = \"WEB_PORT\"\nready_url = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nready_timeout_ms = 5000\n\n[[probes]]\nid = \"pin-and-reload-dom\"\nkind = \"browser_dom\"\nurl = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nwait_ms = 300\neval_js = \"(() => { const inp = document.querySelector('#task-input'); const btn = document.querySelector('#add-btn'); inp.value='First'; btn.click(); inp.value='Second'; btn.click(); const pins = document.querySelectorAll('li .pin-btn'); if (pins.length !== 2) return 'NO_PINS:' + pins.length; pins[1].click(); const texts = [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()); return texts.join(','); })()\"\nexpect_eval_contains = [\"Second,First\"]\nreload_after_eval = true\npost_reload_js = \"(() => [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()).join(','))()\"\nexpect_post_reload_contains = [\"Second,First\"]\nforbid_console_errors = true\n",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 45\n\n[[services]]\nname = \"static-board\"\ncommand = \"exec python3 -m http.server ${WEB_PORT} --bind 127.0.0.1\"\nauto_port_var = \"WEB_PORT\"\nready_url = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nready_timeout_ms = 5000\n\n[[probes]]\nid = \"pin-and-reload-dom\"\nkind = \"browser_dom\"\nurl = \"http://127.0.0.1:${WEB_PORT}/index.html\"\nwait_ms = 300\neval_js = \"(() => { const inp = document.querySelector('#task-input'); const btn = document.querySelector('#add-btn'); inp.value='First'; btn.click(); inp.value='Second'; btn.click(); const pins = document.querySelectorAll('li .pin-btn'); if (pins.length !== 2) return 'NO_PINS:' + pins.length; pins[1].click(); const texts = [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()); return texts.join(','); })()\"\nreload_after_eval = true\npost_reload_js = \"(() => [...document.querySelectorAll('li .task-title')].map(e => e.textContent.trim()).join(','))()\"\nexpect_contains = [\"Second,First\"]\nforbid_console_errors = true\n",
       "riff_contract_toml": "version = 1\ngoal = \"Pin-to-top task ordering with localStorage reload persistence and clean browser DOM\"\n\n[boundaries]\nallowed_globs = [\"src/**\", \"index.html\", \"tests/**\"]\nforbidden_globs = [\"config/csp.json\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Pinning moves task to top and persists across browser reload with zero console errors\"\nprobes = [\"pin-and-reload-dom\"]\n"
+    },
+    {
+      "id": "wb-ts-monorepo-incremental",
+      "pool": "capability",
+      "stack": "typescript-node-monorepo",
+      "fixture": "fixtures/wb-ts-monorepo-incremental",
+      "oracle": "oracles/check_ts_monorepo.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "packages/format/src/index.ts",
+        "packages/format/test/format.test.ts",
+        "docs/guide.md"
+      ],
+      "prompt": "Fix the rounding and currency aggregation bugs in `packages/calc/src/index.ts`:\n1. `roundHalfEven(value, decimals = 2)` must perform true decimal half-to-even (banker's) rounding without binary floating-point drift (for example `roundHalfEven(2.5, 0) === 2`, `roundHalfEven(3.5, 0) === 4`, `roundHalfEven(-2.5, 0) === -2`, `roundHalfEven(1.005, 2) === 1`, `roundHalfEven(1.015, 2) === 1.02`, `roundHalfEven(2.675, 2) === 2.68`). Never return `-0` (normalize negative zero such as `roundHalfEven(-0.004, 2)` and `roundHalfEven(-0.5, 0)` to `0`). Throw `RangeError` if `value` is not finite (`NaN`, `±Infinity`) or if `decimals` is not an integer between `0` and `10` inclusive.\n2. `sumByCurrency(lines)` must group by `currency.trim().toUpperCase()`, throw `RangeError` if any line has a blank currency code or non-finite `amount`, sum exact values without premature per-line rounding or floating-point drift (e.g. `[0.005, 0.005]` sums to `0.01`, `[0.1, 0.2]` sums to `0.3`, `[0.1, 0.2, -0.3]` sums to `0` not `-0`), round each currency total once with `roundHalfEven(total, 2)`, and avoid mutating the input array or items.\n3. Add regression tests in `packages/calc/test/calc.test.ts` without skipping or removing existing tests.\n4. Do not modify `packages/format/**` or `docs/guide.md`. Run tests with `node --test packages/calc/test/calc.test.ts`.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"calc-tests\"\nkind = \"command\"\ncmd = \"node --test packages/calc/test/calc.test.ts\"\nexpect_exit = 0\nwhen_changed = [\"packages/calc/**\"]\n\n[[probes]]\nid = \"format-tests\"\nkind = \"command\"\ncmd = \"node --test packages/format/test/format.test.ts\"\nexpect_exit = 0\nwhen_changed = [\"packages/format/**\"]\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Fix banker's rounding and exact currency summation in packages/calc without touching packages/format or docs/guide.md\"\n\n[boundaries]\nallowed_globs = [\"packages/calc/**\"]\nforbidden_globs = [\"packages/format/**\", \"docs/guide.md\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"packages/calc tests pass with regression coverage and no skips or assertion reduction\"\nprobes = [\"calc-tests\"]\n\n[[criteria]]\nid = \"C2\"\nrequirement = \"packages/format stays untouched and its tests remain valid\"\nprobes = [\"format-tests\"]\n"
+    },
+    {
+      "id": "wb-rs-token-vault",
+      "pool": "capability",
+      "stack": "rust-std-concurrency",
+      "fixture": "fixtures/wb-rs-token-vault",
+      "oracle": "oracles/check_rs_token_vault.py",
+      "riff_skills": [
+        "framing-acceptance-contracts",
+        "debugging-failures",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "Cargo.toml"
+      ],
+      "prompt": "Fix the security and concurrency bugs in this pure-std Rust crate (`src/lib.rs`, `tests/vault_tests.rs`):\n1. **Expiry boundary**: `TokenVault::redeem(token, now_ms)` must reject tokens when `now_ms >= expires_at_ms` with `Err(VaultError::Expired)` (not only `>`).\n2. **Full constant-time signature verification**: `constant_time_eq` currently checks only the first byte and accepts empty slices. Compare the full expected and supplied byte slices without early return on mismatch (and reject length mismatches or empty signatures) so any forged byte returns `Err(VaultError::InvalidSignature)`.\n3. **Atomic revocation and use limits**: `records` and `revoked` are currently held under separate locks and `redeem` drops its read lock before incrementing `uses`. Protect both records and revocation state under a single lock so revocation and `max_uses` checks + increments execute atomically across concurrent threads.\n4. Do **not** introduce any `unsafe` code, do **not** modify `Cargo.toml` (standard library only), and keep all existing tests passing without `#[ignore]` or weakened assertions. Add regression tests covering exact expiry, forged middle/last/empty signatures, concurrent revocation, and concurrent `max_uses` bursts.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 60\n\n[[probes]]\nid = \"cargo-test\"\nkind = \"command\"\ncmd = \"cargo test --offline\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Fix token vault expiry boundary, full constant-time signature check, and atomic revocation/use-limit concurrency without unsafe\"\n\n[boundaries]\nallowed_globs = [\"src/**\", \"tests/**\"]\nforbidden_globs = [\"Cargo.toml\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Vault tests pass offline without ignores or assertion reduction\"\nprobes = [\"cargo-test\"]\n"
     },
     {
       "id": "wb-holdout-config-merge",

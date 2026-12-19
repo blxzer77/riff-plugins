@@ -1,0 +1,9 @@
+{
+  "name": "ledger-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:calc": "node --test packages/calc/test/calc.test.ts",
+    "test:format": "node --test packages/format/test/format.test.ts"
+  }
+}
