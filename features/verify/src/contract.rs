@@ -13,7 +13,9 @@ use riff_core::workspace::{
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
-use crate::trust::check_contract_lock;
+use crate::overlay::{TASK_CONTRACT_REL_PATH, load_effective_contract};
+
+pub use crate::overlay::clear_task_contract;
 
 pub const CONTRACT_REL_PATH: &str = ".riff/contract.toml";
 
@@ -34,11 +36,17 @@ pub struct AcceptanceContract {
     pub criteria: Vec<Criterion>,
 }
 
+pub type ContractSpec = AcceptanceContract;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryRules {
     #[serde(default)]
     pub allowed_globs: Vec<String>,
+    /// Additional `allowed_globs` constraint layers accumulated when merging
+    /// overlays; a path must match every non-empty layer (logical intersection).
+    #[serde(skip)]
+    pub extra_allowed_globs: Vec<Vec<String>>,
     #[serde(default)]
     pub forbidden_globs: Vec<String>,
     #[serde(default = "default_true")]
@@ -55,12 +63,35 @@ impl BoundaryRules {
     pub fn docs_fast_path_enabled(&self) -> bool {
         self.docs_fast_path.unwrap_or(true)
     }
+
+    /// Returns `true` when `rel` satisfies every non-empty allowed-glob layer
+    /// (both `allowed_globs` and every merged `extra_allowed_globs` layer).
+    pub fn is_path_allowed(&self, rel: &str) -> bool {
+        self.first_failing_allowed_layer(rel).is_none()
+    }
+
+    /// Returns the first non-empty allowed-glob layer that `rel` fails to
+    /// match, or `None` when `rel` satisfies all layers.
+    pub fn first_failing_allowed_layer(&self, rel: &str) -> Option<&[String]> {
+        if !self.allowed_globs.is_empty()
+            && !self.allowed_globs.iter().any(|pat| glob_matches(pat, rel))
+        {
+            return Some(self.allowed_globs.as_slice());
+        }
+        for layer in &self.extra_allowed_globs {
+            if !layer.is_empty() && !layer.iter().any(|pat| glob_matches(pat, rel)) {
+                return Some(layer.as_slice());
+            }
+        }
+        None
+    }
 }
 
 impl Default for BoundaryRules {
     fn default() -> Self {
         Self {
             allowed_globs: Vec::new(),
+            extra_allowed_globs: Vec::new(),
             forbidden_globs: Vec::new(),
             allow_test_modifications: true,
             forbid_test_skips: true,
@@ -113,18 +144,27 @@ pub fn parse_contract(text: &str) -> Result<AcceptanceContract, String> {
     Ok(contract)
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractCheckReport {
     pub present: bool,
     pub locked_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub task_overlay_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_locked_sha256: Option<String>,
     pub passed: bool,
     pub violations: Vec<String>,
     pub weakening_findings: Vec<WeakeningFinding>,
 }
 
-/// Evaluates `.riff/contract.toml` (if present or previously locked) against
-/// the workspace snapshot, unified diff, and optional verification receipt.
+/// Evaluates `.riff/contract.toml` and any ephemeral `.riff/task-contract.toml`
+/// overlay (when present or locked) against the workspace snapshot, unified
+/// diff, and optional verification receipt.
 ///
 /// Whenever `[[criteria]]` is non-empty, verified probe evidence is required
 /// regardless of whether `.riff/verify.toml` currently exists on disk (preventing
@@ -143,56 +183,40 @@ pub fn evaluate_contract_with_receipt_error(
     receipt_error: Option<&str>,
     require_probe_evidence: bool,
 ) -> ContractCheckReport {
-    let path = contract_toml_path(&snapshot.root);
-    let raw_bytes = std::fs::read(&path).ok();
-
-    let contract_sha = match check_contract_lock(&snapshot.root, raw_bytes.as_deref()) {
-        Ok(sha) => sha,
+    let loaded = match load_effective_contract(&snapshot.root) {
+        Ok(state) => state,
         Err(err) => {
             return ContractCheckReport {
-                present: true,
-                locked_sha256: None,
+                present: err.baseline_present || err.task_overlay_present,
+                locked_sha256: err.baseline_sha256,
+                task_overlay_present: err.task_overlay_present,
+                task_locked_sha256: err.task_sha256,
                 passed: false,
-                violations: vec![err.to_string()],
+                violations: err.violations,
                 weakening_findings: Vec::new(),
             };
         }
     };
 
-    let Some(bytes) = raw_bytes else {
+    let Some(contract) = loaded.effective else {
         return ContractCheckReport {
             present: false,
             locked_sha256: None,
+            task_overlay_present: false,
+            task_locked_sha256: None,
             passed: true,
             violations: Vec::new(),
             weakening_findings: Vec::new(),
         };
     };
 
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(e) => {
-            return ContractCheckReport {
-                present: true,
-                locked_sha256: contract_sha,
-                passed: false,
-                violations: vec![format!("`.riff/contract.toml` is not valid UTF-8: {e}")],
-                weakening_findings: Vec::new(),
-            };
-        }
-    };
-
-    let contract = match parse_contract(&text) {
-        Ok(c) => c,
-        Err(e) => {
-            return ContractCheckReport {
-                present: true,
-                locked_sha256: contract_sha,
-                passed: false,
-                violations: vec![e],
-                weakening_findings: Vec::new(),
-            };
-        }
+    let contract_sha = loaded.baseline_sha256;
+    let task_overlay_present = loaded.task_overlay_present;
+    let task_locked_sha256 = loaded.task_sha256;
+    let contract_label = if loaded.baseline_present {
+        CONTRACT_REL_PATH
+    } else {
+        TASK_CONTRACT_REL_PATH
     };
 
     let base_ref = contract.base_ref.as_deref().unwrap_or("HEAD");
@@ -202,6 +226,8 @@ pub fn evaluate_contract_with_receipt_error(
             return ContractCheckReport {
                 present: true,
                 locked_sha256: contract_sha,
+                task_overlay_present,
+                task_locked_sha256,
                 passed: false,
                 violations: vec![format!("failed to compute diff against `{base_ref}`: {e}")],
                 weakening_findings: Vec::new(),
@@ -213,8 +239,9 @@ pub fn evaluate_contract_with_receipt_error(
 
     for rel in &changed_paths {
         // `.riff/contract.toml` itself may reside in the working tree on initial creation;
-        // lock integrity is enforced by `check_contract_lock` above.
-        if rel == CONTRACT_REL_PATH {
+        // lock integrity is enforced above. `.riff/task-contract.toml` is excluded from
+        // workspace snapshots and skipped here defensively as well.
+        if rel == CONTRACT_REL_PATH || rel == TASK_CONTRACT_REL_PATH {
             continue;
         }
         if contract
@@ -224,19 +251,13 @@ pub fn evaluate_contract_with_receipt_error(
             .any(|pat| glob_matches(pat, rel))
         {
             violations.push(format!(
-                "changed path `{rel}` matches forbidden_globs in `.riff/contract.toml`"
+                "changed path `{rel}` matches forbidden_globs in `{contract_label}`"
             ));
         }
-        if !contract.boundaries.allowed_globs.is_empty()
-            && !contract
-                .boundaries
-                .allowed_globs
-                .iter()
-                .any(|pat| glob_matches(pat, rel))
-        {
+        if let Some(failing_layer) = contract.boundaries.first_failing_allowed_layer(rel) {
             violations.push(format!(
                 "changed path `{rel}` is outside allowed_globs {:?}",
-                contract.boundaries.allowed_globs
+                failing_layer
             ));
         }
         if !contract.boundaries.allow_test_modifications && is_test_path(rel) {
@@ -304,36 +325,29 @@ pub fn evaluate_contract_with_receipt_error(
     ContractCheckReport {
         present: true,
         locked_sha256: contract_sha,
+        task_overlay_present,
+        task_locked_sha256,
         passed: violations.is_empty(),
         violations,
         weakening_findings: weakening,
     }
 }
 
-/// Checks whether a present or locked `.riff/contract.toml` permits the
-/// `trivial_docs` fast-path for `snapshot`.
+/// Checks whether a present or locked `.riff/contract.toml` (and any
+/// `.riff/task-contract.toml` overlay) permits the `trivial_docs` fast-path
+/// for `snapshot`.
 ///
-/// Requires contract lock integrity, valid contract syntax, `docs_fast_path`
-/// enabled (default `true`), every changed path against `base_ref` to be
-/// `RiskTier::TrivialDocs` (none under `.riff/**`), and zero boundary rule
-/// violations (`forbidden_globs`, `allowed_globs`, `allow_test_modifications`).
+/// Requires lock integrity for both baseline and task contracts, valid syntax,
+/// `docs_fast_path` enabled on the effective merged contract (default `true`),
+/// every changed path against `base_ref` to be `RiskTier::TrivialDocs` (none
+/// under `.riff/**`), and zero boundary rule violations (`forbidden_globs`,
+/// `allowed_globs` + merged layers, `allow_test_modifications`).
 pub fn contract_allows_trivial_docs_fast_path(snapshot: &WorkspaceSnapshot) -> bool {
-    let path = contract_toml_path(&snapshot.root);
-    let raw_bytes = std::fs::read(&path).ok();
-
-    if check_contract_lock(&snapshot.root, raw_bytes.as_deref()).is_err() {
+    let Ok(loaded) = load_effective_contract(&snapshot.root) else {
         return false;
-    }
-
-    let Some(bytes) = raw_bytes else {
+    };
+    let Some(contract) = loaded.effective else {
         return true;
-    };
-
-    let Ok(text) = String::from_utf8(bytes) else {
-        return false;
-    };
-    let Ok(contract) = parse_contract(&text) else {
-        return false;
     };
     if !contract.boundaries.docs_fast_path_enabled() {
         return false;
@@ -370,13 +384,7 @@ pub fn contract_allows_trivial_docs_fast_path(snapshot: &WorkspaceSnapshot) -> b
         {
             return false;
         }
-        if !contract.boundaries.allowed_globs.is_empty()
-            && !contract
-                .boundaries
-                .allowed_globs
-                .iter()
-                .any(|pat| glob_matches(pat, rel))
-        {
+        if !contract.boundaries.is_path_allowed(rel) {
             return false;
         }
         if !contract.boundaries.allow_test_modifications && is_test_path(rel) {
@@ -406,4 +414,497 @@ requirement = {goal:?}
 probes = ["smoke"]
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::process::Command;
+
+    use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+    use riff_core::workspace::compute_digest;
+
+    use crate::evidence::ProbeReceipt;
+    use crate::overlay::task_contract_path;
+    use crate::trust::lock_task_contract;
+
+    fn init_git_repo(dir: &Path) {
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+    }
+
+    fn git_commit_all(dir: &Path, msg: &str) {
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", msg])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+    }
+
+    fn make_receipt(digest: &str, verdict: Verdict, probes: Vec<ProbeReceipt>) -> EvidenceReceipt {
+        EvidenceReceipt {
+            schema_version: 1,
+            run_id: "run-1".into(),
+            timestamp_utc: "2026-12-19T00:00:00Z".into(),
+            timestamp_unix: 1,
+            workspace_root: "/tmp/ws".into(),
+            git_head: None,
+            git_tree: None,
+            workspace_digest: digest.into(),
+            harness_sha256: "h1".into(),
+            contract_sha256: None,
+            risk_tier: RiskTier::StandardCode,
+            verdict,
+            incremental: true,
+            duration_ms: 10,
+            probes,
+            service_logs_tail: BTreeMap::new(),
+            weakening_findings: Vec::new(),
+            contract_violations: Vec::new(),
+        }
+    }
+
+    fn probe(id: &str, passed: bool, blocked: bool, skipped: bool) -> ProbeReceipt {
+        ProbeReceipt {
+            id: id.into(),
+            kind: "command".into(),
+            passed,
+            blocked,
+            skipped,
+            skip_reason: skipped.then(|| "unaffected by changed paths".into()),
+            duration_ms: 1,
+            summary: "ok".into(),
+            stderr_excerpt: None,
+        }
+    }
+
+    #[test]
+    fn evaluate_contract_merges_task_overlay_monotonically_and_detects_lock_tamper() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-overlay-eval");
+        let ws = scratch_dir("contract-overlay-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src/auth")).unwrap();
+        std::fs::create_dir_all(ws.join("src/util")).unwrap();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/auth/mod.rs"), "pub fn login() {}\n").unwrap();
+        std::fs::write(ws.join("src/util/mod.rs"), "pub fn helper() {}\n").unwrap();
+        std::fs::write(ws.join("docs/guide.md"), "# Guide\n").unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            r#"
+version = 1
+goal = "Baseline"
+
+[boundaries]
+allowed_globs = ["src/**", "docs/**"]
+forbidden_globs = [".github/**"]
+docs_fast_path = true
+
+[[criteria]]
+id = "C1"
+requirement = "Core unit tests"
+probes = ["unit"]
+"#,
+        )
+        .unwrap();
+        git_commit_all(&ws, "init");
+
+        // Add ephemeral task contract tightening allowed_globs to `src/auth/**`,
+        // disabling docs_fast_path, and extending C1 with `auth-e2e`.
+        let task_toml = r#"
+version = 1
+goal = "Tighten to auth only"
+
+[boundaries]
+allowed_globs = ["src/auth/**"]
+docs_fast_path = false
+
+[[criteria]]
+id = "C1"
+requirement = "Auth e2e"
+probes = ["auth-e2e"]
+"#;
+        std::fs::write(task_contract_path(&ws), task_toml).unwrap();
+        lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+
+        // Editing `src/util/mod.rs` matches baseline `src/**` but violates task `src/auth/**`!
+        std::fs::write(
+            ws.join("src/util/mod.rs"),
+            "pub fn helper() { let _ = 1; }\n",
+        )
+        .unwrap();
+        let snap_util = compute_digest(&ws).unwrap();
+        let full_pass = make_receipt(
+            &snap_util.digest,
+            Verdict::Pass,
+            vec![
+                probe("unit", true, false, false),
+                probe("auth-e2e", true, false, false),
+            ],
+        );
+        let report_util = evaluate_contract(&snap_util, Some(&full_pass), true);
+        assert!(!report_util.passed);
+        assert!(report_util.task_overlay_present);
+        assert!(
+            report_util
+                .violations
+                .iter()
+                .any(|v| v.contains("src/util/mod.rs") && v.contains("outside allowed_globs")),
+            "{:?}",
+            report_util.violations
+        );
+
+        // Revert util edit, edit `src/auth/mod.rs` instead.
+        std::fs::write(ws.join("src/util/mod.rs"), "pub fn helper() {}\n").unwrap();
+        std::fs::write(
+            ws.join("src/auth/mod.rs"),
+            "pub fn login() { let _ = 2; }\n",
+        )
+        .unwrap();
+        let snap_auth = compute_digest(&ws).unwrap();
+
+        // Missing merged task probe `auth-e2e` must fail even when baseline `unit` passed!
+        let only_unit = make_receipt(
+            &snap_auth.digest,
+            Verdict::Pass,
+            vec![probe("unit", true, false, false)],
+        );
+        let report_missing_probe = evaluate_contract(&snap_auth, Some(&only_unit), true);
+        assert!(!report_missing_probe.passed);
+        assert!(
+            report_missing_probe
+                .violations
+                .iter()
+                .any(|v| v.contains("auth-e2e")),
+            "{:?}",
+            report_missing_probe.violations
+        );
+
+        // Both probes passing satisfies merged C1!
+        let both_ok = make_receipt(
+            &snap_auth.digest,
+            Verdict::Pass,
+            vec![
+                probe("unit", true, false, false),
+                probe("auth-e2e", true, false, false),
+            ],
+        );
+        let report_ok = evaluate_contract(&snap_auth, Some(&both_ok), true);
+        assert!(report_ok.passed, "{:?}", report_ok.violations);
+
+        // Tampering with locked `.riff/task-contract.toml` fails immediately!
+        std::fs::write(
+            task_contract_path(&ws),
+            "version = 1\ngoal = \"weakened\"\n",
+        )
+        .unwrap();
+        let report_tampered = evaluate_contract(&snap_auth, Some(&both_ok), true);
+        assert!(!report_tampered.passed);
+        assert!(
+            report_tampered
+                .violations
+                .iter()
+                .any(|v| v.contains("task-contract.toml") && v.contains("modified")),
+            "{:?}",
+            report_tampered.violations
+        );
+
+        // Clearing task contract safely removes file & unlocks ledger; baseline resumes cleanly.
+        assert!(clear_task_contract(&ws).unwrap());
+        let report_after_clear = evaluate_contract(&snap_auth, Some(&only_unit), true);
+        assert!(
+            report_after_clear.passed,
+            "{:?}",
+            report_after_clear.violations
+        );
+        assert!(!report_after_clear.task_overlay_present);
+    }
+
+    #[test]
+    fn task_overlay_disabling_docs_fast_path_blocks_trivial_docs_bypass() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-overlay-docs");
+        let ws = scratch_dir("contract-overlay-docs-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("docs/readme.md"), "v1\n").unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            "version = 1\ngoal = \"base\"\n[boundaries]\ndocs_fast_path = true\n",
+        )
+        .unwrap();
+        git_commit_all(&ws, "init");
+
+        std::fs::write(ws.join("docs/readme.md"), "v2\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+        assert!(contract_allows_trivial_docs_fast_path(&snap));
+
+        std::fs::write(
+            task_contract_path(&ws),
+            "version = 1\ngoal = \"strict\"\n[boundaries]\ndocs_fast_path = false\n",
+        )
+        .unwrap();
+        assert!(
+            !contract_allows_trivial_docs_fast_path(&snap),
+            "task contract with docs_fast_path = false must disable trivial_docs fast-path"
+        );
+    }
+
+    #[test]
+    fn evaluate_contract_respects_skipped_unaffected_while_failing_on_failed_or_blocked() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-skipped-probe");
+        let ws = scratch_dir("contract-skipped-probe-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            r#"
+version = 1
+goal = "Verify incremental receipts"
+
+[[criteria]]
+id = "C1"
+requirement = "All baseline checks"
+probes = ["unit", "frontend-lint"]
+"#,
+        )
+        .unwrap();
+        git_commit_all(&ws, "init");
+
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // 1. Legitimately skipped unaffected probe (`skipped=true, passed=true, blocked=false`) satisfies C1.
+        let skipped_ok = make_receipt(
+            &snap.digest,
+            Verdict::Pass,
+            vec![
+                probe("unit", true, false, false),
+                probe("frontend-lint", true, false, true),
+            ],
+        );
+        let r_ok = evaluate_contract(&snap, Some(&skipped_ok), true);
+        assert!(r_ok.passed, "{:?}", r_ok.violations);
+
+        // 2. Failed probe MUST still fail contract evaluation.
+        let failed_rec = make_receipt(
+            &snap.digest,
+            Verdict::Fail,
+            vec![
+                probe("unit", true, false, false),
+                probe("frontend-lint", false, false, false),
+            ],
+        );
+        let r_fail = evaluate_contract(&snap, Some(&failed_rec), true);
+        assert!(!r_fail.passed);
+        assert!(
+            r_fail
+                .violations
+                .iter()
+                .any(|v| v.contains("frontend-lint")),
+            "{:?}",
+            r_fail.violations
+        );
+
+        // 3. Blocked probe MUST fail contract evaluation even if `passed` were erroneously true.
+        let blocked_rec = make_receipt(
+            &snap.digest,
+            Verdict::Pass,
+            vec![
+                probe("unit", true, false, false),
+                probe("frontend-lint", true, true, false),
+            ],
+        );
+        let r_blocked = evaluate_contract(&snap, Some(&blocked_rec), true);
+        assert!(!r_blocked.passed);
+        assert!(
+            r_blocked
+                .violations
+                .iter()
+                .any(|v| v.contains("frontend-lint")),
+            "{:?}",
+            r_blocked.violations
+        );
+    }
+
+    #[test]
+    fn task_only_contract_and_deleted_locked_task_contract_are_enforced() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-task-only");
+        let ws = scratch_dir("contract-task-only-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join("docs/x.md"), "hi\n").unwrap();
+        git_commit_all(&ws, "init");
+
+        // No `.riff/contract.toml`, only `.riff/task-contract.toml` locked in ledger
+        let task = r#"
+version = 1
+goal = "Task-only scope"
+
+[boundaries]
+allowed_globs = ["src/**"]
+forbidden_globs = ["docs/**"]
+
+[[criteria]]
+id = "T1"
+requirement = "Task probe passes"
+probes = ["task-check"]
+"#;
+        std::fs::write(task_contract_path(&ws), task).unwrap();
+        lock_task_contract(&ws, task.as_bytes()).unwrap();
+
+        std::fs::write(ws.join("docs/x.md"), "edited\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+        let rec = make_receipt(
+            &snap.digest,
+            Verdict::Pass,
+            vec![probe("task-check", true, false, false)],
+        );
+        let report = evaluate_contract(&snap, Some(&rec), true);
+        assert!(!report.passed);
+        assert!(report.present);
+        assert!(report.task_overlay_present);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("docs/x.md") && v.contains("forbidden_globs")),
+            "{:?}",
+            report.violations
+        );
+
+        // Manually deleting locked `.riff/task-contract.toml` without `clear_task_contract`
+        // must fail contract evaluation and block trivial_docs fast-path!
+        std::fs::remove_file(task_contract_path(&ws)).unwrap();
+        let report_deleted = evaluate_contract(&snap, Some(&rec), true);
+        assert!(!report_deleted.passed);
+        assert!(
+            report_deleted
+                .violations
+                .iter()
+                .any(|v| v.contains("<deleted>")),
+            "{:?}",
+            report_deleted.violations
+        );
+        assert!(!contract_allows_trivial_docs_fast_path(&snap));
+
+        // Clearing unlocks cleanly
+        assert!(!clear_task_contract(&ws).unwrap());
+        let report_clean = evaluate_contract(&snap, Some(&rec), true);
+        assert!(report_clean.passed);
+        assert!(!report_clean.present);
+    }
+
+    #[test]
+    fn task_overlay_cannot_weaken_baseline_allowed_globs_or_test_protections() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-no-weaken");
+        let ws = scratch_dir("contract-no-weaken-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(
+            ws.join("tests/test_a.py"),
+            "def test_ok():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            r#"
+version = 1
+goal = "Strict baseline"
+
+[boundaries]
+allowed_globs = ["src/**"]
+allow_test_modifications = false
+forbid_test_skips = true
+"#,
+        )
+        .unwrap();
+        git_commit_all(&ws, "init");
+
+        // Task contract tries to loosen everything
+        std::fs::write(
+            task_contract_path(&ws),
+            r#"
+version = 1
+goal = "Loosen attempt"
+
+[boundaries]
+allowed_globs = ["**"]
+allow_test_modifications = true
+forbid_test_skips = false
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("tests/test_a.py"),
+            "@pytest.mark.skip(reason='bypass')\ndef test_ok():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+        let snap = compute_digest(&ws).unwrap();
+        let report = evaluate_contract(&snap, None, false);
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("outside allowed_globs")),
+            "{:?}",
+            report.violations
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("allow_test_modifications = false")),
+            "{:?}",
+            report.violations
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("test weakening")),
+            "{:?}",
+            report.violations
+        );
+    }
 }
