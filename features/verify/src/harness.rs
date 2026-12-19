@@ -21,6 +21,8 @@ pub struct VerifyManifest {
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
+    pub max_parallel_probes: Option<usize>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
@@ -49,6 +51,37 @@ pub struct ServiceSpec {
     pub ready_tcp: Option<String>,
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
+    /// Optional path globs scoping when changes affect this service.
+    #[serde(default)]
+    pub when_changed: Vec<String>,
+}
+
+impl ServiceSpec {
+    pub(crate) fn referenced_env_vars(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        extract_placeholder_vars(&self.command, &mut out);
+        if let Some(ref cwd) = self.cwd {
+            extract_placeholder_vars(cwd, &mut out);
+        }
+        for val in self.env.values() {
+            extract_placeholder_vars(val, &mut out);
+        }
+        if let Some(ref url) = self.ready_url {
+            extract_placeholder_vars(url, &mut out);
+        }
+        if let Some(ref tcp) = self.ready_tcp {
+            extract_placeholder_vars(tcp, &mut out);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeTier {
+    #[default]
+    Fast,
+    Full,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +104,18 @@ pub enum ProbeSpec {
         stderr_not_contains: Vec<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     Http {
         id: String,
@@ -97,6 +142,18 @@ pub enum ProbeSpec {
         json_pointer_equals: BTreeMap<String, serde_json::Value>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     Tcp {
         id: String,
@@ -107,6 +164,18 @@ pub enum ProbeSpec {
         expect_contains: Option<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     File {
         id: String,
@@ -121,6 +190,18 @@ pub enum ProbeSpec {
         not_contains: Vec<String>,
         #[serde(default)]
         json_pointer_equals: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     Sqlite {
         id: String,
@@ -130,10 +211,34 @@ pub enum ProbeSpec {
         expect_contains: Vec<String>,
         #[serde(default)]
         expect_equals: Option<String>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     RestartService {
         id: String,
         service: String,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     BrowserDom {
         id: String,
@@ -158,6 +263,18 @@ pub enum ProbeSpec {
         forbid_console_errors: Option<bool>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
     Tla {
         id: String,
@@ -167,6 +284,18 @@ pub enum ProbeSpec {
         workers: Option<u32>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
     },
 }
 
@@ -195,6 +324,221 @@ impl ProbeSpec {
             ProbeSpec::BrowserDom { .. } => "browser_dom",
             ProbeSpec::Tla { .. } => "tla",
         }
+    }
+
+    pub fn when_changed(&self) -> &[String] {
+        match self {
+            ProbeSpec::Command { when_changed, .. }
+            | ProbeSpec::Http { when_changed, .. }
+            | ProbeSpec::Tcp { when_changed, .. }
+            | ProbeSpec::File { when_changed, .. }
+            | ProbeSpec::Sqlite { when_changed, .. }
+            | ProbeSpec::RestartService { when_changed, .. }
+            | ProbeSpec::BrowserDom { when_changed, .. }
+            | ProbeSpec::Tla { when_changed, .. } => when_changed,
+        }
+    }
+
+    pub fn always_run(&self) -> Option<bool> {
+        match self {
+            ProbeSpec::Command { always_run, .. }
+            | ProbeSpec::Http { always_run, .. }
+            | ProbeSpec::Tcp { always_run, .. }
+            | ProbeSpec::File { always_run, .. }
+            | ProbeSpec::Sqlite { always_run, .. }
+            | ProbeSpec::RestartService { always_run, .. }
+            | ProbeSpec::BrowserDom { always_run, .. }
+            | ProbeSpec::Tla { always_run, .. } => *always_run,
+        }
+    }
+
+    pub fn parallel(&self) -> Option<bool> {
+        match self {
+            ProbeSpec::Command { parallel, .. }
+            | ProbeSpec::Http { parallel, .. }
+            | ProbeSpec::Tcp { parallel, .. }
+            | ProbeSpec::File { parallel, .. }
+            | ProbeSpec::Sqlite { parallel, .. }
+            | ProbeSpec::RestartService { parallel, .. }
+            | ProbeSpec::BrowserDom { parallel, .. }
+            | ProbeSpec::Tla { parallel, .. } => *parallel,
+        }
+    }
+
+    pub fn depends_on(&self) -> &[String] {
+        match self {
+            ProbeSpec::Command { depends_on, .. }
+            | ProbeSpec::Http { depends_on, .. }
+            | ProbeSpec::Tcp { depends_on, .. }
+            | ProbeSpec::File { depends_on, .. }
+            | ProbeSpec::Sqlite { depends_on, .. }
+            | ProbeSpec::RestartService { depends_on, .. }
+            | ProbeSpec::BrowserDom { depends_on, .. }
+            | ProbeSpec::Tla { depends_on, .. } => depends_on,
+        }
+    }
+
+    pub fn uses_services(&self) -> &[String] {
+        match self {
+            ProbeSpec::Command { uses_services, .. }
+            | ProbeSpec::Http { uses_services, .. }
+            | ProbeSpec::Tcp { uses_services, .. }
+            | ProbeSpec::File { uses_services, .. }
+            | ProbeSpec::Sqlite { uses_services, .. }
+            | ProbeSpec::RestartService { uses_services, .. }
+            | ProbeSpec::BrowserDom { uses_services, .. }
+            | ProbeSpec::Tla { uses_services, .. } => uses_services,
+        }
+    }
+
+    pub fn tier(&self) -> ProbeTier {
+        match self {
+            ProbeSpec::Command { tier, .. }
+            | ProbeSpec::Http { tier, .. }
+            | ProbeSpec::Tcp { tier, .. }
+            | ProbeSpec::File { tier, .. }
+            | ProbeSpec::Sqlite { tier, .. }
+            | ProbeSpec::RestartService { tier, .. }
+            | ProbeSpec::BrowserDom { tier, .. }
+            | ProbeSpec::Tla { tier, .. } => tier.unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn referenced_env_vars(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match self {
+            ProbeSpec::Command {
+                cmd,
+                cwd,
+                env,
+                stdout_contains,
+                stdout_not_contains,
+                stderr_not_contains,
+                ..
+            } => {
+                extract_placeholder_vars(cmd, &mut out);
+                if let Some(cwd) = cwd {
+                    extract_placeholder_vars(cwd, &mut out);
+                }
+                for val in env.values() {
+                    extract_placeholder_vars(val, &mut out);
+                }
+                for s in stdout_contains
+                    .iter()
+                    .chain(stdout_not_contains)
+                    .chain(stderr_not_contains)
+                {
+                    extract_placeholder_vars(s, &mut out);
+                }
+            }
+            ProbeSpec::Http {
+                url,
+                headers,
+                body,
+                form,
+                body_contains,
+                body_not_contains,
+                ..
+            } => {
+                extract_placeholder_vars(url, &mut out);
+                for val in headers.values().chain(form.values()) {
+                    extract_placeholder_vars(val, &mut out);
+                }
+                if let Some(body) = body {
+                    extract_placeholder_vars(body, &mut out);
+                }
+                for s in body_contains.iter().chain(body_not_contains) {
+                    extract_placeholder_vars(s, &mut out);
+                }
+            }
+            ProbeSpec::Tcp {
+                addr,
+                send,
+                expect_contains,
+                ..
+            } => {
+                extract_placeholder_vars(addr, &mut out);
+                if let Some(send) = send {
+                    extract_placeholder_vars(send, &mut out);
+                }
+                if let Some(expect) = expect_contains {
+                    extract_placeholder_vars(expect, &mut out);
+                }
+            }
+            ProbeSpec::File {
+                path,
+                contains,
+                not_contains,
+                ..
+            } => {
+                extract_placeholder_vars(path, &mut out);
+                for s in contains.iter().chain(not_contains) {
+                    extract_placeholder_vars(s, &mut out);
+                }
+            }
+            ProbeSpec::Sqlite {
+                db_path,
+                sql,
+                expect_contains,
+                expect_equals,
+                ..
+            } => {
+                extract_placeholder_vars(db_path, &mut out);
+                extract_placeholder_vars(sql, &mut out);
+                for s in expect_contains {
+                    extract_placeholder_vars(s, &mut out);
+                }
+                if let Some(eq) = expect_equals {
+                    extract_placeholder_vars(eq, &mut out);
+                }
+            }
+            ProbeSpec::RestartService { .. } => {}
+            ProbeSpec::BrowserDom {
+                url,
+                eval_js,
+                post_reload_js,
+                expect_contains,
+                expect_not_contains,
+                ..
+            } => {
+                extract_placeholder_vars(url, &mut out);
+                if let Some(js) = eval_js {
+                    extract_placeholder_vars(js, &mut out);
+                }
+                if let Some(js) = post_reload_js {
+                    extract_placeholder_vars(js, &mut out);
+                }
+                for s in expect_contains.iter().chain(expect_not_contains) {
+                    extract_placeholder_vars(s, &mut out);
+                }
+            }
+            ProbeSpec::Tla { spec, config, .. } => {
+                extract_placeholder_vars(spec, &mut out);
+                extract_placeholder_vars(config, &mut out);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn extract_placeholder_vars(input: &str, out: &mut BTreeSet<String>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(end) = input[i + 2..].find('}')
+        {
+            let key = &input[i + 2..i + 2 + end];
+            if !key.is_empty() {
+                out.insert(key.to_string());
+            }
+            i += 3 + end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
 }
 
@@ -265,7 +609,7 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                     validate_env_key(key, &format!("probe `{id}` env"))?;
                 }
             }
-            ProbeSpec::RestartService { id, service } => {
+            ProbeSpec::RestartService { id, service, .. } => {
                 if !service_names.contains(service.as_str()) {
                     return Err(format!(
                         "probe `{id}` references unknown service `{service}`"
@@ -279,6 +623,87 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 validate_relative_path(config, &format!("probe `{id}` config"))?;
             }
             _ => {}
+        }
+        for svc_name in probe.uses_services() {
+            if !service_names.contains(svc_name.as_str()) {
+                return Err(format!(
+                    "probe `{}` references unknown service `{svc_name}` in `uses_services`",
+                    probe.id()
+                ));
+            }
+        }
+    }
+
+    let id_to_idx: BTreeMap<&str, usize> = manifest
+        .probes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id(), i))
+        .collect();
+    for probe in &manifest.probes {
+        for dep in probe.depends_on() {
+            if dep == probe.id() {
+                return Err(format!(
+                    "probe `{}` has a cyclic `depends_on` reference to itself",
+                    probe.id()
+                ));
+            }
+            if !id_to_idx.contains_key(dep.as_str()) {
+                return Err(format!(
+                    "probe `{}` depends on unknown probe `{dep}`",
+                    probe.id()
+                ));
+            }
+        }
+    }
+    detect_depends_on_cycle(&manifest.probes, &id_to_idx)?;
+    Ok(())
+}
+
+fn detect_depends_on_cycle(
+    probes: &[ProbeSpec],
+    id_to_idx: &BTreeMap<&str, usize>,
+) -> Result<(), String> {
+    // 0 = unvisited, 1 = visiting (on recursion stack), 2 = visited
+    let mut state = vec![0u8; probes.len()];
+    let mut stack: Vec<usize> = Vec::new();
+
+    fn dfs(
+        u: usize,
+        probes: &[ProbeSpec],
+        id_to_idx: &BTreeMap<&str, usize>,
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        stack.push(u);
+        for dep in probes[u].depends_on() {
+            if let Some(&v) = id_to_idx.get(dep.as_str()) {
+                if state[v] == 1 {
+                    let cycle_start = stack.iter().position(|&n| n == v).unwrap_or(0);
+                    let mut chain: Vec<&str> = stack[cycle_start..]
+                        .iter()
+                        .map(|&i| probes[i].id())
+                        .collect();
+                    chain.push(probes[v].id());
+                    return Err(format!(
+                        "circular `depends_on` dependency detected: {}",
+                        chain.join(" -> ")
+                    ));
+                }
+                if state[v] == 0 {
+                    dfs(v, probes, id_to_idx, state, stack)?;
+                }
+            }
+        }
+        stack.pop();
+        state[u] = 2;
+        Ok(())
+    }
+
+    for i in 0..probes.len() {
+        if state[i] == 0 {
+            dfs(i, probes, id_to_idx, &mut state, &mut stack)?;
         }
     }
     Ok(())
@@ -548,5 +973,118 @@ service = "api"
         let parsed = parse_manifest(toml_src).unwrap();
         assert_eq!(parsed.services.len(), 1);
         assert_eq!(parsed.probes.len(), 2);
+        assert_eq!(parsed.max_parallel_probes, None);
+        assert!(parsed.services[0].when_changed.is_empty());
+        assert_eq!(parsed.probes[0].tier(), ProbeTier::Fast);
+        assert!(parsed.probes[0].when_changed().is_empty());
+        assert!(parsed.probes[0].depends_on().is_empty());
+        assert!(parsed.probes[0].uses_services().is_empty());
+        assert_eq!(parsed.probes[0].always_run(), None);
+        assert_eq!(parsed.probes[0].parallel(), None);
+    }
+
+    #[test]
+    fn manifest_parses_incremental_and_parallel_fields_across_variants() {
+        let toml_src = r#"
+version = 1
+max_parallel_probes = 3
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${PORT}"
+auto_port_var = "PORT"
+when_changed = ["backend/**"]
+
+[[probes]]
+id = "lint"
+kind = "command"
+cmd = "true"
+when_changed = ["backend/**/*.py"]
+always_run = false
+parallel = true
+tier = "fast"
+
+[[probes]]
+id = "check-api"
+kind = "http"
+url = "http://127.0.0.1:${PORT}/health"
+depends_on = ["lint"]
+uses_services = ["api"]
+tier = "full"
+always_run = true
+"#;
+        let parsed = parse_manifest(toml_src).unwrap();
+        assert_eq!(parsed.max_parallel_probes, Some(3));
+        assert_eq!(parsed.services[0].when_changed, vec!["backend/**"]);
+        assert_eq!(parsed.probes[0].when_changed(), &["backend/**/*.py"]);
+        assert_eq!(parsed.probes[0].always_run(), Some(false));
+        assert_eq!(parsed.probes[0].parallel(), Some(true));
+        assert_eq!(parsed.probes[0].tier(), ProbeTier::Fast);
+        assert_eq!(parsed.probes[1].depends_on(), &["lint"]);
+        assert_eq!(parsed.probes[1].uses_services(), &["api"]);
+        assert_eq!(parsed.probes[1].tier(), ProbeTier::Full);
+        assert_eq!(parsed.probes[1].always_run(), Some(true));
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_depends_on_cycles_and_unknown_uses_services() {
+        let unknown_dep = r#"
+version = 1
+[[probes]]
+id = "a"
+kind = "command"
+cmd = "true"
+depends_on = ["missing"]
+"#;
+        let err = parse_manifest(unknown_dep).unwrap_err();
+        assert!(err.contains("unknown probe `missing`"), "{err}");
+
+        let self_cycle = r#"
+version = 1
+[[probes]]
+id = "a"
+kind = "command"
+cmd = "true"
+depends_on = ["a"]
+"#;
+        let err = parse_manifest(self_cycle).unwrap_err();
+        assert!(err.contains("cyclic `depends_on`"), "{err}");
+
+        let three_cycle = r#"
+version = 1
+[[probes]]
+id = "a"
+kind = "command"
+cmd = "true"
+depends_on = ["b"]
+
+[[probes]]
+id = "b"
+kind = "command"
+cmd = "true"
+depends_on = ["c"]
+
+[[probes]]
+id = "c"
+kind = "command"
+cmd = "true"
+depends_on = ["a"]
+"#;
+        let err = parse_manifest(three_cycle).unwrap_err();
+        assert!(err.contains("circular `depends_on`"), "{err}");
+
+        let unknown_svc = r#"
+version = 1
+[[probes]]
+id = "a"
+kind = "command"
+cmd = "true"
+uses_services = ["ghost"]
+"#;
+        let err = parse_manifest(unknown_svc).unwrap_err();
+        assert!(
+            err.contains("unknown service `ghost` in `uses_services`"),
+            "{err}"
+        );
     }
 }

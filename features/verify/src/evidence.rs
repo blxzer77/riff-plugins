@@ -49,6 +49,10 @@ impl Verdict {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeReceipt {
@@ -57,6 +61,10 @@ pub struct ProbeReceipt {
     pub passed: bool,
     #[serde(default)]
     pub blocked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
     pub duration_ms: u64,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +89,8 @@ pub struct EvidenceReceipt {
     pub contract_sha256: Option<String>,
     pub risk_tier: RiskTier,
     pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incremental: bool,
     pub duration_ms: u64,
     pub probes: Vec<ProbeReceipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -95,6 +105,7 @@ impl EvidenceReceipt {
     pub fn redacted(mut self) -> Self {
         for p in &mut self.probes {
             p.summary = redact_text(&p.summary);
+            p.skip_reason = p.skip_reason.as_ref().map(|s| redact_text(s));
             p.stderr_excerpt = p.stderr_excerpt.as_ref().map(|s| redact_text(s));
         }
         self.service_logs_tail = self
@@ -113,10 +124,17 @@ impl EvidenceReceipt {
         self
     }
 
+    /// Returns `true` when the named probe succeeded (`passed && !blocked`),
+    /// including legitimately skipped unaffected probes produced by a trusted
+    /// incremental run.
     pub fn probe_passed(&self, probe_id: &str) -> bool {
         self.probes
             .iter()
             .any(|p| p.id == probe_id && p.passed && !p.blocked)
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        self.probes.iter().filter(|p| p.skipped).count()
     }
 }
 
@@ -200,4 +218,132 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(&temp, bytes)?;
     set_private(&temp);
     std::fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_receipt() -> EvidenceReceipt {
+        EvidenceReceipt {
+            schema_version: 1,
+            run_id: "r1".into(),
+            timestamp_utc: "2026-12-19T00:00:00Z".into(),
+            timestamp_unix: 1,
+            workspace_root: "/tmp/ws".into(),
+            git_head: None,
+            git_tree: None,
+            workspace_digest: "ws-sha256:abc".into(),
+            harness_sha256: "h123".into(),
+            contract_sha256: None,
+            risk_tier: RiskTier::StandardCode,
+            verdict: Verdict::Pass,
+            incremental: false,
+            duration_ms: 42,
+            probes: vec![
+                ProbeReceipt {
+                    id: "ran".into(),
+                    kind: "command".into(),
+                    passed: true,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms: 40,
+                    summary: "ok".into(),
+                    stderr_excerpt: None,
+                },
+                ProbeReceipt {
+                    id: "unaffected".into(),
+                    kind: "http".into(),
+                    passed: true,
+                    blocked: false,
+                    skipped: true,
+                    skip_reason: Some("unaffected by changed paths".into()),
+                    duration_ms: 0,
+                    summary: "skipped: unaffected by changed paths".into(),
+                    stderr_excerpt: None,
+                },
+                ProbeReceipt {
+                    id: "failed".into(),
+                    kind: "command".into(),
+                    passed: false,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms: 2,
+                    summary: "boom".into(),
+                    stderr_excerpt: None,
+                },
+                ProbeReceipt {
+                    id: "blocked".into(),
+                    kind: "tla".into(),
+                    passed: false,
+                    blocked: true,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms: 0,
+                    summary: "no tlc".into(),
+                    stderr_excerpt: None,
+                },
+            ],
+            service_logs_tail: BTreeMap::new(),
+            weakening_findings: Vec::new(),
+            contract_violations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn receipt_helpers_and_serde_backward_compatibility() {
+        let mut rec = sample_receipt();
+        assert!(rec.probe_passed("ran"));
+        assert!(rec.probe_passed("unaffected"));
+        assert!(!rec.probe_passed("failed"));
+        assert!(!rec.probe_passed("blocked"));
+        assert!(!rec.probe_passed("missing"));
+        assert_eq!(rec.skipped_count(), 1);
+
+        // Non-incremental receipt omits `incremental`; non-skipped probe omits `skipped`/`skipReason`.
+        let json_val = serde_json::to_value(&rec).unwrap();
+        assert!(json_val.get("incremental").is_none());
+        assert!(json_val["probes"][0].get("skipped").is_none());
+        assert!(json_val["probes"][0].get("skipReason").is_none());
+        assert_eq!(json_val["probes"][1]["skipped"], true);
+        assert_eq!(
+            json_val["probes"][1]["skipReason"],
+            "unaffected by changed paths"
+        );
+
+        // Incremental receipt serializes `incremental: true`.
+        rec.incremental = true;
+        let inc_json = serde_json::to_string(&rec).unwrap();
+        let roundtrip: EvidenceReceipt = serde_json::from_str(&inc_json).unwrap();
+        assert!(roundtrip.incremental);
+        assert_eq!(roundtrip.skipped_count(), 1);
+
+        // Legacy receipt JSON without `incremental`/`skipped`/`skipReason` deserializes cleanly.
+        let legacy = r#"{
+            "schemaVersion": 1,
+            "runId": "old",
+            "timestampUtc": "2026-12-01T00:00:00Z",
+            "timestampUnix": 1,
+            "workspaceRoot": "/tmp/ws",
+            "workspaceDigest": "ws-sha256:000",
+            "harnessSha256": "abc",
+            "riskTier": "standard_code",
+            "verdict": "PASS",
+            "durationMs": 10,
+            "probes": [{
+                "id": "p1",
+                "kind": "command",
+                "passed": true,
+                "durationMs": 10,
+                "summary": "ok"
+            }]
+        }"#;
+        let parsed: EvidenceReceipt = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.incremental);
+        assert!(!parsed.probes[0].skipped);
+        assert_eq!(parsed.probes[0].skip_reason, None);
+        assert_eq!(parsed.skipped_count(), 0);
+    }
 }

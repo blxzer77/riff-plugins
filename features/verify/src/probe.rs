@@ -127,6 +127,7 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             sql,
             expect_contains,
             expect_equals,
+            ..
         } => exec_sqlite(
             ctx,
             id,
@@ -167,6 +168,7 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             config,
             workers,
             timeout_ms,
+            ..
         } => exec_tla(
             ctx,
             id,
@@ -186,6 +188,8 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             kind,
             passed: true,
             blocked: false,
+            skipped: false,
+            skip_reason: None,
             duration_ms,
             summary,
             stderr_excerpt: None,
@@ -195,6 +199,8 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             kind,
             passed: false,
             blocked: false,
+            skipped: false,
+            skip_reason: None,
             duration_ms,
             summary,
             stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
@@ -204,6 +210,8 @@ pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeRecei
             kind,
             passed: false,
             blocked: true,
+            skipped: false,
+            skip_reason: None,
             duration_ms,
             summary: reason,
             stderr_excerpt: None,

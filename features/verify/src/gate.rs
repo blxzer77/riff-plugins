@@ -743,6 +743,7 @@ contains = ["pub fn add"]
             &RunOptions {
                 probe_filter: None,
                 session_override: Some("sess-1".into()),
+                force_full: false,
             },
         )
         .unwrap();
@@ -898,6 +899,7 @@ contains = ["pub fn add"]
             &RunOptions {
                 probe_filter: None,
                 session_override: Some("s-vonly".into()),
+                force_full: false,
             },
         )
         .unwrap();
