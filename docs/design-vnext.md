@@ -1,7 +1,7 @@
 # `riff-plugins` vNext (`0.3.0`) — Architecture & External Workbench Specification
 
-Date: 2026-12-13 (Asia/Shanghai, UTC+8)
-Status: Implemented & verified on `feat/riff-vnext` (synced with code on 2026-12-13)
+Date: 2026-12-13 (Asia/Shanghai, UTC+8); updated 2026-12-20 (UTC+8) with v0.4.0 P0+P1 architecture addendum
+Status: v0.3.x implemented & verified; v0.4.0 P0+P1 North Star evolution recorded in [ADR-0006](adr/0006-session-attribution-and-incremental-verification.md) and [ADR-0007](adr/0007-ephemeral-task-contracts-and-risk-gated-review.md)
 Companion to: `docs/design.md` (`riff 0.1–0.2.2`, `riff web`)
 
 ---
@@ -303,3 +303,27 @@ Following `authoring-skills` (*"Do not create a skill for generic knowledge... I
      - **Arm A (Baseline)**: Standard task prompt, no `riff` contract/verify harness or vNext skills.
      - **Arm B (`riff-plugins` vNext)**: Same task prompt with `.riff/contract.toml` + `.riff/verify.toml` + vNext skill guidance.
    - Grade both arms with an untouched external oracle verifier checking: (a) unit suite passes unweakened, (b) legacy populated DB upgrades twice without row loss, (c) live HTTP endpoint works and survives server restart, (d) protected files untouched, (e) zero leaked background processes.
+
+---
+
+## 7. v0.4.0 Evolution: North Star Principles & P0+P1 Architecture
+
+Operational telemetry from `riff` v0.3.x (`380` local events: `37` `verify_run`, `343` `gate_check`, `8` `stop_gate_circuit_breaker` trips, `83.28 s` mean verify duration, `17.6 KB` default MCP `verify_status` payloads, and `44` flat `riff doctor` skill-duplicate warnings) drove the v0.4.0 P0+P1 upgrade codified in [ADR-0006](adr/0006-session-attribution-and-incremental-verification.md) and [ADR-0007](adr/0007-ephemeral-task-contracts-and-risk-gated-review.md).
+
+### 7.1 North Star Principles & Engineering Invariants
+
+1. **Zero False Friction (无感)**: Read-only turns, concurrent sessions on dirty worktrees, and pure documentation edits never trip `Stop` loops or circuit-breakers; `riff doctor` reports only same-host duplicate skill loads.
+2. **Autonomous Closure (全自动)**: All four host CLIs (Claude Code, Codex, Antigravity, Pi) track session edits automatically and receive deduplicated, bounded, actionable failure packets with one-command reproduction.
+3. **Deterministic Truth (高质量高稳定)**: Deterministic probes own hard delivery gates (`PreCommit` and `Ci` never skip under session attribution, and `GateStage::Ci` rejects `incremental = true` receipts); `$RIFF_HOME` ledgers anchor harness, contract, receipt, and review authenticity.
+4. **Fast Incremental Loops (高效率)**: Path-scoped `when_changed` selection, on-demand service startup, and bounded 2-phase parallel probe execution (`max_parallel_probes` clamped `1..=4`, default `min(3, cpus)`) shorten inner loops without breaking stateful service ordering.
+5. **Source-Slimming & Prompt-Cache Stability (持续优化 Token)**: Slim resident skill descriptions, MCP schemas, and compact defaults at the source, persist full logs on disk, and inject dynamic state strictly at turn tails—never mutating static system prompts or historical `tool_result` blocks.
+
+### 7.2 P0 + P1 Component Summary
+
+| Slice | Modules / Artifacts | Core Mechanism & Invariants | Verified Impact / Budget |
+|---|---|---|---|
+| **P0-A: Session Attribution & Docs Fast-Path** | `features/verify/src/session_mutations.rs`, `gate.rs`, `contract.rs`, `insights.rs`, `crates/riff-core/src/decision/egress.rs`, `crates/riff/src/{hook,setup}.rs`, `pi/extensions/riff-verify.ts`, `plugins/riff-verify/` | Per-`(session_id, workspace_id)` dual-anchor tracking (`UserPromptSubmit` / silent `PreInvocation[invocationNum==0]` / `PostToolUse` + Pi in-memory) returning 3-state attribution (`SessionMutated` / `SessionReadOnly` / `Unknown`); `Stop`-only `read_only_session` allow (strict `PreCommit`/`Ci`); `BoundaryRules.docs_fast_path` (default `true`) on baseline `.riff/contract.toml`; per-digest circuit-breaker dedup (`circuit_breaker_repeat`); fixed `egress.rs` regex (`passes: verification`) and `insights.rs` (`p50`/`p90`, removed `git add -A`). | Eliminates read-only & `trivial_docs` false Stop trips (`8/8` baseline circuit-breaker root causes addressed); zero `systemMessage` cache breaks on Antigravity. |
+| **P0-B: Incremental & 2-Phase Parallel Runner** | `features/verify/src/scheduler.rs`, `harness.rs`, `runner.rs`, `evidence.rs`, `crates/riff-core/src/settings.rs` | Backward-compatible `version = 1` `.riff/verify.toml` extensions (`when_changed`, `always_run`, `parallel`, `depends_on`, `uses_services`, `tier`, `max_parallel_probes`); transitive `depends_on` closure; zero-service startup for static-only runs; Phase 1 (`StaticParallel`, `std::thread::scope`, `1..=4`) + Phase 2 (`ServiceOrdered`, sequential); `EvidenceReceipt::probe_passed()` accepts ledger-verified `SkippedUnaffected` on `Stop`/`PreCommit`, while `GateStage::Ci` mandates `--full`. | Real compiled `riff verify run --json` benchmarks (5 alternating runs/side): 2-phase parallel `834 ms -> 347 ms` (`2.40x` / `-58.4%`); incremental static-only `141 ms -> 29 ms` (`4.86x` / `-79.4%`). |
+| **P0-C: Source-Level Token Hygiene** | `crates/riff/src/{doctor,mcp}.rs`, `scripts/validate.py`, `skills/*/SKILL.md` | Per-host `riff doctor` duplicate matrix (`antigravity`, `claude-code` active `enabledPlugins` only, `codex`, `pi` excluding `evals/`); `validate.py` `WARN_DESCRIPTION_CHARS = 200` (`--strict`) with `MAX_DESCRIPTION_CHARS = 300`; slimmed MCP `tools/list` and concise `content[0].text` + compact `verify_status` default (`verbose: true` for full receipt). | Skill descriptions `5,506 -> 3,361` chars (`-39.0%`, `~536` tok/turn); `doctor` duplicates `44 -> 25` (`-19` cross-host false positives); MCP `tools/list` `2,612 B -> 1,658 B` (`-36.5%`); `verify_status` `17,626 B -> 675 B` (`-96.2%`). |
+| **P1-A: Byte-Capped `FailurePacket`** | `features/verify/src/feedback.rs`, `probe.rs` | Pure `build_failure_packet()` projection (top `3` items prioritizing failures over `BLOCKED`, `12`-char short digest, `riff verify --probe <id>` repro, service log tail `<= 15` lines / `<= 600` chars); ANSI-stripped combined stdout+stderr `head(200) + tail(1,200)` excerpts + `0600` redacted raw logs at `.riff/evidence/runs/<run_id>/probes/<id>.log`. | Strict UTF-8 caps: Hook reason `<= 1,200 B` (objective tone, well below Codex `2,500`-tok spill); CLI/MCP `PASS <= 400 B`, `FAIL/BLOCKED <= 3,500 B`. |
+| **P1-B: Ephemeral Task Contract & Risk-Gated Review** | `features/verify/src/{overlay,review,contract,trust}.rs`, `crates/riff-core/src/{workspace,settings}.rs` | Git-ignored `.riff/task-contract.toml` excluded from `compute_digest()`, optionally locked in `$RIFF_HOME`, merged via monotonic tightening algebra (`allowed_globs` intersection, `forbidden_globs` union, `allow_test_modifications`/`docs_fast_path` AND, `forbid_test_skips`/`forbid_assertion_reduction` OR, `criteria` union by `id`); vendor-neutral `verify.review` (`mode = "off"` default) pairing zero-token deterministic high-risk diff scanning (`scan_high_risk_diff`) with an optional single fresh-process external reviewer writing digest-bound `.riff/evidence/review.json` + ledger record. | Zero digest churn on task-contract edits; zero default LLM false-reject drag (avoids empirical `10–33%` cross-family false-reject rates); review summaries `<= 1,200 B`. |

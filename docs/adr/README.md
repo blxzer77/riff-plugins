@@ -9,3 +9,5 @@ Decision records for `riff-plugins`, written in the MADR-based format of `skills
 | [0003](0003-acceptance-contracts-and-anti-weakening.md) | Enforce task boundaries and diff-level test-weakening checks via declarative contracts | accepted | 2026-12-13 |
 | [0004](0004-polyglot-workbench-validation-matrix.md) | Validate platform changes against pinned external polyglot open-source workbenches | accepted | 2026-12-13 |
 | [0005](0005-coding-agent-evaluation-system.md) | Unify Coding Agent evaluation around OS-confined multi-agent adapters, polyglot workbenches, and pass^k regression gates | accepted | 2026-12-15 |
+| [0006](0006-session-attribution-and-incremental-verification.md) | Codify North Star principles with cross-host session mutation attribution, incremental parallel verification, and source-level token hygiene | accepted | 2026-12-20 |
+| [0007](0007-ephemeral-task-contracts-and-risk-gated-review.md) | Enforce byte-capped failure feedback, monotonic ephemeral task contracts, and risk-gated independent review | accepted | 2026-12-20 |
