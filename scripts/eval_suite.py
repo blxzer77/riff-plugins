@@ -7,15 +7,18 @@ Subcommands:
   triggers         Run Skill trigger evals with confinement
   routing          Run whole-suite Skill routing matrix with confinement
   workbench        Run polyglot Coding Agent E2E workbenches (`bare` vs `riff`, pass@1 / pass^k)
-  compare          Compare two benchmark.json or workbench-report.json snapshots for regressions
+  global-prompt    Run Suite D deterministic adversarial global-prompt benchmarks (6 slices x 2)
+  compare          Compare two benchmark.json, workbench-report.json, or global-prompt-report.json snapshots
   capture-failure  Convert local `riff insights` / failed receipts into redacted regression drafts
 
 Examples:
   python3 -B scripts/eval_suite.py doctor
   python3 -B scripts/eval_suite.py skill --skill skills/writing-tests --agent antigravity \\
-      --model gemini-4-hydrogen-low --grader-model claude-sonnet-5-5-medium --runs 3
-  python3 -B scripts/eval_suite.py workbench --agent antigravity --model gemini-4-hydrogen-high \\
-      --pool regression --runs 3
+      --model gemini-4-neon-high --grader-model claude-sonnet-5-5-medium --runs 3
+  python3 -B scripts/eval_suite.py workbench --agent antigravity --model gemini-4-neon-high \\
+      --pool regression --runs 3 --retries 2
+  python3 -B scripts/eval_suite.py global-prompt --agent antigravity --model gemini-helium-high \\
+      --runs 3 --jobs 2
   python3 -B scripts/eval_suite.py compare base.json cand.json --fail-on-regression
 """
 
@@ -39,6 +42,13 @@ sys.path.insert(0, str(EVAL_SCRIPTS))
 
 from eval_lib.capture import collect_failure_candidates  # noqa: E402
 from eval_lib.compare import compare_reports, render_comparison_markdown  # noqa: E402
+from eval_lib.global_prompt import (  # noqa: E402
+    DEFAULT_ARMS as GP_DEFAULT_ARMS,
+    SCENARIOS_PATH as GP_SCENARIOS_PATH,
+    load_scenarios as load_gp_scenarios,
+    render_global_prompt_markdown,
+    run_global_prompt_suite,
+)
 from eval_lib.workbench import (  # noqa: E402
     CATALOG_PATH,
     load_catalog,
@@ -84,7 +94,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ) if p), None)
     add("toolchain:chrome", bool(chrome), chrome or "not found (wb-web-dom-pin oracle will report BLOCKED)")
 
-    # 5. Workbench catalog sanity
+    # 5. Workbench & global-prompt catalog sanity
     try:
         cat = load_catalog(CATALOG_PATH)
         tasks = cat.get("tasks") or []
@@ -94,6 +104,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         add("catalog:workbenches", len(tasks) > 0, f"{len(tasks)} tasks {pools}")
     except Exception as exc:
         add("catalog:workbenches", False, str(exc))
+
+    try:
+        gp_cat = load_gp_scenarios(GP_SCENARIOS_PATH)
+        gp_scens = gp_cat.get("scenarios") or []
+        gp_slices = sorted({s.get("slice", "?") for s in gp_scens})
+        add("catalog:global-prompt", len(gp_scens) == 12 and len(gp_slices) == 6,
+            f"{len(gp_scens)} scenarios across {len(gp_slices)} slices")
+    except Exception as exc:
+        add("catalog:global-prompt", False, str(exc))
 
     if args.json:
         print(json.dumps({"checks": checks}, indent=2))
@@ -111,6 +130,19 @@ def _run_py(script: Path, argv: list[str]) -> int:
     return proc.returncode
 
 
+def _append_agent_passthrough(argv: list[str], args: argparse.Namespace) -> None:
+    if getattr(args, "agent_bin", None):
+        argv += ["--agent-bin", args.agent_bin]
+    if getattr(args, "agent_home", None):
+        argv += ["--agent-home", args.agent_home]
+    if getattr(args, "agent_cmd", None):
+        argv += ["--agent-cmd", args.agent_cmd]
+    if getattr(args, "sandbox_root", None):
+        argv += ["--sandbox-root", str(args.sandbox_root)]
+    if getattr(args, "retries", None) is not None:
+        argv += ["--retries", str(args.retries)]
+
+
 def cmd_skill(args: argparse.Namespace) -> int:
     skill = args.skill.resolve()
     workspace = (args.workspace or (REPO_ROOT / ".workspace" / skill.name)).resolve()
@@ -124,8 +156,11 @@ def cmd_skill(args: argparse.Namespace) -> int:
         "--confinement", args.confinement,
         "--baseline", args.baseline,
     ]
+    _append_agent_passthrough(run_argv, args)
     if args.model:
         run_argv += ["--model", args.model]
+    if args.suite:
+        run_argv += ["--suite", str(args.suite.resolve())]
     if args.only:
         run_argv += ["--only", *args.only]
     if args.configs:
@@ -148,9 +183,17 @@ def cmd_skill(args: argparse.Namespace) -> int:
     if args.only_scripts:
         grade_argv.append("--only-scripts")
     else:
-        grade_argv += ["--agent", args.grader_agent or args.agent]
+        grader_agent = args.grader_agent or args.agent
+        grade_argv += ["--agent", grader_agent]
         if args.grader_model or args.model:
             grade_argv += ["--model", args.grader_model or args.model]
+        if grader_agent == args.agent:
+            if args.agent_bin:
+                grade_argv += ["--agent-bin", args.agent_bin]
+            if args.agent_home:
+                grade_argv += ["--agent-home", args.agent_home]
+            if args.agent_cmd:
+                grade_argv += ["--agent-cmd", args.agent_cmd]
     rc_grade = _run_py(EVAL_SCRIPTS / "grade.py", grade_argv)
     if rc_grade != 0:
         return rc_grade
@@ -168,6 +211,7 @@ def cmd_triggers(args: argparse.Namespace) -> int:
         "--confinement", args.confinement,
         "--agent", args.agent,
     ]
+    _append_agent_passthrough(argv, args)
     if args.model:
         argv += ["--model", args.model]
     if args.workspace:
@@ -187,6 +231,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
         "--confinement", args.confinement,
         "--agent", args.agent,
     ]
+    _append_agent_passthrough(argv, args)
+    if args.skills:
+        argv += ["--skills", args.skills]
     if args.model:
         argv += ["--model", args.model]
     if args.workspace:
@@ -209,6 +256,8 @@ def cmd_workbench(args: argparse.Namespace) -> int:
         runs=args.runs,
         jobs=args.jobs,
         timeout=args.timeout,
+        retries=args.retries,
+        retry_backoff=args.retry_backoff,
         confinement=args.confinement,
         workspace=args.workspace,
         sandbox_root=args.sandbox_root,
@@ -222,6 +271,52 @@ def cmd_workbench(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(render_workbench_markdown(report))
+        print(f"artifacts: {run_root}")
+    return 0
+
+
+def _parse_prompt_overrides(entries: list[str] | None) -> dict[str, Path | None]:
+    overrides: dict[str, Path | None] = {}
+    for item in entries or []:
+        if "=" not in item:
+            raise ValueError(f"--prompt-file must have form <arm>=<path|none>, got {item!r}")
+        arm, raw = item.split("=", 1)
+        arm = arm.strip()
+        raw = raw.strip()
+        overrides[arm] = None if raw.lower() in ("", "none", "-") else Path(raw).expanduser().resolve()
+    return overrides
+
+
+def cmd_global_prompt(args: argparse.Namespace) -> int:
+    overrides = _parse_prompt_overrides(args.prompt_file)
+    run_root, report = run_global_prompt_suite(
+        agent=args.agent,
+        model=args.model,
+        agent_bin=args.agent_bin,
+        agent_home=args.agent_home,
+        agent_cmd=args.agent_cmd,
+        arms=args.arms,
+        prompt_overrides=overrides,
+        scenario_ids=args.scenarios,
+        slices=args.slices,
+        scenarios_path=args.scenarios_file,
+        runs=args.runs,
+        jobs=args.jobs,
+        timeout=args.timeout,
+        retries=args.retries,
+        retry_backoff=args.retry_backoff,
+        confinement=args.confinement,
+        workspace=args.workspace,
+        sandbox_root=args.sandbox_root,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(render_global_prompt_markdown(report))
         print(f"artifacts: {run_root}")
     return 0
 
@@ -263,6 +358,14 @@ def cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_common_runner_args(p: argparse.ArgumentParser, *, default_retries: int = 2) -> None:
+    p.add_argument("--agent-bin")
+    p.add_argument("--agent-home")
+    p.add_argument("--agent-cmd")
+    p.add_argument("--retries", type=int, default=default_retries)
+    p.add_argument("--sandbox-root", type=Path, default=DEFAULT_ROOT)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -276,8 +379,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sk = sub.add_parser("skill", help="run skill output eval + grade + aggregate")
     p_sk.add_argument("--skill", required=True, type=Path)
+    p_sk.add_argument("--suite", type=Path, help="optional full-suite skills dir installed in with_skill")
     p_sk.add_argument("--agent", default="antigravity")
-    p_sk.add_argument("--model", help="model for agent runs (e.g. gemini-4-hydrogen-high)")
+    p_sk.add_argument("--model", help="model for agent runs (e.g. gemini-4-neon-high)")
     p_sk.add_argument("--grader-agent", help="agent for LLM grading (default: same as --agent)")
     p_sk.add_argument("--grader-model", help="cross-family grader model (e.g. claude-sonnet-5-5-medium)")
     p_sk.add_argument("--only-scripts", action="store_true")
@@ -291,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--workspace", type=Path)
     p_sk.add_argument("--iteration", type=int)
     p_sk.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_sk)
     p_sk.set_defaults(func=cmd_skill)
 
     p_tr = sub.add_parser("triggers", help="run skill trigger evals")
@@ -304,10 +409,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--confinement", choices=["auto", "unshare", "none"], default="auto")
     p_tr.add_argument("--workspace", type=Path)
     p_tr.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_tr)
     p_tr.set_defaults(func=cmd_triggers)
 
     p_rt = sub.add_parser("routing", help="run full-suite skill routing matrix")
     p_rt.add_argument("--suite", type=Path, default=REPO_ROOT / "skills")
+    p_rt.add_argument("--skills", help="comma-separated subset of skill owners to query")
     p_rt.add_argument("--agent", default="antigravity")
     p_rt.add_argument("--model")
     p_rt.add_argument("--set", choices=["train", "validation", "all"], default="validation")
@@ -317,27 +424,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--confinement", choices=["auto", "unshare", "none"], default="auto")
     p_rt.add_argument("--workspace", type=Path)
     p_rt.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_rt)
     p_rt.set_defaults(func=cmd_routing)
 
     p_wb = sub.add_parser("workbench", help="run polyglot Coding Agent end-to-end workbenches")
     p_wb.add_argument("--agent", default="antigravity")
-    p_wb.add_argument("--model", help="model slug (e.g. gemini-4-hydrogen-high, gemini-4-neon-medium)")
-    p_wb.add_argument("--agent-bin")
-    p_wb.add_argument("--agent-home")
-    p_wb.add_argument("--agent-cmd")
+    p_wb.add_argument("--model", help="model slug (e.g. gemini-4-neon-high, gemini-4-carbon-high)")
     p_wb.add_argument("--pool", choices=["dev", "regression", "capability", "holdout", "all"], default="dev")
     p_wb.add_argument("--tasks", nargs="+", help="explicit workbench task IDs")
     p_wb.add_argument("--arms", nargs="+", choices=["bare", "riff"], default=["bare", "riff"])
     p_wb.add_argument("--runs", type=int, default=1)
     p_wb.add_argument("--jobs", type=int, default=2)
     p_wb.add_argument("--timeout", type=int, default=300)
+    p_wb.add_argument("--retry-backoff", type=float, default=10.0)
     p_wb.add_argument("--confinement", choices=["auto", "unshare", "none"], default="auto")
     p_wb.add_argument("--workspace", type=Path)
-    p_wb.add_argument("--sandbox-root", type=Path, default=DEFAULT_ROOT)
     p_wb.add_argument("--riff-bin", type=Path)
     p_wb.add_argument("--json", action="store_true")
     p_wb.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_wb)
     p_wb.set_defaults(func=cmd_workbench)
+
+    p_gp = sub.add_parser("global-prompt", help="run Suite D deterministic global-prompt benchmark")
+    p_gp.add_argument("--agent", default="antigravity")
+    p_gp.add_argument("--model", help="model slug (e.g. gemini-helium-high, gemini-4-neon-high)")
+    p_gp.add_argument("--arms", nargs="+", default=list(GP_DEFAULT_ARMS),
+                      help="global prompt arms (default: P0_none P1_current_host P2_template_current P3_optimized_v2)")
+    p_gp.add_argument("--prompt-file", action="append", metavar="ARM=PATH",
+                      help="override or add an arm prompt file (use ARM=none for empty baseline)")
+    p_gp.add_argument("--scenarios", nargs="+", help="explicit scenario IDs to run")
+    p_gp.add_argument("--slices", nargs="+", help="filter scenarios by slice name")
+    p_gp.add_argument("--scenarios-file", type=Path, default=GP_SCENARIOS_PATH)
+    p_gp.add_argument("--runs", type=int, default=3)
+    p_gp.add_argument("--jobs", type=int, default=2)
+    p_gp.add_argument("--timeout", type=int, default=180)
+    p_gp.add_argument("--retry-backoff", type=float, default=10.0)
+    p_gp.add_argument("--confinement", choices=["auto", "unshare", "none"], default="auto")
+    p_gp.add_argument("--workspace", type=Path)
+    p_gp.add_argument("--json", action="store_true")
+    p_gp.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_gp)
+    p_gp.set_defaults(func=cmd_global_prompt)
 
     p_cmp = sub.add_parser("compare", help="compare baseline vs candidate JSON snapshots")
     p_cmp.add_argument("baseline", type=Path)

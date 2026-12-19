@@ -24,7 +24,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from agents import add_agent_args, adapter_from_args, execute, scan_transcript_escapes  # noqa: E402
+from agents import add_agent_args, adapter_from_args, execute, scan_transcript_escapes, token_timing_fields  # noqa: E402
 from common import (HarnessError, die, eval_dirname, evals_dir, is_within,  # noqa: E402
                     load_evals, normalize_assertions, skill_name, utc_now, write_json)
 from sandbox import (DEFAULT_ROOT, copy_fixture, diff_against_fixture,  # noqa: E402
@@ -45,7 +45,11 @@ def attempt(job, adapter, model, timeout, sandbox_root, outputs, confinement: st
         shutil.rmtree(outputs)
     outputs.mkdir(parents=True)
     with sandbox(sandbox_root, job["fixture"]) as workdir:
-        extra = adapter.install(job["skill"], workdir)
+        suite_skills = job.get("suite_skills")
+        if suite_skills:
+            extra = adapter.install_suite(suite_skills, workdir)
+        else:
+            extra = adapter.install(job["skill"], workdir)
         argv, stdin_text = adapter.command(job["prompt"], workdir, model, extra)
         run_env = adapter.run_env(workdir)
         proc = execute(argv, stdin_text, workdir, timeout, run_env, confinement=confinement)
@@ -82,9 +86,14 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries,
             error = f"timed out after {timeout}s"
         elif proc.exit_code not in (0, None) and error is None:
             error = f"agent exited with code {proc.exit_code}"
-        attempts.append({"number": n + 1, "error": error, "timed_out": proc.timed_out,
+        attempt_entry = {"number": n + 1, "error": error, "timed_out": proc.timed_out,
                          "exit_code": proc.exit_code, "duration_ms": proc.duration_ms,
-                         "total_tokens": result.tokens})
+                         "wall_ms": proc.duration_ms, "total_tokens": result.tokens}
+        if result.model_duration_ms is not None:
+            attempt_entry["model_duration_ms"] = result.model_duration_ms
+        if result.effective_cost_tokens is not None:
+            attempt_entry["effective_cost_tokens"] = result.effective_cost_tokens
+        attempts.append(attempt_entry)
         if error is None:
             final_error = None
             break
@@ -115,6 +124,7 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries,
               "final_tokens": result.tokens,
               "duration_ms": sum(a["duration_ms"] for a in attempts),
               "final_duration_ms": proc.duration_ms,
+              "wall_ms": proc.duration_ms,
               "agent": adapter.name, "model": model, "configuration": job["config"],
               "confinement": confinement,
               "exit_code": proc.exit_code, "attempts": attempts,
@@ -125,15 +135,7 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries,
               "contaminated": bool(escapes)}
     if escapes:
         timing["contamination_evidence"] = escapes
-    for field_name, val in (
-        ("input_tokens", result.input_tokens),
-        ("output_tokens", result.output_tokens),
-        ("cache_read_tokens", result.cache_read_tokens),
-        ("thinking_tokens", result.thinking_tokens),
-        ("num_turns", result.num_turns),
-    ):
-        if val is not None:
-            timing[field_name] = val
+    timing.update(token_timing_fields(result, proc))
     if proc.timed_out:
         timing["timed_out"] = True
     if final_error is not None:
@@ -154,6 +156,9 @@ def main() -> int:
     parser.add_argument("--baseline", choices=["without_skill", "old_skill"],
                         default="without_skill",
                         help="old_skill runs <workspace>/skill-snapshot/ as the baseline")
+    parser.add_argument("--suite", type=Path,
+                        help="optional directory of skills installed together for with_skill runs "
+                             "(measures authentic not_treated rate under full-suite competition)")
     parser.add_argument("--runs", type=int, default=1, help="repetitions per configuration")
     parser.add_argument("--only", nargs="+", metavar="EVAL", help="eval names or ids to run")
     parser.add_argument("--configs", nargs="+", metavar="CONFIG",
@@ -200,6 +205,15 @@ def main() -> int:
         if not evals:
             die("--only matched no evals")
 
+    suite_dirs: list[Path] | None = None
+    if args.suite:
+        suite_root = args.suite.resolve()
+        if not suite_root.is_dir():
+            die(f"suite directory not found: {suite_root}")
+        suite_dirs = sorted(p.resolve() for p in suite_root.iterdir() if (p / "SKILL.md").is_file())
+        if skill_dir not in suite_dirs:
+            suite_dirs.append(skill_dir)
+
     iteration = args.iteration or next_iteration(workspace)
     iter_dir = workspace / f"iteration-{iteration}"
     jobs = []
@@ -208,6 +222,7 @@ def main() -> int:
         for config, skill in configs.items():
             for k in range(1, args.runs + 1):
                 jobs.append({"eval": ev, "eval_dir": eval_dir, "config": config, "skill": skill,
+                             "suite_skills": suite_dirs if (config == "with_skill" and suite_dirs) else None,
                              "run_dir": eval_dir / config / f"run-{k}",
                              "fixture": eval_dir / "fixture", "prompt": ev["prompt"]})
 

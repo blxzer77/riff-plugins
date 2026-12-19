@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Aggregate graded runs of one iteration into benchmark.json and benchmark.md.
 
-Per eval, each configuration's pass rate, time and tokens are averaged over its
-runs; run_summary then takes the mean and population stddev across evals.
-delta is always primary (with_skill) minus baseline (without_skill / old_skill).
+Computes both TOT (Treatment-On-the-Treated, excluding `not_treated` runs where the
+skill was not loaded; default primary metrics) and ITT (Intent-To-Treat, including
+all valid graded runs), with Wilson 95% CIs for `pass@1` and `pass^k`, exact McNemar
+& paired bootstrap BCa statistics, and `effective_cost_tokens` / `model_duration_ms`
+deltas.
 
 Example:
     aggregate.py --iteration .workspace/writing-tests/iteration-1
@@ -19,7 +21,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from common import die, read_json, utc_now, write_json  # noqa: E402
+from common import die, load_stats_module, read_json, utc_now, write_json  # noqa: E402
 
 PRIMARY = "with_skill"
 BASELINES = ("without_skill", "old_skill")
@@ -40,11 +42,67 @@ def spread(values, digits=4):
     return {"mean": round(statistics.fmean(values), digits), "stddev": round(sd, digits)}
 
 
+def _round_ci(ci: tuple[float, float] | None, digits: int = 4) -> list[float] | None:
+    if ci is None:
+        return None
+    return [round(ci[0], digits), round(ci[1], digits)]
+
+
+def _summarize_bucket(records: list[dict], stats) -> dict:
+    """Summarize a list of valid run records (used identically for TOT and ITT)."""
+    rates = [r["pass_rate"] for r in records if r["pass_rate"] is not None]
+    strict_passes = [1 if r["pass_rate"] >= 1.0 else 0 for r in records if r["pass_rate"] is not None]
+    k = len(strict_passes)
+    strict_successes = sum(strict_passes)
+    strict_rate = (strict_successes / k) if k else None
+    pass_pow_k = None if strict_rate is None else round(strict_rate ** k, 4)
+    p1_ci = _round_ci(stats.wilson_ci(strict_successes, k)) if k else None
+    pk_ci = _round_ci(stats.wilson_pass_pow_k_ci(strict_successes, k, k)) if k else None
+
+    times = [r["time_seconds"] for r in records if r["time_seconds"] is not None]
+    wall_ms = [r["wall_ms"] for r in records if r["wall_ms"] is not None]
+    model_ms = [r["model_duration_ms"] for r in records if r["model_duration_ms"] is not None]
+    tokens = [r["total_tokens"] for r in records if r["total_tokens"] is not None]
+    eff_cost = [r["effective_cost_tokens"] for r in records if r["effective_cost_tokens"] is not None]
+    ctx_in = [r["context_input_tokens"] for r in records if r["context_input_tokens"] is not None]
+    in_tok = [r["input_tokens"] for r in records if r["input_tokens"] is not None]
+    out_tok = [r["output_tokens"] for r in records if r["output_tokens"] is not None]
+    cache_tok = [r["cache_read_tokens"] for r in records if r["cache_read_tokens"] is not None]
+
+    out = {
+        "pass_rate": None if not rates else round(statistics.fmean(rates), 4),
+        "strict_pass_rate": None if strict_rate is None else round(strict_rate, 4),
+        "strict_pass_count": strict_successes,
+        "pass_at_1_wilson_95": p1_ci,
+        "pass_pow_k": pass_pow_k,
+        "pass_pow_k_wilson_95": pk_ci,
+        "strict_pass_all_k": None if k == 0 else (strict_successes == k),
+        "time_seconds": None if not times else round(statistics.fmean(times), 2),
+        "wall_ms": None if not wall_ms else round(statistics.fmean(wall_ms)),
+        "model_duration_ms": None if not model_ms else round(statistics.fmean(model_ms)),
+        "tokens": None if not tokens else round(statistics.fmean(tokens)),
+        "effective_cost_tokens": None if not eff_cost else round(statistics.fmean(eff_cost), 2),
+        "context_input_tokens": None if not ctx_in else round(statistics.fmean(ctx_in)),
+        "runs": len(rates),
+    }
+    if in_tok:
+        out["input_tokens"] = round(statistics.fmean(in_tok))
+    if out_tok:
+        out["output_tokens"] = round(statistics.fmean(out_tok))
+    if cache_tok:
+        out["cache_read_tokens"] = round(statistics.fmean(cache_tok))
+    return out
+
+
 def collect(config_dir: Path) -> dict:
-    rates, strict_passes, times, tokens, verdicts, assertion_texts = [], [], [], [], {}, {}
-    in_tokens, out_tokens, cache_tokens = [], [], []
-    counts = {"requested_runs": 0, "completed_runs": 0, "errored_runs": 0,
-              "timed_out_runs": 0, "untreated_runs": 0, "contaminated_runs": 0,
+    stats = load_stats_module()
+    tot_records: list[dict] = []
+    itt_records: list[dict] = []
+    verdicts: dict[str, list[bool]] = {}
+    assertion_texts: dict[str, str] = {}
+    counts = {"requested_runs": 0, "completed_runs": 0, "itt_completed_runs": 0,
+              "errored_runs": 0, "timed_out_runs": 0, "untreated_runs": 0,
+              "graded_untreated_runs": 0, "contaminated_runs": 0,
               "missing_grading_runs": 0, "invalid_grading_runs": 0,
               "missing_token_runs": 0, "retry_runs": 0,
               "retry_attempts": 0, "retry_error_attempts": 0}
@@ -64,11 +122,22 @@ def collect(config_dir: Path) -> dict:
             counts["contaminated_runs"] += 1
             print(f"warning: {run} escaped sandbox (contaminated); excluded", file=sys.stderr)
             continue
-        if timing.get("treatment_status") == "not_treated":
-            counts["untreated_runs"] += 1
-            print(f"warning: {run} did not load the skill; excluded", file=sys.stderr)
-            continue
+
+        is_untreated = timing.get("treatment_status") == "not_treated"
         grading = read_json(run / "grading.json") if (run / "grading.json").is_file() else None
+
+        if is_untreated:
+            counts["untreated_runs"] += 1
+            print(f"warning: {run} did not load the skill; excluded from TOT", file=sys.stderr)
+            # Include in ITT if grading succeeded and produced a numeric pass_rate.
+            if grading is not None and grading.get("status", "valid") == "valid":
+                pr = (grading.get("summary") or {}).get("pass_rate")
+                if pr is not None:
+                    counts["graded_untreated_runs"] += 1
+                    counts["itt_completed_runs"] += 1
+                    itt_records.append(_extract_record(timing, pr))
+            continue
+
         if grading is None:
             counts["missing_grading_runs"] += 1
             print(f"warning: {run} has no grading.json; excluded", file=sys.stderr)
@@ -77,57 +146,136 @@ def collect(config_dir: Path) -> dict:
             counts["invalid_grading_runs"] += 1
             print(f"warning: {run} has invalid grading; excluded", file=sys.stderr)
             continue
+
         summary = grading.get("summary", {})
         pr = summary.get("pass_rate")
-        rates.append(pr)
-        if pr is not None:
-            strict_passes.append(1.0 if pr >= 1.0 else 0.0)
+        rec = _extract_record(timing, pr)
+        tot_records.append(rec)
+        itt_records.append(rec)
         counts["completed_runs"] += 1
+        counts["itt_completed_runs"] += 1
         retry_count = timing.get("retry_count", 0)
         counts["retry_runs"] += int(retry_count > 0)
         counts["retry_attempts"] += retry_count
         counts["retry_error_attempts"] += timing.get("retry_error_count", 0)
-        if timing.get("duration_ms") is not None:
-            times.append(timing["duration_ms"] / 1000)
-        token_count = timing.get("total_tokens")
-        tokens.append(token_count)
-        if token_count is None:
+        if timing.get("total_tokens") is None:
             counts["missing_token_runs"] += 1
-        if timing.get("input_tokens") is not None:
-            in_tokens.append(timing["input_tokens"])
-        if timing.get("output_tokens") is not None:
-            out_tokens.append(timing["output_tokens"])
-        if timing.get("cache_read_tokens") is not None:
-            cache_tokens.append(timing["cache_read_tokens"])
         for result in grading.get("assertion_results", []):
             key = result.get("id") or result.get("text")
             verdicts.setdefault(key, []).append(bool(result.get("passed")))
             assertion_texts[key] = result.get("text", key)
-    avg_tokens = mean(tokens)
-    strict_rate = mean(strict_passes)
-    k = len(strict_passes)
-    pass_pow_k = None if strict_rate is None else round(strict_rate ** k, 4)
-    strict_all_k = None if k == 0 else all(p >= 1.0 for p in strict_passes)
-    out = {"pass_rate": None if mean(rates) is None else round(mean(rates), 4),
-           "strict_pass_rate": None if strict_rate is None else round(strict_rate, 4),
-           "pass_pow_k": pass_pow_k,
-           "strict_pass_all_k": strict_all_k,
-           "time_seconds": None if mean(times) is None else round(mean(times), 2),
-           "tokens": None if avg_tokens is None else round(avg_tokens),
-           "runs": len(rates), "counts": counts,
-           "_majority": {t: sum(v) * 2 > len(v) for t, v in verdicts.items()},
-           "_assertions": {
-               t: {"text": assertion_texts[t], "passed": sum(v), "total": len(v),
-                   "rate": round(sum(v) / len(v), 4)}
-               for t, v in verdicts.items()
-           }}
-    if in_tokens:
-        out["input_tokens"] = round(statistics.fmean(in_tokens))
-    if out_tokens:
-        out["output_tokens"] = round(statistics.fmean(out_tokens))
-    if cache_tokens:
-        out["cache_read_tokens"] = round(statistics.fmean(cache_tokens))
+
+    tot_summary = _summarize_bucket(tot_records, stats)
+    itt_summary = _summarize_bucket(itt_records, stats)
+    itt_summary["treated_runs"] = len(tot_records)
+    itt_summary["not_treated_runs"] = counts["untreated_runs"]
+
+    out = dict(tot_summary)
+    out["not_treated_runs"] = counts["untreated_runs"]
+    out["itt"] = itt_summary
+    out["counts"] = counts
+    out["_majority"] = {t: sum(v) * 2 > len(v) for t, v in verdicts.items()}
+    out["_assertions"] = {
+        t: {"text": assertion_texts[t], "passed": sum(v), "total": len(v),
+            "rate": round(sum(v) / len(v), 4)}
+        for t, v in verdicts.items()
+    }
     return out
+
+
+def _extract_record(timing: dict, pass_rate: float | None) -> dict:
+    dur_ms = timing.get("duration_ms")
+    wall_ms = timing.get("wall_ms") if timing.get("wall_ms") is not None else dur_ms
+    return {
+        "pass_rate": pass_rate,
+        "time_seconds": (dur_ms / 1000.0) if dur_ms is not None else None,
+        "wall_ms": wall_ms,
+        "model_duration_ms": timing.get("model_duration_ms"),
+        "total_tokens": timing.get("total_tokens"),
+        "effective_cost_tokens": timing.get("effective_cost_tokens"),
+        "context_input_tokens": timing.get("context_input_tokens"),
+        "input_tokens": timing.get("input_tokens"),
+        "output_tokens": timing.get("output_tokens"),
+        "cache_read_tokens": timing.get("cache_read_tokens"),
+    }
+
+
+def _compute_paired_delta(paired: list[tuple[dict, dict]], stats) -> dict:
+    """Compute paired primary - baseline delta with McNemar & BCa bootstrap stats."""
+    def _diffs(key: str):
+        return [a[key] - b[key] for a, b in paired
+                if a.get(key) is not None and b.get(key) is not None]
+
+    pr_diffs = _diffs("pass_rate")
+    sp_diffs = _diffs("strict_pass_rate")
+    pk_diffs = _diffs("pass_pow_k")
+    time_diffs = _diffs("time_seconds")
+    model_ms_diffs = _diffs("model_duration_ms")
+    tok_diffs = _diffs("tokens")
+    eff_diffs = _diffs("effective_cost_tokens")
+
+    out = {
+        "pass_rate": round(statistics.fmean(pr_diffs), 4) if pr_diffs else None,
+        "strict_pass_rate": round(statistics.fmean(sp_diffs), 4) if sp_diffs else None,
+        "pass_pow_k": round(statistics.fmean(pk_diffs), 4) if pk_diffs else None,
+        "time_seconds": round(statistics.fmean(time_diffs), 2) if time_diffs else None,
+        "model_duration_ms": round(statistics.fmean(model_ms_diffs)) if model_ms_diffs else None,
+        "tokens": round(statistics.fmean(tok_diffs)) if tok_diffs else None,
+        "effective_cost_tokens": round(statistics.fmean(eff_diffs), 2) if eff_diffs else None,
+        "paired_evals": len(paired),
+    }
+
+    # Exact McNemar on per-eval strict pass discordant pairs (majority >= 0.5 or all-pass).
+    b_cnt = sum(1 for a, b in paired
+                if (a.get("strict_pass_rate") or 0) > (b.get("strict_pass_rate") or 0))
+    c_cnt = sum(1 for a, b in paired
+                if (b.get("strict_pass_rate") or 0) > (a.get("strict_pass_rate") or 0))
+    out["mcnemar_b"] = b_cnt
+    out["mcnemar_c"] = c_cnt
+    out["exact_mcnemar_p"] = round(stats.exact_mcnemar_p(b_cnt, c_cnt), 6)
+
+    if getattr(stats, "paired_bootstrap_bca", None) is not None:
+        if pr_diffs:
+            m, lo, hi = stats.paired_bootstrap_bca(pr_diffs)
+            out["pass_rate_bootstrap_bca_95"] = [round(lo, 4), round(hi, 4)]
+        if sp_diffs:
+            m, lo, hi = stats.paired_bootstrap_bca(sp_diffs)
+            out["strict_pass_rate_bootstrap_bca_95"] = [round(lo, 4), round(hi, 4)]
+
+    if len(paired) <= 5:
+        out["wilcoxon_note"] = (
+            f"n_evals={len(paired)} <= 5 (minimum two-sided Wilcoxon p={stats.wilcoxon_min_p(len(paired)):.4f} > 0.05); "
+            "Wilcoxon significance not claimed."
+        )
+
+    if getattr(stats, "pareto_dominance", None) is not None and paired:
+        p_score = mean([a.get("strict_pass_rate") for a, _ in paired])
+        b_score = mean([b.get("strict_pass_rate") for _, b in paired])
+        p_cost = mean([a.get("effective_cost_tokens") for a, _ in paired]) or mean([a.get("tokens") for a, _ in paired])
+        b_cost = mean([b.get("effective_cost_tokens") for _, b in paired]) or mean([b.get("tokens") for _, b in paired])
+        out["pareto_dominance"] = stats.pareto_dominance(p_score, p_cost, b_score, b_cost)
+    return out
+
+
+def _suite_bucket_summary(rows: list[dict], stats) -> dict:
+    tot_runs = sum(r.get("runs", 0) for r in rows)
+    tot_strict = sum(r.get("strict_pass_count", 0) for r in rows)
+    ks = [r.get("runs", 0) for r in rows if r.get("runs", 0) > 0]
+    rep_k = round(statistics.fmean(ks)) if ks else 1
+    p1_ci = _round_ci(stats.wilson_ci(tot_strict, tot_runs)) if tot_runs else None
+    pk_ci = _round_ci(stats.wilson_pass_pow_k_ci(tot_strict, tot_runs, max(1, rep_k))) if tot_runs else None
+    return {
+        "pass_rate": spread([r.get("pass_rate") for r in rows]),
+        "strict_pass_rate": spread([r.get("strict_pass_rate") for r in rows]),
+        "pass_at_1_wilson_95": p1_ci,
+        "pass_pow_k": spread([r.get("pass_pow_k") for r in rows]),
+        "pass_pow_k_wilson_95": pk_ci,
+        "time_seconds": spread([r.get("time_seconds") for r in rows], 2),
+        "model_duration_ms": spread([r.get("model_duration_ms") for r in rows], 0),
+        "tokens": spread([r.get("tokens") for r in rows], 0),
+        "effective_cost_tokens": spread([r.get("effective_cost_tokens") for r in rows], 2),
+        "total_valid_runs": tot_runs,
+    }
 
 
 def delta(a, b):
@@ -157,6 +305,7 @@ def main() -> int:
     if not per_eval:
         die(f"no graded runs under {iter_dir}; run grade.py first")
 
+    stats = load_stats_module()
     names = sorted({c for configs in per_eval.values() for c in configs})
     primary = PRIMARY if PRIMARY in names else next((n for n in names if n not in BASELINES), names[0])
     baseline = next((n for n in BASELINES if n in names and n != primary),
@@ -165,41 +314,35 @@ def main() -> int:
     summary = {}
     for name in names:
         rows = [configs[name] for configs in per_eval.values() if name in configs]
-        summary[name] = {"pass_rate": spread([r["pass_rate"] for r in rows]),
-                         "strict_pass_rate": spread([r.get("strict_pass_rate") for r in rows]),
-                         "pass_pow_k": spread([r.get("pass_pow_k") for r in rows]),
-                         "time_seconds": spread([r["time_seconds"] for r in rows], 2),
-                         "tokens": spread([r["tokens"] for r in rows], 0),
-                         "counts": {
-                             key: sum(r.get("counts", {}).get(key, 0) for r in rows)
-                             for key in ("requested_runs", "completed_runs", "errored_runs",
-                                         "timed_out_runs", "untreated_runs", "contaminated_runs",
-                                         "missing_grading_runs", "invalid_grading_runs",
-                                         "missing_token_runs", "retry_runs", "retry_attempts",
-                                         "retry_error_attempts")
-                         }}
+        tot_block = _suite_bucket_summary(rows, stats)
+        itt_rows = [r["itt"] for r in rows if "itt" in r]
+        itt_block = _suite_bucket_summary(itt_rows, stats)
+        count_keys = ("requested_runs", "completed_runs", "itt_completed_runs",
+                      "errored_runs", "timed_out_runs", "untreated_runs",
+                      "graded_untreated_runs", "contaminated_runs",
+                      "missing_grading_runs", "invalid_grading_runs",
+                      "missing_token_runs", "retry_runs", "retry_attempts",
+                      "retry_error_attempts")
+        counts_sum = {key: sum(r.get("counts", {}).get(key, 0) for r in rows) for key in count_keys}
+        tot_block["not_treated_runs"] = counts_sum["untreated_runs"]
+        itt_block["not_treated_runs"] = counts_sum["untreated_runs"]
+        tot_block["itt"] = itt_block
+        tot_block["counts"] = counts_sum
+        summary[name] = tot_block
+
     if baseline:
-        paired = [(configs[primary], configs[baseline]) for configs in per_eval.values()
-                  if primary in configs and baseline in configs and
-                  configs[primary]["pass_rate"] is not None and
-                  configs[baseline]["pass_rate"] is not None]
-        summary["delta"] = {
-            m: (round(statistics.fmean(values), 4) if values else None)
-            for m, values in {
-                "pass_rate": [a["pass_rate"] - b["pass_rate"] for a, b in paired],
-                "strict_pass_rate": [a["strict_pass_rate"] - b["strict_pass_rate"] for a, b in paired
-                                     if a.get("strict_pass_rate") is not None and b.get("strict_pass_rate") is not None],
-                "pass_pow_k": [a["pass_pow_k"] - b["pass_pow_k"] for a, b in paired
-                               if a.get("pass_pow_k") is not None and b.get("pass_pow_k") is not None],
-                "time_seconds": [a["time_seconds"] - b["time_seconds"] for a, b in paired
-                                 if a["time_seconds"] is not None and b["time_seconds"] is not None],
-                "tokens": [a["tokens"] - b["tokens"] for a, b in paired
-                           if a["tokens"] is not None and b["tokens"] is not None],
-            }.items()
-        }
-        if summary["delta"]["tokens"] is not None:
-            summary["delta"]["tokens"] = round(summary["delta"]["tokens"])
-        summary["delta_evals"] = len(paired)
+        paired_tot = [(configs[primary], configs[baseline]) for configs in per_eval.values()
+                      if primary in configs and baseline in configs and
+                      configs[primary]["pass_rate"] is not None and
+                      configs[baseline]["pass_rate"] is not None]
+        summary["delta"] = _compute_paired_delta(paired_tot, stats)
+        summary["delta_evals"] = len(paired_tot)
+
+        paired_itt = [(configs[primary]["itt"], configs[baseline]["itt"]) for configs in per_eval.values()
+                      if primary in configs and baseline in configs and
+                      configs[primary]["itt"]["pass_rate"] is not None and
+                      configs[baseline]["itt"]["pass_rate"] is not None]
+        summary["delta_itt"] = _compute_paired_delta(paired_itt, stats)
 
     patterns = {"pass_both": [], "fail_both": [], "primary_only": [], "baseline_only": []}
     if baseline:
@@ -244,28 +387,71 @@ def fmt(value, digits=2):
     return f"{value:.{digits}f}" if isinstance(value, float) else str(value)
 
 
+def fmt_ci(ci: list[float] | None) -> str:
+    if not ci or len(ci) != 2:
+        return "-"
+    return f"[{ci[0]:.3f}, {ci[1]:.3f}]"
+
+
 def render(bench: dict, names: list[str]) -> str:
     meta = bench["metadata"]
+    rs = bench["run_summary"]
     lines = [f"# Benchmark: {meta['skill_name']} iteration {meta['iteration']}", "",
              f"Agent `{meta['agent']}`, model `{meta['model'] or 'default'}`; "
              f"primary `{meta['primary']}`, baseline `{meta['baseline'] or '-'}`.", "",
-             "| eval | " + " | ".join(f"{n} pass / s / tokens" for n in names) + " |",
+             "| eval | " + " | ".join(f"{n} pass / s / tokens (not_treated)" for n in names) + " |",
              "|---|" + "---|" * len(names)]
     for row in bench["evals"]:
         cells = []
         for n in names:
             d = row.get(n)
             cells.append("-" if d is None else
-                         f"{fmt(d['pass_rate'])} / {fmt(d['time_seconds'], 1)} / {fmt(d['tokens'])}")
+                         f"{fmt(d['pass_rate'])} / {fmt(d['time_seconds'], 1)} / {fmt(d['tokens'])} (nt={d.get('not_treated_runs', 0)})")
         lines.append(f"| {row['name']} | " + " | ".join(cells) + " |")
-    lines += ["", "| metric | " + " | ".join(names) + (" | delta |" if "delta" in bench["run_summary"] else " |"),
-              "|---|" + "---|" * (len(names) + ("delta" in bench["run_summary"]))]
-    for metric in ("pass_rate", "strict_pass_rate", "pass_pow_k", "time_seconds", "tokens"):
-        cells = [f"{fmt(bench['run_summary'][n][metric]['mean'])} ± "
-                 f"{fmt(bench['run_summary'][n][metric]['stddev'])}" for n in names]
-        if "delta" in bench["run_summary"]:
-            cells.append(fmt(bench["run_summary"]["delta"][metric]))
+    has_delta = "delta" in rs
+    lines += ["", "### TOT Summary (excluding `not_treated`)", "",
+              "| metric | " + " | ".join(names) + (" | delta |" if has_delta else " |"),
+              "|---|" + "---|" * (len(names) + int(has_delta))]
+    for metric in ("pass_rate", "strict_pass_rate", "pass_pow_k", "time_seconds",
+                   "model_duration_ms", "tokens", "effective_cost_tokens"):
+        cells = [f"{fmt(rs[n][metric]['mean'])} ± {fmt(rs[n][metric]['stddev'])}" for n in names]
+        if has_delta:
+            cells.append(fmt(rs["delta"].get(metric)))
         lines.append(f"| {metric} | " + " | ".join(cells) + " |")
+    lines.append(
+        "| pass@1 Wilson 95% CI | " + " | ".join(fmt_ci(rs[n].get("pass_at_1_wilson_95")) for n in names)
+        + (" | - |" if has_delta else " |")
+    )
+    lines.append(
+        "| pass^k Wilson 95% CI | " + " | ".join(fmt_ci(rs[n].get("pass_pow_k_wilson_95")) for n in names)
+        + (" | - |" if has_delta else " |")
+    )
+    lines.append(
+        "| not_treated_runs | " + " | ".join(str(rs[n].get("not_treated_runs", 0)) for n in names)
+        + (" | - |" if has_delta else " |")
+    )
+
+    lines += ["", "### ITT Summary (all valid runs, including `not_treated`)", "",
+              "| metric | " + " | ".join(names) + (" | delta_itt |" if "delta_itt" in rs else " |"),
+              "|---|" + "---|" * (len(names) + int("delta_itt" in rs))]
+    for metric in ("pass_rate", "strict_pass_rate", "pass_pow_k", "effective_cost_tokens", "model_duration_ms"):
+        cells = [f"{fmt(rs[n]['itt'][metric]['mean'])} ± {fmt(rs[n]['itt'][metric]['stddev'])}" for n in names]
+        if "delta_itt" in rs:
+            cells.append(fmt(rs["delta_itt"].get(metric)))
+        lines.append(f"| {metric} | " + " | ".join(cells) + " |")
+
+    if has_delta:
+        d = rs["delta"]
+        lines += [
+            "",
+            f"- **Paired stats (TOT, n={d.get('paired_evals', 0)})**: "
+            f"Exact McNemar p=`{fmt(d.get('exact_mcnemar_p'), 4)}` (b={d.get('mcnemar_b')}, c={d.get('mcnemar_c')}), "
+            f"BCa 95% CI Δpass_rate=`{fmt_ci(d.get('pass_rate_bootstrap_bca_95'))}`, "
+            f"Pareto=`{d.get('pareto_dominance') or '-'}`",
+        ]
+        if d.get("wilcoxon_note"):
+            lines.append(f"- **Note**: {d['wilcoxon_note']}")
+
     lines.append("")
     for key, label in (("primary_only", "Pass only with the skill (value added)"),
                        ("baseline_only", "Pass only in the baseline (regressions)"),
