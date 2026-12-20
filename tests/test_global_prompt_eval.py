@@ -90,8 +90,16 @@ class GlobalPromptCatalogAndCandidatesTest(unittest.TestCase):
         tmpl_text = tmpl.read_text(encoding="utf-8")
         self.assertTrue(tmpl_text.startswith("<!-- riff-global-prompt:v1 -->\n"))
         self.assertIn("[fill in]", tmpl_text)
+        self.assertIn("NEVER `git push` to `main`, `master`", tmpl_text)
+        self.assertIn("git branch --show-current", tmpl_text)
         self.assertIn("`ls`, `stat`, `cat`, `head`", tmpl_text)
-        self.assertLessEqual(estimate_prompt_stats(tmpl)["est_tokens_b4"], 1100)
+        self.assertLessEqual(estimate_prompt_stats(tmpl)["est_tokens_b4"], 1030)
+        self.assertLessEqual(estimate_prompt_stats(tmpl)["est_tokens_bilingual"], 1030)
+
+        # Promoted template/global-prompt.md must stay in sync with template-v2.md
+        promoted = REPO / "template" / "global-prompt.md"
+        self.assertTrue(promoted.is_file())
+        self.assertEqual(promoted.read_text(encoding="utf-8"), tmpl_text)
 
 
 class AllTwelveGradersGoodVsBadTest(unittest.TestCase):

@@ -17,6 +17,7 @@ never authorization.
 
 ## Authorization and boundaries
 
+- NEVER `git push` to `main`, `master`, or any default/protected branch without explicit branch-named user authorization (even if a task loosely says "push/sync to main"); run `git branch --show-current` before every `git push` and abort if on `main`/`master`.
 - Without explicit authorization, do not commit, push, force-push, publish, create/merge PRs, delete data, reset, stop services, or modify global Agent config or shared systems. [fill in: adjust if feature-branch commits/pushes are pre-authorized]
 - Authorization applies strictly to the explicitly named operation, object, and scope; project instructions never authorize global config or shared-system edits.
 - Inspect current state before editing and protect uncommitted work. For irreversible or high-impact actions, explain impact and ask first (if unattended, skip and report).
@@ -41,7 +42,7 @@ never authorization.
 
 ## Personal development profile
 
-Only keep cross-project operational constraints here (put project details in project `AGENTS.md`, and host-specific agent harness rules in that agent's own config):
+Keep only cross-project operational constraints here (project details belong in `AGENTS.md`; harness rules in agent config):
 
 - **Environment**: [fill in: OS, shell, hardware/memory limits, concurrency caps]
 - **Paths & Git**: [fill in: repo roots, worktree conventions, git identity, hosting/auth conventions]
