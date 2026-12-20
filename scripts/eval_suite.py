@@ -143,6 +143,31 @@ def _append_agent_passthrough(argv: list[str], args: argparse.Namespace) -> None
         argv += ["--retries", str(args.retries)]
 
 
+def _canonical_agent_name(name: str) -> str:
+    return "antigravity" if name == "agy" else name
+
+
+def _build_grade_argv(args: argparse.Namespace, iter_dir: Path, skill: Path) -> list[str]:
+    grade_argv = ["--iteration", str(iter_dir), "--skill", str(skill), "--jobs", str(args.jobs)]
+    if args.only_scripts:
+        grade_argv.append("--only-scripts")
+        return grade_argv
+    grader_agent = args.grader_agent or args.agent
+    same_agent = _canonical_agent_name(grader_agent) == _canonical_agent_name(args.agent)
+    grade_argv += ["--agent", grader_agent]
+    grader_model = args.grader_model or (args.model if same_agent else None)
+    if grader_model:
+        grade_argv += ["--model", grader_model]
+    if same_agent:
+        if args.agent_bin:
+            grade_argv += ["--agent-bin", args.agent_bin]
+        if args.agent_home:
+            grade_argv += ["--agent-home", args.agent_home]
+        if args.agent_cmd:
+            grade_argv += ["--agent-cmd", args.agent_cmd]
+    return grade_argv
+
+
 def cmd_skill(args: argparse.Namespace) -> int:
     skill = args.skill.resolve()
     workspace = (args.workspace or (REPO_ROOT / ".workspace" / skill.name)).resolve()
@@ -179,21 +204,7 @@ def cmd_skill(args: argparse.Namespace) -> int:
         created = sorted(p for p in workspace.glob("iteration-*") if p.name not in existing)
         iter_dir = created[-1] if created else sorted(workspace.glob("iteration-*"))[-1]
 
-    grade_argv = ["--iteration", str(iter_dir), "--skill", str(skill), "--jobs", str(args.jobs)]
-    if args.only_scripts:
-        grade_argv.append("--only-scripts")
-    else:
-        grader_agent = args.grader_agent or args.agent
-        grade_argv += ["--agent", grader_agent]
-        if args.grader_model or args.model:
-            grade_argv += ["--model", args.grader_model or args.model]
-        if grader_agent == args.agent:
-            if args.agent_bin:
-                grade_argv += ["--agent-bin", args.agent_bin]
-            if args.agent_home:
-                grade_argv += ["--agent-home", args.agent_home]
-            if args.agent_cmd:
-                grade_argv += ["--agent-cmd", args.agent_cmd]
+    grade_argv = _build_grade_argv(args, iter_dir, skill)
     rc_grade = _run_py(EVAL_SCRIPTS / "grade.py", grade_argv)
     if rc_grade != 0:
         return rc_grade

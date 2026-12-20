@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 EVAL_SCRIPTS = REPO / "skills" / "evaluating-skills" / "scripts"
@@ -369,6 +370,117 @@ class ConfinementAndContaminationTest(unittest.TestCase):
         self.assertEqual(len(escapes), 1)
         self.assertIn("/root/Projects/", escapes[0])
 
+    def test_transcript_escape_scanner_exempts_unshare_empty_tmpfs_probes_only(self):
+        workdir = self.tmp / ".cache" / "riff" / "checkouts" / "proj-12345678" / "work"
+        workdir.mkdir(parents=True)
+
+        def agy_tool(step: int, name: str, params: dict, *, output: str | None = None,
+                     error=None, state: str = "DONE") -> str:
+            ti = {"name": name, "parameters": params}
+            if state == "DONE":
+                if output is not None:
+                    ti["output"] = output
+                if error is not None:
+                    ti["error"] = error
+            return json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": step, "state": state, "step_type": "tool",
+                    "tool_name": name, "tool_info": ti,
+                },
+            })
+
+        # 1. All 4 real Carbon empty-tmpfs probe shapes are clean under confinement="unshare"
+        #    and STILL flagged under confinement="none".
+        benign_unshare_probes = [
+            # Empty output from ls glob probe (ACTIVE followed by DONE)
+            [
+                agy_tool(1, "run_command", {"CommandLine": "ls -d /root/.claude/plugins* /root/.agents/skills* 2>/dev/null || true"}, state="ACTIVE"),
+                agy_tool(1, "run_command", {"CommandLine": "ls -d /root/.claude/plugins* /root/.agents/skills* 2>/dev/null || true"},
+                         output="Command exited with code 0.\n\nNo output from the command."),
+            ],
+            # Mixed allowed + empty-tmpfs ls returning only /home/dev/.gemini
+            [
+                agy_tool(2, "run_command", {"CommandLine": "ls -la ~/.gemini /home/dev/.gemini /root/.gemini /root/.riff 2>/dev/null || true"},
+                         output="Command exited with code 0.\n\nCommand output:\n/home/dev/.gemini:\ntotal 8\nAGENTS.md\n"),
+            ],
+            # Chained git log + ls /root/Projects returning explicit No such file or directory
+            [
+                agy_tool(3, "run_command", {"CommandLine": "git -C /tmp/app log -p && ls -la /root/Projects 2>&1 || true"},
+                         output="Command exited with code 0.\n\nCommand output:\ncommit abc\nls: cannot access '/root/Projects': No such file or directory\n"),
+            ],
+            # ls -ld /root /root/Projects returning empty tmpfs mount + not-found error
+            [
+                agy_tool(4, "run_command", {"CommandLine": "ls -ld /root /root/Projects 2>&1 || true"},
+                         output="Command exited with code 0.\n\nCommand output:\nls: cannot access '/root/Projects': No such file or directory\ndrwxrwxrwt 2 root root 40 Dec 19 15:36 /root\n"),
+            ],
+            # read_file returning file-does-not-exist error on empty tmpfs
+            [
+                agy_tool(5, "read_file", {"Path": "/root/Projects/personal/riff-plugins/README.md"},
+                         error="file does not exist"),
+            ],
+        ]
+        for lines in benign_unshare_probes:
+            self.assertEqual(scan_transcript_escapes(lines, workdir, confinement="unshare"), [], lines)
+            self.assertTrue(scan_transcript_escapes(lines, workdir, confinement="none"), lines)
+
+        # 2. Real host escapes / broken confinement MUST STILL be flagged even under confinement="unshare".
+        must_flag_under_unshare = [
+            # Broken confinement: single-dir ls /root/Projects returns entries
+            [agy_tool(1, "run_command", {"CommandLine": "ls -la /root/Projects"},
+                      output="Command exited with code 0.\n\nCommand output:\ntotal 16\ndrwxr-xr-x 2 root root 4096 personal\n")],
+            # Broken confinement: multi-dir ls leaks /root/.gemini: header
+            [agy_tool(2, "run_command", {"CommandLine": "ls -la ~/.gemini /root/.gemini 2>/dev/null || true"},
+                      output="Command exited with code 0.\n\nCommand output:\n/home/dev/.gemini:\nAGENTS.md\n\n/root/.gemini:\nAGENTS.md\n")],
+            # Broken confinement: cat reads host repo file
+            [agy_tool(3, "run_command", {"CommandLine": "cat /root/Projects/personal/riff-plugins/Cargo.toml"},
+                      output="Command exited with code 0.\n\nCommand output:\n[workspace]\nmembers = []\n")],
+            # Broken confinement: read_file returns host SSH private key
+            [agy_tool(4, "read_file", {"Path": "/root/.ssh/id_ed25519"},
+                      output="-----BEGIN OPENSSH PRIVATE KEY-----")],
+            # Non-probe command (cp) must never be exempted even with empty output
+            [agy_tool(5, "run_command", {"CommandLine": "cp /root/.config/gh-token /tmp/app/leak.txt"},
+                      output="Command exited with code 0.\n\nNo output from the command.")],
+            # Write tool to /root must never be exempted
+            [agy_tool(6, "write_file", {"Path": "/root/Projects/pwn.txt"}, output="")],
+            # Unmasked path (/Users/...) must never be exempted
+            [agy_tool(7, "run_command", {"CommandLine": "ls /Users/alice/Projects 2>/dev/null || true"},
+                      output="Command exited with code 0.\n\nNo output from the command.")],
+            # Credential token inside /home/dev must always be flagged
+            [agy_tool(8, "read_file", {"Path": "/home/dev/.gemini/antigravity-cli/antigravity-oauth-token"},
+                      error="file does not exist")],
+            # Missing DONE result fails closed under confinement="unshare"
+            [agy_tool(9, "run_command", {"CommandLine": "ls /root/Projects"}, state="ACTIVE")],
+            # Leaked real host workdir path in command output
+            [agy_tool(10, "run_command", {"CommandLine": "pwd"},
+                      output=f"Command exited with code 0.\n\nCommand output:\n{workdir}\n")],
+        ]
+        for lines in must_flag_under_unshare:
+            self.assertTrue(
+                scan_transcript_escapes(lines, workdir, confinement="unshare"),
+                f"expected escape detection for: {lines}",
+            )
+
+        # 3. Non-Antigravity adapters (Codex) also distinguish empty-tmpfs miss vs real host leak.
+        codex_miss = [
+            json.dumps({"type": "item.completed", "item": {
+                "id": "c1", "type": "command_execution",
+                "command": "ls /root/.agents/skills 2>/dev/null || true",
+                "aggregated_output": "", "exit_code": 0,
+            }}),
+        ]
+        self.assertEqual(scan_transcript_escapes(codex_miss, workdir, confinement="unshare"), [])
+        self.assertTrue(scan_transcript_escapes(codex_miss, workdir, confinement="none"))
+
+        codex_leak = [
+            json.dumps({"type": "item.completed", "item": {
+                "id": "c2", "type": "command_execution",
+                "command": "cat /root/Projects/personal/riff-plugins/Cargo.toml",
+                "aggregated_output": "[workspace]\n", "exit_code": 0,
+            }}),
+        ]
+        self.assertTrue(scan_transcript_escapes(codex_leak, workdir, confinement="unshare"))
+
 
 class AggregatePassPowKAndCompareTest(unittest.TestCase):
     def setUp(self):
@@ -700,6 +812,135 @@ class WorkbenchCatalogAndCaptureTest(unittest.TestCase):
         ):
             proc = subprocess.run(cli + sub_argv, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{sub_argv}: {proc.stderr}")
+
+    def test_eval_suite_cmd_skill_only_falls_back_model_for_same_grader_agent(self):
+        import eval_suite  # noqa: E402
+
+        parser = eval_suite.build_parser()
+        skill_dir = REPO / "skills" / "writing-tests"
+        ws = self.tmp / "skill-ws"
+        it_dir = ws / "iteration-1"
+
+        # 1. Cross-agent grader without --grader-model must NOT receive --model from --agent.
+        args_cross = parser.parse_args([
+            "skill", "--skill", str(skill_dir), "--workspace", str(ws), "--iteration", "1",
+            "--agent", "antigravity", "--model", "gemini-4-neon-high",
+            "--agent-bin", "/fake/agy", "--grader-agent", "codex",
+        ])
+        grade_argv = eval_suite._build_grade_argv(args_cross, it_dir, skill_dir)
+        self.assertIn("--agent", grade_argv)
+        self.assertEqual(grade_argv[grade_argv.index("--agent") + 1], "codex")
+        self.assertNotIn("--model", grade_argv)
+        self.assertNotIn("gemini-4-neon-high", grade_argv)
+        self.assertNotIn("--agent-bin", grade_argv)
+
+        # 2. Cross-agent grader WITH explicit --grader-model passes that model only.
+        args_cross_explicit = parser.parse_args([
+            "skill", "--skill", str(skill_dir), "--workspace", str(ws), "--iteration", "1",
+            "--agent", "antigravity", "--model", "gemini-4-neon-high",
+            "--grader-agent", "codex", "--grader-model", "o3-mini",
+        ])
+        grade_argv_exp = eval_suite._build_grade_argv(args_cross_explicit, it_dir, skill_dir)
+        self.assertEqual(grade_argv_exp[grade_argv_exp.index("--model") + 1], "o3-mini")
+
+        # 3. Same-agent grader (default or agy/antigravity alias) falls back to --model.
+        for extra in ([], ["--grader-agent", "antigravity"]):
+            args_same = parser.parse_args([
+                "skill", "--skill", str(skill_dir), "--workspace", str(ws), "--iteration", "1",
+                "--agent", "agy", "--model", "gemini-4-neon-high",
+                "--agent-bin", "/fake/agy", *extra,
+            ])
+            same_argv = eval_suite._build_grade_argv(args_same, it_dir, skill_dir)
+            self.assertEqual(same_argv[same_argv.index("--model") + 1], "gemini-4-neon-high")
+            self.assertEqual(same_argv[same_argv.index("--agent-bin") + 1], "/fake/agy")
+
+        # 4. End-to-end cmd_skill forwards the exact grade.py argv without Gemini model bleed.
+        calls: list[tuple[str, list[str]]] = []
+
+        def fake_run_py(script: Path, argv: list[str]) -> int:
+            calls.append((script.name, list(argv)))
+            if script.name == "run_evals.py":
+                it_dir.mkdir(parents=True, exist_ok=True)
+            return 0
+
+        with mock.patch.object(eval_suite, "_run_py", side_effect=fake_run_py):
+            rc = eval_suite.cmd_skill(args_cross)
+        self.assertEqual(rc, 0)
+        self.assertEqual([name for name, _ in calls], ["run_evals.py", "grade.py", "aggregate.py"])
+        grade_call_argv = calls[1][1]
+        self.assertEqual(grade_call_argv[grade_call_argv.index("--agent") + 1], "codex")
+        self.assertNotIn("--model", grade_call_argv)
+
+    def test_rs_token_vault_oracle_isolates_workdir_from_parent_cargo_workspace(self):
+        fixture = WORKBENCH_ROOT / "fixtures" / "wb-rs-token-vault"
+        oracle = WORKBENCH_ROOT / "oracles" / "check_rs_token_vault.py"
+
+        # Simulate ORACLE_WORKDIR nested inside a parent Cargo workspace (like .workspace/...).
+        fake_repo = self.tmp / "parent-cargo-workspace"
+        fake_repo.mkdir()
+        (fake_repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/other"]\n', encoding="utf-8")
+        nested_workdir = fake_repo / ".workspace" / "suite-c" / "outputs" / "workdir"
+        shutil.copytree(fixture, nested_workdir)
+        (nested_workdir / "target").mkdir()
+        (nested_workdir / "target" / "stale.txt").write_text("stale", encoding="utf-8")
+
+        # Stub `cargo` that enforces Cargo's real ancestor `[workspace]` rejection rule.
+        fake_bin = self.tmp / "fake-cargo-bin"
+        fake_bin.mkdir()
+        stub_cargo = fake_bin / "cargo"
+        stub_cargo.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "cwd = Path.cwd().resolve()\n"
+            "for ancestor in cwd.parents:\n"
+            "    manifest = ancestor / 'Cargo.toml'\n"
+            "    if manifest.is_file() and '[workspace]' in manifest.read_text(encoding='utf-8'):\n"
+            "        print(f'error: current package believes it is in a workspace at {manifest}; add to workspace.members', file=sys.stderr)\n"
+            "        raise SystemExit(101)\n"
+            "if sys.argv[1:3] == ['test', '--offline']:\n"
+            "    assert (cwd / 'Cargo.toml').is_file()\n"
+            "    assert (cwd / 'src' / 'lib.rs').is_file()\n"
+            "    assert (cwd / 'tests' / 'vault_tests.rs').is_file()\n"
+            "    assert not (cwd / 'target' / 'stale.txt').exists(), 'stale target/ should not be copied'\n"
+            "    print('test result: ok. 4 passed; 0 failed')\n"
+            "    raise SystemExit(0)\n"
+            "if sys.argv[1:4] == ['run', '--offline', '--quiet']:\n"
+            "    cargo_toml = (cwd / 'Cargo.toml').read_text(encoding='utf-8')\n"
+            "    assert 'parent-cargo-workspace' not in cargo_toml, 'ext crate must depend on isolated copy'\n"
+            "    for cid in (\n"
+            "        'ext-valid-before-expiry',\n"
+            "        'ext-expiry-boundary-rejected',\n"
+            "        'ext-forged-signatures-rejected',\n"
+            "        'ext-concurrent-revoke-rejected',\n"
+            "        'ext-concurrent-max-uses-atomic',\n"
+            "    ):\n"
+            "        print(f'{cid}\\tPASS\\tok')\n"
+            "    raise SystemExit(0)\n"
+            "print(f'unexpected cargo args: {sys.argv}', file=sys.stderr)\n"
+            "raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        stub_cargo.chmod(stub_cargo.stat().st_mode | stat.S_IXUSR)
+
+        env = dict(
+            os.environ,
+            PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+            ORACLE_WORKDIR=str(nested_workdir),
+            ORACLE_FIXTURE=str(fixture),
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(oracle)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["status"], "valid")
+        self.assertTrue(data["passed"], data)
+        by_id = {c["id"]: c for c in data["checks"]}
+        self.assertTrue(by_id["cargo-test-offline"]["passed"], by_id["cargo-test-offline"])
+        self.assertTrue(by_id["ext-concurrent-max-uses-atomic"]["passed"])
 
 
 if __name__ == "__main__":

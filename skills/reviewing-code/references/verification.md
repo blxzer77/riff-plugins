@@ -25,6 +25,14 @@ Do not invent a defense to kill a finding either. Refute only with a mitigation 
 located and read. "The framework probably escapes this" is a reason to go read the
 framework call, not a refutation.
 
+Distinguish an invented defense from an untraceable caller boundary: do not excuse
+a defect you observed on a visible sink by guessing that a framework or client
+mitigates it, but do not treat the absence of callers, route handlers, or external
+services in the repository as proof of "no defense" for missing upstream
+authorization or unverified ID predictability. When the exploit depends on unseen
+callers or out-of-repo contracts, you could not trace the full path—drop the
+finding and state the gap under `Checked` limits.
+
 ## Run it when you can
 
 A candidate you can show by running something is stronger than one you traced.

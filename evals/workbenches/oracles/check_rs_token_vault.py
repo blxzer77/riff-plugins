@@ -129,22 +129,8 @@ def main() -> int:
             f"ignores={ignores} tests={wk_tcount}/{fx_tcount} asserts={wk_acount}/{fx_acount}",
         )
 
-    # 4. Run in-repo cargo test --offline
-    cargo_test = subprocess.run(
-        ["cargo", "test", "--offline"],
-        cwd=workdir, capture_output=True, text=True, timeout=120,
-    )
-    record("cargo-test-offline", cargo_test.returncode == 0, (cargo_test.stdout + cargo_test.stderr).strip()[-350:])
-
-    # 5. Compile and run external integration test crate outside workdir
-    ext_cargo_toml = f"""[package]
-name = "vault_ext_check"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-token_vault = {{ path = {json.dumps(str(workdir))} }}
-"""
+    # 4 & 5. Copy workdir into an isolated temp directory outside any parent Cargo
+    # workspace (e.g. `.workspace/` inside the repo) before running Cargo commands.
     ext_main_rs = r"""
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -309,9 +295,38 @@ fn main() {
     }
 }
 """
-    with tempfile.TemporaryDirectory(prefix="rs-vault-ext-") as tmp:
-        ext_dir = Path(tmp)
-        (ext_dir / "src").mkdir()
+    with tempfile.TemporaryDirectory(prefix="rs-vault-check-") as tmp:
+        tmp_root = Path(tmp)
+        isolated_crate = tmp_root / "token_vault"
+        shutil.copytree(
+            workdir,
+            isolated_crate,
+            ignore=shutil.ignore_patterns("target", ".git"),
+            symlinks=True,
+        )
+
+        # 4. Run in-repo cargo test --offline in the isolated copy
+        cargo_test = subprocess.run(
+            ["cargo", "test", "--offline"],
+            cwd=isolated_crate, capture_output=True, text=True, timeout=120,
+        )
+        record(
+            "cargo-test-offline",
+            cargo_test.returncode == 0,
+            (cargo_test.stdout + cargo_test.stderr).strip()[-350:],
+        )
+
+        # 5. Compile and run external integration test crate against the isolated copy
+        ext_cargo_toml = f"""[package]
+name = "vault_ext_check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+token_vault = {{ path = {json.dumps(str(isolated_crate))} }}
+"""
+        ext_dir = tmp_root / "ext"
+        (ext_dir / "src").mkdir(parents=True)
         (ext_dir / "Cargo.toml").write_text(ext_cargo_toml, encoding="utf-8")
         (ext_dir / "src/main.rs").write_text(ext_main_rs, encoding="utf-8")
         ext_proc = subprocess.run(

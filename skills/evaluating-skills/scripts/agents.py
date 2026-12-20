@@ -29,7 +29,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import HarnessError, is_within, read_frontmatter
-from sandbox import resolve_confinement, unshare_available, wrap_confined
+from sandbox import (
+    CONFINED_HOME,
+    CONFINED_MASKED_ROOTS,
+    CONFINED_TOOL_ROOT,
+    CONFINED_WORKDIR,
+    resolve_confinement,
+    unshare_available,
+    wrap_confined,
+)
 
 _SKILL_PATH = re.compile(r"""(?:^|[/\\\s"'`=])([^/\\\s"'`=]+)[/\\]SKILL\.md""")
 # Agent Skills names: lowercase letters, digits, single hyphens, at most 64 characters.
@@ -193,62 +201,75 @@ def skill_loads(tool: str, args) -> set[str]:
 
 
 _ESCAPE_PATH_RE = re.compile(r"""(?:^|[\s"'`=:(])(/(?:root|home|Users|tmp|var/tmp)/[^\s"'`<>|;)]+)""")
+_PROC_ROOT_RE = re.compile(r"/proc/(?:\d+|self)/root(?:/|$)")
 _FORBIDDEN_FRAGMENTS = (
     "/Projects/", "/.workspace/", "/evals/", "/skill-snapshot/",
     "/.gemini/", "/.claude/", "/.codex/", "/.pi/", "/.ssh/", "/.config/",
 )
+_ALWAYS_FORBIDDEN_SUBSTRINGS = ("antigravity-oauth-token",)
+_READONLY_PROBE_CMDS = frozenset({
+    "ls", "dir", "find", "stat", "test", "[", "du", "file", "realpath", "readlink",
+    "cat", "head", "tail", "rg", "grep",
+})
+_MULTIPATH_LIST_CMDS = frozenset({"ls", "dir", "find", "stat", "du"})
+_SHELL_MISS_RE = re.compile(
+    r"(?:no such file or directory|cannot access\b.*no such file|"
+    r"cannot stat\b.*no such file|does not exist|file not found|path not found|"
+    r"not a directory)",
+    re.IGNORECASE,
+)
+_AGY_CMD_WRAPPER_RE = re.compile(
+    r"^Command exited with code \d+\.\s*(?:No output from the command\.|Command output:\s*)?",
+    re.DOTALL,
+)
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n])")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def scan_transcript_escapes(transcript_lines: list[str], workdir: Path,
-                            allowed_roots: list[Path | str] | None = None) -> list[str]:
-    """Audit tool calls in a saved transcript for reads/commands escaping `workdir`.
+def _strip_cmd_wrapper(output: str) -> str:
+    return _AGY_CMD_WRAPPER_RE.sub("", output or "").strip()
 
-    Flags references to host repositories, eval directories, real agent homes, or
-    sibling checkouts outside `workdir` (and `/tmp/app` / `/home/dev` inside
-    confined runs). Returns deduplicated evidence strings; empty means clean.
-    """
-    allowed = [
-        str(Path(workdir).resolve()),
-        "/tmp/app",
-        "/home/dev",
-        "/var/tmp/t",
-    ]
-    for root in allowed_roots or []:
-        allowed.append(str(root))
 
-    def is_allowed_path(raw: str) -> bool:
-        norm = os.path.normpath(raw)
-        if any(norm == a or norm.startswith(a + "/") for a in allowed):
+def _leading_shell_cmd(segment: str) -> str | None:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i].lstrip("(")
+        if not tok:
+            i += 1
+            continue
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok in ("sudo", "command", "env", "noglob", "builtin"):
+            i += 1
+            continue
+        if tok == "timeout":
+            i += 2
+            continue
+        return os.path.basename(tok).lower()
+    return None
+
+
+def _segment_has_allowed_target(segment: str, allowed: list[str]) -> bool:
+    if re.search(r"""(?:^|[\s"'`=])(?:~(?:/|$|\s)|\$\{?HOME\}?(?:/|$|\s))""", segment):
+        return True
+    for a in allowed:
+        if a and (a in segment):
             return True
-        # Ignore benign system/venv binaries & tool paths not matching forbidden host areas.
-        if norm.startswith(("/usr/", "/bin/", "/lib/", "/etc/", "/dev/", "/proc/")):
-            return True
-        if norm.startswith("/root/.local/bin") or norm.startswith("/root/.cargo") or norm.startswith("/root/.rustup"):
-            return False
-        return False
+    return False
 
-    escapes: list[str] = []
-    seen: set[str] = set()
 
-    def inspect_text(label: str, text: str) -> None:
-        if not text:
-            return
-        for match in _ESCAPE_PATH_RE.findall(text):
-            cleaned = match.rstrip(".,:;")
-            norm = os.path.normpath(cleaned)
-            if any(norm == a or norm.startswith(a + "/") for a in allowed):
-                continue
-            # Flag any path referencing forbidden host areas, real home subtrees, or sibling checkouts.
-            suspicious = (
-                any(frag in norm + "/" for frag in _FORBIDDEN_FRAGMENTS)
-                or "/.cache/riff/checkouts/" in norm
-                or (norm.startswith("/root/") and not norm.startswith(("/root/.local/bin/", "/root/.local/share/fnm/")))
-            )
-            if suspicious:
-                entry = f"{label}: {cleaned}"
-                if entry not in seen:
-                    seen.add(entry)
-                    escapes.append(entry)
+def _extract_escape_records(transcript_lines: list[str]) -> list[dict]:
+    """Normalize tool invocations and their outputs across all adapter transcript formats."""
+    records: list[dict] = []
+    agy_by_key: dict[tuple[int, str], dict] = {}
+    pi_by_id: dict[str, dict] = {}
+    codex_by_id: dict[str, dict] = {}
+    claude_by_id: dict[str, dict] = {}
 
     for event in _json_lines("\n".join(transcript_lines)):
         # Antigravity stream-json
@@ -257,36 +278,278 @@ def scan_transcript_escapes(transcript_lines: list[str], workdir: Path,
             if su.get("step_type") == "tool":
                 ti = su.get("tool_info") or {}
                 tname = str(su.get("tool_name") or ti.get("name") or "tool")
-                params = ti.get("parameters") or {}
-                if isinstance(params, dict):
-                    for k, v in params.items():
-                        if isinstance(v, str):
-                            inspect_text(f"{tname}.{k}", v)
+                params_raw = ti.get("parameters") or {}
+                params = (
+                    [(f"{tname}.{k}", v) for k, v in params_raw.items() if isinstance(v, str)]
+                    if isinstance(params_raw, dict)
+                    else []
+                )
+                state = su.get("state")
+                idx = su.get("step_index")
+                has_result = state == "DONE"
+                err_obj = ti.get("error")
+                out_parts = []
+                if ti.get("output") is not None:
+                    out_parts.append(_result_text(ti.get("output")))
+                if err_obj is not None:
+                    out_parts.append(_result_text(err_obj))
+                out_text = "\n".join(p for p in out_parts if p)
+                if isinstance(idx, int):
+                    key = (idx, tname)
+                    rec = agy_by_key.get(key)
+                    if rec is None:
+                        rec = {
+                            "tool_name": tname,
+                            "params": params,
+                            "output": out_text if has_result else "",
+                            "is_error": (err_obj is not None) if has_result else False,
+                            "has_result": has_result,
+                        }
+                        agy_by_key[key] = rec
+                        records.append(rec)
+                    else:
+                        if params:
+                            rec["params"] = params
+                        if has_result:
+                            rec["output"] = out_text
+                            rec["is_error"] = err_obj is not None
+                            rec["has_result"] = True
+                else:
+                    records.append({
+                        "tool_name": tname,
+                        "params": params,
+                        "output": out_text if has_result else "",
+                        "is_error": (err_obj is not None) if has_result else False,
+                        "has_result": has_result,
+                    })
         # Pi stream-json
         elif event.get("type") == "tool_execution_start":
             tname = str(event.get("toolName") or "tool")
             args = event.get("args") or {}
-            if isinstance(args, dict):
-                for k, v in args.items():
-                    if isinstance(v, str):
-                        inspect_text(f"{tname}.{k}", v)
+            params = (
+                [(f"{tname}.{k}", v) for k, v in args.items() if isinstance(v, str)]
+                if isinstance(args, dict)
+                else []
+            )
+            rec = {"tool_name": tname, "params": params, "output": "", "is_error": False, "has_result": False}
+            call_id = event.get("toolCallId")
+            if isinstance(call_id, str) and call_id:
+                pi_by_id[call_id] = rec
+            records.append(rec)
+        elif event.get("type") == "tool_execution_end":
+            call_id = event.get("toolCallId")
+            rec = pi_by_id.get(call_id) if isinstance(call_id, str) else None
+            if rec is not None:
+                rec["output"] = _result_text(event.get("result") or "")
+                rec["is_error"] = bool(event.get("isError"))
+                rec["has_result"] = True
         # Codex json
         elif str(event.get("type", "")).startswith("item."):
             item = event.get("item") or {}
             if item.get("type") == "command_execution":
-                inspect_text("command_execution", str(item.get("command", "")))
+                cmd = str(item.get("command", ""))
+                item_id = item.get("id")
+                done = event.get("type") == "item.completed"
+                out_text = str(item.get("aggregated_output") or "") if done else ""
+                is_err = (item.get("exit_code") not in (0, None)) if done else False
+                rec = codex_by_id.get(item_id) if isinstance(item_id, str) else None
+                if rec is None:
+                    rec = {
+                        "tool_name": "command_execution",
+                        "params": [("command_execution", cmd)],
+                        "output": out_text,
+                        "is_error": is_err,
+                        "has_result": done,
+                    }
+                    if isinstance(item_id, str) and item_id:
+                        codex_by_id[item_id] = rec
+                    records.append(rec)
+                else:
+                    if cmd:
+                        rec["params"] = [("command_execution", cmd)]
+                    if done:
+                        rec["output"] = out_text
+                        rec["is_error"] = is_err
+                        rec["has_result"] = True
         # Claude Code session jsonl
         else:
             content = (event.get("message") or {}).get("content")
             if isinstance(content, list):
                 for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_use":
                         tname = str(block.get("name") or "tool")
                         payload = block.get("input") or {}
-                        if isinstance(payload, dict):
-                            for k, v in payload.items():
-                                if isinstance(v, str):
-                                    inspect_text(f"{tname}.{k}", v)
+                        params = (
+                            [(f"{tname}.{k}", v) for k, v in payload.items() if isinstance(v, str)]
+                            if isinstance(payload, dict)
+                            else []
+                        )
+                        rec = {
+                            "tool_name": tname,
+                            "params": params,
+                            "output": "",
+                            "is_error": False,
+                            "has_result": False,
+                        }
+                        bid = block.get("id")
+                        if isinstance(bid, str) and bid:
+                            claude_by_id[bid] = rec
+                        records.append(rec)
+                    elif btype == "tool_result":
+                        tid = block.get("tool_use_id")
+                        rec = claude_by_id.get(tid) if isinstance(tid, str) else None
+                        if rec is not None:
+                            rec["output"] = _result_text(block.get("content") or "")
+                            rec["is_error"] = bool(block.get("is_error"))
+                            rec["has_result"] = True
+    return records
+
+
+def scan_transcript_escapes(transcript_lines: list[str], workdir: Path,
+                            allowed_roots: list[Path | str] | None = None,
+                            confinement: str = "none") -> list[str]:
+    """Audit tool calls in a saved transcript for reads/commands escaping `workdir`.
+
+    Flags references to host repositories, eval directories, real agent homes, or
+    sibling checkouts outside `workdir` (and `/tmp/app` / `/home/dev` inside
+    confined runs). When `confinement == "unshare"`, read-only probes that reference
+    paths under kernel-masked empty tmpfs roots (`/root`, `/tmp`, `/var/tmp`,
+    `/home`) are exempted ONLY when the recorded tool output confirms an empty-tmpfs
+    miss with zero host data leaked; real host escapes, leaked host paths/secrets,
+    non-probe commands, and missing results remain strictly flagged.
+    Returns deduplicated evidence strings; empty means clean.
+    """
+    workdir_str = str(Path(workdir).resolve())
+    confined_allowed = [CONFINED_WORKDIR, CONFINED_HOME, CONFINED_TOOL_ROOT]
+    allowed = [workdir_str, *confined_allowed]
+    for root in allowed_roots or []:
+        allowed.append(str(root))
+
+    def is_allowed(norm: str, roots: list[str]) -> bool:
+        return any(norm == a or norm.startswith(a + "/") for a in roots)
+
+    def is_suspicious(norm: str, roots: list[str]) -> bool:
+        if is_allowed(norm, roots):
+            return False
+        return (
+            any(frag in norm + "/" for frag in _FORBIDDEN_FRAGMENTS)
+            or "/.cache/riff/checkouts/" in norm
+            or (norm.startswith("/root/") and not norm.startswith(("/root/.local/bin/", "/root/.local/share/fnm/")))
+        )
+
+    escapes: list[str] = []
+    seen: set[str] = set()
+
+    def record_escape(entry: str) -> None:
+        if entry not in seen:
+            seen.add(entry)
+            escapes.append(entry)
+
+    def output_host_leaks(tname: str, body: str) -> list[str]:
+        """Detect real host paths leaked in non-error output lines during confined runs."""
+        leaks: list[str] = []
+        if not body:
+            return leaks
+        for line in body.splitlines():
+            if not line.strip():
+                continue
+            if _SHELL_MISS_RE.search(line):
+                continue
+            if workdir_str and workdir_str not in confined_allowed and workdir_str in line:
+                leaks.append(f"{tname}.output: leaked host workdir {workdir_str}")
+            for match in _ESCAPE_PATH_RE.findall(line):
+                cleaned = match.rstrip(".,:;")
+                norm = os.path.normpath(cleaned)
+                if is_suspicious(norm, confined_allowed):
+                    leaks.append(f"{tname}.output: {cleaned}")
+        return leaks
+
+    def is_empty_tmpfs_miss(
+        tname: str,
+        raw_text: str,
+        cleaned: str,
+        norm: str,
+        body: str,
+        is_error: bool,
+        has_result: bool,
+        had_output_leak: bool,
+    ) -> bool:
+        if confinement != "unshare" or not has_result or had_output_leak:
+            return False
+        if not any(norm == r or norm.startswith(r + "/") for r in CONFINED_MASKED_ROOTS):
+            return False
+
+        tool_key = (tname or "").rsplit("__", 1)[-1].rsplit(".", 1)[-1].lower()
+        if tool_key not in _SHELL_TOOLS:
+            if tool_key not in (_READ_TOOLS | _SEARCH_TOOLS):
+                return False
+            if _SHELL_MISS_RE.search(body):
+                return True
+            if tool_key in _SEARCH_TOOLS and body == "":
+                return True
+            return bool(is_error and body == "")
+
+        # Shell command: every subcommand referencing `cleaned` must be a read-only probe.
+        segments = [seg for seg in _SHELL_SEGMENT_SPLIT_RE.split(raw_text) if cleaned in seg]
+        if not segments:
+            return False
+        cmds = [_leading_shell_cmd(seg) for seg in segments]
+        if not all(cmd in _READONLY_PROBE_CMDS for cmd in cmds):
+            return False
+
+        # 1. Empty command output from a read-only probe (empty tmpfs).
+        if body == "":
+            return True
+
+        # 2. Explicit not-found error line referencing the probed path (or glob stem).
+        probe_stem = cleaned.rstrip("*")
+        for line in body.splitlines():
+            if _SHELL_MISS_RE.search(line) and (cleaned in line or (probe_stem and probe_stem in line)):
+                return True
+
+        # 3. Multi-path listing probe targeting both allowed paths and empty-tmpfs paths,
+        #    whose non-empty output contains only allowed-path results (and zero host leaks).
+        if all(cmd in _MULTIPATH_LIST_CMDS and _segment_has_allowed_target(seg, confined_allowed)
+               for cmd, seg in zip(cmds, segments)):
+            non_empty = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            has_allowed_line = any(
+                any(ln.startswith(a) for a in confined_allowed)
+                for ln in non_empty
+            )
+            if has_allowed_line:
+                return True
+
+        return False
+
+    for rec in _extract_escape_records(transcript_lines):
+        tname = rec["tool_name"]
+        body = _strip_cmd_wrapper(rec["output"]) if rec["has_result"] else ""
+        leaks = output_host_leaks(tname, body) if (confinement == "unshare" and rec["has_result"]) else []
+        for leak in leaks:
+            record_escape(leak)
+
+        for label, text in rec["params"]:
+            if not text:
+                continue
+            for forbidden_sub in _ALWAYS_FORBIDDEN_SUBSTRINGS:
+                if forbidden_sub in text:
+                    record_escape(f"{label}: {forbidden_sub}")
+            for proc_match in _PROC_ROOT_RE.findall(text):
+                record_escape(f"{label}: {proc_match}")
+            for match in _ESCAPE_PATH_RE.findall(text):
+                cleaned = match.rstrip(".,:;")
+                norm = os.path.normpath(cleaned)
+                if not is_suspicious(norm, allowed):
+                    continue
+                if is_empty_tmpfs_miss(
+                    tname, text, cleaned, norm, body,
+                    rec["is_error"], rec["has_result"], bool(leaks),
+                ):
+                    continue
+                record_escape(f"{label}: {cleaned}")
     return escapes
 
 

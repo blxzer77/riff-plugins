@@ -29,6 +29,15 @@ For each changed entry point, trace untrusted data to the operation it reaches:
 | Secrets and data exposure | credentials in code, secrets or personal data in logs, responses, or caches shared across users |
 | Cryptography | weak algorithms, predictable randomness, disabled certificate checks |
 
+For authorization and object-level access control (IDOR), report a finding only
+when the authorization boundary is visible in the repository: the diff moves,
+weakens, removes, or reorders a check; a visible route/endpoint handler skips the
+project's authz helper; or the function accepts caller identity and ignores or
+misuses it. Do not infer missing authorization on a standalone helper solely
+because its callers, route handlers, middleware, or downstream service are absent
+from the repository (or because an opaque ID format is unknown); note that unseen
+boundary under `Checked` limits instead.
+
 ## What a finding needs
 
 - The attacker: who authors the input, and the line showing the code trusts them.

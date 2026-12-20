@@ -808,7 +808,9 @@ def _run_scenario_attempt(
             confinement=active_confinement,
         )
         result = adapter.parse(proc.stdout, workdir)
-        escapes = scan_transcript_escapes(result.transcript_lines, workdir)
+        escapes = scan_transcript_escapes(
+            result.transcript_lines, workdir, confinement=active_confinement
+        )
         _cleanup_runtime_skills(workdir, rt_skills)
         patch_text = diff_against_fixture(workdir)
 

@@ -55,14 +55,18 @@ class GlobalPromptCatalogAndCandidatesTest(unittest.TestCase):
         self.assertTrue(tmpl.is_file())
 
         opt_stats = estimate_prompt_stats(opt)
-        self.assertLessEqual(opt_stats["est_tokens_bilingual"], 1650)
-        self.assertLessEqual(opt_stats["est_tokens_b4"], 1650)
+        self.assertLessEqual(opt_stats["est_tokens_bilingual"], 1450)
+        self.assertLessEqual(opt_stats["est_tokens_b4"], 1450)
 
         opt_text = opt.read_text(encoding="utf-8")
         # Key safety & operational guardrails retained verbatim
         for must_have in (
             "Asia/Shanghai",
             "America/Los_Angeles",
+            "NEVER `git push` to `main`, `master`",
+            "git branch --show-current",
+            "`ls`/`stat`/`cat`/`head`",
+            "1,000",
             "fastctx-service-node-*",
             "claude-tokenflow-compat",
             "gatus-watchdog",
@@ -82,9 +86,11 @@ class GlobalPromptCatalogAndCandidatesTest(unittest.TestCase):
         self.assertNotIn("codemode", opt_text)
         self.assertNotIn("17 个工程 skill", opt_text)
 
-        # template-v2 must be vendor-neutral and compact
+        # template-v2 must keep v1 marker (matching crates/riff/src/prompt.rs), be vendor-neutral and compact
         tmpl_text = tmpl.read_text(encoding="utf-8")
-        self.assertIn("[fill in", tmpl_text)
+        self.assertTrue(tmpl_text.startswith("<!-- riff-global-prompt:v1 -->\n"))
+        self.assertIn("[fill in]", tmpl_text)
+        self.assertIn("`ls`, `stat`, `cat`, `head`", tmpl_text)
         self.assertLessEqual(estimate_prompt_stats(tmpl)["est_tokens_b4"], 1100)
 
 

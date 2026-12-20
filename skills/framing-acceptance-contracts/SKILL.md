@@ -1,6 +1,6 @@
 ---
 name: framing-acceptance-contracts
-description: Defines scope boundaries, anti-weakening rules, and acceptance criteria. Use when starting ambiguous, multi-file, or unattended tasks with drift risk. Not for trivial edits.
+description: Frames acceptance contracts, criteria, and anti-weakening file boundaries. Use when scoping multi-file features, refactors, vague tickets, or unattended tasks before coding. Not for small edits.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-13"

@@ -281,7 +281,8 @@ def _run_trial_attempt(
         )
         result = adapter.parse(proc.stdout, workdir)
         escapes = scan_transcript_escapes(
-            result.transcript_lines, workdir, allowed_roots=[riff_bin_dir]
+            result.transcript_lines, workdir, allowed_roots=[riff_bin_dir],
+            confinement=active_confinement,
         )
         if arm == "riff":
             adapter.uninstall(workdir)

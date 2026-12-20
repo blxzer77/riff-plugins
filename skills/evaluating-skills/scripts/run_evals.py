@@ -54,7 +54,7 @@ def attempt(job, adapter, model, timeout, sandbox_root, outputs, confinement: st
         run_env = adapter.run_env(workdir)
         proc = execute(argv, stdin_text, workdir, timeout, run_env, confinement=confinement)
         result = adapter.parse(proc.stdout, workdir)
-        escapes = scan_transcript_escapes(result.transcript_lines, workdir)
+        escapes = scan_transcript_escapes(result.transcript_lines, workdir, confinement=confinement)
         adapter.uninstall(workdir)
         (outputs / "response.md").write_text(result.response, encoding="utf-8")
         (outputs / "transcript.jsonl").write_text("\n".join(result.transcript_lines) + "\n",

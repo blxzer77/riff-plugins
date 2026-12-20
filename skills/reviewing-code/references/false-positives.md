@@ -39,6 +39,11 @@ unless a project rule that applies to the file explicitly requires otherwise.
 - Values from environment variables, CLI flags, or deployment configuration; an
   attacker who can set those already controls the process.
 - Missing authorization in client-side code; the server must enforce it.
+- Missing authorization or object-ownership checks inferred solely because a
+  helper's callers, route handlers, middleware, or downstream service are absent
+  from the repository (report authz defects when a diff weakens/reorders a check
+  or a visible entry point skips authorization; otherwise record the unseen
+  boundary in `Limits`).
 - Cross-site scripting in frameworks that escape by default, unless the code uses
   the framework's raw-HTML escape hatch.
 - Unguessable random identifiers (for example UUIDv4) treated as guessable.

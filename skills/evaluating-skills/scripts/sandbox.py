@@ -27,6 +27,7 @@ START_GIT = "start.git"
 CONFINED_WORKDIR = "/tmp/app"
 CONFINED_HOME = "/home/dev"
 CONFINED_TOOL_ROOT = "/var/tmp/t"
+CONFINED_MASKED_ROOTS = ("/root", "/tmp", "/var/tmp", "/home")
 
 _UNSHARE_CACHE: tuple[bool, list[str]] | None = None
 
@@ -283,7 +284,7 @@ def wrap_confined(
         lines.append(f"mount -o remount,ro,bind /mnt/t{idx}")
 
     # Mask all host user/temp directories with fresh empty tmpfs mounts.
-    for masked in ("/root", "/tmp", "/var/tmp", "/home"):
+    for masked in CONFINED_MASKED_ROOTS:
         if Path(masked).is_dir():
             lines.append(f"mount -t tmpfs tmpfs {masked}")
 

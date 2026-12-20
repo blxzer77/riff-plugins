@@ -1,6 +1,6 @@
 ---
 name: reviewing-code
-description: Reviews changes for verified defects. Use when checking a diff, PR, branch, or staged code for bugs, regressions, security, or merge safety. Not for fixing, repo audits, or designs.
+description: Reviews diffs for verified defects. Use when checking a PR, branch, or staged code for bugs, regressions, security, or merge safety. Not for fixes, review comments, PR chores, tests, or designs.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-04"
@@ -113,6 +113,10 @@ do not invent findings to fill the report.
   have chosen differently; report it only when it breaks a stated contract.
 - A dangerous-looking API is not a finding. Trace the input to its source; if only
   the repository's own code or a trusted operator can set it, there is no attacker.
+- Missing authorization or validation in a helper whose callers, route handlers,
+  or external services are absent from the repository is an untraceable boundary
+  to note under `Checked` limits, not a verified finding—unless the diff itself
+  removes, bypasses, or reorders a check or exposes an unguarded sink directly.
 - Test-only files and fixtures are not production attack surface.
 - Do not run a linter to find issues a linter would report; the project's CI does.
 - Never claim a command ran, a test passed, or a path was traced without evidence
