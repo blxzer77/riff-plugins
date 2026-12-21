@@ -13,7 +13,7 @@ use riff_core::decision::{
 use riff_core::runtime::AbortController;
 use riff_core::settings::VerifySettings;
 use riff_core::state::{SessionId, unix_now};
-use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
+use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
     RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
     ensure_no_symlink_components, resolve_workspace_root, scan_diff_for_test_weakening,
@@ -322,6 +322,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         timestamp_unix: receipt.timestamp_unix,
         kind: EventKind::VerifyRun,
         workspace_hash: workspace_id(&workspace_root),
+        workspace_name: workspace_name(&workspace_root),
         workspace_digest: Some(receipt.workspace_digest.clone()),
         session_id: opts.session_override.clone(),
         verdict: receipt.verdict.as_str().to_string(),

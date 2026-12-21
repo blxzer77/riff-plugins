@@ -387,9 +387,16 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                 .get("workspace_only")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let days = match args.get("days") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => return tool_error("`days` must be a positive integer (>= 1)"),
+                },
+            };
             let cwd_buf = arg_cwd(args);
             let filter = workspace_only.then_some(cwd_buf.as_path());
-            match riff_verify::cli::mcp_insights(filter) {
+            match riff_verify::cli::mcp_insights(filter, days) {
                 Ok(val) => {
                     let text = summarize_insights(&val);
                     json!({
@@ -803,8 +810,12 @@ fn summarize_doctor(report: &crate::doctor::DoctorReport) -> String {
 
 fn summarize_insights(val: &Value) -> String {
     let total = val.get("totalEvents").and_then(Value::as_u64).unwrap_or(0);
+    let days_filter = val.get("daysFilter").and_then(Value::as_u64);
     if total == 0 {
-        return "riff insights: 0 events recorded yet (run `riff verify`).".into();
+        return match days_filter {
+            Some(d) => format!("riff insights: 0 events in last {d}d (run `riff verify`)."),
+            None => "riff insights: 0 events recorded yet (run `riff verify`).".into(),
+        };
     }
     let runs = val.get("verifyRuns").and_then(Value::as_u64).unwrap_or(0);
     let passed = val.get("verifyPassed").and_then(Value::as_u64).unwrap_or(0);
@@ -825,9 +836,36 @@ fn summarize_insights(val: &Value) -> String {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
+    let scope = match days_filter {
+        Some(d) => format!("last {d}d, {total} events"),
+        None => format!("{total} events"),
+    };
     let mut s = format!(
-        "riff insights ({total} events): {runs} verify ({passed} PASS, {failed} FAIL, {blocked} BLOCKED, avg {avg_ms}ms); {gate_checks} gate ({gate_allow} ALLOW, {gate_block} BLOCK, {cb} circuit-breaks)."
+        "riff insights ({scope}): {runs} verify ({passed} PASS, {failed} FAIL, {blocked} BLOCKED, avg {avg_ms}ms); {gate_checks} gate ({gate_allow} ALLOW, {gate_block} BLOCK, {cb} circuit-breaks)."
     );
+    if let Some(projects) = val.get("byProject").and_then(Value::as_array)
+        && !projects.is_empty()
+    {
+        let items: Vec<String> = projects
+            .iter()
+            .take(3)
+            .filter_map(|p| {
+                Some(format!(
+                    "{}({})",
+                    p.get("project")?.as_str()?,
+                    p.get("totalEvents")?.as_u64()?
+                ))
+            })
+            .collect();
+        if !items.is_empty() {
+            let more = if projects.len() > 3 {
+                format!(" +{}", projects.len() - 3)
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(" Projects: {}{more}.", items.join(", ")));
+        }
+    }
     if let Some(top_probes) = val.get("topFailedProbes").and_then(Value::as_array)
         && !top_probes.is_empty()
     {
@@ -937,7 +975,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "workspace_only": { "type": "boolean", "default": false },
-                    "cwd": { "type": "string" }
+                    "cwd": { "type": "string" },
+                    "days": { "type": "integer", "minimum": 1 }
                 }
             }
         }
@@ -1083,7 +1122,7 @@ mod tests {
             ("verify_status", &["cwd", "verbose"][..]),
             ("contract_check", &["cwd"][..]),
             ("doctor", &[][..]),
-            ("insights", &["workspace_only", "cwd"][..]),
+            ("insights", &["workspace_only", "cwd", "days"][..]),
         ] {
             let props = by_name[tool]["inputSchema"]["properties"]
                 .as_object()
@@ -1378,5 +1417,56 @@ cmd = "printf 'AssertionError: full suite boom\n' >&2; exit 1"
             fail_text.contains(&expected_log),
             "missing persisted log path: {fail_text}"
         );
+    }
+
+    #[test]
+    fn mcp_insights_supports_days_window_validation_and_project_breakdown() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("mcp-insights-days");
+        let ws = scratch_dir("mcp-insights-ws").join("billing-api");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = "version = 1\n[[probes]]\nid = \"ok\"\nkind = \"command\"\ncmd = \"printf ok\"\nstdout_contains = [\"ok\"]\n";
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_run","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"insights","arguments":{"days": 1}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"insights","arguments":{"days": 0}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"insights","arguments":{"days": -2}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"insights","arguments":{"days": "7"}}}),
+        );
+        let mut reader = Cursor::new(reqs.into_bytes());
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        assert_eq!(resps[0]["result"]["isError"], false);
+
+        assert_eq!(resps[1]["result"]["isError"], false);
+        let text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 400, "{text}");
+        assert!(text.contains("last 1d"), "{text}");
+        assert!(text.contains("billing-api(1)"), "{text}");
+        let sc = &resps[1]["result"]["structuredContent"];
+        assert_eq!(sc["daysFilter"], 1);
+        assert_eq!(sc["byProject"][0]["project"], "billing-api");
+        assert_eq!(sc["byProject"][0]["totalEvents"], 1);
+
+        for (offset, resp) in resps[2..=4].iter().enumerate() {
+            assert_eq!(
+                resp["result"]["isError"],
+                true,
+                "invalid days request #{} must return isError=true: {}",
+                offset + 2,
+                resp
+            );
+        }
     }
 }

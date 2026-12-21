@@ -13,7 +13,7 @@ use riff_core::settings::{GateMode, ReviewMode};
 use riff_core::state::{
     Locked, SESSION_RETENTION, SessionId, gates_dir, prune_state_dir, unix_now,
 };
-use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id};
+use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
     RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
     compute_digest, diff_against_base, ensure_no_symlink_components, glob_matches,
@@ -262,6 +262,7 @@ pub fn evaluate_gate_with_options(
                 timestamp_unix: unix_now(),
                 kind: EventKind::GateCheck,
                 workspace_hash: workspace_id(&workspace_root),
+                workspace_name: workspace_name(&workspace_root),
                 workspace_digest: Some(snapshot.digest.clone()),
                 session_id: Some(sid.as_str().to_string()),
                 verdict: "ALLOW".into(),
@@ -373,6 +374,7 @@ pub fn evaluate_gate_with_options(
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
             workspace_hash: workspace_id(&workspace_root),
+            workspace_name: workspace_name(&workspace_root),
             workspace_digest: Some(snapshot.digest.clone()),
             session_id: Some(sid.as_str().to_string()),
             verdict: "ALLOW".into(),
@@ -606,6 +608,7 @@ pub fn evaluate_gate_with_options(
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
             workspace_hash: workspace_id(&workspace_root),
+            workspace_name: workspace_name(&workspace_root),
             workspace_digest: Some(snapshot.digest.clone()),
             session_id: Some(sid.as_str().to_string()),
             verdict: "ALLOW".into(),
@@ -981,6 +984,7 @@ fn emit_advisory_warn(
         timestamp_unix: unix_now(),
         kind: EventKind::GateCheck,
         workspace_hash: workspace_id(workspace_root),
+        workspace_name: workspace_name(workspace_root),
         workspace_digest: Some(digest.to_string()),
         session_id: Some(sid.as_str().to_string()),
         verdict: "WARN".into(),
@@ -1026,6 +1030,7 @@ fn finalize_failure(
             timestamp_unix: unix_now(),
             kind: EventKind::GateCheck,
             workspace_hash: workspace_id(workspace_root),
+            workspace_name: workspace_name(workspace_root),
             workspace_digest: Some(digest.to_string()),
             session_id: Some(sid.as_str().to_string()),
             verdict: "WARN".into(),
@@ -1080,6 +1085,7 @@ fn finalize_failure(
                     timestamp_unix: unix_now(),
                     kind: EventKind::GateCheck,
                     workspace_hash: workspace_id(workspace_root),
+                    workspace_name: workspace_name(workspace_root),
                     workspace_digest: Some(digest.to_string()),
                     session_id: Some(sid.as_str().to_string()),
                     verdict: "DEGRADED_ALLOW".into(),
@@ -1119,6 +1125,7 @@ fn finalize_failure(
                     timestamp_unix: unix_now(),
                     kind: EventKind::GateCheck,
                     workspace_hash: workspace_id(workspace_root),
+                    workspace_name: workspace_name(workspace_root),
                     workspace_digest: Some(digest.to_string()),
                     session_id: Some(sid.as_str().to_string()),
                     verdict: "DEGRADED_ALLOW".into(),
@@ -1155,6 +1162,7 @@ fn finalize_failure(
         timestamp_unix: unix_now(),
         kind: EventKind::GateCheck,
         workspace_hash: workspace_id(workspace_root),
+        workspace_name: workspace_name(workspace_root),
         workspace_digest: Some(digest.to_string()),
         session_id: Some(sid.as_str().to_string()),
         verdict: "BLOCK".into(),

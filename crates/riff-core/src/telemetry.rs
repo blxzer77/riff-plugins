@@ -35,6 +35,8 @@ pub struct TelemetryEvent {
     pub timestamp_unix: u64,
     pub kind: EventKind,
     pub workspace_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,7 @@ pub struct TelemetryEvent {
 
 impl TelemetryEvent {
     pub fn redacted(mut self) -> Self {
+        self.workspace_name = self.workspace_name.map(|s| redact_text(&s));
         self.verdict = redact_text(&self.verdict);
         self.failed_items = self.failed_items.iter().map(|s| redact_text(s)).collect();
         self.tags = self.tags.iter().map(|s| redact_text(s)).collect();
@@ -60,13 +63,26 @@ impl TelemetryEvent {
     }
 }
 
+pub fn workspace_id_for_key(path_key: &str) -> String {
+    format!("ws-{}", crate::state::short_hash(path_key.as_bytes()))
+}
+
 pub fn workspace_id(workspace_root: &Path) -> String {
     let canonical =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    format!(
-        "ws-{}",
-        crate::state::short_hash(canonical.to_string_lossy().as_bytes())
-    )
+    workspace_id_for_key(&canonical.to_string_lossy())
+}
+
+/// Returns the privacy-safe basename (project directory name, never full path)
+/// for a workspace root.
+pub fn workspace_name(workspace_root: &Path) -> Option<String> {
+    let canonical =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    canonical
+        .file_name()
+        .or_else(|| workspace_root.file_name())
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Appends one redacted JSONL telemetry record under an exclusive sidecar lock.
@@ -107,6 +123,13 @@ pub fn try_record_event(event: TelemetryEvent) -> std::io::Result<()> {
 }
 
 pub fn read_events(workspace_filter: Option<&str>) -> Vec<TelemetryEvent> {
+    read_events_since(workspace_filter, None)
+}
+
+pub fn read_events_since(
+    workspace_filter: Option<&str>,
+    since_unix: Option<u64>,
+) -> Vec<TelemetryEvent> {
     let path = events_log_path();
     let Ok(file) = std::fs::File::open(&path) else {
         return Vec::new();
@@ -120,6 +143,11 @@ pub fn read_events(workspace_filter: Option<&str>) -> Vec<TelemetryEvent> {
         if let Ok(ev) = serde_json::from_str::<TelemetryEvent>(&line) {
             if let Some(ws) = workspace_filter
                 && ev.workspace_hash != ws
+            {
+                continue;
+            }
+            if let Some(cutoff) = since_unix
+                && ev.timestamp_unix < cutoff
             {
                 continue;
             }
@@ -187,6 +215,7 @@ mod tests {
             timestamp_unix: unix_now(),
             kind: EventKind::VerifyRun,
             workspace_hash: "ws-1234".into(),
+            workspace_name: Some("demo-repo".into()),
             workspace_digest: Some("ws-sha256:abcd".into()),
             session_id: Some("s-1".into()),
             verdict: "FAIL".into(),

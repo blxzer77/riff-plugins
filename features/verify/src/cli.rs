@@ -18,7 +18,7 @@ use crate::gate::{
     GateDecision, GateOptions, GateStage, evaluate_gate_with_options, install_git_pre_commit_hook,
 };
 use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
-use crate::insights::{build_insights, render_insights_markdown};
+use crate::insights::{InsightsOptions, build_insights_with_options, render_insights_markdown};
 use crate::overlay::{
     TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
     task_contract_locked_or_present,
@@ -80,6 +80,7 @@ pub const INSIGHTS_HELP: &str = "\
 Usage: riff insights [options]
 
 Options:
+  --days <N>         Filter telemetry to the last N days (positive integer >= 1)
   --workspace        Filter telemetry to the current workspace only
   --cwd <dir>        Target workspace directory (used with `--workspace`)
   --json             Emit machine-readable JSON
@@ -453,7 +454,10 @@ pub fn run_insights_cli(args: Vec<String>) -> i32 {
     } else {
         None
     };
-    let report = build_insights(filter_cwd);
+    let report = build_insights_with_options(&InsightsOptions {
+        workspace_cwd: filter_cwd,
+        days: flags.days,
+    });
     if flags.json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
@@ -906,9 +910,15 @@ pub fn mcp_contract_check(cwd: &Path) -> Result<Value, String> {
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
-pub fn mcp_insights(cwd: Option<&Path>) -> Result<Value, String> {
+pub fn mcp_insights(cwd: Option<&Path>, days: Option<u32>) -> Result<Value, String> {
+    if days == Some(0) {
+        return Err("`days` must be a positive integer (>= 1)".into());
+    }
     let _ = load_optional_config();
-    let report = build_insights(cwd);
+    let report = build_insights_with_options(&InsightsOptions {
+        workspace_cwd: cwd,
+        days,
+    });
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
@@ -921,6 +931,15 @@ fn load_optional_config() -> Result<(), ()> {
     Ok(())
 }
 
+fn parse_days(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "`--days` requires a positive integer (>= 1), got `{raw}`"
+        )),
+    }
+}
+
 #[derive(Default)]
 struct CommonFlags {
     probe: Option<String>,
@@ -928,6 +947,7 @@ struct CommonFlags {
     cwd: Option<PathBuf>,
     session: Option<String>,
     goal: Option<String>,
+    days: Option<u32>,
     json: bool,
     full: bool,
     verbose: bool,
@@ -1002,6 +1022,13 @@ impl CommonFlags {
                             .clone(),
                     );
                 }
+                "--days" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "`--days` requires a positive integer (>= 1)".to_string())?;
+                    self.days = Some(parse_days(raw)?);
+                }
                 other if other.starts_with("--probe=") => {
                     self.probe = Some(other["--probe=".len()..].to_string());
                 }
@@ -1016,6 +1043,9 @@ impl CommonFlags {
                 }
                 other if other.starts_with("--goal=") => {
                     self.goal = Some(other["--goal=".len()..].to_string());
+                }
+                other if other.starts_with("--days=") => {
+                    self.days = Some(parse_days(&other["--days=".len()..])?);
                 }
                 other => return Err(format!("unknown option `{other}`")),
             }
@@ -1063,5 +1093,58 @@ stdout_contains = ["ok"]
             verbose["latestReceipt"]["probes"].as_array().unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn insights_cli_parses_and_validates_days_flag_and_mcp_insights_includes_by_project() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-insights-days");
+
+        let mut f1 = CommonFlags::default();
+        f1.parse(&["--days".into(), "7".into()]).unwrap();
+        assert_eq!(f1.days, Some(7));
+
+        let mut f2 = CommonFlags::default();
+        f2.parse(&["--days=1".into()]).unwrap();
+        assert_eq!(f2.days, Some(1));
+
+        for bad in [
+            vec!["--days".into()],
+            vec!["--days".into(), "0".into()],
+            vec!["--days=0".into()],
+            vec!["--days".into(), "-3".into()],
+            vec!["--days=abc".into()],
+        ] {
+            let mut f = CommonFlags::default();
+            assert!(f.parse(&bad).is_err(), "expected error for {bad:?}");
+            assert_eq!(run_insights_cli(bad), 2);
+        }
+
+        assert!(mcp_insights(None, Some(0)).is_err());
+
+        let ws = scratch_dir("cli-insights-proj").join("demo-service");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = r#"
+version = 1
+[[probes]]
+id = "ok"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+        run_verification(&ws, &RunOptions::default()).unwrap();
+
+        assert_eq!(
+            run_insights_cli(vec!["--days".into(), "7".into(), "--json".into()]),
+            0
+        );
+        let val = mcp_insights(None, Some(7)).unwrap();
+        assert_eq!(val["daysFilter"], 7);
+        assert_eq!(val["totalEvents"], 1);
+        let projects = val["byProject"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["project"], "demo-service");
     }
 }
