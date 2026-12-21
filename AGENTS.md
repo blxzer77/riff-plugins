@@ -94,6 +94,7 @@ time, add a check instead of repeating the rule.
 | Description: at most 300 characters, third person, "Use when" | `scripts/validate.py` |
 | Body under 500 lines; bundled files referenced; references do not link to each other | `scripts/validate.py` |
 | Every skill listed in the marketplace file | `scripts/validate.py` |
+| README skill count, Skills table, Close calls targets, and local links match `skills/` | `scripts/validate.py` |
 | Evals and trigger queries exist, with at least three cases and set labels | `scripts/validate.py --strict` |
 | No `SKILL.md` outside `skills/`; no evals inside a skill | `scripts/validate.py` |
 | Skills install with the generic CLI; templates and evals do not | CI install smoke test |

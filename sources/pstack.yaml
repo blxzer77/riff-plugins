@@ -4,13 +4,14 @@
 # against a primary source where one exists, and adopted only where an eval can show
 # an effect. pstack ships no evals; "agents get this wrong" is the author's
 # experience until this repository measures it. Read 2026-11-16. Testing and
-# verification re-read on 2026-11-24 at `rechecked`: nothing in them changed after
-# 3fa33bb; automations/benny was new to this map.
+# verification re-read on 2026-11-24; full upstream delta re-read on 2026-12-21 at
+# `rechecked` (v0.15.51, PRs #1249-#1422), alongside notable open community PRs
+# (#1452, #1467, #1470, #1471) recorded separately where inspiring mechanical checks.
 upstream:
   repo: https://github.com/cursor/plugins
   path: pstack
   commit: bf0c7cd80abdbf7fe47b634978a7d1b4071f71a7
-  rechecked: 005d8f6ec057b738adcd08a08b30db0478402d
+  rechecked: aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb
   license: MIT (Copyright (c) 2026 Lauren Tan)
 adopted:
   writing-tests:
@@ -32,16 +33,22 @@ adopted:
   reviewing-designs:
     - path: skills/poteto-help/references/prompting.md
       practice: risks raised against an unbuilt plan with no project fact behind them are open questions, marked unproven
+    - path: skills/reframe/SKILL.md
+      practice: when a proposal or problem statement is vague, list two or three plausible readings with distinguishing signs before committing to one; require breakdown limits on borrowed analogies and drop unverified external citations (commits 2dd5c0c, 9e278fe)
   reviewing-code:
     - path: skills/interrogate/SKILL.md
       practice: prove a finding by running it when possible; keep every verified finding from several reviewers instead of voting
     - path: skills/blast-radius/SKILL.md
       practice: look for consumers a symbol search does not show
+    - path: "community PRs #1471, #1470 (unmerged observations, 2026-12-21)"
+      practice: "bind reproduction checks to the full reviewed input state (staged, unstaged, untracked, generated artifacts, and environment; matching HEAD alone is not equivalence) and disclose actual independent reviewer coverage when multi-channel review falls back to one model family"
   authoring-skills:
     - path: skills/reflect/references/synthesizer.md
       practice: triage for lessons (seen twice, durable, decision-changing, not already covered, skill was used)
     - path: skills/correct/SKILL.md
       practice: prefer a mechanism to prose
+    - path: skills/no-prose/SKILL.md
+      practice: "claim-level audit of existing agent-facing prose (restates code, mechanically enforceable, irreducible judgment), enforce-first with failing-before proof then full deletion of replaced prose, silent stop for concise guardrails, and three-arm blinded ablation via confined eval runs (commit aa9d1df; placed in references/prose-audit.md)"
   debugging-failures:
     - path: skills/principle-fix-root-causes/SKILL.md
       practice: ask whether the triggering state is legitimate; guards, retries and swallowed errors hide bugs; fix every instance
@@ -68,6 +75,8 @@ adopted:
     - path: skills/poteto-mode/playbooks/eval.md
       practice: nothing the candidate sees (path, git history, environment, prompt) names the evaluation; organic prompts; never ask the candidate which skills it used
       note: checked against Needham et al. 2025 (arXiv 2505.23836); the harness showed a commit "fixture" by "eval" until 8206c5c, and a manual baseline ran inside the eval workspace (docs/EVALUATION_RESULTS.md, 2026-11-24)
+    - path: skills/poteto-mode/playbooks/eval.md
+      practice: "change-scaled eval sizing, preregistration, negative-control tasks, baseline piloting to rule out floor/ceiling effects, swapped-order pairwise passes with verbosity-bias checks, and blinded baseline-vs-variant pairs for prose or judgment tasks (commit aa9d1df); plus responsive-task dilution reporting (r/n) and stop-reason mix tracking inspired by community PR #1467 (2026-12-21)"
   measuring-performance:
     - path: skills/benchmark-checklist/SKILL.md
       practice: write the claim first; check limits, errors, repeatability and that the work happened (checked against Gregg's active benchmarking)
@@ -79,13 +88,15 @@ adopted:
     - path: skills/maintain-formal-verification-skill/SKILL.md
       practice: record the sync commit; update from the code, not the result; drift versus bug (commit 3fa33bb)
     - path: skills/statechart/SKILL.md
-      practice: remove a broken rule and rerun TLC; replay each bug path on the real code (commit 3fa33bb); the Mermaid renderer is not adopted
+      practice: "remove a broken rule and rerun TLC; replay each bug path on the real code (commit 3fa33bb); view/summary soundness (never hide failing, skipped, or unchecked rules) and verification trust boundary (do not trust self-reported pass verdicts emitted inside untrusted code under test, commits 4d5593e, eb55343 and community PR #1452); the Mermaid renderer and Lean 4 toolchain are not adopted"
       note: adopted 2026-11-17 once the Java and tla2tools.jar dependency was accepted; that dependency was the earlier reason to drop it
   fanning-out-work:
     - path: skills/swarm/SKILL.md
       practice: frame the done predicate and shape, declare the race rule first, own copy per writing worker, standalone briefs with exact inputs, PASS / ISSUES / BLOCKED with every provable issue, one retry then a gap, gaps are not passes, one report (commit 3fa33bb)
     - path: skills/arena/SKILL.md
       practice: races repeat one brief; coverage is a partition, not a race (commit 3fa33bb)
+    - path: skills/poteto-mode/worker.md
+      practice: "the acceptance bar in the kickoff brief is the whole bar; workers do not layer unrequested gates or expand scope, and escalate irreversible blockers as BLOCKED (commit 2f87c85)"
   creating-verification-harnesses:
     - path: skills/create-verification-skill/SKILL.md
       practice: interview the repo; Launch, Doctor, Drive, Evidence, Cleanup, Helpers; feature map; prove the generated skill once; evidence survives cleanup (commit 3fa33bb)
@@ -96,6 +107,8 @@ adopted:
       practice: a table in AGENTS.md pairing each rule with what enforces it
     - path: skills/poteto-help/SKILL.md
       practice: a "close calls" table for neighbouring skills in the README
+    - path: scripts/check-pstack-docs.mjs
+      practice: "mechanical README validation in scripts/validate.py checking skill count claims, Skills table sync, Close calls targets, and local links/anchors against skills/ (commit aa9d1df)"
 dropped:
   - claim: one skill per principle (24 principle-* skills) behind an entry skill
     reason: 24 always-listed descriptions with broad triggers; cannot be evaluated one by one
@@ -119,3 +132,11 @@ dropped:
     reason: already covered by writing-tests, the evaluating-skills grader, and output-evals
   - claim: recall, ketchup, automate-me, setup-pstack, make-bot-ui
     reason: personal workflow or client configuration, outside software engineering practice
+  - claim: Lean 4 proof compilation and Lake extraction in /statechart (commits 4d5593e, eb55343)
+    reason: heavy version-pinned Lean/Lake toolchain with narrow audience; only the view-soundness and trust-boundary principles were kept
+  - claim: standalone /reframe skill (commits 2dd5c0c, 9e278fe)
+    reason: adding another always-listed skill adds per-turn description overhead without eval proof; its disambiguation, analogy-limit, and verified-citation practices fit inside reviewing-designs
+  - claim: Opus-first xhigh routing cap, setup-pstack budget ladders, and model-family seat assignments (commits 2f87c85, e58dd04, dd24b67)
+    reason: vendor- and model-specific routing; skills here must stay portable across clients and models
+  - claim: unmeasured bulk deletion of architect/references/design-red-flags.md and principle leaves (commit 2f87c85)
+    reason: this repository prunes skill content by eval and ablation evidence rather than dropping structured references unmeasured
