@@ -3,7 +3,7 @@ name: fanning-out-work
 description: Fans out independent slices or competing attempts into one report. Use when checking many packages, files, PRs, commits, or services, or racing options. Not for single edits.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-21"
 ---
 
 # Fanning out work
@@ -34,9 +34,12 @@ trustworthy whether the slices run in parallel or one after another.
 - [ ] **Brief each worker so it stands alone.** Goal, its slice, how to verify, and
       what to return, plus the exact inputs: paths, commit SHAs, and for a
       measurement the method (what one sample is, how many, in what order). The
-      worker sees only the brief. Ask for one of **PASS**, **ISSUES** (every
-      problem it can show, not only the first) or **BLOCKED** (could not check,
-      and why), each with evidence.
+      worker sees only the brief. Make clear that the acceptance bar in the brief
+      is the whole bar: workers do not layer unrequested gates, extra review
+      rounds, or out-of-scope edits, and return `BLOCKED` when an irreversible
+      decision or missing access blocks completion. Ask for one of **PASS**,
+      **ISSUES** (every problem it can show, not only the first) or **BLOCKED**
+      (could not check, and why), each with evidence.
 - [ ] **Fan out.** Start all workers at once when the agent can run parallel
       workers; otherwise run the same briefs one after another. One level only:
       workers do not start workers unless the plan says so.

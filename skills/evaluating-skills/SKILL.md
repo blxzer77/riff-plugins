@@ -3,7 +3,7 @@ name: evaluating-skills
 description: Evaluates Agent Skills via review, trigger tests, and benchmarks. Use when testing, benchmarking, comparing versions, or tuning triggers/value. Not for authoring-skills.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-11-16"
+  verified-on: "2026-12-21"
 ---
 
 # Evaluating skills

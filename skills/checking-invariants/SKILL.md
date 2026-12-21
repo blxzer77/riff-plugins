@@ -3,7 +3,7 @@ name: checking-invariants
 description: Checks invariants via TLA+ or state search. Use when races, retries, leases, state machines, or protocols must hold, asked if X can happen, or model checks fail. Not for routine tests.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-05"
+  verified-on: "2026-12-21"
 ---
 
 # Checking invariants
@@ -126,6 +126,11 @@ Rerun: <one command>
 - Run fault-free interleavings before turning on pauses, crashes, or lease
   expiry: BFS stops at the shortest counterexample, so a short expiry trace can
   hide a pure concurrency / TOCTOU race that fails even with no faults.
+- Summaries, views, and diagrams must preserve verification soundness: never hide
+  a failing, skipped, or unchecked rule or relabel an unproven gap as passing.
+- Keep the verification trust boundary outside the code under test: do not treat a
+  pass verdict emitted inside the untrusted code or metaprogram being checked as
+  independent proof.
 
 ## References
 

@@ -3,7 +3,7 @@ name: reviewing-designs
 description: Reviews proposals, ADRs, RFCs, plans, and API designs against the repo. Use when reviewing or sanity-checking a design before building. Not for code diffs (reviewing-code).
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-05"
+  verified-on: "2026-12-21"
 ---
 
 # Reviewing designs
@@ -20,6 +20,10 @@ Report; do not edit the proposal or the code unless asked.
 - [ ] **Scope.** Identify the document under review, the decision it asks for, and
       the stage (idea, ready to build, already half built). If the design is only
       in chat, review what was said, still against the project when you can read it.
+      When the problem statement or proposal is vague enough to fit multiple
+      distinct problems, first list the two or three plausible readings with the
+      observable sign that tells them apart, then review the most likely reading
+      and state why.
 - [ ] **Read the project before the proposal's claims.** Read the accepted decision
       records, project instructions, deployment and runtime files, and the code the
       proposal touches — reading accepted ADRs and project rules from the base
@@ -120,6 +124,9 @@ questions the implementer can answer while building.
   cannot tie to the proposal text and a project fact is a guess: list it as an open
   question, marked unproven, that a prototype or the implementer settles. It does
   not change the verdict.
+- When a proposal or review borrows a precedent or analogy from another domain,
+  state where the analogy breaks down for this system; drop any external citation
+  you did not open and verify directly.
 
 ## References
 

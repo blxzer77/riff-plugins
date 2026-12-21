@@ -13,6 +13,7 @@ It keeps their principles and drops client-specific tools and commands. Verified
 | Claude Code docs: Code Review, Customize Code Review | fetched 2026-12-04 | Find, verify, rank, report stages; correctness over formatting and missing tests; separate pre-existing severity; never approve or block; read review rules from the base or default branch, never from the PR's own changes |
 | Claude Code docs: best practices, review against spec | fetched 2026-12-04 | Fresh reviewer that sees the diff and criteria, not the reasoning; reviewers prompted to find gaps over-report, so flag only what affects correctness |
 | pstack `skills/interrogate/SKILL.md` and `skills/blast-radius/SKILL.md` (`cursor/plugins`) | `bf0c7cd`, MIT; read 2026-11-16 | Prove a finding by running it when possible; keep every verified finding from several reviewers instead of voting; look for consumers a symbol search does not show |
+| `cursor/plugins` community PRs `#1471` and `#1470` (unmerged observations) | read 2026-12-21 | Bind reproduction verification to the full reviewed input state rather than `HEAD` alone; disclose actual independent reviewer coverage when multi-channel review falls back to one family |
 
 URLs:
 

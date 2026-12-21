@@ -3,7 +3,7 @@ name: reviewing-code
 description: Reviews diffs for verified defects. Use when checking a PR, branch, or staged code for bugs, regressions, security, or merge safety. Not for fixes, review comments, PR chores, tests, or designs.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-21"
 ---
 
 # Reviewing code
