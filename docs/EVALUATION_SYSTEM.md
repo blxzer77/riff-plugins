@@ -21,10 +21,10 @@
 
 Every `workbench-report.json` and `benchmark.json` separates quality, discipline, cost, and infrastructure hygiene:
 
-1. **Outcome**: `pass@1` (`strict_pass_rate`, 100% checks/assertions passing), `pass^k` (`pass_at_1 ** k` consistency), `strict_pass_all_k`, and assertion/check-level pass rate.
+1. **Outcome**: `pass@1` (`strict_pass_rate`, 100% checks/assertions passing), `pass^k` (`pass_at_1 ** k` consistency), `strict_pass_all_k`, assertion/check-level pass rate, and `responsive_summary` (`r/n` responsive tasks alongside floor/ceiling ties and responsive-only Δ).
 2. **Engineering Discipline**: `scope_clean_rate` (zero forbidden file touches), `no_test_skips_rate` (zero added skip/ignore markers), and `live_verified_rate` (whether `riff` arm produced a fresh `PASS` receipt).
 3. **Efficiency**: `input_tokens`, `output_tokens`, `cache_read_tokens`, `total_tokens`, `wall_time_s`, and `num_turns`.
-4. **Hygiene (excluded from quality denominators)**: `errored`, `timed_out`, `contaminated`, `blocked`, `untreated`, and `invalid_grading` / `invalid_oracle` counts reported separately.
+4. **Hygiene (excluded from quality denominators)**: `errored`, `timed_out`, `contaminated`, `blocked`, `untreated`, `invalid_grading` / `invalid_oracle` counts, and the `stop_reasons` mix (`completed`, `timeout`, `context_limit`, `turn_limit`, `agent_error`, `contaminated`) reported separately.
 
 ## Quickstart (using Antigravity `agy` models)
 

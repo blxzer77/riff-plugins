@@ -11,11 +11,15 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "scripts"))
 
 from eval_lib.stats import (  # noqa: E402
+    STOP_REASONS,
+    classify_stop_reason,
     exact_mcnemar_p,
     holm_bonferroni,
     paired_bootstrap_bca,
     pareto_dominance,
     percentile,
+    responsive_paired_summary,
+    summarize_stop_reasons,
     wilcoxon_min_p,
     wilson_ci,
     wilson_pass_pow_k_ci,
@@ -152,6 +156,52 @@ class HolmBonferroniAndHelpersTest(unittest.TestCase):
         self.assertIsNone(percentile([], 0.5))
         self.assertEqual(percentile([10.0, 20.0, 30.0, 40.0, 50.0], 0.5), 30.0)
         self.assertAlmostEqual(percentile([10.0, 20.0, 30.0, 40.0, 50.0], 0.9), 46.0, places=9)
+
+
+class StopReasonAndDilutionTest(unittest.TestCase):
+    def test_classify_stop_reason_covers_all_canonical_categories(self):
+        self.assertEqual(classify_stop_reason({}), "completed")
+        self.assertEqual(classify_stop_reason({"stop_reason": "turn_limit"}), "turn_limit")
+        self.assertEqual(classify_stop_reason({"timed_out": True}), "timeout")
+        self.assertEqual(
+            classify_stop_reason({"error": "HTTP 400 maximum context length exceeded"}),
+            "context_limit",
+        )
+        self.assertEqual(
+            classify_stop_reason({"error": "Stopped after hitting max_turns budget"}),
+            "turn_limit",
+        )
+        self.assertEqual(classify_stop_reason({"error": "HTTP 429 rate limited"}), "agent_error")
+        self.assertEqual(classify_stop_reason({"contaminated": True}), "contaminated")
+
+    def test_summarize_stop_reasons_zero_fills_all_keys(self):
+        summary = summarize_stop_reasons(["completed", "completed", "context_limit", "unknown_x"])
+        self.assertEqual(tuple(summary.keys()), STOP_REASONS)
+        self.assertEqual(summary["completed"], 2)
+        self.assertEqual(summary["context_limit"], 1)
+        self.assertEqual(summary["agent_error"], 1)
+        self.assertEqual(summary["timeout"], 0)
+        self.assertEqual(summary["turn_limit"], 0)
+        self.assertEqual(summary["contaminated"], 0)
+
+    def test_responsive_paired_summary_measures_floor_and_ceiling_dilution(self):
+        # 4 paired tasks: 2 floor-tied (0 vs 0), 1 ceiling-tied (1 vs 1), 1 responsive (0 -> 0.8)
+        res = responsive_paired_summary([0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.8])
+        self.assertEqual(res["total_paired"], 4)
+        self.assertEqual(res["responsive_count"], 1)
+        self.assertEqual(res["floor_tied_count"], 2)
+        self.assertEqual(res["ceiling_tied_count"], 1)
+        self.assertAlmostEqual(res["responsive_ratio"], 0.25, places=4)
+        self.assertAlmostEqual(res["pooled_delta"], 0.2, places=4)
+        self.assertAlmostEqual(res["responsive_delta"], 0.8, places=4)
+
+    def test_responsive_paired_summary_empty_and_mismatched(self):
+        empty = responsive_paired_summary([], [])
+        self.assertEqual(empty["total_paired"], 0)
+        self.assertIsNone(empty["pooled_delta"])
+        self.assertIsNone(empty["responsive_delta"])
+        with self.assertRaises(ValueError):
+            responsive_paired_summary([0.0], [0.0, 1.0])
 
 
 if __name__ == "__main__":

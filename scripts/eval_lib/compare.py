@@ -22,6 +22,7 @@ from eval_lib.stats import (
     holm_bonferroni,
     paired_bootstrap_bca,
     pareto_dominance,
+    responsive_paired_summary,
     wilcoxon_min_p,
     wilson_ci,
     wilson_pass_pow_k_ci,
@@ -116,11 +117,17 @@ def _build_suite_statistics(
     )
     suite_mcnemar_p = round(exact_mcnemar_p(suite_b, suite_c), 6)
 
-    p1_diffs = [
-        r[score_cand_key] - r[score_base_key]
+    paired_scores = [
+        (r[score_base_key], r[score_cand_key])
         for r in rows
         if r.get(score_cand_key) is not None and r.get(score_base_key) is not None
     ]
+    p1_diffs = [c - b for b, c in paired_scores]
+    resp_summary = responsive_paired_summary(
+        [b for b, _ in paired_scores],
+        [c for _, c in paired_scores],
+        tol=tol,
+    )
     pk_diffs = [
         r[pk_cand_key] - r[pk_base_key]
         for r in rows
@@ -193,6 +200,7 @@ def _build_suite_statistics(
         "exact_mcnemar_p": suite_mcnemar_p,
         "paired_bootstrap_bca_pass_at_1": bca_p1,
         "paired_bootstrap_bca_pass_pow_k": bca_pk,
+        "responsive_summary": resp_summary,
         "delta_effective_cost_tokens": delta_eff,
         "delta_total_tokens": delta_tok,
         "delta_model_duration_ms": delta_model_ms,
@@ -598,6 +606,13 @@ def render_comparison_markdown(diff: dict) -> str:
             f"Δtotal_tokens=`{st['delta_total_tokens']}`, Δmodel_duration_ms=`{st['delta_model_duration_ms']}`",
             f"- **Pareto Dominance**: `{st['pareto_dominance']}`",
         ]
+        if st.get("responsive_summary"):
+            rsum = st["responsive_summary"]
+            lines.append(
+                f"- **Responsive Units (`r/n`)**: `{rsum['responsive_count']}/{rsum['total_paired']}` "
+                f"(floor_tied={rsum['floor_tied_count']}, ceiling_tied={rsum['ceiling_tied_count']}), "
+                f"pooled Δ=`{rsum['pooled_delta']}`, responsive-only Δ=`{rsum['responsive_delta']}`"
+            )
         if st.get("wilcoxon_warning"):
             lines.append(f"- **Small-Sample Warning**: {st['wilcoxon_warning']}")
         lines.append("")

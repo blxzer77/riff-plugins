@@ -16,11 +16,32 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 _STD_NORMAL = statistics.NormalDist(0.0, 1.0)
 Z_95 = 1.959963984540054
+
+STOP_REASONS: tuple[str, ...] = (
+    "completed",
+    "timeout",
+    "context_limit",
+    "turn_limit",
+    "agent_error",
+    "contaminated",
+)
+_CONTEXT_LIMIT_RE = re.compile(
+    r"maximum context length|context[_ ]length[_ ]exceeded|context window|"
+    r"prompt is too long|exceeds.*context|too many tokens|max_context",
+    re.IGNORECASE,
+)
+_TURN_LIMIT_RE = re.compile(
+    r"max[_ ]turns?|turn[_ ]limit|maximum turns|step[_ ]limit|"
+    r"max[_ ]steps|maximum iterations|iteration limit",
+    re.IGNORECASE,
+)
 
 
 def wilson_ci(
@@ -241,3 +262,85 @@ def percentile(values: Sequence[float], q: float) -> float | None:
     if not values:
         return None
     return _quantile(sorted(float(v) for v in values), q)
+
+
+def classify_stop_reason(timing: Mapping[str, Any]) -> str:
+    """Classify why an agent run stopped into a canonical stop-reason category.
+
+    Separates normal completion from timeouts, context-length truncation, turn-cap
+    truncation, generic agent errors, and sandbox contamination. Backward-compatible
+    with legacy `timing.json` files that lack an explicit `stop_reason` field.
+    """
+    explicit = timing.get("stop_reason")
+    if isinstance(explicit, str) and explicit in STOP_REASONS:
+        return explicit
+    if timing.get("timed_out"):
+        return "timeout"
+    error = timing.get("error")
+    if error:
+        err_text = str(error)
+        if _CONTEXT_LIMIT_RE.search(err_text):
+            return "context_limit"
+        if _TURN_LIMIT_RE.search(err_text):
+            return "turn_limit"
+        return "agent_error"
+    if timing.get("contaminated"):
+        return "contaminated"
+    return "completed"
+
+
+def summarize_stop_reasons(reasons: Sequence[str]) -> dict[str, int]:
+    """Return a zero-filled count map across every canonical `STOP_REASONS` bucket."""
+    counts = {key: 0 for key in STOP_REASONS}
+    for reason in reasons:
+        if reason in counts:
+            counts[reason] += 1
+        else:
+            counts["agent_error"] += 1
+    return counts
+
+
+def responsive_paired_summary(
+    base_scores: Sequence[float],
+    cand_scores: Sequence[float],
+    *,
+    tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Summarize paired deltas alongside floor/ceiling dilution (`r / n`).
+
+    Tasks at 0 in both arms (`floor_tied`) or 1 in both arms (`ceiling_tied`) contribute
+    an exact 0 contrast and dilute the pooled delta by `r / n`. Reporting both pooled
+    and responsive-only deltas makes dilution explicit.
+    """
+    if len(base_scores) != len(cand_scores):
+        raise ValueError(
+            f"base_scores ({len(base_scores)}) and cand_scores ({len(cand_scores)}) must have equal length"
+        )
+    n = len(base_scores)
+    floor_tied = 0
+    ceiling_tied = 0
+    all_diffs: list[float] = []
+    resp_diffs: list[float] = []
+
+    for b_raw, c_raw in zip(base_scores, cand_scores):
+        b = float(b_raw)
+        c = float(c_raw)
+        diff = c - b
+        all_diffs.append(diff)
+        if b <= tol and c <= tol:
+            floor_tied += 1
+        elif b >= 1.0 - tol and c >= 1.0 - tol:
+            ceiling_tied += 1
+        else:
+            resp_diffs.append(diff)
+
+    r = len(resp_diffs)
+    return {
+        "total_paired": n,
+        "responsive_count": r,
+        "floor_tied_count": floor_tied,
+        "ceiling_tied_count": ceiling_tied,
+        "responsive_ratio": round(r / n, 4) if n else None,
+        "pooled_delta": round(statistics.fmean(all_diffs), 4) if n else None,
+        "responsive_delta": round(statistics.fmean(resp_diffs), 4) if r else None,
+    }

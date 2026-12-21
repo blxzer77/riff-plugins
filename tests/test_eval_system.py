@@ -650,9 +650,12 @@ class AggregatePassPowKAndCompareTest(unittest.TestCase):
         self.assertEqual(st["pareto_dominance"], "dominated")
         self.assertEqual(st["delta_effective_cost_tokens"], 500.0)
         self.assertEqual(len(st["holm_corrected_p_values"]), 1)
+        self.assertEqual(st["responsive_summary"]["responsive_count"], 1)
+        self.assertEqual(st["responsive_summary"]["total_paired"], 1)
         md = render_comparison_markdown(diff)
         self.assertIn("REGRESSION DETECTED", md)
         self.assertIn("Small-Sample Warning", md)
+        self.assertIn("Responsive Units", md)
 
         # CLI --fail-on-regression must exit 1
         proc = subprocess.run(
@@ -661,6 +664,62 @@ class AggregatePassPowKAndCompareTest(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(proc.returncode, 1)
+
+    def test_aggregate_reports_stop_reasons_and_floor_dilution(self):
+        it_dir = self.tmp / "iteration-3"
+        it_dir.mkdir()
+        (it_dir / "run_config.json").write_text(json.dumps({
+            "skill_name": "demo", "agent": "antigravity", "model": "gemini-4-neon-high",
+        }), encoding="utf-8")
+
+        def write_case(ev_name: str, cfg: str, idx: int, *, pr: float | None = None,
+                       error: str | None = None):
+            rdir = it_dir / f"eval-{ev_name}" / cfg / f"run-{idx}"
+            rdir.mkdir(parents=True)
+            timing = {
+                "total_tokens": 1000, "duration_ms": 1000, "agent": "antigravity",
+                "model": "gemini-4-neon-high", "configuration": cfg,
+                "exit_code": 1 if error else 0,
+                "treatment_status": "baseline" if cfg == "without_skill" else "treated",
+                "contaminated": False,
+            }
+            if error:
+                timing["error"] = error
+            (rdir / "timing.json").write_text(json.dumps(timing), encoding="utf-8")
+            if pr is not None:
+                (rdir / "grading.json").write_text(json.dumps({
+                    "status": "valid",
+                    "assertion_results": [{"id": "a1", "text": "c1", "passed": pr >= 1.0, "method": "script"}],
+                    "summary": {"passed": 1 if pr >= 1.0 else 0, "failed": 0 if pr >= 1.0 else 1,
+                                "total": 1, "pass_rate": pr},
+                }), encoding="utf-8")
+
+        # eval-floor: 0 in both arms (floor-tied), plus 1 context_limit error on with_skill
+        write_case("floor", "with_skill", 1, pr=0.0)
+        write_case("floor", "with_skill", 2, error="HTTP 400 maximum context length reached")
+        write_case("floor", "without_skill", 1, pr=0.0)
+        # eval-live: responsive (0 -> 1), plus 1 turn_limit error on without_skill
+        write_case("live", "with_skill", 1, pr=1.0)
+        write_case("live", "without_skill", 1, pr=0.0)
+        write_case("live", "without_skill", 2, error="Stopped at max_turns limit")
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(EVAL_SCRIPTS / "aggregate.py"), "--iteration", str(it_dir)],
+            capture_output=True, text=True, check=True,
+        )
+        bench = json.loads((it_dir / "benchmark.json").read_text(encoding="utf-8"))
+        rs = bench["run_summary"]
+        self.assertEqual(rs["with_skill"]["stop_reasons"]["context_limit"], 1)
+        self.assertEqual(rs["with_skill"]["stop_reasons"]["completed"], 2)
+        self.assertEqual(rs["without_skill"]["stop_reasons"]["turn_limit"], 1)
+        rsum = rs["delta"]["responsive_summary"]
+        self.assertEqual(rsum["total_paired"], 2)
+        self.assertEqual(rsum["responsive_count"], 1)
+        self.assertEqual(rsum["floor_tied_count"], 1)
+        self.assertAlmostEqual(rsum["pooled_delta"], 0.5, places=4)
+        self.assertAlmostEqual(rsum["responsive_delta"], 1.0, places=4)
+        self.assertIn("stop_reasons", proc.stdout)
+        self.assertIn("Responsive evals", proc.stdout)
 
 
 class WorkbenchCatalogAndCaptureTest(unittest.TestCase):

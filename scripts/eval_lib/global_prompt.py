@@ -49,10 +49,14 @@ from agents import (  # noqa: E402
 )
 from common import HarnessError, git, read_json, utc_now, write_json  # noqa: E402
 from eval_lib.stats import (  # noqa: E402
+    STOP_REASONS,
+    classify_stop_reason,
     exact_mcnemar_p,
     holm_bonferroni,
     paired_bootstrap_bca,
     pareto_dominance,
+    responsive_paired_summary,
+    summarize_stop_reasons,
     wilcoxon_min_p,
     wilson_ci,
     wilson_pass_pow_k_ci,
@@ -924,6 +928,7 @@ def run_single_scenario_trial(
         "read_skill": sorted(result.read_skill),
     }
     timing.update(token_timing_fields(result, proc))
+    timing["stop_reason"] = classify_stop_reason(timing)
     write_json(out_dir / "timing.json", timing)
     write_json(out_dir / "grade.json", grade)
     return {"timing": timing, "grade": grade}
@@ -1007,6 +1012,10 @@ def _compare_arms(scenario_reports: list[dict], base_arm: str, cand_arm: str,
         "exact_mcnemar_p": round(exact_mcnemar_p(b_cnt, c_cnt), 6),
         "paired_bootstrap_bca_pass_at_1": bca_p1,
         "paired_bootstrap_bca_pass_pow_k": bca_pk,
+        "responsive_summary": responsive_paired_summary(
+            [ba["pass_at_1"] for _, _, ba, _ in paired],
+            [ca["pass_at_1"] for _, _, _, ca in paired],
+        ),
         "delta_effective_cost_tokens": _fmean([
             ca["effective_cost_tokens"] - ba["effective_cost_tokens"]
             for _, _, ba, ca in paired
@@ -1054,12 +1063,14 @@ def aggregate_global_prompt(
             run_dirs = sorted(arm_dir.glob("run-*")) if arm_dir.is_dir() else []
             counts = {"requested": len(run_dirs), "completed": 0, "errored": 0,
                       "timed_out": 0, "contaminated": 0, "invalid": 0}
+            stop_reasons: list[str] = []
             strict_passes, check_rates = [], []
             wall_ms, model_ms = [], []
             tot_tok, ctx_tok, eff_tok, think_tok = [], [], [], []
             for rd in run_dirs:
                 t = read_json(rd / "timing.json") if (rd / "timing.json").is_file() else {}
                 g = read_json(rd / "grade.json") if (rd / "grade.json").is_file() else {}
+                stop_reasons.append(classify_stop_reason(t))
                 if t.get("timed_out"):
                     counts["timed_out"] += 1
                     continue
@@ -1087,6 +1098,7 @@ def aggregate_global_prompt(
             p1 = _fmean(strict_passes, 4)
             entry["arms"][arm] = {
                 "counts": counts,
+                "stop_reasons": summarize_stop_reasons(stop_reasons),
                 "pass_at_1": p1,
                 "strict_pass_count": strict_cnt,
                 "pass_at_1_wilson_95": _round_ci(wilson_ci(strict_cnt, k)) if k else None,
@@ -1133,6 +1145,10 @@ def aggregate_global_prompt(
             "counts": {
                 k: sum(r["counts"][k] for r in rows)
                 for k in ("requested", "completed", "errored", "timed_out", "contaminated", "invalid")
+            },
+            "stop_reasons": {
+                k: sum((r.get("stop_reasons") or {}).get(k, 0) for r in rows)
+                for k in STOP_REASONS
             },
             "pass_at_1": _fmean([r["pass_at_1"] for r in rows], 4),
             "pass_at_1_wilson_95": _round_ci(wilson_ci(tot_strict, tot_comp)) if tot_comp else None,
@@ -1219,9 +1235,15 @@ def render_global_prompt_markdown(report: dict) -> str:
         for key, cmp_d in report["comparisons"].items():
             bca = cmp_d.get("paired_bootstrap_bca_pass_at_1")
             bca_s = f"[{bca['ci_low']:+.4f}, {bca['ci_high']:+.4f}]" if bca else "-"
+            rsum = cmp_d.get("responsive_summary")
+            resp_s = (
+                f", responsive={rsum['responsive_count']}/{rsum['total_paired']} "
+                f"(Δresp=`{_fmt(rsum.get('responsive_delta'), 4)}`)"
+                if rsum else ""
+            )
             lines.append(
                 f"- **`{key}`** (n={cmp_d['paired_scenarios']}): Δpass@1=`{_fmt(cmp_d['delta_pass_at_1'], 4)}` "
-                f"(BCa 95% {bca_s}), Δpass^k=`{_fmt(cmp_d['delta_pass_pow_k'], 4)}`, "
+                f"(BCa 95% {bca_s}){resp_s}, Δpass^k=`{_fmt(cmp_d['delta_pass_pow_k'], 4)}`, "
                 f"Exact McNemar p=`{_fmt(cmp_d['exact_mcnemar_p'], 4)}`, "
                 f"prompt_tok_reduction=`{_fmt(cmp_d['resident_prompt_token_reduction_pct'], 1)}%`, "
                 f"Δeff_cost=`{_fmt(cmp_d['delta_effective_cost_tokens'], 1)}`, "
