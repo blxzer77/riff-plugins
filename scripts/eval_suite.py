@@ -49,6 +49,11 @@ from eval_lib.global_prompt import (  # noqa: E402
     render_global_prompt_markdown,
     run_global_prompt_suite,
 )
+from eval_lib.swebench import (  # noqa: E402
+    MANIFEST_PATH as SWEBENCH_MANIFEST_PATH,
+    run_swebench_suite,
+    verify_manifest_oracles,
+)
 from eval_lib.workbench import (  # noqa: E402
     CATALOG_PATH,
     load_catalog,
@@ -254,6 +259,51 @@ def cmd_routing(args: argparse.Namespace) -> int:
     return _run_py(EVAL_SCRIPTS / "run_routing.py", argv)
 
 
+def cmd_swebench(args: argparse.Namespace) -> int:
+    if args.verify_oracles:
+        res = verify_manifest_oracles(
+            manifest_path=args.manifest,
+            instance_ids=args.instances,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            for item in res["instances"]:
+                mark = "OK  " if item["ok"] else "FAIL"
+                print(
+                    f"{mark} {item['instance_id']:28s} ({item['difficulty']:15s}) "
+                    f"base_f2p_fail={item['base_failed_f2p']} gold_pass={item['gold_passed']} "
+                    f"[{item['base_detail'][:120]}]"
+                )
+        return 0 if res["all_ok"] else 1
+
+    run_root, report = run_swebench_suite(
+        agent=args.agent,
+        model=args.model,
+        agent_bin=args.agent_bin,
+        agent_home=args.agent_home,
+        agent_cmd=args.agent_cmd,
+        manifest_path=args.manifest,
+        instance_ids=args.instances,
+        arms=args.arms,
+        runs=args.runs,
+        jobs=args.jobs,
+        timeout=args.timeout,
+        retries=args.retries,
+        retry_backoff=args.retry_backoff,
+        confinement=args.confinement,
+        workspace=args.workspace,
+        sandbox_root=args.sandbox_root,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run or args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_workbench_markdown(report))
+        print(f"artifacts: {run_root}")
+    return 0
+
+
 def cmd_workbench(args: argparse.Namespace) -> int:
     run_root, report = run_workbench_suite(
         agent=args.agent,
@@ -437,6 +487,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--dry-run", action="store_true")
     _add_common_runner_args(p_rt)
     p_rt.set_defaults(func=cmd_routing)
+
+    p_sb = sub.add_parser("swebench", help="run Layer B SWE-bench Verified external calibration suite")
+    p_sb.add_argument("--verify-oracles", action="store_true",
+                      help="verify every manifest instance fails at base_commit and passes with gold patch")
+    p_sb.add_argument("--manifest", type=Path, default=SWEBENCH_MANIFEST_PATH)
+    p_sb.add_argument("--instances", nargs="+", help="explicit SWE-bench instance IDs")
+    p_sb.add_argument("--agent", default="codex")
+    p_sb.add_argument("--model", help="model slug")
+    p_sb.add_argument("--arms", nargs="+", choices=["bare", "riff"], default=["bare", "riff"])
+    p_sb.add_argument("--runs", type=int, default=1)
+    p_sb.add_argument("--jobs", type=int, default=2)
+    p_sb.add_argument("--timeout", type=int, default=420)
+    p_sb.add_argument("--retry-backoff", type=float, default=10.0)
+    p_sb.add_argument("--confinement", choices=["auto", "unshare", "none"], default="auto")
+    p_sb.add_argument("--workspace", type=Path)
+    p_sb.add_argument("--json", action="store_true")
+    p_sb.add_argument("--dry-run", action="store_true")
+    _add_common_runner_args(p_sb, default_retries=1)
+    p_sb.set_defaults(func=cmd_swebench)
 
     p_wb = sub.add_parser("workbench", help="run polyglot Coding Agent end-to-end workbenches")
     p_wb.add_argument("--agent", default="antigravity")

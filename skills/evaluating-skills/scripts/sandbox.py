@@ -272,6 +272,19 @@ def wrap_confined(
     confined_env["PWD"] = CONFINED_WORKDIR
     confined_env["TMPDIR"] = "/tmp"
     confined_env["PATH"] = ":".join(path_parts)
+    if "PYTHONPATH" in env and env["PYTHONPATH"]:
+        py_parts: list[str] = []
+        for raw_entry in env["PYTHONPATH"].split(":"):
+            if not raw_entry:
+                continue
+            try:
+                resolved_entry = str(Path(raw_entry).resolve())
+            except OSError:
+                resolved_entry = raw_entry
+            mapped_entry = map_arg(resolved_entry)
+            if mapped_entry not in py_parts:
+                py_parts.append(mapped_entry)
+        confined_env["PYTHONPATH"] = ":".join(py_parts)
     if "RIFF_HOME" in env:
         confined_env["RIFF_HOME"] = _rewrite_prefix(
             str(Path(env["RIFF_HOME"]).resolve()), str(host_home), CONFINED_HOME
