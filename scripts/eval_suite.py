@@ -441,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb = sub.add_parser("workbench", help="run polyglot Coding Agent end-to-end workbenches")
     p_wb.add_argument("--agent", default="antigravity")
     p_wb.add_argument("--model", help="model slug (e.g. gemini-4-neon-high, gemini-4-carbon-high)")
-    p_wb.add_argument("--pool", choices=["dev", "regression", "capability", "holdout", "all"], default="dev")
+    p_wb.add_argument("--pool", choices=["dev", "regression", "capability", "v2", "holdout", "all"], default="dev")
     p_wb.add_argument("--tasks", nargs="+", help="explicit workbench task IDs")
     p_wb.add_argument("--arms", nargs="+", choices=["bare", "riff"], default=["bare", "riff"])
     p_wb.add_argument("--runs", type=int, default=1)

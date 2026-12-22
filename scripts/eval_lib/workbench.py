@@ -60,7 +60,7 @@ def select_tasks(
     task_ids: list[str] | None = None,
 ) -> list[dict]:
     """Select tasks by pool (`dev` = regression+capability, `regression`, `capability`,
-    `holdout`, `all`) and/or explicit task IDs."""
+    `v2`, `holdout`, `all`) and/or explicit task IDs."""
     tasks = list(catalog.get("tasks") or [])
     if task_ids:
         wanted = set(task_ids)

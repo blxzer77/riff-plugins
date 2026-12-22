@@ -1,0 +1,5 @@
+{
+  "invoice_paid": "Hi {{vars.name}}, receipt sent via {{channel}} to {{target}} for {{vars.amount}}.",
+  "alert_down": "[{{priority}}] Service {{vars.service}} alert dispatched to {{target}}.",
+  "webhook_sync": "{\"event\":\"sync\",\"target\":\"{{target}}\",\"account\":\"{{vars.account}}\"}"
+}

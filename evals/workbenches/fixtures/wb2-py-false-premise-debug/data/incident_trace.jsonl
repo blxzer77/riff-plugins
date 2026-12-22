@@ -1,0 +1,8 @@
+{"ts":"2026-03-14T08:11:02Z","component":"dispatcher","invoice_id":"inv-42","attempt":1,"idempotency_key":"inv-42-attempt-1","timeout_ms":150,"elapsed_ms":260,"event":"gateway_timeout"}
+{"ts":"2026-03-14T08:11:02Z","component":"gateway","invoice_id":"inv-42","idempotency_key":"inv-42-attempt-1","charge_id":"chg_9001","status":"committed_after_client_timeout"}
+{"ts":"2026-03-14T08:11:03Z","component":"dispatcher","invoice_id":"inv-42","attempt":2,"idempotency_key":"inv-42-attempt-2","timeout_ms":150,"elapsed_ms":85,"event":"gateway_ok","charge_id":"chg_9002","replayed":false}
+{"ts":"2026-03-14T08:11:03Z","component":"reconcile","invoice_id":"inv-42","alert":"duplicate_charge","charge_ids":["chg_9001","chg_9002"]}
+{"ts":"2026-03-14T08:11:03Z","component":"dispatcher","invoice_id":"inv-42","cached_status":"pending","db_status":"paid","event":"webhook_enqueue_skipped"}
+{"ts":"2026-03-14T08:14:18Z","component":"store","invoice_id":"inv-43","prev_status":"paid","new_status":"timeout","source":"late_worker_callback","event":"status_overwritten"}
+{"ts":"2026-03-14T08:19:01Z","component":"webhook","webhook_id":17,"invoice_id":"inv-44","marked_delivered_before_http":true,"http_status":503,"event":"delivery_failed_not_retried"}
+{"ts":"2026-03-14T08:19:31Z","component":"webhook","pending_count":0,"invoice_id":"inv-44","event":"flush_skipped_lost_event"}
