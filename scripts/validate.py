@@ -39,6 +39,37 @@ LINK_RE = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
 # Backticked paths are checked only in SKILL.md, where they name the skill's own files;
 # in references they often describe another skill's layout.
 CODE_PATH_RE = re.compile(r"`((?:references|scripts|assets)/[^`\s]+)`")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Vendor-specific client paths, environment variables, tool/frontmatter names, and
+# slash commands that must not appear in skill bodies or portable references.
+# Adapter-layer docs (`evaluating-skills/references/agents.md`) and upstream curation
+# logs (`references/sources.md`) are explicitly exempted.
+VENDOR_BODY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "vendor client path",
+        re.compile(
+            r"(?:^|[\s`\"'(])(?:\.cursor/|\.claude/|\.codex/|\.gemini/|~/.cursor|~/.claude|~/.codex|~/.gemini|CLAUDE\.md)\b"
+        ),
+    ),
+    (
+        "vendor environment variable",
+        re.compile(r"\b(?:CLAUDE_[A-Z0-9_]+|CODEX_[A-Z0-9_]+|CURSOR_[A-Z0-9_]+|GEMINI_[A-Z0-9_]+|ANTIGRAVITY_[A-Z0-9_]+)\b"),
+    ),
+    (
+        "vendor tool or frontmatter field",
+        re.compile(r"\b(?:AskQuestion|WebSearch|WebFetch|TodoWrite|MultiEdit|NotebookEdit|subagent_type|disable-model-invocation)\b"),
+    ),
+    (
+        "vendor slash command",
+        re.compile(
+            r"(?:^|[\s`\"'(])/(?:poteto-mode|no-prose|reframe|interrogate|swarm|arena|setup-pstack|clear|compact|plan|plugin)\b"
+        ),
+    ),
+)
+VENDOR_BODY_ALLOWLIST: frozenset[str] = frozenset({
+    "evaluating-skills/references/agents.md",
+})
 
 
 def is_external_target(target: str) -> bool:
@@ -138,14 +169,39 @@ def check_skill(skill_dir: Path, rep: Report) -> str | None:
         not isinstance(meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items())
     ):
         rep.error(where, "metadata must map strings to strings (quote dates and numbers)")
+    elif isinstance(meta, dict) and "verified-on" in meta:
+        if not ISO_DATE_RE.match(meta["verified-on"]):
+            rep.error(where, f"metadata.verified-on '{meta['verified-on']}' must be YYYY-MM-DD")
+    elif skill_dir.is_relative_to(REPO / "skills"):
+        rep.warn(where, "missing metadata.verified-on ISO date (YYYY-MM-DD)")
 
     body_lines = body.count("\n") + 1
     if body_lines > MAX_BODY_LINES:
         rep.error(where, f"SKILL.md body is {body_lines} lines; keep it under {MAX_BODY_LINES}")
 
+    check_vendor_neutrality(skill_dir, where, rep)
     check_references(skill_dir, where, rep)
     check_evals(skill_dir, where, name, rep)
     return name
+
+
+def check_vendor_neutrality(skill_dir: Path, where: str, rep: Report) -> None:
+    """Reject vendor-specific paths, env vars, tool names, and slash commands in skill bodies."""
+    md_files = sorted(skill_dir.rglob("*.md"))
+    for md in md_files:
+        rel_in_skill = md.relative_to(skill_dir).as_posix()
+        rel_suite = f"{skill_dir.name}/{rel_in_skill}"
+        if md.name == "sources.md" or rel_suite in VENDOR_BODY_ALLOWLIST:
+            continue
+        lines = md.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(lines, start=1):
+            for kind, pattern in VENDOR_BODY_PATTERNS:
+                m = pattern.search(line)
+                if m:
+                    rep.error(
+                        f"{where}/{rel_in_skill}:{lineno}",
+                        f"vendor-specific {kind} in portable skill body: {m.group(0).strip()!r}",
+                    )
 
 
 def check_references(skill_dir: Path, where: str, rep: Report) -> None:

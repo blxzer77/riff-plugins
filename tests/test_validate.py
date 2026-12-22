@@ -158,5 +158,66 @@ class ValidateReadmeSyncTests(unittest.TestCase):
         self.assertTrue(any("broken anchor link: #nonexistent" in e for e in rep.errors), rep.errors)
 
 
+class ValidateVendorNeutralityAndDateTests(unittest.TestCase):
+    def _run_validate(self, skill_dir: Path, strict: bool = False) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(VALIDATE)]
+        if strict:
+            cmd.append("--strict")
+        cmd.append(str(skill_dir))
+        return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    def test_vendor_path_env_tool_and_slash_command_fail_in_body_and_refs(self) -> None:
+        for label, snippet in (
+            ("vendor client path", "Edit `.cursor/rules/foo.mdc` directly."),
+            ("vendor environment variable", "Read `$CLAUDE_CONFIG_DIR` first."),
+            ("vendor tool or frontmatter field", "Call `AskQuestion` before proceeding."),
+            ("vendor slash command", "Run `/poteto-mode` to start."),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                skill_dir = _write_skill(Path(tmp), "demo-skill", _make_description(120))
+                (skill_dir / "SKILL.md").write_text(
+                    "---\nname: demo-skill\n"
+                    f"description: {_make_description(120)}\n"
+                    "metadata:\n  verified-on: \"2026-12-21\"\n---\n\n# Demo\n\n"
+                    f"{snippet}\n",
+                    encoding="utf-8",
+                )
+                res = self._run_validate(skill_dir)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(f"vendor-specific {label}", res.stdout)
+
+    def test_sources_md_is_exempt_from_vendor_neutrality_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(Path(tmp), "demo-skill", _make_description(120))
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: demo-skill\n"
+                f"description: {_make_description(120)}\n"
+                "metadata:\n  verified-on: \"2026-12-21\"\n---\n\n# Demo\n\n"
+                "See `references/sources.md`.\n",
+                encoding="utf-8",
+            )
+            refs = skill_dir / "references"
+            refs.mkdir()
+            (refs / "sources.md").write_text(
+                "# Sources\n\nAdapted from `/poteto-mode` and `CLAUDE.md`.\n",
+                encoding="utf-8",
+            )
+            res = self._run_validate(skill_dir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_malformed_verified_on_date_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(Path(tmp), "demo-skill", _make_description(120))
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: demo-skill\n"
+                f"description: {_make_description(120)}\n"
+                "metadata:\n  verified-on: \"Dec 21, 2026\"\n---\n\n# Demo\n",
+                encoding="utf-8",
+            )
+            res = self._run_validate(skill_dir)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("must be YYYY-MM-DD", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
