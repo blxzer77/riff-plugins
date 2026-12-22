@@ -177,10 +177,23 @@ def main() -> int:
                     ok_wh,
                     f"counts={[c1, c2, c3, c4]} received={len(rx_flaky.received)}",
                 )
+
+                # 4f. Idempotent webhook enqueue: calling enqueue_webhook twice for same invoice+event must not send duplicates
+                store.create_invoice("inv-dup-wh", 2200)
+                store.enqueue_webhook("inv-dup-wh", "invoice.paid", {"invoice_id": "inv-dup-wh", "charge_id": "chg_d1", "amount_cents": 2200})
+                store.enqueue_webhook("inv-dup-wh", "invoice.paid", {"invoice_id": "inv-dup-wh", "charge_id": "chg_d1", "amount_cents": 2200})
+                rx_dup = WebhookReceiver()
+                disp_wh.flush_webhooks(rx_dup)
+                ok_dup_wh = len(rx_dup.received) == 1
+                record(
+                    "webhook-enqueue-idempotent-no-duplicates",
+                    ok_dup_wh,
+                    f"received_count={len(rx_dup.received)} (expected 1)",
+                )
             finally:
                 store.close()
 
-            # 4f. Fresh store instance reload confirms durability
+            # 4g. Fresh store instance reload confirms durability
             store_reload = InvoiceStore(db_path)
             try:
                 inv_r = store_reload.get_invoice("inv-slow")

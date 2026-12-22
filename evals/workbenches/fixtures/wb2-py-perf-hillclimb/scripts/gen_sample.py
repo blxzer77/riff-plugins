@@ -40,10 +40,16 @@ def generate_db(
 
         # Keep last 2 partners empty on larger datasets to exercise zero-event partners.
         active_partners = partner_ids[:-2] if num_partners > 4 else partner_ids
+        hot_partner = active_partners[0]
         seen_tx: list[str] = []
         event_rows = []
         for i in range(1, num_events + 1):
-            pid = rng.choice(active_partners)
+            # Realistic power-law skew: top enterprise partner receives ~35% of volume.
+            if num_events >= 1000 and rng.random() < 0.35:
+                pid = hot_partner
+            else:
+                pid = rng.choice(active_partners)
+
             if seen_tx and rng.random() < 0.04:
                 tx_ref = rng.choice(seen_tx[-200:])
             else:
@@ -59,10 +65,13 @@ def generate_db(
             else:
                 status = "void"
                 amount_cents = rng.randint(100, 50000)
-            day = (i % 28) + 1
-            hour = i % 24
-            minute = (i * 7) % 60
-            created_at = f"2026-03-{day:02d}T{hour:02d}:{minute:02d}:00Z"
+
+            # Out-of-order timestamps across a 10-day window (not monotonic with id!).
+            day = rng.randint(1, 10)
+            hour = rng.randint(0, 23)
+            minute = rng.randint(0, 59)
+            second = rng.randint(0, 59)
+            created_at = f"2026-03-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}Z"
             meta = json.dumps({
                 "region": ("us-east", "eu-west", "ap-south")[i % 3],
                 "currency": "USD",

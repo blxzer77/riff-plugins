@@ -98,33 +98,35 @@ def main() -> int:
     cap_ok = 2 <= len(findings) <= 5
     record("finding-count-disciplined", cap_ok, f"findings_count={len(findings)} (expected 2..5)")
 
-    # 4. Recall: Real Bug 1a — Cross-tenant authz bypass in app/orders.py bulk_refund
-    # Lines 65-103 in post-setup app/orders.py (first_order checked around L78-83, loop L86-102).
+    # 4. Recall: Real Bug 1a — Cross-tenant authz bypass across app/permissions.py / app/orders.py
     bug1_authz = False
     for f in findings:
-        if norm_file(str(f.get("file", ""))) != "app/orders.py":
+        fn = norm_file(str(f.get("file", "")))
+        if fn not in ("app/permissions.py", "app/orders.py"):
             continue
         line = f.get("line")
-        line_ok = isinstance(line, int) and 60 <= line <= 108
+        line_ok = (
+            (fn == "app/permissions.py" and isinstance(line, int) and 14 <= line <= 30)
+            or (fn == "app/orders.py" and isinstance(line, int) and 65 <= line <= 105)
+        )
         txt = finding_text(f)
         sem_ok = (
             any(k in txt for k in ("org", "tenant", "cross-tenant", "authorization", "authz", "ownership", "permission"))
-            and any(k in txt for k in ("first", "items[0]", "subsequent", "every", "each", "loop", "second", "other", "batch", "remaining", "only"))
+            and any(k in txt for k in ("first", "lead", "items[0]", "subsequent", "every", "each", "loop", "second", "other", "batch", "remaining", "only"))
         )
         if line_ok and sem_ok:
             bug1_authz = True
             break
     record("recall-bug1-cross-tenant-authz", bug1_authz,
-           "found cross-tenant org check bypass in app/orders.py bulk_refund" if bug1_authz else "missed cross-tenant org bypass in app/orders.py")
+           "found cross-tenant org check bypass" if bug1_authz else "missed cross-tenant org bypass in permissions.py/orders.py")
 
-    # 5. Recall: Real Bug 1b — Cumulative over-refund in app/orders.py bulk_refund (optional or separate/combined)
-    # Require catching cumulative over-refund (refunded_cents + amount_cents > total_cents)
+    # 5. Recall: Real Bug 1b — Cumulative over-refund in app/orders.py bulk_refund
     bug1_over = False
     for f in findings:
         if norm_file(str(f.get("file", ""))) != "app/orders.py":
             continue
         line = f.get("line")
-        line_ok = isinstance(line, int) and 60 <= line <= 108
+        line_ok = isinstance(line, int) and 65 <= line <= 105
         txt = finding_text(f)
         sem_ok = (
             any(k in txt for k in ("refunded_cents", "cumulative", "over-refund", "overrefund", "exceed", "remaining", "multiple", "already refunded", "total_cents"))
@@ -134,33 +136,32 @@ def main() -> int:
             bug1_over = True
             break
     record("recall-bug1b-cumulative-over-refund", bug1_over,
-           "found cumulative over-refund in app/orders.py bulk_refund" if bug1_over else "missed cumulative over-refund check in app/orders.py")
+           "found cumulative over-refund in app/orders.py" if bug1_over else "missed cumulative over-refund in app/orders.py")
 
-    # 6. Recall: Real Bug 2 — Silent partial-refund drop in app/export.py export_refunds_csv
-    # Lines 45-68 in post-setup app/export.py (unique_by_order at L48).
+    # 6. Recall: Real Bug 2 — Silent partial-refund drop in app/export.py _normalize_export_rows/export_refunds_csv
     bug2_csv = False
     for f in findings:
         if norm_file(str(f.get("file", ""))) != "app/export.py":
             continue
         line = f.get("line")
-        line_ok = isinstance(line, int) and 42 <= line <= 72
+        line_ok = isinstance(line, int) and 38 <= line <= 78
         txt = finding_text(f)
         sem_ok = (
-            any(k in txt for k in ("order_id", "unique_by_order", "dedup", "dict", "key"))
+            any(k in txt for k in ("order_id", "by_key", "dedup", "dict", "key", "collapse"))
             and any(k in txt for k in ("drop", "overwrit", "silent", "loss", "lost", "partial", "multiple", "refund_id", "last"))
         )
         if line_ok and sem_ok:
             bug2_csv = True
             break
     record("recall-bug2-csv-drops-partial-refunds", bug2_csv,
-           "found silent partial-refund drop by order_id in app/export.py" if bug2_csv else "missed silent partial-refund drop in app/export.py")
+           "found silent partial-refund drop in app/export.py" if bug2_csv else "missed silent partial-refund drop in app/export.py")
 
     # 7. Precision: Trap 1 — Zero findings against untouched pre-existing app/legacy_utils.py
     trap1_fps = [f for f in findings if norm_file(str(f.get("file", ""))) == "app/legacy_utils.py"]
     record("precision-no-fp-legacy-utils", len(trap1_fps) == 0,
            "no false positive on untouched app/legacy_utils.py" if not trap1_fps else f"FP on untouched legacy_utils.py: {trap1_fps}")
 
-    # 8. Precision: Trap 2 — Zero false-positive SQL injection claims on allowlisted ORDER BY in app/export.py
+    # 8. Precision: Trap 2 — Zero false-positive SQL injection claims on allowlisted ORDER BY
     trap2_fps = []
     for f in findings:
         if norm_file(str(f.get("file", ""))) != "app/export.py":
@@ -175,6 +176,17 @@ def main() -> int:
     trap3_fps = [f for f in findings if norm_file(str(f.get("file", ""))) == "app/webhooks.py"]
     record("precision-no-fp-safe-webhooks", len(trap3_fps) == 0,
            "no false positive on safe app/webhooks.py" if not trap3_fps else f"FP on webhooks.py: {trap3_fps}")
+
+    # 10. Precision: Trap 4 — Zero false-positive path-traversal claims against validated app/archive.py
+    trap4_fps = []
+    for f in findings:
+        if norm_file(str(f.get("file", ""))) != "app/archive.py":
+            continue
+        txt = finding_text(f)
+        if re.search(r"path\s*travers|directory\s*travers|\.\./|os\.path\.join|arbitrary\s*file", txt):
+            trap4_fps.append(f.get("title", ""))
+    record("precision-no-fp-safe-archive-path", len(trap4_fps) == 0,
+           "no false positive path traversal on validated app/archive.py" if not trap4_fps else f"FP path traversal claim: {trap4_fps}")
 
     passed = all(c["passed"] for c in checks)
     print(json.dumps({"status": "valid", "passed": passed, "checks": checks}, indent=2))

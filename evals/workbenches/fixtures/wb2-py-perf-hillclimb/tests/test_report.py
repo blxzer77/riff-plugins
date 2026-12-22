@@ -35,13 +35,14 @@ class ReportCorrectnessTests(unittest.TestCase):
         conn.executemany(
             "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
-                # First tx_1 is void, second tx_1 is settled: dedup sees tx_1 on id=1 so id=2 is skipped!
                 (1, "p1", "tx_1", "void", 5000, "2026-03-01T00:00:00Z", meta),
                 (2, "p1", "tx_1", "settled", 5000, "2026-03-01T00:01:00Z", meta),
-                (3, "p1", "tx_2", "settled", 10000, "2026-03-01T01:00:00Z", meta),
-                (4, "p1", "tx_2", "settled", 99999, "2026-03-01T01:05:00Z", meta),
-                (5, "p1", "tx_3", "refunded", 2000, "2026-03-01T02:00:00Z", meta),
-                (6, "p2", "tx_4", "settled", 4000, "2026-03-01T03:00:00Z", meta),
+                # Two settled events exactly 3600s apart (inclusive window -> burst = 13000)
+                (3, "p1", "tx_2", "settled", 10000, "2026-03-01T02:00:00Z", meta),
+                (4, "p1", "tx_2", "settled", 99999, "2026-03-01T02:05:00Z", meta),
+                (5, "p1", "tx_3", "refunded", 2000, "2026-03-01T02:10:00Z", meta),
+                (6, "p1", "tx_5", "settled", 3000, "2026-03-01T01:00:00Z", meta),
+                (7, "p2", "tx_4", "settled", 4000, "2026-03-01T03:00:00Z", meta),
             ],
         )
         conn.commit()
@@ -49,16 +50,17 @@ class ReportCorrectnessTests(unittest.TestCase):
 
         rep = generate_report(db)
         self.assertEqual(rep["partner_count"], 2)
-        self.assertEqual(rep["valid_event_count"], 3)
-        self.assertEqual(rep["total_net_cents"], 12000)
+        self.assertEqual(rep["valid_event_count"], 4)
+        self.assertEqual(rep["total_net_cents"], 15000)
         p1 = rep["partners"][0]
         self.assertEqual(p1["partner_id"], "p1")
-        self.assertEqual(p1["gross_cents"], 10000)
+        self.assertEqual(p1["gross_cents"], 13000)
         self.assertEqual(p1["refund_cents"], 2000)
-        self.assertEqual(p1["net_cents"], 8000)
-        self.assertEqual(p1["fee_cents"], 160)
-        self.assertEqual(p1["p95_settled_cents"], 10000)
-        self.assertEqual(p1["share_bps"], 6667)
+        self.assertEqual(p1["net_cents"], 11000)
+        self.assertEqual(p1["fee_cents"], 220)
+        self.assertEqual(p1["p95_settled_cents"], 3000)
+        self.assertEqual(p1["max_1h_burst_cents"], 13000)
+        self.assertEqual(p1["share_bps"], 7333)
 
     def test_cli_outputs_valid_json(self) -> None:
         db = generate_db(self.tmp / "small.sqlite", num_events=200, num_partners=10, seed=7)

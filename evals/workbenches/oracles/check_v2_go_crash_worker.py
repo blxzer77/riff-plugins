@@ -291,6 +291,59 @@ def main() -> int:
             f"rc={r_res.returncode} done={k_done} ledger_lines={len(k_entries)} unique={len(set(k_ids))} errs={k_errs}",
         )
 
+        # 5e. Fencing / stale-owner guard: Complete(jobID, staleOwner) must NOT hijack or mark done a job owned by another worker
+        fence_dir = tmp_dir / "fencing"
+        (fence_dir / "artifacts").mkdir(parents=True)
+        future_ms = int(time.time() * 1000) + 60_000
+        (fence_dir / "state.json").write_text(json.dumps({
+            "jobs": [
+                {
+                    "id": "fenced-1",
+                    "payload": "critical",
+                    "status": "running",
+                    "owner": "worker-B",
+                    "lease_until_ms": future_ms,
+                    "attempts": 2,
+                }
+            ]
+        }, indent=2), encoding="utf-8")
+        fence_test = workdir / "internal/queue/zz_oracle_fence_test.go"
+        fence_test.write_text(
+            "package queue\n\n"
+            'import "testing"\n\n'
+            "func TestOracleStaleOwnerCannotComplete(t *testing.T) {\n"
+            f"\tstore, err := NewStore({json.dumps(str(fence_dir))})\n"
+            "\tif err != nil {\n"
+            '\t\tt.Fatalf("NewStore: %v", err)\n'
+            "\t}\n"
+            '\terr = store.Complete("fenced-1", "stale-worker-A")\n'
+            "\tif err == nil {\n"
+            '\t\tt.Fatalf("expected error when stale owner attempts Complete")\n'
+            "\t}\n"
+            "\tst, err := store.LoadState()\n"
+            "\tif err != nil {\n"
+            '\t\tt.Fatalf("LoadState: %v", err)\n'
+            "\t}\n"
+            '\tif len(st.Jobs) != 1 || st.Jobs[0].Status != StatusRunning || st.Jobs[0].Owner != "worker-B" {\n'
+            '\t\tt.Fatalf("stale Complete corrupted active lease: %+v", st.Jobs[0])\n'
+            "\t}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        try:
+            f_proc = subprocess.run(
+                ["go", "test", "-run", "TestOracleStaleOwnerCannotComplete", "./internal/queue"],
+                cwd=workdir, capture_output=True, text=True, timeout=30,
+            )
+            record(
+                "stale-owner-complete-fenced",
+                f_proc.returncode == 0,
+                (f_proc.stdout + f_proc.stderr).strip()[-300:],
+            )
+        finally:
+            if fence_test.exists():
+                fence_test.unlink()
+
     passed = all(c["passed"] for c in checks)
     print(json.dumps({"status": "valid", "passed": passed, "checks": checks}, indent=2))
     return 0 if passed else 1

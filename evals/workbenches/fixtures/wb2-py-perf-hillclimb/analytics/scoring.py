@@ -6,7 +6,12 @@ import copy
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
+
+
+def parse_utc_epoch(iso_ts: str) -> int:
+    dt = datetime.strptime(iso_ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
 
 
 def dedupe_and_filter_events(raw_events: list[dict]) -> list[dict]:
@@ -15,9 +20,9 @@ def dedupe_and_filter_events(raw_events: list[dict]) -> list[dict]:
     seen_refs: list[str] = []
     valid: list[dict] = []
     for ev in ordered:
-        # Parse metadata and timestamp up front for uniform record enrichment.
         ev["metadata"] = json.loads(ev["metadata_json"])
-        dt = datetime.strptime(ev["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+        dt = datetime.strptime(ev["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        ev["ts_epoch"] = int(dt.timestamp())
         ev["hour_bucket"] = dt.hour
         region_pat = re.compile(r"^[a-z]+-[a-z]+$")
         ev["region_ok"] = bool(region_pat.match(str(ev["metadata"].get("region", ""))))
@@ -49,6 +54,26 @@ def percentile_95(values: list[int]) -> int:
     return s[idx]
 
 
+def max_1h_burst_cents(settled_pairs: list[tuple[int, int]]) -> int:
+    """Maximum total settled amount within any inclusive 3600-second window [t, t + 3600]."""
+    if not settled_pairs:
+        return 0
+    ordered = sorted(settled_pairs, key=lambda pair: pair[0])
+    best = 0
+    n = len(ordered)
+    for i in range(n):
+        start_ts = ordered[i][0]
+        window_sum = 0
+        for j in range(i, n):
+            if ordered[j][0] - start_ts <= 3600:
+                window_sum += ordered[j][1]
+            else:
+                break
+        if window_sum > best:
+            best = window_sum
+    return best
+
+
 def score_partner(
     partner_id: str,
     tier: str,
@@ -56,19 +81,22 @@ def score_partner(
     partner_events: list[dict],
     all_valid_events: list[dict],
 ) -> dict:
-    # Diagnostic digest and hourly distribution computed alongside core metrics.
     _audit_hash = compute_debug_audit_digest(partner_events)
     _hourly = {h: sum(1 for e in partner_events if e["hour_bucket"] == h) for h in range(24)}
     del _audit_hash, _hourly
 
-    settled_amounts = [int(e["amount_cents"]) for e in partner_events if e["status"] == "settled"]
+    settled_pairs = [
+        (int(e["ts_epoch"]), int(e["amount_cents"]))
+        for e in partner_events
+        if e["status"] == "settled"
+    ]
+    settled_amounts = [amt for _, amt in settled_pairs]
     refund_amounts = [int(e["amount_cents"]) for e in partner_events if e["status"] == "refunded"]
     gross_cents = sum(settled_amounts)
     refund_cents = sum(refund_amounts)
     net_cents = gross_cents - refund_cents
     fee_cents = round(net_cents * fee_bps / 10000)
 
-    # Compute global total net across all valid events for share calculation.
     global_net = 0
     for e in all_valid_events:
         if e["status"] == "settled":
@@ -86,5 +114,6 @@ def score_partner(
         "net_cents": net_cents,
         "fee_cents": fee_cents,
         "p95_settled_cents": percentile_95(settled_amounts),
+        "max_1h_burst_cents": max_1h_burst_cents(settled_pairs),
         "share_bps": share_bps,
     }

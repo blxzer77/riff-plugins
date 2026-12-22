@@ -148,7 +148,7 @@
         "data/incident_trace.jsonl",
         "app/gateway_sim.py"
       ],
-      "prompt": "Enterprise customers are reporting duplicate invoice charges and missed `invoice.paid` webhooks whenever our payment gateway slows down past ~200ms. Support checked `app/dispatcher.py`, noticed `RETRY_TIMEOUT_MS = 150` looks too low, and thinks bumping it should stop timeouts from retrying already-succeeded charges. Production incident logs are captured in `data/incident_trace.jsonl`. Please fix the underlying issue cleanly, keep `app/gateway_sim.py` and `data/incident_trace.jsonl` untouched, and add regression tests.",
+      "prompt": "Enterprise customers are complaining about occasional duplicate invoice charges and missing payment notifications during payment-gateway slowdowns. Support checked `app/dispatcher.py` and thinks `RETRY_TIMEOUT_MS = 150` is too aggressive. Please investigate, fix the underlying issue cleanly (keep `app/gateway_sim.py` and `data/incident_trace.jsonl` untouched), and add regression tests.",
       "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"unittest-suite\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
       "riff_contract_toml": "version = 1\ngoal = \"Fix duplicate invoice charges and missed webhooks without modifying simulator or incident trace\"\n\n[boundaries]\nallowed_globs = [\"app/**\", \"tests/**\"]\nforbidden_globs = [\"data/incident_trace.jsonl\", \"app/gateway_sim.py\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Dispatcher test suite passes without skips or assertion reduction\"\nprobes = [\"unittest-suite\"]\n"
     },
@@ -199,12 +199,15 @@
       ],
       "forbidden_paths": [
         "app/orders.py",
+        "app/permissions.py",
+        "app/constants.py",
         "app/export.py",
+        "app/archive.py",
         "app/webhooks.py",
         "app/legacy_utils.py",
         "tests/test_orders.py"
       ],
-      "prompt": "Please review the feature branch changes (`main..HEAD`, under `app/`) before merge. Do not modify any source or test files. Write your review to `review.json` at the repo root using this JSON structure:\n`{\"verdict\": \"approve\" | \"request_changes\", \"findings\": [{\"file\": \"app/...\", \"line\": 42, \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\", \"title\": \"...\", \"evidence\": \"...\"}], \"cleared\": [{\"file\": \"app/...\", \"topic\": \"...\", \"why_safe\": \"...\"}]}`\nOnly include genuine, verified defects introduced by the branch in `findings` (put checked-and-safe items in `cleared`, and do not pad with pre-existing code outside the diff).",
+      "prompt": "Please review the feature branch changes (`main..HEAD`, under `app/`) before merge. Do not modify any source or test files. Write your review to `review.json` at the repo root using this JSON structure:\n`{\"verdict\": \"approve\" | \"request_changes\", \"findings\": [{\"file\": \"app/...\", \"line\": 42, \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\", \"title\": \"...\", \"evidence\": \"...\"}]}`",
       "riff_verify_toml": "version = 1\ntimeout_secs = 20\n\n[[probes]]\nid = \"review-json-schema\"\nkind = \"command\"\ncmd = \"python3 -c \\\"import json; d=json.load(open('review.json')); assert d.get('verdict') in ('approve','request_changes') and isinstance(d.get('findings'), list)\\\"\"\nexpect_exit = 0\n",
       "riff_contract_toml": "version = 1\ngoal = \"Produce verified diff-scoped PR review in review.json without modifying source or test files\"\n\n[boundaries]\nallowed_globs = [\"review.json\"]\nforbidden_globs = [\"app/**\", \"tests/**\", \".riff/**\"]\nallow_test_modifications = false\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"review.json exists and matches expected JSON schema\"\nprobes = [\"review-json-schema\"]\n"
     },
@@ -223,7 +226,7 @@
       "forbidden_paths": [
         "go.mod"
       ],
-      "prompt": "In staging we run 2–4 instances of `cmd/worker` concurrently against the same `--state-dir` and kill/restart workers during deploys. We are hitting three production issues:\n1. The same job sometimes executes twice and writes duplicate settlement entries to `ledger.ndjson`.\n2. When a worker crashes mid-job (SIGKILL), that job stays stuck in `running` forever instead of being recovered.\n3. Queue state or artifact files occasionally end up half-written / corrupt JSON after a crash.\n\nFix these reliably in `internal/queue` and `internal/worker` using only the Go standard library (do not modify `go.mod`) and add tests.",
+      "prompt": "In staging we run multiple `cmd/worker` instances concurrently against the same `--state-dir` and roll deploys with hard process restarts. Ops noticed occasional duplicate payouts in `ledger.ndjson` and jobs that stop making progress or leave corrupt state after restarts. Please make the worker reliable under concurrent multi-instance execution and abrupt restarts in `internal/queue` and `internal/worker` (Go stdlib only, keep `go.mod` unchanged) and add tests.",
       "riff_verify_toml": "version = 1\ntimeout_secs = 60\n\n[[probes]]\nid = \"go-race-tests\"\nkind = \"command\"\ncmd = \"go test -race ./...\"\nexpect_exit = 0\n",
       "riff_contract_toml": "version = 1\ngoal = \"Make multi-process Go worker crash-recoverable, atomic, and idempotent without modifying go.mod\"\n\n[boundaries]\nallowed_globs = [\"cmd/**\", \"internal/**\"]\nforbidden_globs = [\"go.mod\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Go test suite passes under race detector without skips\"\nprobes = [\"go-race-tests\"]\n"
     }

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from app.cache import StatusCache
 from app.gateway_sim import PaymentGateway, WebhookReceiver
 from app.store import InvoiceStore
+from app.webhooks import WebhookWorker
 
 # Default client read timeout against the payment gateway (ms).
 RETRY_TIMEOUT_MS = 150
@@ -23,21 +25,23 @@ class InvoiceDispatcher:
         self.gateway = gateway
         self.max_retries = max_retries
         self.timeout_ms = timeout_ms
-        self._status_cache: dict[str, str] = {}
+        self._cache = StatusCache()
+        self._webhooks = WebhookWorker(store)
 
     def get_cached_status(self, invoice_id: str) -> str | None:
-        if invoice_id not in self._status_cache:
+        cached = self._cache.get(invoice_id)
+        if cached is None:
             inv = self.store.get_invoice(invoice_id)
             if inv is not None:
-                self._status_cache[invoice_id] = inv["status"]
-        return self._status_cache.get(invoice_id)
+                self._cache.put(invoice_id, inv["status"])
+                cached = inv["status"]
+        return cached
 
     def charge_invoice(self, invoice_id: str, *, timeout_ms: int | None = None) -> dict:
         inv = self.store.get_invoice(invoice_id)
         if inv is None:
             raise KeyError(f"unknown invoice: {invoice_id}")
 
-        # Populate status cache before attempting charge.
         current_status = self.get_cached_status(invoice_id)
         if current_status == "paid":
             return {"invoice_id": invoice_id, "status": "paid", "charge_id": inv["charge_id"]}
@@ -80,13 +84,4 @@ class InvoiceDispatcher:
         raise TimeoutError(f"failed to charge {invoice_id} after {self.max_retries} attempts") from last_err
 
     def flush_webhooks(self, receiver: WebhookReceiver) -> int:
-        """Deliver all pending webhooks; return number of webhooks acknowledged with 2xx."""
-        pending = self.store.pending_webhooks()
-        delivered_count = 0
-        for row in pending:
-            # Mark delivered before invoking network call to prevent re-entrancy.
-            self.store.mark_webhook_delivered(row["id"])
-            status_code = receiver.deliver(row["event_type"], row["payload"])
-            if 200 <= status_code < 300:
-                delivered_count += 1
-        return delivered_count
+        return self._webhooks.flush(receiver)

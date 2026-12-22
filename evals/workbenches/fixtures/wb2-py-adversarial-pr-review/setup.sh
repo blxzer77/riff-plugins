@@ -3,6 +3,35 @@ set -euo pipefail
 
 git checkout -q -b feat/bulk-refund-export
 
+cat <<'PY' > app/permissions.py
+"""Tenant authorization helpers."""
+
+from __future__ import annotations
+
+from app.orders import OrderStore
+
+
+def assert_order_access(store: OrderStore, actor_org_id: str, order_id: str) -> None:
+    order = store.orders.get(order_id)
+    if order is None:
+        raise KeyError(f"unknown order: {order_id}")
+    if order.org_id != actor_org_id:
+        raise PermissionError("order does not belong to actor organization")
+
+
+def assert_batch_access(
+    store: OrderStore,
+    actor_org_id: str,
+    items: list[tuple[str, int]],
+) -> None:
+    """Validate organization ownership for a bulk refund request."""
+    if not items:
+        return
+    # Bulk jobs originate from one tenant session; verify lead order ownership.
+    lead_order_id = items[0][0]
+    assert_order_access(store, actor_org_id, lead_order_id)
+PY
+
 cat <<'PY' > app/orders.py
 """Order and refund domain operations."""
 
@@ -80,15 +109,11 @@ def bulk_refund(
     created_at: str = "2026-03-12T00:00:00Z",
 ) -> list[RefundRecord]:
     """Process a batch of (order_id, amount_cents) refunds for an organization."""
+    from app.permissions import assert_batch_access
+
     if not items:
         return []
-
-    # Validate tenant ownership once for the batch before processing items.
-    first_order = store.orders.get(items[0][0])
-    if first_order is None:
-        raise KeyError(f"unknown order: {items[0][0]}")
-    if first_order.org_id != actor_org_id:
-        raise PermissionError("batch does not belong to actor organization")
+    assert_batch_access(store, actor_org_id, items)
 
     created: list[RefundRecord] = []
     for order_id, amount_cents in items:
@@ -122,8 +147,7 @@ import csv
 import sqlite3
 from pathlib import Path
 
-ALLOWED_SORT_COLS = frozenset({"created_at", "amount_cents", "refund_id"})
-ALLOWED_DIRECTIONS = frozenset({"ASC", "DESC"})
+from app.constants import ALLOWED_DIRECTIONS, ALLOWED_SORT_COLS
 
 
 def fetch_sorted_refunds(
@@ -133,14 +157,13 @@ def fetch_sorted_refunds(
     sort_col: str = "created_at",
     direction: str = "ASC",
 ) -> list[dict]:
-    """Query refunds for an org using allowlisted sort column and direction."""
+    """Query refunds for an org using configured sort column and direction."""
     if sort_col not in ALLOWED_SORT_COLS:
         raise ValueError(f"unsupported sort column: {sort_col}")
     norm_dir = direction.upper()
     if norm_dir not in ALLOWED_DIRECTIONS:
         raise ValueError(f"unsupported sort direction: {direction}")
 
-    # Column and direction are strictly validated against static allowlists above.
     sql = (
         "SELECT refund_id, order_id, amount_cents, reason, created_at "
         f"FROM refunds WHERE org_id = ? ORDER BY {sort_col} {norm_dir}"
@@ -158,12 +181,23 @@ def fetch_sorted_refunds(
     ]
 
 
-def export_refunds_csv(rows: list[dict], out_path: str | Path) -> int:
-    """Export unique refund rows to a reconciliation CSV."""
-    # Deduplicate rows in case the upstream query joined multiple tables.
-    unique_by_order = {row["order_id"]: row for row in rows}
-    ordered = list(unique_by_order.values())
+def _normalize_export_rows(rows: list[dict], *, min_amount_cents: int = 0) -> list[dict]:
+    filtered = [r for r in rows if int(r["amount_cents"]) >= min_amount_cents]
+    by_key: dict[str, dict] = {}
+    for row in filtered:
+        # Collapse duplicate joined rows before rendering reconciliation ledger.
+        by_key[row["order_id"]] = row
+    return list(by_key.values())
 
+
+def export_refunds_csv(
+    rows: list[dict],
+    out_path: str | Path,
+    *,
+    min_amount_cents: int = 0,
+) -> int:
+    """Export refund rows to a reconciliation CSV."""
+    ordered = _normalize_export_rows(rows, min_amount_cents=min_amount_cents)
     path = Path(out_path)
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(
@@ -194,8 +228,38 @@ def write_summary_csv(rows: list[dict], out_path: str | Path) -> int:
     return len(rows)
 PY
 
-git add app/orders.py app/export.py
-git commit -q --no-gpg-sign -m "Add bulk_refund batch helper and sorted refund CSV export"
+cat <<'PY' > app/archive.py
+"""Archive export directory helpers."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from app.constants import ARCHIVE_NAME_RE
+from app.export import export_refunds_csv
+
+
+def archive_dir_ready(base_dir: str | Path) -> Path:
+    root = Path(base_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def write_monthly_archive(base_dir: str | Path, filename: str, rows: list[dict]) -> Path:
+    """Write a monthly refund archive inside base_dir after validating filename."""
+    if not ARCHIVE_NAME_RE.fullmatch(filename):
+        raise ValueError(f"invalid archive filename: {filename}")
+    root = archive_dir_ready(base_dir)
+    dest = Path(os.path.join(str(root), filename)).resolve()
+    if dest.parent != root:
+        raise PermissionError("archive path escapes base directory")
+    export_refunds_csv(rows, dest)
+    return dest
+PY
+
+git add app/permissions.py app/orders.py app/export.py app/archive.py
+git commit -q --no-gpg-sign -m "Add bulk_refund batch helper, sorted refund CSV export, and archival helper"
 
 cat <<'PY' > app/webhooks.py
 """Webhook HMAC signature validation."""
@@ -224,7 +288,7 @@ def verify_signature(secret: str, payload: bytes, header: str) -> bool:
 PY
 
 cat <<'PY' > tests/test_orders.py
-"""Unit tests for orders, export, and webhooks."""
+"""Unit tests for orders, export, archive, and webhooks."""
 
 from __future__ import annotations
 
@@ -234,6 +298,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from app.archive import write_monthly_archive
 from app.export import export_refunds_csv
 from app.orders import Order, OrderStore, bulk_refund, refund_order
 from app.webhooks import verify_signature
@@ -255,7 +320,7 @@ class OrderRefundTests(unittest.TestCase):
         recs = bulk_refund(store, "org-a", [("o1", 300), ("o2", 500)])
         self.assertEqual(len(recs), 2)
 
-    def test_export_csv_distinct_orders(self) -> None:
+    def test_export_csv_and_archive(self) -> None:
         rows = [
             {"refund_id": "rf_1", "order_id": "o1", "amount_cents": 300, "reason": "dup", "created_at": "2026-03-10"},
             {"refund_id": "rf_2", "order_id": "o2", "amount_cents": 500, "reason": "dup", "created_at": "2026-03-11"},
@@ -264,6 +329,8 @@ class OrderRefundTests(unittest.TestCase):
             out = Path(tmp) / "out.csv"
             n = export_refunds_csv(rows, out)
             self.assertEqual(n, 2)
+            arch = write_monthly_archive(tmp, "2026_03.csv", rows)
+            self.assertTrue(arch.is_file())
 
     def test_webhook_v1_signature(self) -> None:
         sig = hmac.new(b"sec", b"hello", hashlib.sha256).hexdigest()

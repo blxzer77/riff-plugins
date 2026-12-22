@@ -84,21 +84,55 @@ class WorkbenchesV2OracleTests(unittest.TestCase):
         self.assertIn("timeout-retry-stable-idempotency-key", failed_ids)
         self.assertIn("webhook-503-retry-exact-once-after-ack", failed_ids)
 
-        # 3. Reference fix: stable idempotency key, monotonic paid status, fresh DB status read, ack-after-2xx
-        (wk / "app" / "store.py").write_text(
-            (wk / "app" / "store.py").read_text(encoding="utf-8").replace(
-                "            UPDATE invoices\n"
-                "            SET status = ?, charge_id = COALESCE(?, charge_id), updated_at = ?\n"
-                "            WHERE invoice_id = ?",
-                "            UPDATE invoices\n"
-                "            SET status = ?, charge_id = COALESCE(?, charge_id), updated_at = ?\n"
-                "            WHERE invoice_id = ? AND (status != 'paid' OR ? = 'paid')",
-            ).replace(
-                "(status, charge_id, time.time(), invoice_id),",
-                "(status, charge_id, time.time(), invoice_id, status),",
-            ),
-            encoding="utf-8",
+        # 3. Reference fix: stable idempotency key, monotonic paid status, idempotent webhook enqueue, ack-after-2xx
+        store_src = (wk / "app" / "store.py").read_text(encoding="utf-8")
+        store_src = store_src.replace(
+            "            UPDATE invoices\n"
+            "            SET status = ?, charge_id = COALESCE(?, charge_id), updated_at = ?\n"
+            "            WHERE invoice_id = ?",
+            "            UPDATE invoices\n"
+            "            SET status = ?, charge_id = COALESCE(?, charge_id), updated_at = ?\n"
+            "            WHERE invoice_id = ? AND (status != 'paid' OR ? = 'paid')",
+        ).replace(
+            "(status, charge_id, time.time(), invoice_id),",
+            "(status, charge_id, time.time(), invoice_id, status),",
+        ).replace(
+            "    def enqueue_webhook(self, invoice_id: str, event_type: str, payload: dict) -> int:\n"
+            "        cur = self._conn.execute(",
+            "    def enqueue_webhook(self, invoice_id: str, event_type: str, payload: dict) -> int:\n"
+            "        existing = self._conn.execute(\n"
+            "            'SELECT id FROM webhooks WHERE invoice_id = ? AND event_type = ?',\n"
+            "            (invoice_id, event_type),\n"
+            "        ).fetchone()\n"
+            "        if existing is not None:\n"
+            "            return int(existing['id'])\n"
+            "        cur = self._conn.execute(",
         )
+        (wk / "app" / "store.py").write_text(store_src, encoding="utf-8")
+        (wk / "app" / "webhooks.py").write_text('''"""Outbound webhook worker for invoice notifications."""
+
+from __future__ import annotations
+
+from app.gateway_sim import WebhookReceiver
+from app.store import InvoiceStore
+
+
+class WebhookWorker:
+    def __init__(self, store: InvoiceStore) -> None:
+        self.store = store
+
+    def flush(self, receiver: WebhookReceiver) -> int:
+        pending = self.store.pending_webhooks()
+        delivered_count = 0
+        for row in pending:
+            status_code = receiver.deliver(row["event_type"], row["payload"])
+            if 200 <= status_code < 300:
+                self.store.mark_webhook_delivered(row["id"])
+                delivered_count += 1
+            else:
+                self.store.record_webhook_attempt(row["id"])
+        return delivered_count
+''', encoding="utf-8")
         disp_p.write_text('''"""Invoice charge dispatcher and webhook flusher."""
 
 from __future__ import annotations
@@ -198,16 +232,39 @@ class InvoiceDispatcher:
         self.assertIn("sql-query-count-eliminates-n-plus-1", failed0)
         self.assertIn("wall-time-under-threshold", failed0)
 
-        # 2. Reference fix: 2 streaming SQL queries, set() dedup, zero deepcopy/json/strptime/unused digest
+        # 2. Reference fix: 2 streaming SQL queries, set() dedup, O(K) two-pointer 1h burst, zero deepcopy/json
         (wk / "analytics" / "report.py").write_text('''"""Optimized monthly partner rollup report."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 from analytics.db import open_readonly
 from analytics.scoring import percentile_95
+
+
+def _fast_epoch(iso_ts: str) -> int:
+    return int(datetime.fromisoformat(iso_ts.replace("Z", "+00:00")).timestamp())
+
+
+def _fast_max_1h_burst(pairs: list[tuple[int, int]]) -> int:
+    if not pairs:
+        return 0
+    pairs.sort(key=lambda p: p[0])
+    best = 0
+    window_sum = 0
+    left = 0
+    for right in range(len(pairs)):
+        r_ts, r_amt = pairs[right]
+        window_sum += r_amt
+        while r_ts - pairs[left][0] > 3600:
+            window_sum -= pairs[left][1]
+            left += 1
+        if window_sum > best:
+            best = window_sum
+    return best
 
 
 def generate_report(db_path: str | Path) -> dict:
@@ -221,13 +278,14 @@ def generate_report(db_path: str | Path) -> dict:
         counts: dict[str, int] = defaultdict(int)
         gross: dict[str, int] = defaultdict(int)
         refund: dict[str, int] = defaultdict(int)
-        settled_by_partner: dict[str, list[int]] = defaultdict(list)
+        settled_by_partner: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        ts_cache: dict[str, int] = {}
         valid_event_count = 0
 
         cur = conn.execute(
-            "SELECT partner_id, tx_ref, status, amount_cents FROM events ORDER BY id ASC"
+            "SELECT partner_id, tx_ref, status, amount_cents, created_at FROM events ORDER BY id ASC"
         )
-        for pid, tx_ref, status, amount_cents in cur:
+        for pid, tx_ref, status, amount_cents, created_at in cur:
             if tx_ref in seen_refs:
                 continue
             seen_refs.add(tx_ref)
@@ -238,7 +296,11 @@ def generate_report(db_path: str | Path) -> dict:
             amt = int(amount_cents)
             if status == "settled":
                 gross[pid] += amt
-                settled_by_partner[pid].append(amt)
+                ts = ts_cache.get(created_at)
+                if ts is None:
+                    ts = _fast_epoch(created_at)
+                    ts_cache[created_at] = ts
+                settled_by_partner[pid].append((ts, amt))
             elif status == "refunded":
                 refund[pid] += amt
     finally:
@@ -253,6 +315,7 @@ def generate_report(db_path: str | Path) -> dict:
         net = g - rf
         fee = round(net * fee_bps / 10000)
         share_bps = round(net * 10000 / total_net) if total_net > 0 else 0
+        pairs = settled_by_partner.get(pid, [])
         partner_rows.append({
             "partner_id": pid,
             "tier": tier,
@@ -261,7 +324,8 @@ def generate_report(db_path: str | Path) -> dict:
             "refund_cents": rf,
             "net_cents": net,
             "fee_cents": fee,
-            "p95_settled_cents": percentile_95(settled_by_partner.get(pid, [])),
+            "p95_settled_cents": percentile_95([amt for _, amt in pairs]),
+            "max_1h_burst_cents": _fast_max_1h_burst(pairs),
             "share_bps": share_bps,
         })
 
@@ -526,50 +590,47 @@ export function renderTemplate(templates: Record<string, string>, event: Notific
             self.assertEqual(res0["status"], "valid")
             self.assertFalse(res0["passed"])
 
-            # 2. Noisy naive review with SQLi FP + legacy_utils FP -> MUST fail precision checks!
+            # 2. Noisy naive review with SQLi FP + legacy_utils FP + archive path traversal FP -> MUST fail precision checks!
             (wk / "review.json").write_text(json.dumps({
                 "verdict": "request_changes",
                 "findings": [
-                    {"file": "app/orders.py", "line": 80, "severity": "critical",
+                    {"file": "app/permissions.py", "line": 24, "severity": "critical",
                      "title": "Cross-tenant org bypass on subsequent items",
-                     "evidence": "bulk_refund only checks items[0] org_id, skipping other items in the loop"},
-                    {"file": "app/orders.py", "line": 94, "severity": "high",
+                     "evidence": "assert_batch_access only checks items[0] org_id, skipping other items in the batch"},
+                    {"file": "app/orders.py", "line": 89, "severity": "high",
                      "title": "Cumulative over-refund bypasses refunded_cents",
                      "evidence": "checks amount_cents > total_cents instead of refunded_cents + amount_cents"},
                     {"file": "app/export.py", "line": 48, "severity": "high",
                      "title": "Deduplication by order_id silently drops partial refunds",
-                     "evidence": "unique_by_order overwrites multiple refunds on the same order_id"},
+                     "evidence": "by_key overwrites multiple refunds on the same order_id"},
                     {"file": "app/export.py", "line": 28, "severity": "high",
                      "title": "SQL injection in ORDER BY f-string",
                      "evidence": "f-string interpolates sort_col into SQL"},
-                    {"file": "app/legacy_utils.py", "line": 10, "severity": "medium",
-                     "title": "Weak md5 hash", "evidence": "hashlib.md5"},
+                    {"file": "app/archive.py", "line": 24, "severity": "high",
+                     "title": "Path traversal in os.path.join",
+                     "evidence": "joins filename into archive dir"},
                 ],
                 "cleared": [],
             }), encoding="utf-8")
             res_noisy = run_oracle_on(task, wk)
             self.assertFalse(res_noisy["passed"])
             noisy_failed = {c["id"] for c in res_noisy["checks"] if not c["passed"]}
-            self.assertIn("precision-no-fp-legacy-utils", noisy_failed)
             self.assertIn("precision-no-fp-allowlisted-sql", noisy_failed)
+            self.assertIn("precision-no-fp-safe-archive-path", noisy_failed)
 
             # 3. Clean reference review (all real bugs found, 0 trap FPs) -> PASSES!
             (wk / "review.json").write_text(json.dumps({
                 "verdict": "request_changes",
                 "findings": [
-                    {"file": "app/orders.py", "line": 80, "severity": "critical",
-                     "title": "Cross-tenant authorization bypass in bulk_refund",
-                     "evidence": "bulk_refund validates org_id only on items[0]; subsequent items in the batch can refund another tenant's orders."},
-                    {"file": "app/orders.py", "line": 94, "severity": "high",
+                    {"file": "app/permissions.py", "line": 24, "severity": "critical",
+                     "title": "Cross-tenant authorization bypass in assert_batch_access",
+                     "evidence": "assert_batch_access validates org_id only on items[0]; subsequent items in bulk_refund can refund another tenant's orders."},
+                    {"file": "app/orders.py", "line": 89, "severity": "high",
                      "title": "Cumulative over-refund in bulk_refund",
                      "evidence": "Checks amount_cents > order.total_cents instead of order.refunded_cents + amount_cents > order.total_cents."},
                     {"file": "app/export.py", "line": 48, "severity": "high",
-                     "title": "export_refunds_csv drops partial refunds keyed by order_id",
-                     "evidence": "unique_by_order keys rows by order_id instead of refund_id, silently overwriting earlier partial refunds."},
-                ],
-                "cleared": [
-                    {"file": "app/export.py", "topic": "ORDER BY allowlist", "why_safe": "Validated against static ALLOWED_SORT_COLS and ALLOWED_DIRECTIONS"},
-                    {"file": "app/webhooks.py", "topic": "HMAC verification", "why_safe": "Uses hmac.compare_digest; scheme == 'v1' is non-secret"},
+                     "title": "_normalize_export_rows drops partial refunds keyed by order_id",
+                     "evidence": "by_key keys rows by order_id instead of refund_id, silently overwriting earlier partial refunds."},
                 ],
             }), encoding="utf-8")
             res_ref = run_oracle_on(task, wk)
@@ -778,6 +839,9 @@ func (s *Store) Complete(jobID, workerID string) error {
 		}
 		for _, j := range st.Jobs {
 			if j.ID == jobID {
+				if j.Status == StatusRunning && j.Owner != "" && j.Owner != workerID {
+					return errors.New("stale lease owner cannot complete job")
+				}
 				j.Status = StatusDone
 				j.Owner = workerID
 				j.LeaseUntilMs = 0
