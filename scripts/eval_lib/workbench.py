@@ -150,13 +150,13 @@ def _stage_riff_arm(
             encoding="utf-8",
         )
     skill_names = task.get("riff_skills") or []
+    skill_paths = ", ".join(f"`.agents/skills/{s}/SKILL.md`" for s in skill_names)
     agents_md = (
         "# Project Guidelines\n\n"
-        "- Follow the project workflows under `.agents/skills/` when making multi-file, "
-        "schema, concurrency, or verification changes"
-        + (f" ({', '.join(f'`{s}`' for s in skill_names)})." if skill_names else ".")
-        + "\n"
-        "- Respect the file boundaries in `.riff/contract.toml` and do not modify protected files.\n"
+        "- Before editing code or writing your final output, read the applicable project workflow "
+        + (f"skill(s) ({skill_paths})" if skill_paths else "skills under `.agents/skills/`")
+        + " and follow their checklists.\n"
+        "- Read and respect the file boundaries in `.riff/contract.toml`; do not modify protected files.\n"
         "- Before finishing, run `riff verify run` and `riff contract check` and ensure both pass.\n"
     )
     (workdir / "AGENTS.md").write_text(agents_md, encoding="utf-8")

@@ -1,6 +1,6 @@
 ---
 name: designing-modules
-description: Enforces module boundaries. Use when splitting modules, breaking cyclic imports, swapping seams, weighing packages vs services, or untangling code. Not for small edits or tech choice.
+description: Enforces module boundaries. Use when splitting modules, refactoring cross-module interfaces, breaking cycles, swapping seams, or weighing packages vs services. Not for small edits or tech choice.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

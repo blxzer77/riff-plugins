@@ -1,6 +1,6 @@
 # Agent adapters
 
-Contents: [Adapters](#adapters) · [antigravity](#antigravity) · [pi](#pi) · [claude-code](#claude-code) · [codex](#codex-unverified) · [command](#command-generic) · [Filesystem access](#filesystem-access) · [Caveats](#caveats-for-every-agent) · [Adding an adapter](#adding-an-adapter)
+Contents: [Adapters](#adapters) · [antigravity](#antigravity) · [pi](#pi) · [claude-code](#claude-code) · [codex](#codex) · [command](#command-generic) · [Filesystem access](#filesystem-access) · [Caveats](#caveats-for-every-agent) · [Adding an adapter](#adding-an-adapter)
 
 The eval scripts drive agents through the repository's adapter layer. Pick one with
 `--agent <name>`; `--agent-bin`, `--agent-home`, `--model`, and `--confinement` pass through.
@@ -12,11 +12,11 @@ The eval scripts drive agents through the repository's adapter layer. Pick one w
 | `antigravity` (`agy`) | Verified | `<workdir>/.agents/skills/<name>/` | `step_update` tool call reads `<name>/SKILL.md` (`read_file` / `view_file` / `run_command`) | Ephemeral per-run `HOME` (`u-home`) copying only `antigravity-oauth-token` (0600); zero global rules/plugins/skills; `--input-format stream-json` |
 | `pi` | Verified | `<workdir>/.riff-skill/<name>/`, passed with `--skill` | a `read` tool call opens `<name>/SKILL.md` | `--no-skills --no-context-files --no-extensions --no-prompt-templates --no-session` |
 | `claude-code` | Verified (with a Claude Code-compatible binary) | `<workdir>/.claude/skills/<name>/` | trigger evals: a `Skill` call for `<name>`; output evals: that or a read of `<name>/SKILL.md` | `--setting-sources project --strict-mcp-config` |
-| `codex` | **Unverified** (written from the Codex CLI docs) | `<workdir>/.agents/skills/<name>/` | a `command_execution` item reads `<name>/SKILL.md` (cat, head, sed, …) | `exec --ephemeral --skip-git-repo-check --sandbox workspace-write` |
+| `codex` | Verified | `<workdir>/.agents/skills/<name>/` | a `command_execution` item (including `bash -lc '...'`) reads `<name>/SKILL.md` | Ephemeral per-run `HOME`/`CODEX_HOME` (`u-home/.codex`) copying only `auth.json` (0600) + `--ignore-user-config --ignore-rules` under Linux `unshare` |
 | `command` | Generic | `--skills-dir` (default `.agents/skills`) | stdout contains `<name>/SKILL.md` | whatever your command does |
 
-Last end-to-end runs: `antigravity` on 2026-12-15 (`agy 1.5.31`, confined via Linux `unshare`), `claude-code` on 2026-11-16 with a Claude Code-compatible
-binary, `pi` on 2026-10-30; `codex` has never been run. Agent CLIs change their
+Last end-to-end runs: `antigravity` on 2026-12-22 (`agy 1.6.1`, confined via Linux `unshare`), `codex` on 2026-12-22 (`codex-cli 0.179.0`, confined via Linux `unshare`), `claude-code` on 2026-11-16 with a Claude Code-compatible
+binary, `pi` on 2026-10-30. Agent CLIs change their
 flags and output, so re-verify an adapter that has not run recently (see
 [Adding an adapter](#adding-an-adapter)).
 
@@ -80,16 +80,23 @@ not a confinement; see [Filesystem access](#filesystem-access).
   see [Filesystem access](#filesystem-access).
 - The grader runs with `--tools ""` and `--no-session-persistence`.
 
-### codex (unverified)
+### codex
 
-- Not tested against a real install. Confirm these against your Codex version
-  before trusting results:
-  - the event names (`item.completed`, `turn.completed`);
-  - that a skill load shows up as a command reading `SKILL.md`;
-  - that `exec -` reads the prompt from stdin.
-- Codex scans `.agents/skills` from the working directory up to the
-  repository root, and also `~/.agents/skills`. User-level skills are not
-  isolated.
+- Verified against `codex-cli 0.179.0` inside Linux `unshare` confinement.
+- Each trial receives an ephemeral `HOME` / `CODEX_HOME` (`<sandbox>/u-home/.codex`)
+  carrying only a mode-0600 copy of `auth.json` (from `--agent-home`, `$CODEX_HOME`,
+  or `~/.codex`), plus `--ignore-user-config --ignore-rules` so host `config.toml`,
+  `AGENTS.md`, execpolicy rules, and `~/.agents/skills` never leak into runs.
+- `sandbox.py` dereferences symlinked binaries under masked roots (such as
+  `~/.local/bin/codex -> ~/.codex/packages/.../bin/codex`) and mounts only the
+  binary's parent `bin/` directory read-only — never the `~/.codex` config root.
+- Uses `--dangerously-bypass-approvals-and-sandbox` because Codex's inner sandbox
+  is redundant/conflicting inside an already-isolated Linux `unshare` mount+PID
+  namespace; do not use `--confinement none` on untrusted fixtures.
+- Emits JSONL events (`item.completed`, `turn.completed`) where shell reads are
+  wrapped in `/bin/bash -lc '...'` (unwrapped by `skill_loads()`) and `usage`
+  reports `input_tokens` (inclusive of `cached_input_tokens`),
+  `cache_write_input_tokens`, `output_tokens`, and `reasoning_output_tokens`.
 
 ### command (generic)
 

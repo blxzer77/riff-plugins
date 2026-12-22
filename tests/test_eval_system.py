@@ -250,6 +250,81 @@ class AntigravityAdapterTest(unittest.TestCase):
             skill_loads("bash", {"command": "ls .agents/skills/writing-tests/SKILL.md && find . -name SKILL.md"}),
             set(),
         )
+        # Codex-style `/bin/bash -lc '...'` wrapped shell commands
+        self.assertEqual(
+            skill_loads("command_execution", "/bin/bash -lc 'cat .agents/skills/debugging-failures/SKILL.md'"),
+            {"debugging-failures"},
+        )
+        self.assertEqual(
+            skill_loads("command_execution", "/bin/bash -lc 'ls .agents/skills/debugging-failures/SKILL.md'"),
+            set(),
+        )
+
+    def test_codex_adapter_isolated_home_and_unshare_symlink_dereference(self):
+        fake_host = self.tmp / "fake-codex-host"
+        codex_dir = fake_host / ".codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "auth.json").write_text('{"token":"dummy"}', encoding="utf-8")
+        (codex_dir / "config.toml").write_text('model = "should-not-copy"\n', encoding="utf-8")
+        (codex_dir / "AGENTS.md").write_text("HOST RULES MUST NOT LEAK\n", encoding="utf-8")
+
+        cx = CodexAdapter(home=str(fake_host))
+        with sandbox(self.tmp / "cx-runs") as workdir:
+            env = cx.run_env(workdir)
+            iso_codex = Path(env["CODEX_HOME"])
+            self.assertEqual(iso_codex, Path(env["HOME"]) / ".codex")
+            self.assertTrue((iso_codex / "auth.json").is_file())
+            self.assertEqual((iso_codex / "auth.json").stat().st_mode & 0o777, 0o600)
+            self.assertFalse((iso_codex / "config.toml").exists())
+            self.assertFalse((iso_codex / "AGENTS.md").exists())
+            argv, stdin_text = cx.command("hi", workdir, "o3")
+            self.assertIn("--ignore-user-config", argv)
+            self.assertIn("--ignore-rules", argv)
+            self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
+            self.assertEqual(stdin_text, "hi")
+
+        cx_out = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "/bin/bash -lc 'cat .agents/skills/debugging-failures/SKILL.md'"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 30}}),
+        ])
+        xr = cx.parse(cx_out, self.tmp)
+        self.assertEqual(xr.read_skill, {"debugging-failures"})
+        self.assertEqual(xr.uncached_input_tokens, 600)
+        self.assertEqual(xr.cache_read_tokens, 1200)
+        self.assertEqual(xr.cache_write_tokens, 200)
+        self.assertEqual(xr.thinking_tokens, 30)
+
+        # Glob reads (`cat .agents/skills/*/SKILL.md`) expand to installed skill names and never emit `*`
+        glob_wd = self.tmp / "glob-wd"
+        for sname in ("debugging-failures", "verifying-changes"):
+            sd = glob_wd / ".agents" / "skills" / sname
+            sd.mkdir(parents=True)
+            (sd / "SKILL.md").write_text("---\nname: " + sname + "\n---\n", encoding="utf-8")
+        cx_glob_out = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "/bin/bash -lc 'cat .agents/skills/*/SKILL.md'"},
+        })
+        self.assertEqual(cx.parse(cx_glob_out, glob_wd).read_skill, {"debugging-failures", "verifying-changes"})
+        self.assertEqual(cx.parse(cx_glob_out, self.tmp / "empty-wd").read_skill, set())
+
+        if unshare_available():
+            from sandbox import wrap_confined
+            real_dir = self.tmp / "pkg" / "bin"
+            link_dir = self.tmp / "local" / "bin"
+            real_dir.mkdir(parents=True)
+            link_dir.mkdir(parents=True)
+            real_exe = real_dir / "mytool"
+            real_exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            real_exe.chmod(0o755)
+            link_exe = link_dir / "mytool"
+            link_exe.symlink_to(real_exe)
+            with sandbox(self.tmp / "sym-runs") as workdir:
+                env = dict(os.environ, HOME=str(workdir.parent / "u-home"))
+                wrapped, _, cenv = wrap_confined([str(link_exe)], workdir, env)
+                proc = subprocess.run(wrapped, cwd=workdir, env=cenv, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "ok")
 
     def test_optional_global_prompt_injection_and_safe_toolless_complete(self):
         cand_prompt = self.tmp / "candidate.md"

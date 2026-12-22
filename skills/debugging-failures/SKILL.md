@@ -1,6 +1,6 @@
 ---
 name: debugging-failures
-description: Finds and fixes root causes. Use when code crashes, gives wrong output, fails tests/jobs, or a bug's cause is unknown. Not for features, perf, flaky tests, or diff review.
+description: Enforces root-cause debugging (reproduce first, test premises, fix origin). Use when debugging bugs, crashes, wrong output, or failing tests/CI. Not for features, perf, flaky tests, or diff review.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

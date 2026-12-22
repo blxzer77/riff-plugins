@@ -122,7 +122,19 @@ def _discover_ro_mounts(argv0: str, extra_ro_dirs: list[Path] | None) -> list[tu
     bin_path = Path(resolved_bin)
     if bin_path.exists():
         real_bin = bin_path.resolve()
+        real_home = Path.home().resolve()
+        forbidden_roots = {
+            real_home,
+            real_home / ".codex",
+            real_home / ".gemini",
+            real_home / ".claude",
+            real_home / ".riff",
+            real_home / ".ssh",
+            real_home / ".config",
+        }
         for parent in {bin_path.parent.resolve(), real_bin.parent}:
+            if parent in forbidden_roots:
+                continue
             if any(str(parent).startswith(root) for root in ("/root/", "/home/", "/tmp/", "/var/tmp/")):
                 add(parent, True)
 
@@ -210,7 +222,19 @@ def wrap_confined(
         return arg
 
     # Resolve argv[0] if it's an absolute or PATH binary under a masked root.
+    # Dereference symlinks that live under or point into masked roots (e.g.
+    # ~/.local/bin/codex -> ~/.codex/packages/.../bin/codex) so the mapped
+    # executable path targets the mounted real directory instead of a dangling link.
     resolved_bin = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
+    bin_p = Path(resolved_bin)
+    if bin_p.is_symlink() and bin_p.exists():
+        real_p = bin_p.resolve()
+        if any(
+            str(p).startswith(root + "/")
+            for p in (bin_p, real_p)
+            for root in CONFINED_MASKED_ROOTS
+        ):
+            resolved_bin = str(real_p)
     mapped_argv = [map_arg(resolved_bin)] + [map_arg(a) for a in argv[1:]]
 
     # Build confined PATH: sandbox-local PATH overrides (inside host_home/host_cwd),
