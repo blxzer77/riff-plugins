@@ -1,0 +1,22 @@
+[
+  {"query": "Teach me how the order ingestion pipeline works end to end so I can start modifying it safely", "should_trigger": true, "set": "train", "fixture": "files/order-pipeline"},
+  {"query": "Why was MAX_BACKOFF_MS set to 4500 in retry.py instead of 10000? Check the history and explain", "should_trigger": true, "set": "train", "fixture": "files/retry-service"},
+  {"query": "Where should webhook retry state live in this repo, and which package currently owns delivery status?", "should_trigger": true, "set": "train", "fixture": "files/billing-layout"},
+  {"query": "Walk me through how orders flow from api.py into the worker and ledger", "should_trigger": true, "set": "train", "fixture": "files/order-pipeline"},
+  {"query": "Help me really understand why retry.py uses these backoff and jitter settings", "should_trigger": true, "set": "train", "fixture": "files/retry-service"},
+  {"query": "Explain the architecture of this billing and notifications layout so a senior engineer new to the repo gets a solid mental model", "should_trigger": true, "set": "train", "fixture": "files/billing-layout"},
+  {"query": "Is this helper in the right layer, or which module owns the webhook delivery policy here?", "should_trigger": true, "set": "validation", "fixture": "files/billing-layout"},
+  {"query": "Why was MAX_BACKOFF_MS capped at 4500 and why was JITTER_PCT changed in retry.py? Trace the rationale from git history", "should_trigger": true, "set": "validation", "fixture": "files/retry-service"},
+  {"query": "Give me a clear step-by-step walkthrough with diagrams of how orders reach the ledger in this codebase", "should_trigger": true, "set": "validation", "fixture": "files/order-pipeline"},
+  {"query": "Explain what this billing and webhook subsystem actually does at runtime and what gotchas I should watch out for before editing", "should_trigger": true, "set": "validation", "fixture": "files/billing-layout"},
+  {"query": "Review this PR diff for bugs, regressions, and security issues before I merge", "should_trigger": false, "set": "train", "fixture": "files/order-pipeline"},
+  {"query": "Checkout crashes with TypeError when coupon is None — find the root cause and fix it", "should_trigger": false, "set": "train"},
+  {"query": "Refactor billing/invoices.py into separate invoice and payment modules and break the import cycle", "should_trigger": false, "set": "train", "fixture": "files/billing-layout"},
+  {"query": "My idea for an offline sync engine is still vague — teach me the expert vocabulary and neighboring fields for it", "should_trigger": false, "set": "train"},
+  {"query": "Review docs/rfcs/009-sharding.md against our current repo and tell me if we should approve it", "should_trigger": false, "set": "train"},
+  {"query": "Write an ADR recording our decision to migrate from Kafka to NATS JetStream", "should_trigger": false, "set": "train"},
+  {"query": "Profile the CSV export endpoint and cut its p95 latency in half", "should_trigger": false, "set": "validation"},
+  {"query": "Add regression tests for the leap-year bug in invoices/due.py", "should_trigger": false, "set": "validation"},
+  {"query": "Should we choose SQLite or DuckDB for local analytics in our CLI tool?", "should_trigger": false, "set": "validation"},
+  {"query": "Audit our AGENTS.md and convert the checkable rules into lints and tests", "should_trigger": false, "set": "validation"}
+]

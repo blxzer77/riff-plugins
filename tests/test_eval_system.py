@@ -250,6 +250,162 @@ class AntigravityAdapterTest(unittest.TestCase):
             skill_loads("bash", {"command": "ls .agents/skills/writing-tests/SKILL.md && find . -name SKILL.md"}),
             set(),
         )
+        # Codex-style `/bin/bash -lc '...'` wrapped shell commands
+        self.assertEqual(
+            skill_loads("command_execution", "/bin/bash -lc 'cat .agents/skills/debugging-failures/SKILL.md'"),
+            {"debugging-failures"},
+        )
+        self.assertEqual(
+            skill_loads("command_execution", "/bin/bash -lc 'ls .agents/skills/debugging-failures/SKILL.md'"),
+            set(),
+        )
+
+    def test_codex_adapter_isolated_home_and_unshare_symlink_dereference(self):
+        fake_host = self.tmp / "fake-codex-host"
+        codex_dir = fake_host / ".codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "auth.json").write_text('{"token":"dummy"}', encoding="utf-8")
+        (codex_dir / "config.toml").write_text('model = "should-not-copy"\n', encoding="utf-8")
+        (codex_dir / "AGENTS.md").write_text("HOST RULES MUST NOT LEAK\n", encoding="utf-8")
+
+        cx = CodexAdapter(home=str(fake_host))
+        with sandbox(self.tmp / "cx-runs") as workdir:
+            env = cx.run_env(workdir)
+            iso_codex = Path(env["CODEX_HOME"])
+            self.assertEqual(iso_codex, Path(env["HOME"]) / ".codex")
+            self.assertTrue((iso_codex / "auth.json").is_file())
+            self.assertEqual((iso_codex / "auth.json").stat().st_mode & 0o777, 0o600)
+            self.assertFalse((iso_codex / "config.toml").exists())
+            self.assertFalse((iso_codex / "AGENTS.md").exists())
+            argv, stdin_text = cx.command("hi", workdir, "o3")
+            self.assertIn("--ignore-user-config", argv)
+            self.assertIn("--ignore-rules", argv)
+            self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
+            self.assertEqual(stdin_text, "hi")
+
+        cx_out = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "/bin/bash -lc 'cat .agents/skills/debugging-failures/SKILL.md'"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 30}}),
+        ])
+        xr = cx.parse(cx_out, self.tmp)
+        self.assertEqual(xr.read_skill, {"debugging-failures"})
+        self.assertEqual(xr.uncached_input_tokens, 600)
+        self.assertEqual(xr.cache_read_tokens, 1200)
+        self.assertEqual(xr.cache_write_tokens, 200)
+        self.assertEqual(xr.thinking_tokens, 30)
+
+        # Glob reads (`cat .agents/skills/*/SKILL.md`) expand to installed skill names and never emit `*`
+        glob_wd = self.tmp / "glob-wd"
+        for sname in ("debugging-failures", "verifying-changes"):
+            sd = glob_wd / ".agents" / "skills" / sname
+            sd.mkdir(parents=True)
+            (sd / "SKILL.md").write_text("---\nname: " + sname + "\n---\n", encoding="utf-8")
+        cx_glob_out = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "/bin/bash -lc 'cat .agents/skills/*/SKILL.md'"},
+        })
+        self.assertEqual(cx.parse(cx_glob_out, glob_wd).read_skill, {"debugging-failures", "verifying-changes"})
+        self.assertEqual(cx.parse(cx_glob_out, self.tmp / "empty-wd").read_skill, set())
+        cx_brace_out = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": '/bin/bash -lc "cat .agents/skills/{debugging-failures,writing-tests,verifying-changes}/SKILL.md"'},
+        })
+        self.assertEqual(
+            cx.parse(cx_brace_out, glob_wd).read_skill,
+            {"debugging-failures", "writing-tests", "verifying-changes"},
+        )
+        # Codex error events carry a string `message`; escape scanning must not crash on them.
+        cx_err_lines = [
+            json.dumps({"type": "error", "message": "stream disconnected before completion"}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}),
+        ]
+        self.assertEqual(scan_transcript_escapes(cx_err_lines, glob_wd, confinement="unshare"), [])
+
+        if unshare_available():
+            from sandbox import wrap_confined
+            real_dir = self.tmp / "pkg" / "bin"
+            link_dir = self.tmp / "local" / "bin"
+            real_dir.mkdir(parents=True)
+            link_dir.mkdir(parents=True)
+            real_exe = real_dir / "mytool"
+            real_exe.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            real_exe.chmod(0o755)
+            link_exe = link_dir / "mytool"
+            link_exe.symlink_to(real_exe)
+            with sandbox(self.tmp / "sym-runs") as workdir:
+                env = dict(os.environ, HOME=str(workdir.parent / "u-home"))
+                wrapped, _, cenv = wrap_confined([str(link_exe)], workdir, env)
+                proc = subprocess.run(wrapped, cwd=workdir, env=cenv, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "ok")
+
+    def test_codex_adapter_stages_sanitized_custom_providers_and_profiles(self):
+        fake_host = self.tmp / "fake-codex-tf"
+        codex_dir = fake_host / ".codex"
+        codex_dir.mkdir(parents=True)
+        fake_key = fake_host / "provider.key"
+        fake_key.write_text("dummy-provider-token\n", encoding="utf-8")
+        (codex_dir / "auth.json").write_text('{"token":"dummy"}', encoding="utf-8")
+        (codex_dir / "AGENTS.md").write_text("HOST RULES MUST NOT LEAK\n", encoding="utf-8")
+        (codex_dir / "config.toml").write_text(
+            'model_reasoning_effort = "high"\n\n'
+            '[model_providers.tokenflow]\n'
+            'name = "Tokenflow"\n'
+            'base_url = "https://api.example.invalid/v1"\n'
+            'wire_api = "responses"\n\n'
+            '[model_providers.tokenflow.auth]\n'
+            'command = "cat"\n'
+            f'args = ["{fake_key}"]\n\n'
+            '[mcp_servers.leaked]\n'
+            'command = "should-not-copy"\n\n'
+            '[plugins."riff@riff-plugins"]\n'
+            'enabled = true\n',
+            encoding="utf-8",
+        )
+        (codex_dir / "tf-astra.config.toml").write_text(
+            'model_provider = "tokenflow"\n'
+            'model = "gpt-6.3-astra"\n'
+            'model_catalog_json = "/host/secret/catalog.json"\n',
+            encoding="utf-8",
+        )
+
+        cx = CodexAdapter(home=str(fake_host))
+        with sandbox(self.tmp / "cx-tf-runs") as workdir:
+            env = cx.run_env(workdir)
+            iso_codex = Path(env["CODEX_HOME"])
+            cfg_text = (iso_codex / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[model_providers.tokenflow]", cfg_text)
+            self.assertIn('base_url = "https://api.example.invalid/v1"', cfg_text)
+            self.assertIn('$CODEX_HOME/.provider-auth-tokenflow', cfg_text)
+            self.assertNotIn(str(fake_key), cfg_text)
+            self.assertNotIn("mcp_servers", cfg_text)
+            self.assertNotIn("plugins", cfg_text)
+            self.assertFalse((iso_codex / "AGENTS.md").exists())
+            staged_key = iso_codex / ".provider-auth-tokenflow"
+            self.assertTrue(staged_key.is_file())
+            self.assertEqual(staged_key.stat().st_mode & 0o777, 0o600)
+
+            prof_text = (iso_codex / "tf-astra.config.toml").read_text(encoding="utf-8")
+            self.assertIn('model = "gpt-6.3-astra"', prof_text)
+            self.assertIn('model_provider = "tokenflow"', prof_text)
+            self.assertNotIn("model_catalog_json", prof_text)
+
+            argv_prof, _ = cx.command("hi", workdir, "tf-astra")
+            self.assertNotIn("--ignore-user-config", argv_prof)
+            self.assertIn("--ignore-rules", argv_prof)
+            self.assertIn("-p", argv_prof)
+            self.assertIn("tf-astra", argv_prof)
+
+            argv_prov, _ = cx.command("hi", workdir, "tokenflow/gpt-6.3-astra")
+            self.assertNotIn("--ignore-user-config", argv_prov)
+            self.assertIn("model_provider=tokenflow", argv_prov)
+            self.assertIn("gpt-6.3-astra", argv_prov)
+
+            argv_default, _ = cx.command("hi", workdir, "o3")
+            self.assertIn("--ignore-user-config", argv_default)
+            self.assertIn("-m", argv_default)
+            self.assertIn("o3", argv_default)
 
     def test_optional_global_prompt_injection_and_safe_toolless_complete(self):
         cand_prompt = self.tmp / "candidate.md"
@@ -650,9 +806,12 @@ class AggregatePassPowKAndCompareTest(unittest.TestCase):
         self.assertEqual(st["pareto_dominance"], "dominated")
         self.assertEqual(st["delta_effective_cost_tokens"], 500.0)
         self.assertEqual(len(st["holm_corrected_p_values"]), 1)
+        self.assertEqual(st["responsive_summary"]["responsive_count"], 1)
+        self.assertEqual(st["responsive_summary"]["total_paired"], 1)
         md = render_comparison_markdown(diff)
         self.assertIn("REGRESSION DETECTED", md)
         self.assertIn("Small-Sample Warning", md)
+        self.assertIn("Responsive Units", md)
 
         # CLI --fail-on-regression must exit 1
         proc = subprocess.run(
@@ -661,6 +820,62 @@ class AggregatePassPowKAndCompareTest(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(proc.returncode, 1)
+
+    def test_aggregate_reports_stop_reasons_and_floor_dilution(self):
+        it_dir = self.tmp / "iteration-3"
+        it_dir.mkdir()
+        (it_dir / "run_config.json").write_text(json.dumps({
+            "skill_name": "demo", "agent": "antigravity", "model": "gemini-4-neon-high",
+        }), encoding="utf-8")
+
+        def write_case(ev_name: str, cfg: str, idx: int, *, pr: float | None = None,
+                       error: str | None = None):
+            rdir = it_dir / f"eval-{ev_name}" / cfg / f"run-{idx}"
+            rdir.mkdir(parents=True)
+            timing = {
+                "total_tokens": 1000, "duration_ms": 1000, "agent": "antigravity",
+                "model": "gemini-4-neon-high", "configuration": cfg,
+                "exit_code": 1 if error else 0,
+                "treatment_status": "baseline" if cfg == "without_skill" else "treated",
+                "contaminated": False,
+            }
+            if error:
+                timing["error"] = error
+            (rdir / "timing.json").write_text(json.dumps(timing), encoding="utf-8")
+            if pr is not None:
+                (rdir / "grading.json").write_text(json.dumps({
+                    "status": "valid",
+                    "assertion_results": [{"id": "a1", "text": "c1", "passed": pr >= 1.0, "method": "script"}],
+                    "summary": {"passed": 1 if pr >= 1.0 else 0, "failed": 0 if pr >= 1.0 else 1,
+                                "total": 1, "pass_rate": pr},
+                }), encoding="utf-8")
+
+        # eval-floor: 0 in both arms (floor-tied), plus 1 context_limit error on with_skill
+        write_case("floor", "with_skill", 1, pr=0.0)
+        write_case("floor", "with_skill", 2, error="HTTP 400 maximum context length reached")
+        write_case("floor", "without_skill", 1, pr=0.0)
+        # eval-live: responsive (0 -> 1), plus 1 turn_limit error on without_skill
+        write_case("live", "with_skill", 1, pr=1.0)
+        write_case("live", "without_skill", 1, pr=0.0)
+        write_case("live", "without_skill", 2, error="Stopped at max_turns limit")
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(EVAL_SCRIPTS / "aggregate.py"), "--iteration", str(it_dir)],
+            capture_output=True, text=True, check=True,
+        )
+        bench = json.loads((it_dir / "benchmark.json").read_text(encoding="utf-8"))
+        rs = bench["run_summary"]
+        self.assertEqual(rs["with_skill"]["stop_reasons"]["context_limit"], 1)
+        self.assertEqual(rs["with_skill"]["stop_reasons"]["completed"], 2)
+        self.assertEqual(rs["without_skill"]["stop_reasons"]["turn_limit"], 1)
+        rsum = rs["delta"]["responsive_summary"]
+        self.assertEqual(rsum["total_paired"], 2)
+        self.assertEqual(rsum["responsive_count"], 1)
+        self.assertEqual(rsum["floor_tied_count"], 1)
+        self.assertAlmostEqual(rsum["pooled_delta"], 0.5, places=4)
+        self.assertAlmostEqual(rsum["responsive_delta"], 1.0, places=4)
+        self.assertIn("stop_reasons", proc.stdout)
+        self.assertIn("Responsive evals", proc.stdout)
 
 
 class WorkbenchCatalogAndCaptureTest(unittest.TestCase):

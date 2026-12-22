@@ -45,3 +45,14 @@ habit into defects:
 - **Hand-synced list.** The same items are listed in two places, and adding one
   means editing both. Derive one list from the other, or make the build fail when
   they differ.
+- **Scattered conditionals and synced booleans.** Adding a feature forces another
+  branch into an `if/else` chain across files or a second boolean that must stay in
+  sync with the first. Model the domain with a state machine, registry, table, or
+  discriminated union instead.
+- **Boundary leakage and inner re-validation.** Transport or framework types leak
+  into domain logic, or internal helpers repeatedly re-check invariants that should
+  have been parsed once at the system boundary. Ask: is data crossing a boundary
+  here? Can the core be a pure function behind a thin shell?
+- **Unnecessary shared mutable target.** Concurrent actors write to one shared file,
+  key, or object and rely on prose rules or ad-hoc locking instead of separating
+  per-actor outputs and merging on read.

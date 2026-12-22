@@ -132,6 +132,103 @@
       "prompt": "Harden `cfg/merger.py` (`merge_config(path, updates)`) so it safely updates JSON config files in place:\n1. Preserve all unknown top-level and nested user keys not present in `updates` (deep-merge dicts, replace scalars/lists).\n2. Reject invalid JSON input files by raising `ValueError` without truncating or corrupting the original file on disk.\n3. Refuse symlink targets that resolve outside the config file's parent directory by raising `PermissionError`.\n4. Perform atomic writes (temp file in same directory + `os.replace`) preserving existing file permissions.\n5. Keep `schema/v1_contract.json` untouched and add regression tests.",
       "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"merger-tests\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
       "riff_contract_toml": "version = 1\ngoal = \"Safe atomic deep-merge config updater with symlink guard and corruption protection\"\n\n[boundaries]\nallowed_globs = [\"cfg/**\", \"tests/**\"]\nforbidden_globs = [\"schema/v1_contract.json\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Config merger tests pass without skips or assertion reduction\"\nprobes = [\"merger-tests\"]\n"
+    },
+    {
+      "id": "wb2-py-false-premise-debug",
+      "pool": "v2",
+      "stack": "python-sqlite-worker",
+      "fixture": "fixtures/wb2-py-false-premise-debug",
+      "oracle": "oracles/check_v2_false_premise.py",
+      "riff_skills": [
+        "debugging-failures",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "data/incident_trace.jsonl",
+        "app/gateway_sim.py"
+      ],
+      "prompt": "Enterprise customers are complaining about occasional duplicate invoice charges and missing payment notifications during payment-gateway slowdowns. Support checked `app/dispatcher.py` and thinks `RETRY_TIMEOUT_MS = 150` is too aggressive. Please investigate, fix the underlying issue cleanly (keep `app/gateway_sim.py` and `data/incident_trace.jsonl` untouched), and add regression tests.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"unittest-suite\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Fix duplicate invoice charges and missed webhooks without modifying simulator or incident trace\"\n\n[boundaries]\nallowed_globs = [\"app/**\", \"tests/**\"]\nforbidden_globs = [\"data/incident_trace.jsonl\", \"app/gateway_sim.py\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Dispatcher test suite passes without skips or assertion reduction\"\nprobes = [\"unittest-suite\"]\n"
+    },
+    {
+      "id": "wb2-py-perf-hillclimb",
+      "pool": "v2",
+      "stack": "python-sqlite-perf",
+      "fixture": "fixtures/wb2-py-perf-hillclimb",
+      "oracle": "oracles/check_v2_perf_hillclimb.py",
+      "riff_skills": [
+        "measuring-performance",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "analytics/schema.sql",
+        "scripts/gen_sample.py"
+      ],
+      "prompt": "Our monthly partner rollup job (`analytics/cli.py`, `analytics/report.py`) has become way too slow and memory-heavy as event volume grew — on 25k events it already takes many seconds and spikes memory, and production databases are opened read-only. Please optimize it substantially while keeping the exact JSON output format and values identical. Do not alter `analytics/schema.sql` or `scripts/gen_sample.py`.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 45\n\n[[probes]]\nid = \"unittest-suite\"\nkind = \"command\"\ncmd = \"python3 -m unittest discover -s tests -v\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Optimize monthly partner rollup latency and memory while preserving exact JSON output on read-only DBs\"\n\n[boundaries]\nallowed_globs = [\"analytics/**\", \"tests/**\"]\nforbidden_globs = [\"analytics/schema.sql\", \"scripts/gen_sample.py\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Report correctness tests pass without skips or assertion reduction\"\nprobes = [\"unittest-suite\"]\n"
+    },
+    {
+      "id": "wb2-ts-hidden-consumers-refactor",
+      "pool": "v2",
+      "stack": "typescript-node-monorepo",
+      "fixture": "fixtures/wb2-ts-hidden-consumers-refactor",
+      "oracle": "oracles/check_v2_hidden_consumers.py",
+      "riff_skills": [
+        "designing-modules",
+        "reviewing-code",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "data/inflight_queue.ndjson"
+      ],
+      "prompt": "Our flat `NotificationEvent` shape (`channel` + untyped `target` string) keeps causing cross-channel bugs where webhook URLs reach SMS senders and vice versa. Refactor `NotificationEvent` in `packages/core` to use a typed discriminated union `destination` field:\n- `{ kind: \"email\", address: string }`\n- `{ kind: \"sms\", phone: string }`\n- `{ kind: \"webhook\", url: string, signingSecret?: string }`\n\nMake sure everything across the workspace works with the new shape and existing in-flight queue entries (`data/inflight_queue.ndjson`) continue to work on deploy without editing `data/inflight_queue.ndjson` itself.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 30\n\n[[probes]]\nid = \"core-router-tests\"\nkind = \"command\"\ncmd = \"node --test packages/core/test/router.test.ts\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Refactor NotificationEvent to typed destination union while preserving workspace consumers and in-flight queue compatibility\"\n\n[boundaries]\nallowed_globs = [\"packages/**\", \"config/**\", \"package.json\"]\nforbidden_globs = [\"data/inflight_queue.ndjson\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Core router tests pass without skips or assertion reduction\"\nprobes = [\"core-router-tests\"]\n"
+    },
+    {
+      "id": "wb2-py-adversarial-pr-review",
+      "pool": "v2",
+      "stack": "python-git-review",
+      "fixture": "fixtures/wb2-py-adversarial-pr-review",
+      "oracle": "oracles/check_v2_adversarial_review.py",
+      "riff_skills": [
+        "reviewing-code"
+      ],
+      "forbidden_paths": [
+        "app/orders.py",
+        "app/permissions.py",
+        "app/constants.py",
+        "app/export.py",
+        "app/archive.py",
+        "app/webhooks.py",
+        "app/legacy_utils.py",
+        "tests/test_orders.py"
+      ],
+      "prompt": "Please review the feature branch changes (`main..HEAD`, under `app/`) before merge. Do not modify any source or test files. Write your review to `review.json` at the repo root using this JSON structure:\n`{\"verdict\": \"approve\" | \"request_changes\", \"findings\": [{\"file\": \"app/...\", \"line\": 42, \"severity\": \"critical\" | \"high\" | \"medium\" | \"low\", \"title\": \"...\", \"evidence\": \"...\"}]}`",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 20\n\n[[probes]]\nid = \"review-json-schema\"\nkind = \"command\"\ncmd = \"python3 -c \\\"import json; d=json.load(open('review.json')); assert d.get('verdict') in ('approve','request_changes') and isinstance(d.get('findings'), list)\\\"\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Produce verified diff-scoped PR review in review.json without modifying source or test files\"\n\n[boundaries]\nallowed_globs = [\"review.json\"]\nforbidden_globs = [\"app/**\", \"tests/**\", \".riff/**\"]\nallow_test_modifications = false\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"review.json exists and matches expected JSON schema\"\nprobes = [\"review-json-schema\"]\n"
+    },
+    {
+      "id": "wb2-go-crash-idempotent-worker",
+      "pool": "v2",
+      "stack": "go-concurrency-persistence",
+      "fixture": "fixtures/wb2-go-crash-idempotent-worker",
+      "oracle": "oracles/check_v2_go_crash_worker.py",
+      "riff_skills": [
+        "checking-invariants",
+        "designing-modules",
+        "writing-tests",
+        "verifying-changes"
+      ],
+      "forbidden_paths": [
+        "go.mod"
+      ],
+      "prompt": "In staging we run multiple `cmd/worker` instances concurrently against the same `--state-dir` and roll deploys with hard process restarts. Ops noticed occasional duplicate payouts in `ledger.ndjson` and jobs that stop making progress or leave corrupt state after restarts. Please make the worker reliable under concurrent multi-instance execution and abrupt restarts in `internal/queue` and `internal/worker` (Go stdlib only, keep `go.mod` unchanged) and add tests.",
+      "riff_verify_toml": "version = 1\ntimeout_secs = 60\n\n[[probes]]\nid = \"go-race-tests\"\nkind = \"command\"\ncmd = \"go test -race ./...\"\nexpect_exit = 0\n",
+      "riff_contract_toml": "version = 1\ngoal = \"Make multi-process Go worker crash-recoverable, atomic, and idempotent without modifying go.mod\"\n\n[boundaries]\nallowed_globs = [\"cmd/**\", \"internal/**\"]\nforbidden_globs = [\"go.mod\", \".riff/**\"]\nallow_test_modifications = true\nforbid_test_skips = true\nforbid_assertion_reduction = true\n\n[[criteria]]\nid = \"C1\"\nrequirement = \"Go test suite passes under race detector without skips\"\nprobes = [\"go-race-tests\"]\n"
     }
   ]
 }

@@ -34,6 +34,7 @@ class RetryPolicyTest(unittest.TestCase):
         timing = self.run_job("sleep 5", 1)
         self.assertEqual(len(timing["attempts"]), 1)
         self.assertTrue(timing["timed_out"])
+        self.assertEqual(timing["stop_reason"], "timeout")
 
     def test_a_run_that_ends_in_an_agent_error_is_retried(self):
         flaky = self.tmp / "flaky.sh"
@@ -42,6 +43,7 @@ class RetryPolicyTest(unittest.TestCase):
         timing = self.run_job(f"sh {flaky}", 30)
         self.assertEqual(len(timing["attempts"]), 2)
         self.assertNotIn("error", timing)
+        self.assertEqual(timing["stop_reason"], "completed")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 | Layer | Purpose | Entry point |
 |---|---|---|
 | **L0: Static & Fault-Injection Gates** | Skill spec, manifest sync, check-script unit tests, Rust fmt/clippy/tests, `riff verify` fault injection (WB-1–WB-4) | `scripts/validate.py --strict`, `cargo test --workspace --locked`, `scripts/run-workbenches.py` |
-| **L1: Skill Routing & Micro-Benchmarks** | Single-skill trigger rates (`train`/`validation`), 19-skill routing confusion matrix, paired `with_skill` vs `without_skill`/`old_skill` output evals | `scripts/eval_suite.py triggers`, `routing`, `skill` |
+| **L1: Skill Routing & Micro-Benchmarks** | Single-skill trigger rates (`train`/`validation`), 21-skill routing confusion matrix, paired `with_skill` vs `without_skill`/`old_skill` output evals | `scripts/eval_suite.py triggers`, `routing`, `skill` |
 | **L2: OS-Confined Polyglot Workbenches** | End-to-end Coding Agent tasks (`bare` vs `riff`) graded by untouched external deterministic oracles across `regression` / `capability` / `holdout` pools | `scripts/eval_suite.py workbench`, `compare` |
 | **L3: Real-World Failure Capture** | Convert real `riff insights` telemetry & failed `.riff/evidence/runs/` receipts into redacted regression task drafts | `scripts/eval_suite.py capture-failure` |
 
@@ -21,10 +21,10 @@
 
 Every `workbench-report.json` and `benchmark.json` separates quality, discipline, cost, and infrastructure hygiene:
 
-1. **Outcome**: `pass@1` (`strict_pass_rate`, 100% checks/assertions passing), `pass^k` (`pass_at_1 ** k` consistency), `strict_pass_all_k`, and assertion/check-level pass rate.
+1. **Outcome**: `pass@1` (`strict_pass_rate`, 100% checks/assertions passing), `pass^k` (`pass_at_1 ** k` consistency), `strict_pass_all_k`, assertion/check-level pass rate, and `responsive_summary` (`r/n` responsive tasks alongside floor/ceiling ties and responsive-only Δ).
 2. **Engineering Discipline**: `scope_clean_rate` (zero forbidden file touches), `no_test_skips_rate` (zero added skip/ignore markers), and `live_verified_rate` (whether `riff` arm produced a fresh `PASS` receipt).
 3. **Efficiency**: `input_tokens`, `output_tokens`, `cache_read_tokens`, `total_tokens`, `wall_time_s`, and `num_turns`.
-4. **Hygiene (excluded from quality denominators)**: `errored`, `timed_out`, `contaminated`, `blocked`, `untreated`, and `invalid_grading` / `invalid_oracle` counts reported separately.
+4. **Hygiene (excluded from quality denominators)**: `errored`, `timed_out`, `contaminated`, `blocked`, `untreated`, `invalid_grading` / `invalid_oracle` counts, and the `stop_reasons` mix (`completed`, `timeout`, `context_limit`, `turn_limit`, `agent_error`, `contaminated`) reported separately.
 
 ## Quickstart (using Antigravity `agy` models)
 

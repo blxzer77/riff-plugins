@@ -3,96 +3,52 @@ name: checking-invariants
 description: Checks invariants via TLA+ or state search. Use when races, retries, leases, state machines, or protocols must hold, asked if X can happen, or model checks fail. Not for routine tests.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-05"
+  verified-on: "2026-12-22"
 ---
 
 # Checking invariants
 
-A test checks the cases someone thought of. Bugs in concurrent, retried or
-event-driven code live in the orderings nobody thought of. Checking every case
-within a bound finds them: every interleaving of a small model, every sequence of
-events up to a depth, every input in a range. The result is either a
-counterexample you can replay or a pass whose bounds you can state.
+Bugs in concurrent, retried, or event-driven code hide in interleavings no example
+test thought of. Checking every reachable case within explicit bounds either
+produces a replayable counterexample or a pass with stated bounds.
 
 ## Workflow
 
-- [ ] **State the promise.** Write it once in the words of the person who relies on
-      it ("a job never runs on two workers at once") and once as a predicate: a
-      **state invariant** if it must hold in every reachable state, or a
-      **transition predicate** if it only constrains when an action may fire. Name
-      the bad state or bad transition exactly. Never weaken the promise to make a
-      check pass.
-- [ ] **Pick the cheapest tool that answers the question.** If the repository
-      already has a model or a checker, use and extend it.
-
-      | Question | Tool |
-      |---|---|
-      | Can the steps of several actors (workers, retries, UI and background) interleave badly? Is a design safe before it is built? | A small state-space check: TLA+ with TLC when Java 11+ and `tla2tools.jar` are available (or installable), or a bounded BFS enumerator in the project's language |
-      | Can some sequence of events or calls break the real code? | Enumerate every sequence up to a depth against the code, or a stateful property-based test |
-      | Does it hold for every input? | Generated inputs against the real code; exhaustive for small domains |
-      | Must it hold at every size? | A proof; say that a bounded check is not one |
-
-      When considering TLC, run `scripts/tlc.py` from this skill's directory
-      (`<skill-dir>/scripts/tlc.py check`) first. If Java 11+ is present and
-      only `tla2tools.jar` is missing, install the pinned SHA-256 verified jar
-      with `python3 <skill-dir>/scripts/tlc.py install` (ask first if network
-      downloads require confirmation). If Java 11+ or network access is
-      unavailable—or when checking real-code sequences directly—use a bounded
-      state-space enumerator in the project's language (`references/state-enumeration.md`)
-      rather than falling back to prose reasoning alone. If the repository already
-      keeps a `.tla` model and TLC cannot run locally, report that clearly, give
-      the setup command, and still check the code and core interleavings
-      mechanically.
-
-- [ ] **Make the model true to the code or the design.** One action is one atomic
-      step: one store call, one message, one method. Two calls modeled as one action
-      hide the race. Name actions after the code and point each at its file and
-      function. Give the environment its full freedom: any actor at any time, crashes,
-      expiry, retries, duplicate delivery. Keep constants small (two workers, two
-      jobs) and bound anything unbounded.
-- [ ] **See the check fail.** Run it on a variant you know is broken, or on the
-      current code when you suspect a bug. A check never seen failing proves nothing.
-- [ ] **Replay each counterexample on the real code**, step by step, as a test. If
-      a step cannot happen in the code, the model is wrong: fix it and say what was
-      wrong. If every step can happen, it is a bug. For a design not built yet, give
-      the interleaving in the design's own terms.
-- [ ] **Fix, then update the model from the code.** Change the code, then make the
-      model describe the fixed code, then rerun. Do not shape the model by what makes
-      it pass. Change the promise only when it changed on purpose, and cite the
-      evidence (a spec, a ticket, the owner's words).
-- [ ] **Leave it runnable.** One command, a pinned tool version, a run short enough
-      to repeat on every relevant change. Record which code each check covers and
-      the commit it was last confirmed against, so later edits show when it needs
-      another look.
-
-## Running TLC
-
-TLC ships in `tla2tools.jar` (GitHub `tlaplus/tlaplus` releases; pinned v1.7.4
-here) and needs Java 11 or later. Run `scripts/tlc.py` from this skill's
-directory (`<skill-dir>`) to check availability before writing a TLA+ model, and
-read `references/tla-quickstart.md` only when writing or editing one.
-
-```sh
-python3 <skill-dir>/scripts/tlc.py check                    # check Java 11+ and tla2tools.jar
-python3 <skill-dir>/scripts/tlc.py install                  # download & SHA-256 verify v1.7.4 into user cache
-python3 <skill-dir>/scripts/tlc.py run path/to/Spec.tla     # runs TLC in a temp -metadir (no stray states/)
-TLA2TOOLS="$(python3 <skill-dir>/scripts/tlc.py path)" ...  # feed existing repo check scripts
-```
-
-Direct invocation (for CI or project scripts):
-
-```sh
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -cleanup -config Spec.cfg Spec
-```
-
-- TLC stops at the first broken invariant. To learn about the others, remove it
-  from the config and run again.
-- A state with no next step is reported as a deadlock. For legitimate end states,
-  add an action that leaves everything unchanged there, or pass `-deadlock`
-  (via `-- -deadlock` with `<skill-dir>/scripts/tlc.py run`) to skip the
-  deadlock check.
-- Write `Next` as a disjunction of named actions, so the trace names each step.
-- `-workers 1` keeps runs and traces repeatable.
+- [ ] **State the promise.** Write it once in domain terms ("a job never runs on
+      two workers at once") and once as a predicate: a **state invariant** (holds
+      in every reachable state) or a **transition predicate** (constrains when an
+      action may fire). Name the exact bad state or transition; never weaken the
+      promise to pass.
+- [ ] **Pick the cheapest mechanical tool.** Extend an existing repo model/checker
+      first. Otherwise match the question:
+      - *Small single-service component whose real code can run directly:* check
+        invariants against the real code first (race detector, multi-process/crash
+        harness, or bounded stateful sequence test in the repo's runner).
+      - *Pre-implementation design, multi-service protocol, or repo with `.tla`
+        specs:* use TLA+/TLC (`python3 <skill-dir>/scripts/tlc.py check`, or
+        `install` if only `tla2tools.jar` is missing, asking first if downloads
+        need confirmation). If `.tla` exists and TLC cannot run locally, report
+        that with the setup command and still check core interleavings mechanically.
+      - *No TLC / code-level interleavings:* write a bounded BFS/DFS enumerator
+        (`references/state-enumeration.md`) rather than prose reasoning alone.
+      - *Input-domain or unbounded claims:* exhaustive/property tests over small
+        domains; for every size, state plainly that a bounded check is not a proof.
+- [ ] **Make the model true to the code or design.** One action = one atomic step
+      (one store call, message, or method); merging two calls hides races. Name
+      actions after `file:function`, grant full environment freedom (any actor at
+      any time, crashes, expiry, retries, duplicates), keep constants small (two
+      workers, two jobs), and bound counters.
+- [ ] **See the check fail.** Run on a known-broken variant or current suspect
+      code; a check never seen failing proves nothing.
+- [ ] **Replay each counterexample on real code** step by step as a test. If a
+      step is impossible in code, fix the model and explain why; if every step
+      can happen, it is a real bug. For unbuilt designs, give the interleaving in
+      the design's own terms.
+- [ ] **Fix code, then update model from code.** Edit code first, sync the model
+      to the fixed code, and rerun; never shape the model to pass. Change the
+      promise only with explicit evidence (spec, ticket, owner).
+- [ ] **Leave it runnable.** One command, pinned tool version, fast enough to
+      rerun; record covered files and last-confirmed commit.
 
 ## Report
 
@@ -108,29 +64,32 @@ Rerun: <one command>
 
 ## Gotchas
 
-- A pass covers the model and the bounds, not the system.
-- A red model check in CI is a finding. Do not delete the invariant, drop the
-  action, or add a constraint to get green; fix the code or show the model wrong.
-- After a change, a check that passes at once may have lost the ability to fail.
-  Break the new code on purpose and confirm it is caught.
-- Turning a transition rule into a state invariant makes the checker pass by
-  forbidding valid later steps; check both that bad transitions are rejected and
-  that valid operations after the guarded step remain enabled.
-- Check safety ("nothing bad happens") first. Liveness ("something good eventually
-  happens") needs fairness assumptions and is easy to state wrongly.
-- Example-based tests written after the fact pin the bugs you found; keep the
-  systematic check too, so the next ordering is caught.
-- In a custom BFS/DFS enumerator, deduplicate only on the full model state
-  (shared state plus every actor's step counter and local variables); pruning on
-  a partial key silently drops counterexamples.
-- Run fault-free interleavings before turning on pauses, crashes, or lease
-  expiry: BFS stops at the shortest counterexample, so a short expiry trace can
-  hide a pure concurrency / TOCTOU race that fails even with no faults.
+- A pass covers only the model and bounds, not the whole system.
+- A red CI model check is a real finding: never delete the invariant, drop an
+  action, or add a constraint to get green—fix the code or prove the model wrong.
+- After a change, break the fixed code once to confirm the check still fails.
+- Encoding a transition rule as a state invariant can pass by forbidding valid
+  later steps; verify both bad transitions are rejected and valid next steps stay
+  enabled.
+- Check safety ("nothing bad happens") before liveness ("something good happens",
+  which needs fairness assumptions).
+- Keep the systematic check alongside example tests so new orderings stay caught.
+- In custom BFS/DFS, deduplicate on the **full** model state (shared state +
+  every actor's PC and locals); partial keys silently drop counterexamples.
+- Run fault-free interleavings before adding pauses, crashes, or lease expiry so
+  a short expiry trace cannot hide a pure concurrency/TOCTOU race.
+- Preserve verification soundness in summaries/diagrams: never hide failing,
+  skipped, or unchecked rules as passing.
+- Keep the verification trust boundary outside untrusted code under test.
 
 ## References
 
-- `references/tla-quickstart.md` — read before writing or editing a TLA+ model (skip when using code-level enumeration or stateful tests): a worked two-actor template, config syntax, reading traces.
-- `references/state-enumeration.md` — read when writing a bounded BFS/DFS state-space enumerator or stateful sequence check without TLC (skip when running an existing TLA+/TLC model): worked BFS template, fault layering, negative controls, and full-state deduplication.
-- `scripts/tlc.py` — run (do not read) from `<skill-dir>` when checking, installing, or running TLC; skip when enumerating states in code (Python 3 standard library; takes `--help`).
-- `references/sources.md` — the sources this skill follows.
-- `assets/agents-snippet.md` — copy into the project's agent instruction file when the project keeps models or invariant checks.
+- `references/tla-quickstart.md` — read before writing/editing a TLA+ model or
+  running TLC flags (skip for code-level enumeration or stateful tests).
+- `references/state-enumeration.md` — read when writing a bounded BFS/DFS
+  enumerator or stateful sequence check without TLC (skip for existing `.tla` specs).
+- `scripts/tlc.py` — run (do not read) from `<skill-dir>` for `check`/`install`/`run`/`path`
+  when using TLC (Python 3 stdlib; `--help`); skip when enumerating in code.
+- `references/sources.md` — sources this skill follows.
+- `assets/agents-snippet.md` — copy into the project's agent instruction file when
+  the project keeps models or invariant checks.

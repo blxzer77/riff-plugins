@@ -12,7 +12,10 @@ rules below make invalid runs and treatment status explicit; they are project
 policy, not official statistical guarantees.
 
 Measures whether the skill makes the agent's work better than the same agent
-without it (or than the previous version), and what that costs.
+without it (or than the previous version), and what that costs. Scale the experiment
+to the change: skip full benchmarks for purely mechanical fixes, and before running
+a real comparison, **preregister** the variants, tasks, grading checks, exclusion
+rules, and promote/prune threshold so the bar is not moved after seeing scores.
 
 ## Write cases
 
@@ -23,7 +26,8 @@ eval-file schema documented in this skill's references.
 - Write prompts the way the user actually writes: file paths, backstory, casual
   phrasing in one, precise phrasing in another.
 - Include one edge case: an ambiguous request, a case the skill should decline, or
-  a situation where its default is wrong.
+  a situation where its default is wrong. Add a **negative-control task** when an
+  edit could over-trigger, add friction, or bloat unrelated work.
 - Prefer tasks with checkable artifacts. For code skills, keep a small fixture
   project under `evals/<skill-name>/files/` so the run produces a real diff.
 - Test the behavior the skill exists to cause, in prompts that do not ask for it.
@@ -46,18 +50,24 @@ python3 scripts/run_evals.py --skill <skill-dir> --agent <agent> [--model <m>]
 - Each run gets a fresh sandbox and a clean agent context; the user's global
   instructions and other skills must not load. Read the Agent adapters reference
   before choosing an adapter or interpreting its logs.
-- Use `--runs 3` once assertions exist; single runs are for the first look.
+- Use `--runs 3` once assertions exist; single runs are for the first look. Pilot the
+  baseline once before scaling up repetitions so ceiling (baseline already 100%) and
+  floor (0% across arms) tasks are spotted early rather than diluting the suite.
 - Keep the same prompt, fixture, model, timeout, and permissions for both
   configurations. Confirmation runs should be paired and low-concurrency; report
   the concurrency and retry policy.
+- In multi-arm ablations or leave-one-out studies that compare several variants
+  against one shared baseline cell, noise in that shared baseline shifts every
+  contrast simultaneously; give the shared baseline extra repetitions or verify the
+  ranking without relying on a single low-count control cell.
 - A with-skill run counts as treatment only when its transcript proves the skill was
   loaded. Untreated runs, timeouts, API errors, and invalid grading are reported
   separately and excluded from the skill-effect denominator.
 - Evaluate with every agent and model the skill must serve; behavior differs.
 
-Without a supported agent CLI, run each case by hand as the skill's "Without the
-scripts" section describes: a fresh copy of the files outside any repository and the
-prompt exactly as written; then save the outputs into the same layout and continue.
+Without a supported agent CLI, run each case by hand following the manual-evals
+reference named in `SKILL.md`: a fresh copy of the files outside any repository and
+the prompt exactly as written; then save the outputs into the same layout and continue.
 
 ## Assertions
 
@@ -113,16 +123,28 @@ Then read `benchmark.md` with the Analyzer reference in mind:
 | baseline only | the skill hurts | highest priority |
 | high variance | ambiguity or flakiness | tighten wording, add an example |
 
-Also compare `delta.tokens` and `delta.time_seconds` against `delta.pass_rate`.
+Also compare `delta.tokens` and `delta.time_seconds` against `delta.pass_rate`, and
+inspect two dilution/truncation signals alongside the headline mean:
+
+- **Stop-reason mix (`stop_reasons`)**: read `completed`, `timeout`, `context_limit`,
+  `turn_limit`, `agent_error`, and `contaminated` counts side by side. Extra skill
+  text that adds turns can convert part of its own gain into truncated runs.
+- **Responsive evals (`responsive_summary`)**: check `responsive_count / total_paired`
+  and `responsive_delta` alongside `pooled_delta`. Floor-tied (`0` vs `0`) and
+  ceiling-tied (`1` vs `1`) tasks contribute zero contrast and dilute the pooled
+  effect by `r / n`.
 
 ## Review
 
 Show the user each case: prompt, both outputs, grades. Record one line per case in
 `feedback.json`; empty means no complaint. Specific beats general: "test mocks the
-repository it is supposed to verify" is actionable, "tests are weak" is not.
+repository it is supposed to verify" is actionable, "tests are weak" is not. When
+the task produces human-read prose or judgment, include blinded baseline-vs-variant
+pairs so the user can judge quality directly.
 
-For a holistic A/B judgment, use the Comparator reference with a reviewer that has
-not seen the skill.
+For a holistic A/B judgment, use the Comparator reference with a reviewer (ideally
+from another model family) that has not seen the skill, running swapped-order passes
+and checking for verbosity bias.
 
 ## Iterate
 

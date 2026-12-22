@@ -1,7 +1,31 @@
 # TLA+ quickstart
 
+Contents: [Running TLC](#running-tlc) · [A worked template](#a-worked-template) · [Patterns](#patterns) · [Config file](#config-file) · [Reading the output](#reading-the-output)
+
 Enough TLA+ to model a few actors and check a safety property with TLC. Verified
 with TLC from `tla2tools.jar` v1.7.4 on Java 25, 2026-11-17.
+
+## Running TLC
+
+TLC ships in `tla2tools.jar` (GitHub `tlaplus/tlaplus` releases; pinned v1.7.4)
+and needs Java 11+. Use the bundled helper script from `<skill-dir>` or invoke
+TLC directly in CI:
+
+```sh
+python3 <skill-dir>/scripts/tlc.py check                    # check Java 11+ and tla2tools.jar
+python3 <skill-dir>/scripts/tlc.py install                  # download & SHA-256 verify v1.7.4
+python3 <skill-dir>/scripts/tlc.py run path/to/Spec.tla     # temp -metadir (no stray states/)
+TLA2TOOLS="$(python3 <skill-dir>/scripts/tlc.py path)" ...  # feed existing repo check scripts
+
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -cleanup -config Spec.cfg Spec
+```
+
+- TLC stops at the first broken invariant; remove it from the config and rerun to
+  check the rest.
+- A state with no enabled action reports a deadlock; add an explicit `Done`
+  stuttering action or pass `-deadlock` (via `-- -deadlock` with the helper).
+- Write `Next` as a disjunction of named actions so traces name each step.
+- `-workers 1` keeps runs and traces repeatable.
 
 ## A worked template
 

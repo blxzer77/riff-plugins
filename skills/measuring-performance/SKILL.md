@@ -3,7 +3,7 @@ name: measuring-performance
 description: Measures speed and resource claims before/after. Use when speeding up or slimming code, finding slowdowns, checking benchmarks/alerts, or comparing options. Not for load/monitoring.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-21"
 ---
 
 # Measuring performance
@@ -29,9 +29,20 @@ survive someone running them again.
       allocation bloat, I/O or SQL waits (where CPU profilers mislead), or
       compiled/JIT microbenchmarks, read `references/profiling-and-memory.md`;
       skip it for straightforward in-process CPU profiling.
-- [ ] **Change the limiter, and keep behavior identical.** Compare the output of the
-      new code with the old on the same input (byte for byte when it is data). A
-      faster function that returns something different is a different function.
+- [ ] **Change the limiter, and keep behavior identical.** Work down the cheapest
+      optimization ladder in order and stop as soon as an earlier step meets the
+      target: (1) don't do unused work, (2) don't repeat it (cache/dedupe), (3) do
+      less (narrow scope/allocations), (4) do it later (defer/lazy), (5) do it off
+      the critical path (precompute/background), (6) do it concurrently, (7) use a
+      cheaper algorithm or implementation. After removing the top limiter,
+      re-profile once on the real workload before stopping—secondary limiters
+      (unused JSON or field parsing, slow date parsers, leftover allocations)
+      often stay masked behind the first bottleneck and dominate the remaining
+      time. Compare the output of the new code with
+      the old on the same input (byte for byte when it is data). A faster function
+      that returns something different is a different function. For sustained
+      multi-round optimization against a target metric, follow the hillclimbing loop
+      in `references/profiling-and-memory.md`.
 - [ ] **Measure again the same way, more than once.** Repeat each side several times
       (at least five for close calls), alternating old and new, and report the median
       and the range. A difference smaller than the run-to-run spread is no measured
@@ -88,8 +99,9 @@ correctness, or the spread is as large as the effect.
 Skip references that do not apply to the current task.
 
 - `references/profiling-and-memory.md` — read when measuring peak memory or
-  allocations, database/I/O waits, or compiled/JIT microbenchmarks (DCE, warmup,
-  `benchstat`). Skip for straightforward in-process CPU profiling.
+  allocations, database/I/O waits, compiled/JIT microbenchmarks (DCE, warmup,
+  `benchstat`), or running a multi-round hillclimbing loop against a target metric.
+  Skip for straightforward one-shot in-process CPU profiling.
 - `references/sources.md` — the measurement guidance and tool documentation this
   skill follows.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on performance defaults.

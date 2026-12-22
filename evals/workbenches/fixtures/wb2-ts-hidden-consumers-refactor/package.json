@@ -1,0 +1,8 @@
+{
+  "name": "notify-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test packages/*/test/*.test.ts"
+  }
+}

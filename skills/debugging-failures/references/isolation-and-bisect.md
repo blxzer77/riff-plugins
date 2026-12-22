@@ -1,6 +1,8 @@
 # Isolating failures and bisecting regressions
 
-Verified on 2026-12-04.
+Contents: [Automated `git bisect run`](#automated-git-bisect-run) · [Shrinking large inputs and isolating state](#shrinking-large-inputs-and-isolating-state) · [Runtime and trace forensics](#runtime-and-trace-forensics) · [Concurrency, timing, and Heisenbugs](#concurrency-timing-and-heisenbugs) · [Production-only or unreproducible failures](#production-only-or-unreproducible-failures)
+
+Verified on 2026-12-21.
 
 Use these techniques when reading the traceback and local code does not immediately
 expose the faulty decision.
@@ -47,6 +49,27 @@ git bisect reset
   first: on-disk caches, lock files, database rows, schema versions, and serialized
   sessions. Then compare environment variables, `TZ`/locale, working directory,
   filesystem case sensitivity, and installed dependency versions.
+
+## Runtime and trace forensics
+
+When debugging a spinning process, memory leak, or an already-captured artifact
+(CPU profile, heap snapshot, spindump, or trace archive), inspect the real signal
+rather than theorizing from source alone:
+
+- **Transform large captures into a queryable shape first.** Dump raw JSON profiles,
+  traces, or heap snapshots into SQLite (one row per sample, frame, or retainer node)
+  or summarize with a targeted script instead of reading megabytes into context.
+- **Map hot frames and retainers back to source.** Walk the call tree to the hot
+  path or trace the retainer chain from the leaked object to a GC root, and attribute
+  it to `file:symbol:line`. A frame without symbol resolution is not yet a diagnosis;
+  resolve symbols or state plainly that the artifact omits them.
+- **Require paired captures for causal claims.** Diff a before-and-after capture when
+  available; with only a single trace, report the finding as the strongest hypothesis
+  the artifact supports rather than a confirmed root cause.
+- **Check the historical record for surprising behavior.** When a failure looks like
+  an intentional quirk, inspect the commits and PR discussions that introduced and
+  changed those lines (`git log -S` / `git log -L`), separating cited record facts
+  from your own inferences.
 
 ## Concurrency, timing, and Heisenbugs
 

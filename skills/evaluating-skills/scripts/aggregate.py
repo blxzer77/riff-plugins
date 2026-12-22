@@ -108,8 +108,10 @@ def collect(config_dir: Path) -> dict:
               "retry_attempts": 0, "retry_error_attempts": 0}
     runs = sorted(config_dir.glob("run-*"))
     counts["requested_runs"] = len(runs)
+    stop_reasons: list[str] = []
     for run in runs:
         timing = read_json(run / "timing.json") if (run / "timing.json").is_file() else {}
+        stop_reasons.append(stats.classify_stop_reason(timing))
         if timing.get("timed_out"):
             counts["timed_out_runs"] += 1
             print(f"warning: {run} timed out; excluded", file=sys.stderr)
@@ -174,6 +176,7 @@ def collect(config_dir: Path) -> dict:
     out["not_treated_runs"] = counts["untreated_runs"]
     out["itt"] = itt_summary
     out["counts"] = counts
+    out["stop_reasons"] = stats.summarize_stop_reasons(stop_reasons)
     out["_majority"] = {t: sum(v) * 2 > len(v) for t, v in verdicts.items()}
     out["_assertions"] = {
         t: {"text": assertion_texts[t], "passed": sum(v), "total": len(v),
@@ -241,6 +244,17 @@ def _compute_paired_delta(paired: list[tuple[dict, dict]], stats) -> dict:
         if sp_diffs:
             m, lo, hi = stats.paired_bootstrap_bca(sp_diffs)
             out["strict_pass_rate_bootstrap_bca_95"] = [round(lo, 4), round(hi, 4)]
+
+    if getattr(stats, "responsive_paired_summary", None) is not None:
+        strict_pairs = [
+            (b["strict_pass_rate"], a["strict_pass_rate"])
+            for a, b in paired
+            if a.get("strict_pass_rate") is not None and b.get("strict_pass_rate") is not None
+        ]
+        out["responsive_summary"] = stats.responsive_paired_summary(
+            [b for b, _ in strict_pairs],
+            [a for _, a in strict_pairs],
+        )
 
     if len(paired) <= 5:
         out["wilcoxon_note"] = (
@@ -324,10 +338,13 @@ def main() -> int:
                       "missing_token_runs", "retry_runs", "retry_attempts",
                       "retry_error_attempts")
         counts_sum = {key: sum(r.get("counts", {}).get(key, 0) for r in rows) for key in count_keys}
+        stop_keys = getattr(stats, "STOP_REASONS", ("completed", "timeout", "context_limit", "turn_limit", "agent_error", "contaminated"))
+        stop_sum = {key: sum(r.get("stop_reasons", {}).get(key, 0) for r in rows) for key in stop_keys}
         tot_block["not_treated_runs"] = counts_sum["untreated_runs"]
         itt_block["not_treated_runs"] = counts_sum["untreated_runs"]
         tot_block["itt"] = itt_block
         tot_block["counts"] = counts_sum
+        tot_block["stop_reasons"] = stop_sum
         summary[name] = tot_block
 
     if baseline:
@@ -430,6 +447,15 @@ def render(bench: dict, names: list[str]) -> str:
         "| not_treated_runs | " + " | ".join(str(rs[n].get("not_treated_runs", 0)) for n in names)
         + (" | - |" if has_delta else " |")
     )
+    def _fmt_stops(sr: dict | None) -> str:
+        if not sr:
+            return "-"
+        non_zero = [f"{k}={v}" for k, v in sr.items() if v]
+        return ", ".join(non_zero) if non_zero else "none"
+    lines.append(
+        "| stop_reasons | " + " | ".join(_fmt_stops(rs[n].get("stop_reasons")) for n in names)
+        + (" | - |" if has_delta else " |")
+    )
 
     lines += ["", "### ITT Summary (all valid runs, including `not_treated`)", "",
               "| metric | " + " | ".join(names) + (" | delta_itt |" if "delta_itt" in rs else " |"),
@@ -449,6 +475,15 @@ def render(bench: dict, names: list[str]) -> str:
             f"BCa 95% CI Δpass_rate=`{fmt_ci(d.get('pass_rate_bootstrap_bca_95'))}`, "
             f"Pareto=`{d.get('pareto_dominance') or '-'}`",
         ]
+        if d.get("responsive_summary"):
+            rsum = d["responsive_summary"]
+            lines.append(
+                f"- **Responsive evals (floor/ceiling dilution check)**: "
+                f"`{rsum['responsive_count']}/{rsum['total_paired']}` responsive "
+                f"(floor_tied={rsum['floor_tied_count']}, ceiling_tied={rsum['ceiling_tied_count']}), "
+                f"pooled Δstrict=`{fmt(rsum.get('pooled_delta'), 4)}`, "
+                f"responsive-only Δstrict=`{fmt(rsum.get('responsive_delta'), 4)}`"
+            )
         if d.get("wilcoxon_note"):
             lines.append(f"- **Note**: {d['wilcoxon_note']}")
 

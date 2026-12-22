@@ -1,0 +1,3 @@
+{"id":"legacy-1","userId":"u-101","channel":"email","target":"billing@acme.io","template":"invoice_paid","vars":{"name":"Acme","amount":"$120"}}
+{"id":"legacy-2","userId":"u-102","channel":"sms","target":"+14155550199","template":"alert_down","vars":{"service":"payments"}}
+{"id":"legacy-3","userId":"u-103","channel":"webhook","target":"https://hooks.acme.io/events","template":"webhook_sync","vars":{"account":"acct_9"}}

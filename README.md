@@ -1,6 +1,6 @@
 # riff-plugins
 
-Extensions for coding agents, written once and adapted to each agent: 19 Agent Skills
+Extensions for coding agents, written once and adapted to each agent: 21 Agent Skills
 for software engineering work, `riff web` (multi-provider web search and verbatim page
 reads), `riff verify` & `riff contract` (deterministic end-to-end verification harnesses,
 acceptance contracts, and completion-time delivery gates), and `riff mcp` — packaged so
@@ -32,7 +32,7 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 
 | Skill | Use it to |
 |---|---|
-| [authoring-skills](skills/authoring-skills) | Write or restructure a skill that works across agents |
+| [authoring-skills](skills/authoring-skills) | Write, restructure, or audit skills and agent instruction prose |
 | [evaluating-skills](skills/evaluating-skills) | Review, benchmark, and tune the triggering of a skill |
 | [selecting-technologies](skills/selecting-technologies) | Choose stable, proportionate technologies with current evidence |
 | [designing-modules](skills/designing-modules) | Set module boundaries proportional to project size |
@@ -51,6 +51,8 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | [searching-the-web](skills/searching-the-web) | Search and read pages with `riff web`, citing only what was read |
 | [framing-acceptance-contracts](skills/framing-acceptance-contracts) | Frame explicit scope boundaries, anti-weakening rules, and observable acceptance criteria before coding |
 | [evolving-data-schemas](skills/evolving-data-schemas) | Evolve SQL, key-value, and versioned file schemas safely with expand-migrate-contract phases and legacy-data checks |
+| [reframing-problems](skills/reframing-problems) | Reframe vague ideas with expert vocabulary, neighboring analogies, deepened prompts, and throwaway prototypes |
+| [explaining-codebases](skills/explaining-codebases) | Explain how code works and why it is built that way with cited source, git history, and staged diagrams |
 
 ### Close calls
 
@@ -71,6 +73,8 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | "What changed in the latest tokio release?" or "read this URL" | searching-the-web | debugging-failures, which is for a failure in this repository |
 | "Lock scope boundaries and acceptance criteria before building this multi-file feature" | framing-acceptance-contracts | verifying-changes, which verifies a change once implemented; both pair together |
 | "Split `full_name` or upgrade `state.json` v1 -> v2 without losing existing user data" | evolving-data-schemas | designing-modules, which restructures code boundaries rather than persistent stored state |
+| "My idea is still vague — teach me the expert terms or prototype two options" | reframing-problems | reviewing-designs, which critiques an existing RFC, ADR, or proposal against the repo |
+| "How does this subsystem work and why was this threshold chosen?" | explaining-codebases | reviewing-code, which checks a diff for defects, or debugging-failures, which fixes a broken path |
 
 ## riff web
 

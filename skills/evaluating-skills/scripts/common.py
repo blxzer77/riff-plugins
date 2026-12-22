@@ -270,7 +270,70 @@ def load_stats_module():
     def _wilcoxon_min_p(n_tasks: int) -> float:
         return 1.0 if n_tasks <= 0 else min(1.0, 2.0 / (2 ** n_tasks))
 
+    _stop_reasons = ("completed", "timeout", "context_limit", "turn_limit", "agent_error", "contaminated")
+    _ctx_re = re.compile(
+        r"maximum context length|context[_ ]length[_ ]exceeded|context window|"
+        r"prompt is too long|exceeds.*context|too many tokens|max_context",
+        re.IGNORECASE,
+    )
+    _turn_re = re.compile(
+        r"max[_ ]turns?|turn[_ ]limit|maximum turns|step[_ ]limit|"
+        r"max[_ ]steps|maximum iterations|iteration limit",
+        re.IGNORECASE,
+    )
+
+    def _classify_stop_reason(timing: dict) -> str:
+        explicit = timing.get("stop_reason")
+        if isinstance(explicit, str) and explicit in _stop_reasons:
+            return explicit
+        if timing.get("timed_out"):
+            return "timeout"
+        err = timing.get("error")
+        if err:
+            s = str(err)
+            if _ctx_re.search(s):
+                return "context_limit"
+            if _turn_re.search(s):
+                return "turn_limit"
+            return "agent_error"
+        if timing.get("contaminated"):
+            return "contaminated"
+        return "completed"
+
+    def _summarize_stop_reasons(reasons) -> dict[str, int]:
+        out = {k: 0 for k in _stop_reasons}
+        for reason in reasons:
+            out[reason if reason in out else "agent_error"] += 1
+        return out
+
+    def _responsive_paired_summary(base_scores, cand_scores, *, tol: float = 1e-4) -> dict:
+        import statistics as _statistics
+        n = len(base_scores)
+        floor_n = ceil_n = 0
+        all_d, resp_d = [], []
+        for b, c in zip(base_scores, cand_scores):
+            bf, cf = float(b), float(c)
+            d = cf - bf
+            all_d.append(d)
+            if bf <= tol and cf <= tol:
+                floor_n += 1
+            elif bf >= 1.0 - tol and cf >= 1.0 - tol:
+                ceil_n += 1
+            else:
+                resp_d.append(d)
+        r = len(resp_d)
+        return {
+            "total_paired": n,
+            "responsive_count": r,
+            "floor_tied_count": floor_n,
+            "ceiling_tied_count": ceil_n,
+            "responsive_ratio": round(r / n, 4) if n else None,
+            "pooled_delta": round(_statistics.fmean(all_d), 4) if n else None,
+            "responsive_delta": round(_statistics.fmean(resp_d), 4) if r else None,
+        }
+
     _STATS_CACHE = SimpleNamespace(
+        STOP_REASONS=_stop_reasons,
         wilson_ci=_wilson_ci,
         wilson_pass_pow_k_ci=_wilson_pass_pow_k_ci,
         exact_mcnemar_p=_exact_mcnemar_p,
@@ -278,5 +341,8 @@ def load_stats_module():
         holm_bonferroni=None,
         pareto_dominance=None,
         wilcoxon_min_p=_wilcoxon_min_p,
+        classify_stop_reason=_classify_stop_reason,
+        summarize_stop_reasons=_summarize_stop_reasons,
+        responsive_paired_summary=_responsive_paired_summary,
     )
     return _STATS_CACHE

@@ -27,8 +27,8 @@ never authorization.
 
 ## Working method
 
-- Before reading project files, proposing plans, or spawning subagents, match task intent (any language) against installed skill triggers and exclusions; read matching `SKILL.md` files first, even when delegating subtasks.
-- Read existing implementations and call paths before writing code; extend existing paths with minimal changes and avoid speculative abstractions, unrelated refactors, or unnecessary dependencies.
+- Before reading files, planning, or delegating, match task intent (any language) to installed skills; read only the primary matching `SKILL.md` first and open secondary skills on demand, never bulk-read upfront.
+- Read existing code and call paths first; extend them minimally without speculative abstractions, unrelated refactors, or unnecessary dependencies.
 - Extract shared logic before adding a third copy (with tests green), then remove obsolete paths.
 - Reproduce bugs with a failing check before editing production code; diagnose tool errors before retrying.
 - Plan multi-step work briefly; parallelize only independent tasks without conflicting edits.

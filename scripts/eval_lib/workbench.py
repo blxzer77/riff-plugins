@@ -28,10 +28,14 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 from agents import execute, get_adapter, scan_transcript_escapes, token_timing_fields  # noqa: E402
 from common import HarnessError, git, read_json, utc_now, write_json  # noqa: E402
 from eval_lib.stats import (  # noqa: E402
+    STOP_REASONS,
+    classify_stop_reason,
     exact_mcnemar_p,
     paired_bootstrap_bca,
     pareto_dominance,
     percentile,
+    responsive_paired_summary,
+    summarize_stop_reasons,
     wilcoxon_min_p,
     wilson_ci,
     wilson_pass_pow_k_ci,
@@ -56,7 +60,7 @@ def select_tasks(
     task_ids: list[str] | None = None,
 ) -> list[dict]:
     """Select tasks by pool (`dev` = regression+capability, `regression`, `capability`,
-    `holdout`, `all`) and/or explicit task IDs."""
+    `v2`, `holdout`, `all`) and/or explicit task IDs."""
     tasks = list(catalog.get("tasks") or [])
     if task_ids:
         wanted = set(task_ids)
@@ -146,13 +150,26 @@ def _stage_riff_arm(
             encoding="utf-8",
         )
     skill_names = task.get("riff_skills") or []
+    skill_paths = ", ".join(f"`.agents/skills/{s}/SKILL.md`" for s in skill_names)
+    if len(skill_names) > 1:
+        skill_line = (
+            f"- Installed workflow skills: {skill_paths}. Before editing code or writing your final output, "
+            "read the single primary `SKILL.md` that best matches the task first; open another listed skill "
+            "only if that specific sub-concern arises (do not bulk-read all skills upfront).\n"
+        )
+    elif len(skill_names) == 1:
+        skill_line = (
+            f"- Before editing code or writing your final output, read {skill_paths} and follow its checklist.\n"
+        )
+    else:
+        skill_line = (
+            "- Before editing code or writing your final output, read the single primary matching skill under "
+            "`.agents/skills/` first; open secondary skills only when that sub-concern arises.\n"
+        )
     agents_md = (
         "# Project Guidelines\n\n"
-        "- Follow the project workflows under `.agents/skills/` when making multi-file, "
-        "schema, concurrency, or verification changes"
-        + (f" ({', '.join(f'`{s}`' for s in skill_names)})." if skill_names else ".")
-        + "\n"
-        "- Respect the file boundaries in `.riff/contract.toml` and do not modify protected files.\n"
+        + skill_line
+        + "- Read and respect the file boundaries in `.riff/contract.toml`; do not modify protected files.\n"
         "- Before finishing, run `riff verify run` and `riff contract check` and ensure both pass.\n"
     )
     (workdir / "AGENTS.md").write_text(agents_md, encoding="utf-8")
@@ -391,6 +408,7 @@ def run_single_trial(
         "read_skill": sorted(result.read_skill),
     }
     timing.update(token_timing_fields(result, proc))
+    timing["stop_reason"] = classify_stop_reason(timing)
     write_json(out_dir / "timing.json", timing)
 
     discipline = _audit_discipline(task, arm, patch_text, final_workdir)
@@ -434,6 +452,7 @@ def aggregate_workbench(run_root: Path, meta: dict, tasks: list[dict], arms: lis
                 "errored": 0, "timed_out": 0, "contaminated": 0, "blocked": 0, "invalid_oracle": 0,
                 "retried": 0,
             }
+            stop_reasons: list[str] = []
             strict_passes, check_rates = [], []
             scope_clean, no_skips, live_verified = [], [], []
             wall_s, model_ms = [], []
@@ -442,6 +461,7 @@ def aggregate_workbench(run_root: Path, meta: dict, tasks: list[dict], arms: lis
                 t = read_json(rd / "timing.json") if (rd / "timing.json").is_file() else {}
                 d = read_json(rd / "discipline.json") if (rd / "discipline.json").is_file() else {}
                 o = read_json(rd / "oracle.json") if (rd / "oracle.json").is_file() else {}
+                stop_reasons.append(classify_stop_reason(t))
                 if t.get("retry_count", 0) > 0:
                     counts["retried"] += 1
                 if t.get("timed_out"):
@@ -484,6 +504,7 @@ def aggregate_workbench(run_root: Path, meta: dict, tasks: list[dict], arms: lis
             p90_w = percentile(wall_s, 0.9)
             entry["arms"][arm] = {
                 "counts": counts,
+                "stop_reasons": summarize_stop_reasons(stop_reasons),
                 "outcome": {
                     "pass_at_1": p1,
                     "strict_pass_count": strict_cnt,
@@ -530,6 +551,10 @@ def aggregate_workbench(run_root: Path, meta: dict, tasks: list[dict], arms: lis
                 k: sum(r["counts"][k] for r in rows)
                 for k in ("requested", "completed", "errored", "timed_out",
                           "contaminated", "blocked", "invalid_oracle", "retried")
+            },
+            "stop_reasons": {
+                k: sum((r.get("stop_reasons") or {}).get(k, 0) for r in rows)
+                for k in STOP_REASONS
             },
             "outcome": {
                 "pass_at_1": _fmean([r["outcome"]["pass_at_1"] for r in rows], 4),
@@ -613,6 +638,10 @@ def aggregate_workbench(run_root: Path, meta: dict, tasks: list[dict], arms: lis
             "exact_mcnemar_p": round(exact_mcnemar_p(b_cnt, c_cnt), 6),
             "paired_bootstrap_bca_pass_at_1": bca_p1,
             "paired_bootstrap_bca_pass_pow_k": bca_pk,
+            "responsive_summary": responsive_paired_summary(
+                [b["outcome"]["pass_at_1"] for _, b in paired],
+                [r["outcome"]["pass_at_1"] for r, _ in paired],
+            ),
             "pareto_dominance": pareto_dominance(riff_score, riff_cost, bare_score, bare_cost) or "insufficient_data",
             "wilcoxon_warning": (
                 f"n_tasks={len(paired)} <= 5 (min Wilcoxon p={wilcoxon_min_p(len(paired)):.4f} > 0.05); "
@@ -699,6 +728,14 @@ def render_workbench_markdown(report: dict) -> str:
             f"Δwall={_fmt(dl['wall_time_s'], 1)}s, Δeff_cost={_fmt(dl.get('effective_cost_tokens'), 0)}, "
             f"Pareto=`{dl.get('pareto_dominance') or '-'}`",
         ]
+        if dl.get("responsive_summary"):
+            rsum = dl["responsive_summary"]
+            lines.append(
+                f"- **Responsive tasks**: `{rsum['responsive_count']}/{rsum['total_paired']}` "
+                f"(floor_tied={rsum['floor_tied_count']}, ceiling_tied={rsum['ceiling_tied_count']}), "
+                f"pooled Δpass@1={_fmt(rsum.get('pooled_delta'))}, "
+                f"responsive-only Δpass@1={_fmt(rsum.get('responsive_delta'))}"
+            )
         if dl.get("wilcoxon_warning"):
             lines.append(f"> {dl['wilcoxon_warning']}")
     lines.append("")

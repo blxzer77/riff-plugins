@@ -152,6 +152,7 @@ the agent from reaching files outside it.
   "model": "provider/model",
   "configuration": "with_skill",
   "exit_code": 0,
+  "stop_reason": "completed",
   "treatment_status": "treated",
   "confinement": "unshare",
   "contaminated": false,
@@ -170,7 +171,10 @@ A run killed by `--timeout` adds `"timed_out": true` and is invalid for quality
 scoring. A run whose agent ended in an error state after all retries adds `"error":
 "<message>"`; it is invalid and excluded from the benchmark. A run whose transcript
 read paths outside its sandbox sets `"contaminated": true` with
-`"contamination_evidence"` and is excluded from quality scoring. A with-skill run whose
+`"contamination_evidence"` and is excluded from quality scoring. `stop_reason`
+classifies why the run stopped (`completed`, `timeout`, `context_limit`,
+`turn_limit`, `agent_error`, or `contaminated`) and is derived automatically for
+legacy `timing.json` files that omit it. A with-skill run whose
 transcript does not prove the skill was loaded has `"treatment_status":
 "not_treated"`; it is reported as a routing result and excluded from body-effect
 comparisons. Retry attempt records are retained under `attempts` rather than
@@ -230,7 +234,11 @@ and summary records task-level `strict_pass_rate` (fraction of completed runs wi
 assertions passing, i.e., `pass@1`), `pass_pow_k` (`strict_pass_rate ** k` consistency),
 and `strict_pass_all_k` (whether all `k/k` runs strictly passed). Each configuration also
 reports requested, completed, untreated, contaminated, timed-out, errored, missing-grading,
-and invalid-grading counts. `assertion_patterns` lists `"<eval-name>: <assertion text>"` entries;
+and invalid-grading counts, plus a `stop_reasons` breakdown across canonical stop
+categories. Paired `delta` and `delta_itt` blocks include `responsive_summary`
+(`total_paired`, `responsive_count`, `floor_tied_count`, `ceiling_tied_count`,
+`pooled_delta`, `responsive_delta`) so floor/ceiling dilution (`r/n`) is visible.
+`assertion_patterns` lists `"<eval-name>: <assertion text>"` entries;
 `pass_both` and `fail_both` are candidates to replace, while raw per-assertion
 passed/total/rate data remains in each eval (see the output evaluation guide).
 

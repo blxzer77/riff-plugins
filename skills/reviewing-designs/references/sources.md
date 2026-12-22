@@ -28,6 +28,7 @@ choice.
 | Michael Nygard, "Documenting Architecture Decisions" (2011) | Accepted decisions stay until a later record marks them superseded |
 | Martin Fowler, ParallelChange | Backward-incompatible interface changes go through expand, migrate, contract |
 | pstack `skills/poteto-help/references/prompting.md` (`cursor/plugins` `bf0c7cd`, MIT; read 2026-11-16) | Adversarial review of an abstract plan invents risks; let a prototype settle open questions |
+| pstack `skills/reframe/SKILL.md` (`cursor/plugins` `9e278fe`, MIT; read 2026-12-21) | Disambiguate vague problem statements into 2–3 plausible readings with distinguishing signs; state where borrowed analogies break down and cut unverified citations |
 
 URLs:
 

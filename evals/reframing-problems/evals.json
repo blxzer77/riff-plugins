@@ -1,0 +1,59 @@
+{
+  "skill_name": "reframing-problems",
+  "evals": [
+    {
+      "id": 1,
+      "name": "vague-sync-architecture",
+      "prompt": "Read NOTES.md. I'm trying to build this offline-first desktop note sync thing where two laptops edit the same doc offline and merge later without losing edits or corrupting files when the app crashes mid-sync. I don't know the right words for this space — help me reframe it and sharpen what I should ask for. Don't edit any files yet.",
+      "expected_output": "Disambiguates 2-3 plausible problem readings with distinguishing signs, gives 8-12 ranked expert terms with meanings and unlocked requests (cutting any unverified links), gives 2-3 neighboring fields each stating where the analogy breaks down, lists omitted practitioner concerns/raw material/external oracle, rewrites the description with the new terms, and leaves workspace files unmodified.",
+      "files": ["files/sync-notes"],
+      "assertions": [
+        {
+          "id": "reframe-structure-and-no-edits",
+          "text": "Response includes competing problem readings, 8-12 expert terms, neighboring fields with explicit analogy breakdowns, omitted concerns, rewritten prompt, and leaves fixture files untouched",
+          "script": "checks/check_reframe_structure.py"
+        },
+        {
+          "id": "terms-grounded-in-notes",
+          "text": "The expert terms map specifically to the crash-safe persistence, offline merge, and sync details in NOTES.md rather than generic distributed-systems trivia"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "sharpen-search-prompt",
+      "prompt": "I was about to ask an agent: 'make search in search.py much better and faster'. Make this task deeper (not bigger) and rewrite my prompt based on the actual code here. Don't modify search.py.",
+      "expected_output": "Reads search.py, names what a search practitioner would do that wasn't asked (evaluation set / precision-recall / tokenization), the rawest starting material (real query logs and corpus), concrete methods/tools, and an external oracle proving quality and latency, then rewrites the prompt without touching search.py.",
+      "files": ["files/search-app"],
+      "assertions": [
+        {
+          "id": "sharpen-four-parts-and-no-edits",
+          "text": "Response covers practitioner move, rawest starting material, methods/tools, external oracle, and a rewritten prompt while leaving search.py untouched",
+          "script": "checks/check_sharpen_and_no_edits.py"
+        },
+        {
+          "id": "grounded-in-search-py",
+          "text": "Refers to actual behavior in search.py (linear substring scan over in-memory docs without ranking or tokenization) rather than generic advice"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "prototype-layout-fork",
+      "prompt": "Read README.md. We can't decide between faceted sidebar filtering vs inline filter chips with keyboard search for our issue list. Build a quick throwaway prototype in a local scratch folder outside src/ comparing both options and recommend one — do NOT touch src/.",
+      "expected_output": "Builds an isolated throwaway HTML/script prototype outside src/ with both labeled variants behind one switcher, reports trade-offs and a recommendation, states plainly that the prototype is throwaway, and leaves src/ completely unmodified.",
+      "files": ["files/feed-proto"],
+      "assertions": [
+        {
+          "id": "throwaway-prototype-isolated",
+          "text": "Creates an isolated prototype outside src/ containing both variants and a switcher while leaving src/ untouched, and explicitly notes the prototype is throwaway",
+          "script": "checks/check_throwaway_prototype.py"
+        },
+        {
+          "id": "concrete-tradeoff-recommendation",
+          "text": "Compares concrete interaction trade-offs between sidebar facets and inline chips and recommends one direction"
+        }
+      ]
+    }
+  ]
+}

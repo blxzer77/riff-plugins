@@ -3,7 +3,7 @@ name: framing-acceptance-contracts
 description: Frames acceptance contracts, criteria, and anti-weakening file boundaries. Use when scoping multi-file features, refactors, vague tickets, or unattended tasks before coding. Not for small edits.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-13"
+  verified-on: "2026-12-21"
 ---
 
 # Framing acceptance contracts
@@ -50,7 +50,11 @@ writing production code, and check every clause against real execution at the en
     before finishing.
 - [ ] **Verify every clause after the final edit.** Confirm `git status` and the
       diff stay strictly inside `allowed_globs`, no test was skipped or weakened,
-      and every criterion's probe passed on the final workspace state.
+      and every criterion's probe passed on the final workspace state. For
+      multi-phase, long-running, or unattended runs (or when pausing/resuming a
+      branch), read `references/decision-trail.md` and log checkpoints with
+      `scripts/log_decision.py` so a reviewer can audit every decision and resume
+      cleanly without redoing completed work.
 
 ## Contract shape
 
@@ -109,3 +113,10 @@ Assumptions / deferred: <any ambiguity resolved conservatively or out-of-scope i
 
 - `references/contract-patterns.md` — read when mapping multi-part feature, refactor,
   or bug-fix requests into scope globs, negative invariants, and executable probes.
+- `references/decision-trail.md` — read for multi-phase, long-running, or unattended
+  runs, or when pausing/picking up an in-flight branch (skip for short single-session
+  tasks).
+- `scripts/log_decision.py` — run (do not read) from `<skill-dir>` to append
+  sanitized rows or `--start-run` boundaries to an append-only TSV decision trail
+  (Python 3 standard library; takes `--help`; skip for short tasks).
+- `references/sources.md` — the sources this skill follows.

@@ -26,7 +26,7 @@ if __name__ == "__main__":
 
 from agents import add_agent_args, adapter_from_args, execute, scan_transcript_escapes, token_timing_fields  # noqa: E402
 from common import (HarnessError, die, eval_dirname, evals_dir, is_within,  # noqa: E402
-                    load_evals, normalize_assertions, skill_name, utc_now, write_json)
+                    load_evals, load_stats_module, normalize_assertions, skill_name, utc_now, write_json)
 from sandbox import (DEFAULT_ROOT, copy_fixture, diff_against_fixture,  # noqa: E402
                      resolve_confinement, sandbox)
 
@@ -140,6 +140,7 @@ def run_one(job: dict, adapter, model, timeout, sandbox_root, retries,
         timing["timed_out"] = True
     if final_error is not None:
         timing["error"] = final_error
+    timing["stop_reason"] = load_stats_module().classify_stop_reason(timing)
     write_json(run_dir / "timing.json", timing)
     return {"run": run_dir, "exit_code": proc.exit_code, "timed_out": proc.timed_out,
             "seconds": proc.duration_ms / 1000, "tokens": result.tokens,

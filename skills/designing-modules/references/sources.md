@@ -20,6 +20,7 @@ below. Pages were fetched on 2026-11-01 unless a newer date is noted below.
 | The Rust Reference, "Visibility and privacy" (fetched 2026-12-05) | Items private by default; scoped visibility via `pub`, `pub(crate)`, `pub(super)`, and `pub(in path)` |
 | John Ousterhout, CS 190 lecture notes "Modular Design" (Stanford, Winter 2018; fetched 2026-11-16) | Deep and shallow classes; information leakage; temporal decomposition as a common cause of leakage; pass-through methods |
 | pstack `skills/architect/references/design-red-flags.md` and `principle-migrate-callers-then-delete-legacy-apis` (`cursor/plugins` `bf0c7cd`, MIT; read 2026-11-16) | Shapes that mislead a contributor who sees one file: split ownership, two ways to do one task, importable internals, hand-synced lists; move internal callers and delete the old interface in one change |
+| pstack `principle-{model-the-domain,boundary-discipline,make-operations-idempotent,separate-before-serializing-shared-state,minimize-reader-load,subtract-before-you-add,sequence-verifiable-units,build-the-lever}` (`cursor/plugins` `aa9d1df`, MIT; read 2026-12-21) | Domain data structures over scattered conditionals; validate once at boundaries with pure inner logic; idempotent convergence from observed state with atomic rename; eliminate sharing before locking; 30-second reader-load test; subtract before adding; verifiable units and rerunnable sweep scripts |
 
 URLs:
 

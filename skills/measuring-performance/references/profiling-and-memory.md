@@ -1,8 +1,10 @@
 # Profiling memory, waits, and compiled microbenchmarks
 
+Contents: [Memory and allocations](#memory-and-allocations) · [I/O, locks, and database queries](#io-locks-and-database-queries) · [Compiled and JIT microbenchmarks](#compiled-and-jit-microbenchmarks) · [Iterative hillclimbing](#iterative-hillclimbing)
+
 Read this reference only when the workload involves peak memory or allocation bloat,
-database/I/O/lock waits (where CPU profilers mislead), or compiled/JIT
-microbenchmarks. Verified on 2026-12-04.
+database/I/O/lock waits (where CPU profilers mislead), compiled/JIT microbenchmarks,
+or multi-round optimization against a target metric. Verified on 2026-12-21.
 
 ## Memory and allocations
 
@@ -81,3 +83,24 @@ Optimizing compilers and JITs routinely erase work a microbenchmark does not con
   timed iterations (or report cold and warm separately), and exercise the object
   shapes and data distributions the callers actually pass rather than a single
   constant monomorphic input.
+
+## Iterative hillclimbing
+
+Use this loop for sustained, multi-round improvement of one metric against a target
+rather than a one-off fix:
+
+- **One change, one measurement, keep or revert.** Never stack untested tweaks or
+  leave a "might help" change in place. Accept a change only when the metric moves
+  past run-to-run noise and every correctness gate stays green; otherwise revert in
+  full.
+- **Log every attempt.** Record kept and reverted iterations (hypothesis, before ->
+  after number, verdict) so you do not re-try dead ends and reviewers can audit the
+  progression.
+- **Push past plateaus by switching category.** After consecutive rejects on one
+  layer, re-profile to find the *new* limiter, jump to a higher rung on the
+  optimization ladder (eliminate or cache work instead of micro-tuning), or combine
+  complementary near-misses.
+- **Correctness and simplicity outrank the score.** Revert any speedup that alters
+  behavior, and keep a simplification that holds the metric steady. Stop when the
+  target is met or remaining ideas are marginal; never relax the target to declare
+  victory.

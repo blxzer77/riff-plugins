@@ -1,6 +1,8 @@
 # Verifying a candidate
 
-Verified on 2026-12-04. Adapted from the verifier designs listed in `sources.md`.
+Contents: [The standard](#the-standard) · [Proof ladder and cleared paths](#proof-ladder-and-cleared-paths) · [Run it when you can](#run-it-when-you-can) · [Consumers a search does not show](#consumers-a-search-does-not-show) · [Pre-existing or introduced](#pre-existing-or-introduced) · [Confidence and severity](#confidence-and-severity) · [Independence](#independence)
+
+Verified on 2026-12-21. Adapted from the verifier designs listed in `sources.md`.
 
 Each candidate gets one job: try to disprove it. It is reported only if that fails.
 
@@ -33,6 +35,21 @@ authorization or unverified ID predictability. When the exploit depends on unsee
 callers or out-of-repo contracts, you could not trace the full path—drop the
 finding and state the gap under `Checked` limits.
 
+## Proof ladder and cleared paths
+
+For risky changes, identify the one or two load-bearing facts the change's safety
+depends on first rather than writing a long list of speculative "maybes". Push each
+safety fact as far down this ladder as is cheap, and state plainly where you stopped:
+
+1. **Stated only** — worthless on its own.
+2. **Code cited** — exact `file:line` or pinned dependency source (not assumed library behavior).
+3. **Path traced** — step-by-step walk proving the bad case reaches or cannot reach the sink.
+4. **Executed in isolation** — a small script or test running the real code and pinned dependency that fails loudly if the assumption is wrong.
+5. **Reproduced live** — observed on the running system.
+
+List paths you actively checked and proved safe separately under `Checked` (cleared),
+distinct from confirmed findings and unverified limits.
+
 ## Run it when you can
 
 A candidate you can show by running something is stronger than one you traced.
@@ -42,7 +59,12 @@ failing test, a short one-off script, or a race-detector run against a scratch
 copy of the changed code would show the defect, run it and keep the output with
 the finding. Work in a scratch location and leave the tree and git state under
 review unchanged. If the run does not show the failure, drop the candidate; do
-not keep it on the strength of the argument.
+not keep it on the strength of the argument. Bind every reproduction check to the
+exact reviewed input state — base revision plus staged, unstaged, untracked, and
+relevant generated inputs or runtime configuration. Matching `HEAD` or a clean
+`git status` alone does not prove input equivalence; if the original reviewed state
+cannot be reconstructed, note the verification as inconclusive under `Checked`
+rather than dropping a previously reproduced finding or claiming it fixed.
 
 ## Consumers a search does not show
 
@@ -79,4 +101,8 @@ claim. When it does not, re-read the cited lines from scratch before keeping it.
 
 When several passes or reviewers produce candidates, verify each and keep every
 one that survives, merging those with one root cause. Do not vote: reviewers find
-different defects, so a finding only one of them raised is no weaker for it.
+different defects, so a finding only one of them raised is no weaker for it. When
+multi-channel or cross-family review is attempted and a channel fails, skips, or
+falls back to the same model family, record the actual independent coverage under
+`Checked` rather than claiming cross-family coverage; still keep verified findings
+from the channels that ran.

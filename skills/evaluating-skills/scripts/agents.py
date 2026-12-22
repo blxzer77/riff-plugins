@@ -15,6 +15,7 @@ See ../references/agents.md for which adapters are verified and their caveats.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -135,6 +137,37 @@ class Process:
     stopped_early: bool = False
 
 
+def _expand_skill_globs(found: set[str], workdir: Path, skills_subdir: str) -> set[str]:
+    """Expand shell glob/brace tokens (e.g. `*` or `{a,b}` from `cat .agents/skills/*/SKILL.md`)
+    against installed skill directories in `workdir`, dropping raw wildcard tokens."""
+    expanded: set[str] = set()
+    skills_dir = Path(workdir) / skills_subdir if skills_subdir else None
+    installed: list[str] | None = None
+
+    def _split_braces(tok: str) -> list[str]:
+        if tok.startswith("{") and tok.endswith("}") and "," in tok:
+            return [p.strip() for p in tok[1:-1].split(",") if p.strip()]
+        return [tok]
+
+    for raw_token in found:
+        for token in _split_braces(raw_token):
+            if any(ch in token for ch in "*?["):
+                if installed is None:
+                    if skills_dir is not None and skills_dir.is_dir():
+                        installed = sorted(
+                            d.name for d in skills_dir.iterdir()
+                            if d.is_dir() and (d / "SKILL.md").is_file() and _SKILL_NAME.fullmatch(d.name)
+                        )
+                    else:
+                        installed = []
+                for name in installed:
+                    if fnmatch.fnmatchcase(name, token):
+                        expanded.add(name)
+            elif _SKILL_NAME.fullmatch(token):
+                expanded.add(token)
+    return expanded
+
+
 def skill_names_in(text: str) -> set[str]:
     return set(_SKILL_PATH.findall(text))
 
@@ -170,6 +203,26 @@ _SHELL_REDIR_READ = re.compile(
 ASK_USER_TOOLS = {"AskUserQuestion", "ask_question"}
 
 
+def _unwrap_shell_scripts(command: str) -> list[str]:
+    """Return `command` plus any inner script passed to `sh/bash/zsh -c/-lc <script>`."""
+    variants = [command]
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return variants
+    if len(tokens) >= 3 and os.path.basename(tokens[0]).lower() in ("sh", "bash", "zsh", "dash"):
+        for idx in range(1, len(tokens) - 1):
+            flag = tokens[idx]
+            if flag == "--":
+                break
+            if flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]:
+                inner = tokens[idx + 1]
+                if inner and inner != command:
+                    variants.append(inner)
+                break
+    return variants
+
+
 def skill_loads(tool: str, args) -> set[str]:
     """Skill names whose SKILL.md this one tool call reads."""
     name = (tool or "").rsplit("__", 1)[-1].rsplit(".", 1)[-1].lower()
@@ -188,14 +241,15 @@ def skill_loads(tool: str, args) -> set[str]:
         command = args
     if isinstance(command, str) and (name in _SHELL_TOOLS or not name):
         found: set[str] = set()
-        for match in _READ_SEGMENT.finditer(command):
-            found |= skill_names_in(match.group(1))
-        found.update(_SHELL_REDIR_READ.findall(command))
-        if _SCRIPT_READ_OP.search(command):
-            found |= skill_names_in(command)
-            found.update(_PATH_JOIN_SKILL.findall(command))
-        elif _SCRIPT_RUNNER.search(command) and "SKILL.md" in command and re.search(r"\b-(?:pe|ne|0777)\b", command):
-            found |= skill_names_in(command)
+        for cmd in _unwrap_shell_scripts(command):
+            for match in _READ_SEGMENT.finditer(cmd):
+                found |= skill_names_in(match.group(1))
+            found.update(_SHELL_REDIR_READ.findall(cmd))
+            if _SCRIPT_READ_OP.search(cmd):
+                found |= skill_names_in(cmd)
+                found.update(_PATH_JOIN_SKILL.findall(cmd))
+            elif _SCRIPT_RUNNER.search(cmd) and "SKILL.md" in cmd and re.search(r"\b-(?:pe|ne|0777)\b", cmd):
+                found |= skill_names_in(cmd)
         return found
     return set()
 
@@ -373,7 +427,8 @@ def _extract_escape_records(transcript_lines: list[str]) -> list[dict]:
                         rec["has_result"] = True
         # Claude Code session jsonl
         else:
-            content = (event.get("message") or {}).get("content")
+            msg = event.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
@@ -876,7 +931,8 @@ class PiAdapter(Adapter):
                 tool_calls.append({"name": tname, "parameters": targs if isinstance(targs, dict) else {}})
             elif kind == "turn_end":
                 turns += 1
-                message = event.get("message") or {}
+                raw_msg = event.get("message")
+                message = raw_msg if isinstance(raw_msg, dict) else {}
                 usage = message.get("usage") or {}
                 if isinstance(usage.get("totalTokens"), int):
                     tokens += usage["totalTokens"]
@@ -921,6 +977,7 @@ class PiAdapter(Adapter):
         out_t = output_tok if seen_granular else None
         thk_t = thinking_tok if seen_granular else None
         ctx_in, eff_cost = compute_token_accounting(u_in, c_rd, c_wr, out_t)
+        read = _expand_skill_globs(read, workdir, self.skills_subdir)
         return RunResult(
             text, tokens if seen_usage else None, stdout.splitlines(), read, error,
             input_tokens=u_in, output_tokens=out_t, cache_read_tokens=c_rd,
@@ -1048,7 +1105,8 @@ class ClaudeCodeAdapter(Adapter):
         read, invoked, asked = set(), set(), False
         tool_calls: list[dict] = []
         for entry in _json_lines("\n".join(lines)):
-            content = (entry.get("message") or {}).get("content")
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
             for block in content:
@@ -1078,7 +1136,8 @@ class ClaudeCodeAdapter(Adapter):
     def tool_log(self, transcript_lines):
         calls, steps = {}, []
         for entry in _json_lines("\n".join(transcript_lines)):
-            content = (entry.get("message") or {}).get("content")
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
             for block in content:
@@ -1111,28 +1170,259 @@ class ClaudeCodeAdapter(Adapter):
 
 
 class CodexAdapter(Adapter):
-    """UNVERIFIED: written from the Codex CLI docs; not run on a real install yet."""
+    """OpenAI Codex CLI (`codex exec --json`) headless adapter with isolated CODEX_HOME."""
 
     name = "codex"
-    verified = False
+    verified = True
     skills_subdir = ".agents/skills"
     streams_events = True
-    _base = ["exec", "--json", "--ephemeral", "--skip-git-repo-check"]
+    _base = [
+        "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+        "--ignore-user-config", "--ignore-rules",
+    ]
+    _base_with_isolated_config = [
+        "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+        "--ignore-rules",
+    ]
+    _PROVIDER_ALLOWED_KEYS = (
+        "name", "base_url", "wire_api", "env_key", "requires_openai_auth",
+        "stream_idle_timeout_ms", "request_max_retries", "stream_max_retries",
+        "http_headers", "query_params",
+    )
+    _PROFILE_ALLOWED_KEYS = (
+        "model", "model_provider", "model_reasoning_effort",
+        "model_context_window", "model_auto_compact_token_limit",
+    )
 
     def __init__(self, bin=None, home=None):
         super().__init__(bin or "codex")
+        self.home_override = home
+
+    def _source_codex_dir(self) -> Path | None:
+        candidates: list[Path] = []
+        if self.home_override:
+            base = Path(self.home_override).expanduser()
+            candidates.extend([base, base / ".codex"])
+        env_home = os.environ.get("CODEX_HOME")
+        if env_home:
+            candidates.append(Path(env_home).expanduser())
+        candidates.append(Path.home() / ".codex")
+        for cand in candidates:
+            if cand.is_dir() and (
+                (cand / "auth.json").is_file()
+                or (cand / "config.toml").is_file()
+                or any(cand.glob("*.config.toml"))
+            ):
+                return cand
+        return None
+
+    def _source_codex_auth(self) -> Path | None:
+        src_dir = self._source_codex_dir()
+        if src_dir is not None and (src_dir / "auth.json").is_file():
+            return src_dir / "auth.json"
+        return None
+
+    @staticmethod
+    def _toml_key(key: str) -> str:
+        return key if re.match(r"^[A-Za-z0-9_-]+$", key) else json.dumps(key)
+
+    @classmethod
+    def _toml_val(cls, val) -> str | None:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        if isinstance(val, str):
+            return json.dumps(val)
+        if isinstance(val, list):
+            items = [cls._toml_val(x) for x in val]
+            if all(i is not None for i in items):
+                return "[" + ", ".join(i for i in items if i is not None) + "]"
+        return None
+
+    def _source_profiles_and_providers(self) -> tuple[set[str], set[str]]:
+        src_dir = self._source_codex_dir()
+        if src_dir is None:
+            return set(), set()
+        profiles = {
+            p.name[:-len(".config.toml")]
+            for p in src_dir.glob("*.config.toml")
+            if p.is_file() and p.name != "config.toml"
+        }
+        providers: set[str] = set()
+        cfg = src_dir / "config.toml"
+        if cfg.is_file():
+            try:
+                parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
+                mp = parsed.get("model_providers")
+                if isinstance(mp, dict):
+                    providers = {str(k) for k, v in mp.items() if isinstance(v, dict)}
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+        return profiles, providers
+
+    def _stage_sanitized_providers_and_profiles(self, src_dir: Path, codex_dir: Path) -> None:
+        """Copy ONLY `[model_providers.*]` and model/provider profile keys into the
+        isolated `CODEX_HOME`, stripping user `mcp_servers`, `plugins`, `projects`,
+        `marketplaces`, and rules so eval sandboxes stay clean while supporting custom
+        providers (e.g., Tokenflow) inside `linux-unshare`."""
+        cfg_src = src_dir / "config.toml"
+        if cfg_src.is_file():
+            try:
+                parsed = tomllib.loads(cfg_src.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                parsed = {}
+            mp = parsed.get("model_providers")
+            if isinstance(mp, dict) and mp:
+                lines: list[str] = []
+                for pname, pcfg in sorted(mp.items()):
+                    if not isinstance(pcfg, dict):
+                        continue
+                    pkey = self._toml_key(str(pname))
+                    lines.append(f"[model_providers.{pkey}]")
+                    subtables: list[tuple[str, dict]] = []
+                    for k in self._PROVIDER_ALLOWED_KEYS:
+                        if k not in pcfg:
+                            continue
+                        v = pcfg[k]
+                        if isinstance(v, dict):
+                            subtables.append((k, v))
+                        else:
+                            tv = self._toml_val(v)
+                            if tv is not None:
+                                lines.append(f"{self._toml_key(k)} = {tv}")
+                    for sk, sv in subtables:
+                        lines.append(f"\n[model_providers.{pkey}.{self._toml_key(sk)}]")
+                        for ik, iv in sorted(sv.items()):
+                            tv = self._toml_val(iv)
+                            if tv is not None:
+                                lines.append(f"{self._toml_key(str(ik))} = {tv}")
+                    auth = pcfg.get("auth")
+                    if isinstance(auth, dict):
+                        cmd = auth.get("command")
+                        args = auth.get("args")
+                        staged_auth: dict = {}
+                        if (
+                            cmd == "cat"
+                            and isinstance(args, list)
+                            and len(args) == 1
+                            and isinstance(args[0], str)
+                        ):
+                            token_src = Path(args[0]).expanduser()
+                            if token_src.is_file():
+                                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pname))
+                                dst_name = f".provider-auth-{safe}"
+                                dst_path = codex_dir / dst_name
+                                shutil.copy2(token_src, dst_path)
+                                try:
+                                    os.chmod(dst_path, 0o600)
+                                except OSError:
+                                    pass
+                                staged_auth = {
+                                    "command": "sh",
+                                    "args": ["-c", f'cat "$CODEX_HOME/{dst_name}"'],
+                                }
+                        if not staged_auth:
+                            for ak in ("command", "args"):
+                                if ak in auth:
+                                    staged_auth[ak] = auth[ak]
+                        if staged_auth:
+                            lines.append(f"\n[model_providers.{pkey}.auth]")
+                            for ak, av in staged_auth.items():
+                                tv = self._toml_val(av)
+                                if tv is not None:
+                                    lines.append(f"{self._toml_key(ak)} = {tv}")
+                    lines.append("")
+                if lines:
+                    cfg_dst = codex_dir / "config.toml"
+                    cfg_dst.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+                    try:
+                        os.chmod(cfg_dst, 0o600)
+                    except OSError:
+                        pass
+
+        for prof_src in sorted(src_dir.glob("*.config.toml")):
+            if not prof_src.is_file() or prof_src.name == "config.toml":
+                continue
+            try:
+                pdata = tomllib.loads(prof_src.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            plines: list[str] = []
+            for k in self._PROFILE_ALLOWED_KEYS:
+                if k in pdata:
+                    tv = self._toml_val(pdata[k])
+                    if tv is not None:
+                        plines.append(f"{self._toml_key(k)} = {tv}")
+            if plines:
+                prof_dst = codex_dir / prof_src.name
+                prof_dst.write_text("\n".join(plines) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(prof_dst, 0o600)
+                except OSError:
+                    pass
+
+    def _resolve_model_args(self, model: str | None) -> tuple[bool, list[str]]:
+        """Return `(use_isolated_config, cli_flags)` for `model`.
+
+        - Known Codex profile (`<name>.config.toml`): uses isolated sanitized config + `-p <name>`.
+        - Explicit `<provider>/<model>` matching `[model_providers.<provider>]`: uses isolated
+          sanitized config + `-c model_provider=<provider> -m <model>`.
+        - Default / OpenAI model: keeps `--ignore-user-config` + optional `-m <model>`.
+        """
+        if not model:
+            return False, []
+        profiles, providers = self._source_profiles_and_providers()
+        if model in profiles:
+            return True, ["-p", model]
+        if "/" in model:
+            prov, model_id = model.split("/", 1)
+            if prov in providers and model_id:
+                return True, ["-c", f"model_provider={prov}", "-m", model_id]
+        return False, ["-m", model]
+
+    def _prepare_isolated_home(self, target_home: Path) -> dict[str, str]:
+        codex_dir = target_home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = self._source_codex_dir()
+        auth_src = self._source_codex_auth()
+        if auth_src is not None:
+            auth_dst = codex_dir / "auth.json"
+            shutil.copy2(auth_src, auth_dst)
+            try:
+                os.chmod(auth_dst, 0o600)
+            except OSError:
+                pass
+        if src_dir is not None:
+            self._stage_sanitized_providers_and_profiles(src_dir, codex_dir)
+        env = dict(os.environ)
+        for leaked in (
+            "CODEX_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE",
+            "RIFF_SESSION", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR",
+        ):
+            env.pop(leaked, None)
+        env["HOME"] = str(target_home)
+        env["CODEX_HOME"] = str(codex_dir)
+        env["RIFF_HOME"] = str(target_home / ".riff")
+        return env
+
+    def run_env(self, workdir: Path) -> dict[str, str]:
+        return self._prepare_isolated_home(Path(workdir).resolve().parent / "u-home")
 
     def command(self, prompt, workdir, model, extra_args=None):
-        argv = [self.bin, *self._base, "--sandbox", "workspace-write", *(extra_args or [])]
-        if model:
-            argv += ["-m", model]
+        use_cfg, model_args = self._resolve_model_args(model)
+        base = self._base_with_isolated_config if use_cfg else self._base
+        argv = [self.bin, *base, "--dangerously-bypass-approvals-and-sandbox", *(extra_args or []), *model_args]
         return argv + ["-"], prompt
 
     @staticmethod
     def _item_reads(event) -> set[str]:
         item = event.get("item") or {}
-        if item.get("type") == "command_execution":
+        itype = str(item.get("type") or "")
+        if itype == "command_execution":
             return skill_loads("command_execution", str(item.get("command", "")))
+        if itype in ("file_read", "read_file", "tool_call", "mcp_tool_call"):
+            return skill_loads(itype, item)
         return set()
 
     def detect_line(self, line):
@@ -1144,7 +1434,8 @@ class CodexAdapter(Adapter):
 
     def parse(self, stdout, workdir):
         text, tokens, seen_usage, read, error = "", 0, False, set(), None
-        in_tok = out_tok = cache_rd = 0
+        in_tok = out_tok = cache_rd = cache_wr = reasoning_tok = 0
+        seen_reasoning = False
         turns = 0
         tool_calls: list[dict] = []
         for event in _json_lines(stdout):
@@ -1168,18 +1459,25 @@ class CodexAdapter(Adapter):
                     seen_usage = True
                 if isinstance(usage.get("cached_input_tokens"), int):
                     cache_rd += usage["cached_input_tokens"]
+                if isinstance(usage.get("cache_write_input_tokens"), int):
+                    cache_wr += usage["cache_write_input_tokens"]
+                if isinstance(usage.get("reasoning_output_tokens"), int):
+                    reasoning_tok += usage["reasoning_output_tokens"]
+                    seen_reasoning = True
             elif kind in ("turn.failed", "error"):
                 error = str(event.get("error") or event.get("message") or kind)[:300]
         # Codex/OpenAI reports input_tokens inclusive of cached_input_tokens.
-        uncached = max(0, in_tok - cache_rd) if seen_usage else None
+        uncached = max(0, in_tok - cache_rd - cache_wr) if seen_usage else None
         c_rd = cache_rd if seen_usage else None
-        c_wr = 0 if seen_usage else None
+        c_wr = cache_wr if seen_usage else None
         o_t = out_tok if seen_usage else None
+        thk = reasoning_tok if seen_reasoning else None
         ctx_in, eff_cost = compute_token_accounting(uncached, c_rd, c_wr, o_t)
+        read = _expand_skill_globs(read, workdir, self.skills_subdir)
         return RunResult(
             text, tokens if seen_usage else None, stdout.splitlines(), read, error,
             input_tokens=in_tok if seen_usage else None, output_tokens=o_t,
-            cache_read_tokens=c_rd, num_turns=turns or None,
+            cache_read_tokens=c_rd, thinking_tokens=thk, num_turns=turns or None,
             uncached_input_tokens=uncached, cache_write_tokens=c_wr,
             context_input_tokens=ctx_in, effective_cost_tokens=eff_cost,
             tool_calls=tool_calls,
@@ -1196,10 +1494,23 @@ class CodexAdapter(Adapter):
         return format_steps(steps)
 
     def complete(self, prompt, model, timeout=600):
-        argv = [self.bin, *self._base, "--sandbox", "read-only"]
-        if model:
-            argv += ["-m", model]
-        proc = self._complete_with(argv + ["-"], prompt, timeout)
+        use_cfg, model_args = self._resolve_model_args(model)
+        base = self._base_with_isolated_config if use_cfg else self._base
+        argv = [self.bin, *base, "--dangerously-bypass-approvals-and-sandbox", *model_args]
+        confinement = "unshare" if unshare_available() else "none"
+        with tempfile.TemporaryDirectory(prefix="proj-") as tmp:
+            base = Path(tmp)
+            work = base / "work"
+            work.mkdir()
+            env = self._prepare_isolated_home(base / "u-home")
+            proc = execute(
+                argv + ["-"], prompt, work, timeout, env,
+                confinement=confinement, readonly_workdir=True,
+            )
+        if proc.exit_code != 0:
+            tail = (proc.stderr or proc.stdout)[-800:]
+            raise HarnessError(f"{self.name} completion failed (exit {proc.exit_code}, "
+                               f"timed_out={proc.timed_out}): {tail}")
         return self.parse(proc.stdout, Path(".")).response
 
 
@@ -1471,7 +1782,8 @@ class AntigravityAdapter(Adapter):
                     num_turns = event["num_turns"]
             else:
                 # Also flag any raw Anthropic-style tool_use blocks if emitted.
-                content = (event.get("message") or {}).get("content")
+                msg = event.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
                 if isinstance(content, list):
                     for block in content:
                         if isinstance(block, dict) and block.get("type") == "tool_use":
@@ -1493,6 +1805,7 @@ class AntigravityAdapter(Adapter):
         ctx_in, eff_cost = compute_token_accounting(
             uncached, cache_read_tokens, cache_write_tokens, output_tokens
         )
+        read = _expand_skill_globs(read, workdir, self.skills_subdir)
         return RunResult(
             response=text, tokens=tokens, transcript_lines=stdout.splitlines(),
             read_skill=read, error=error, asked_user=asked,

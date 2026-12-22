@@ -39,6 +39,37 @@ LINK_RE = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
 # Backticked paths are checked only in SKILL.md, where they name the skill's own files;
 # in references they often describe another skill's layout.
 CODE_PATH_RE = re.compile(r"`((?:references|scripts|assets)/[^`\s]+)`")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Vendor-specific client paths, environment variables, tool/frontmatter names, and
+# slash commands that must not appear in skill bodies or portable references.
+# Adapter-layer docs (`evaluating-skills/references/agents.md`) and upstream curation
+# logs (`references/sources.md`) are explicitly exempted.
+VENDOR_BODY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "vendor client path",
+        re.compile(
+            r"(?:^|[\s`\"'(])(?:\.cursor/|\.claude/|\.codex/|\.gemini/|~/.cursor|~/.claude|~/.codex|~/.gemini|CLAUDE\.md)\b"
+        ),
+    ),
+    (
+        "vendor environment variable",
+        re.compile(r"\b(?:CLAUDE_[A-Z0-9_]+|CODEX_[A-Z0-9_]+|CURSOR_[A-Z0-9_]+|GEMINI_[A-Z0-9_]+|ANTIGRAVITY_[A-Z0-9_]+)\b"),
+    ),
+    (
+        "vendor tool or frontmatter field",
+        re.compile(r"\b(?:AskQuestion|WebSearch|WebFetch|TodoWrite|MultiEdit|NotebookEdit|subagent_type|disable-model-invocation)\b"),
+    ),
+    (
+        "vendor slash command",
+        re.compile(
+            r"(?:^|[\s`\"'(])/(?:poteto-mode|no-prose|reframe|interrogate|swarm|arena|setup-pstack|clear|compact|plan|plugin)\b"
+        ),
+    ),
+)
+VENDOR_BODY_ALLOWLIST: frozenset[str] = frozenset({
+    "evaluating-skills/references/agents.md",
+})
 
 
 def is_external_target(target: str) -> bool:
@@ -138,14 +169,39 @@ def check_skill(skill_dir: Path, rep: Report) -> str | None:
         not isinstance(meta, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta.items())
     ):
         rep.error(where, "metadata must map strings to strings (quote dates and numbers)")
+    elif isinstance(meta, dict) and "verified-on" in meta:
+        if not ISO_DATE_RE.match(meta["verified-on"]):
+            rep.error(where, f"metadata.verified-on '{meta['verified-on']}' must be YYYY-MM-DD")
+    elif skill_dir.is_relative_to(REPO / "skills"):
+        rep.warn(where, "missing metadata.verified-on ISO date (YYYY-MM-DD)")
 
     body_lines = body.count("\n") + 1
     if body_lines > MAX_BODY_LINES:
         rep.error(where, f"SKILL.md body is {body_lines} lines; keep it under {MAX_BODY_LINES}")
 
+    check_vendor_neutrality(skill_dir, where, rep)
     check_references(skill_dir, where, rep)
     check_evals(skill_dir, where, name, rep)
     return name
+
+
+def check_vendor_neutrality(skill_dir: Path, where: str, rep: Report) -> None:
+    """Reject vendor-specific paths, env vars, tool names, and slash commands in skill bodies."""
+    md_files = sorted(skill_dir.rglob("*.md"))
+    for md in md_files:
+        rel_in_skill = md.relative_to(skill_dir).as_posix()
+        rel_suite = f"{skill_dir.name}/{rel_in_skill}"
+        if md.name == "sources.md" or rel_suite in VENDOR_BODY_ALLOWLIST:
+            continue
+        lines = md.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(lines, start=1):
+            for kind, pattern in VENDOR_BODY_PATTERNS:
+                m = pattern.search(line)
+                if m:
+                    rep.error(
+                        f"{where}/{rel_in_skill}:{lineno}",
+                        f"vendor-specific {kind} in portable skill body: {m.group(0).strip()!r}",
+                    )
 
 
 def check_references(skill_dir: Path, where: str, rep: Report) -> None:
@@ -290,6 +346,135 @@ def check_marketplace(names: set[str], rep: Report) -> None:
         rep.error("marketplace.json", f"skill not listed: {missing}")
 
 
+def _strip_fenced_code(lines: list[str]) -> list[tuple[int, str]]:
+    """Yield `(1-based line number, line)` outside fenced code blocks."""
+    out: list[tuple[int, str]] = []
+    fence: str | None = None
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        m = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m:
+            marker = m.group(1)
+            if fence is None:
+                fence = marker[0] * len(marker)
+            elif stripped.startswith(fence[0] * len(fence)) and stripped.strip() == fence[0] * len(stripped.strip()):
+                fence = None
+            continue
+        if fence is None:
+            out.append((idx, line))
+    return out
+
+
+def _markdown_anchors(lines: list[str]) -> set[str]:
+    """Compute GitHub-style heading anchors from Markdown lines outside fences."""
+    seen: dict[str, int] = {}
+    anchors: set[str] = set()
+    for _, line in _strip_fenced_code(lines):
+        m = re.match(r"^#{1,6}\s+(.*?)\s*$", line)
+        if not m:
+            continue
+        plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", m.group(1))
+        plain = plain.replace("`", "").replace("*", "")
+        slug = re.sub(r"[^\w\s-]", "", plain.strip().lower(), flags=re.UNICODE)
+        slug = re.sub(r"\s", "-", slug)
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(f"{slug}-{count}" if count else slug)
+    return anchors
+
+
+def check_readme(names: set[str], rep: Report, repo: Path = REPO) -> None:
+    """Verify README.md skill counts, Skills table, Close calls table, and local links stay synced."""
+    readme = repo / "README.md"
+    if not readme.is_file():
+        return
+    text = readme.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    non_fenced = _strip_fenced_code(lines)
+    anchors = _markdown_anchors(lines)
+
+    # 1. Whole-suite skill count claims (e.g. "19 Agent Skills").
+    count_re = re.compile(r"\b(\d+)\s+Agent\s+Skills\b", re.IGNORECASE)
+    for lineno, line in non_fenced:
+        for m in count_re.finditer(line):
+            claimed = int(m.group(1))
+            if claimed != len(names):
+                rep.error(
+                    f"README.md:{lineno}",
+                    f"claims {claimed} Agent Skills, but skills/ has {len(names)}",
+                )
+
+    # 2. Local Markdown links & intra-document anchors outside fenced code blocks.
+    readme_link_re = re.compile(r"\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+    for lineno, line in non_fenced:
+        for m in readme_link_re.finditer(line):
+            href = m.group(1)
+            if re.match(r"^[a-z][a-z0-9+.-]*://", href, re.IGNORECASE) or href.startswith("mailto:"):
+                continue
+            if href.startswith("#"):
+                anchor = href[1:].lower()
+                if anchor not in anchors:
+                    rep.error(f"README.md:{lineno}", f"broken anchor link: {href}")
+                continue
+            target_path = href.split("#", 1)[0].split("?", 1)[0]
+            if not target_path or "<" in target_path or "*" in target_path:
+                continue
+            if not (repo / target_path).exists():
+                rep.error(f"README.md:{lineno}", f"referenced path does not exist: {href}")
+
+    # 3. Parse `## Skills` and `### Close calls` sections.
+    section: str | None = None
+    listed_skills: list[str] = []
+    skill_link_re = re.compile(r"\[([a-z0-9-]+)\]\(skills/([a-z0-9-]+)\)")
+    lead_skill_re = re.compile(r"^`?([a-z0-9]+(?:-[a-z0-9]+)+)`?\b")
+
+    for lineno, line in non_fenced:
+        heading = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
+        if heading:
+            level = len(heading.group(1))
+            title = heading.group(2).strip().lower()
+            if level == 2 and title == "skills":
+                section = "skills"
+            elif level == 3 and title == "close calls":
+                section = "close_calls"
+            else:
+                section = None
+            continue
+
+        if section == "skills" and line.startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if not cells or cells[0].lower() == "skill" or set(cells[0]) <= {"-", ":"}:
+                continue
+            m = skill_link_re.search(cells[0])
+            if not m:
+                continue
+            label, target_name = m.group(1), m.group(2)
+            if label != target_name:
+                rep.error(f"README.md:{lineno}", f"Skills table link label '{label}' != target 'skills/{target_name}'")
+            if target_name in listed_skills:
+                rep.error(f"README.md:{lineno}", f"duplicate skill in Skills table: {target_name}")
+            listed_skills.append(target_name)
+        elif section == "close_calls" and line.startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) < 3 or cells[1].lower() == "use" or set(cells[0]) <= {"-", ":"}:
+                continue
+            use_skill = cells[1].strip("`").strip()
+            if use_skill not in names:
+                rep.error(f"README.md:{lineno}", f"Close calls 'Use' references unknown skill: {use_skill}")
+            m_not = lead_skill_re.match(cells[2])
+            if m_not:
+                not_skill = m_not.group(1)
+                if not_skill not in names:
+                    rep.error(f"README.md:{lineno}", f"Close calls 'Not' references unknown skill: {not_skill}")
+
+    if listed_skills:
+        listed_set = set(listed_skills)
+        for missing in sorted(names - listed_set):
+            rep.error("README.md", f"skill missing from Skills table: {missing}")
+        for extra in sorted(listed_set - names):
+            rep.error("README.md", f"Skills table lists unknown skill: {extra}")
+
+
 def check_sources(rep: Report) -> None:
     """Curation maps under sources/ must parse, so tools and readers can rely on them."""
     for path in sorted((REPO / "sources").glob("*.yaml")):
@@ -317,6 +502,7 @@ def main() -> int:
     if not args.paths:
         check_distribution(rep)
         check_marketplace(names, rep)
+        check_readme(names, rep)
         check_sources(rep)
 
     for w in rep.warnings:

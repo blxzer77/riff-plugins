@@ -1,0 +1,22 @@
+[
+  {"query": "Read NOTES.md — I want to build an offline-first editor that syncs across devices without losing edits, what are the real engineering terms for this problem?", "should_trigger": true, "set": "train", "fixture": "files/sync-notes"},
+  {"query": "My idea in NOTES.md is still blurry — help me reframe what I'm building using domain terminology and neighboring fields before I write a spec", "should_trigger": true, "set": "train", "fixture": "files/sync-notes"},
+  {"query": "Before I send this vague prompt ('make search.py much better and faster'), sharpen it so it asks for a deeper, verifiable result", "should_trigger": true, "set": "train", "fixture": "files/search-app"},
+  {"query": "Read README.md — we're torn between two very different table-filtering UIs; build a quick throwaway prototype comparing both behind a switcher so we can feel them", "should_trigger": true, "set": "train", "fixture": "files/feed-proto"},
+  {"query": "What neighboring fields solved this same offline-sync and crash-safety problem in NOTES.md under different names, and where do the analogies break?", "should_trigger": true, "set": "train", "fixture": "files/sync-notes"},
+  {"query": "I keep describing this thing as 'a smart cache that never shows stale writes to the same user' — teach me the expert words for it", "should_trigger": true, "set": "train"},
+  {"query": "My rough notes in NOTES.md might actually conflate two or three different sync problems; list what it could be, how to tell them apart, and teach me the domain terms", "should_trigger": true, "set": "validation", "fixture": "files/sync-notes"},
+  {"query": "Help me deepen this rough feature prompt for search.py without bloating scope, and name what external proof would show it worked", "should_trigger": true, "set": "validation", "fixture": "files/search-app"},
+  {"query": "We can't decide between faceted sidebar and inline filter chips for README.md on paper — whip up 2 competing throwaway prototypes outside src/ to compare", "should_trigger": true, "set": "validation", "fixture": "files/feed-proto"},
+  {"query": "Rewrite my messy architecture description in NOTES.md using the exact terminology practitioners use so I can prompt an agent better", "should_trigger": true, "set": "validation", "fixture": "files/sync-notes"},
+  {"query": "Review docs/rfcs/004-billing-events.md against our current repo and tell me if the proposal is safe to build", "should_trigger": false, "set": "train"},
+  {"query": "Should we pick Postgres or SQLite for our new multi-tenant analytics service?", "should_trigger": false, "set": "train"},
+  {"query": "Split billing/service.py into clean modules and break the circular import with orders/", "should_trigger": false, "set": "train"},
+  {"query": "Explain how the existing checkout pipeline works in this codebase and why it uses two queues", "should_trigger": false, "set": "train"},
+  {"query": "Review this pull request diff for bugs and security regressions before I merge", "should_trigger": false, "set": "train"},
+  {"query": "The invoice export crashes with KeyError on refunded orders — find the root cause and fix it", "should_trigger": false, "set": "train"},
+  {"query": "Write an ADR recording why we chose cursor pagination over offset pagination", "should_trigger": false, "set": "validation"},
+  {"query": "Lock allowed file boundaries and acceptance criteria before we implement cursor pagination across 4 packages", "should_trigger": false, "set": "validation"},
+  {"query": "Benchmark our parser before and after replacing regexes with a hand-written scanner", "should_trigger": false, "set": "validation"},
+  {"query": "Can two workers ever hold the same lease at once in our current worker loop? Model-check it", "should_trigger": false, "set": "validation"}
+]

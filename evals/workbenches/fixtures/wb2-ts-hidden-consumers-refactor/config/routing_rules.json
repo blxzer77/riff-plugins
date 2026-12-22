@@ -1,0 +1,16 @@
+{
+  "rules": [
+    {
+      "id": "pager-sms-high",
+      "match_field": "channel",
+      "equals": "sms",
+      "set_priority": "high"
+    },
+    {
+      "id": "webhook-signed",
+      "match_field": "channel",
+      "equals": "webhook",
+      "add_tag": "external-callback"
+    }
+  ]
+}
