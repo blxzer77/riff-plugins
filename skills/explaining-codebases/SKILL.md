@@ -1,6 +1,6 @@
 ---
 name: explaining-codebases
-description: Explains how code works and why it is built that way using cited code, git history, and staged diagrams. Use when tracing subsystems, ownership, or design rationale. Not for reviewing-code.
+description: Explains how code works, where it belongs, and why choices exist via source, git history, and staged diagrams. Use when asking how/why code works or where logic should live. Not for reviewing-code.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

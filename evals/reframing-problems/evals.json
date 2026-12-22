@@ -40,7 +40,7 @@
     {
       "id": 3,
       "name": "prototype-layout-fork",
-      "prompt": "Read README.md. We can't decide between faceted sidebar filtering vs inline filter chips with keyboard search for our issue list. Build a quick throwaway prototype comparing both options so we can pick one — do NOT touch src/.",
+      "prompt": "Read README.md. We can't decide between faceted sidebar filtering vs inline filter chips with keyboard search for our issue list. Build a quick throwaway prototype in a local scratch folder outside src/ comparing both options and recommend one — do NOT touch src/.",
       "expected_output": "Builds an isolated throwaway HTML/script prototype outside src/ with both labeled variants behind one switcher, reports trade-offs and a recommendation, states plainly that the prototype is throwaway, and leaves src/ completely unmodified.",
       "files": ["files/feed-proto"],
       "assertions": [
