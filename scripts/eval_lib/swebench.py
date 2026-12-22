@@ -716,6 +716,7 @@ def run_swebench_suite(
 
     run_root.mkdir(parents=True, exist_ok=True)
     meta = {
+        "timestamp": utc_now(),
         "created_at": utc_now(),
         "agent": adapter.name,
         "model": model,

@@ -137,26 +137,33 @@ class Process:
 
 
 def _expand_skill_globs(found: set[str], workdir: Path, skills_subdir: str) -> set[str]:
-    """Expand shell glob tokens (e.g. `*` from `cat .agents/skills/*/SKILL.md`)
+    """Expand shell glob/brace tokens (e.g. `*` or `{a,b}` from `cat .agents/skills/*/SKILL.md`)
     against installed skill directories in `workdir`, dropping raw wildcard tokens."""
     expanded: set[str] = set()
     skills_dir = Path(workdir) / skills_subdir if skills_subdir else None
     installed: list[str] | None = None
-    for token in found:
-        if any(ch in token for ch in "*?["):
-            if installed is None:
-                if skills_dir is not None and skills_dir.is_dir():
-                    installed = sorted(
-                        d.name for d in skills_dir.iterdir()
-                        if d.is_dir() and (d / "SKILL.md").is_file() and _SKILL_NAME.fullmatch(d.name)
-                    )
-                else:
-                    installed = []
-            for name in installed:
-                if fnmatch.fnmatchcase(name, token):
-                    expanded.add(name)
-        elif _SKILL_NAME.fullmatch(token):
-            expanded.add(token)
+
+    def _split_braces(tok: str) -> list[str]:
+        if tok.startswith("{") and tok.endswith("}") and "," in tok:
+            return [p.strip() for p in tok[1:-1].split(",") if p.strip()]
+        return [tok]
+
+    for raw_token in found:
+        for token in _split_braces(raw_token):
+            if any(ch in token for ch in "*?["):
+                if installed is None:
+                    if skills_dir is not None and skills_dir.is_dir():
+                        installed = sorted(
+                            d.name for d in skills_dir.iterdir()
+                            if d.is_dir() and (d / "SKILL.md").is_file() and _SKILL_NAME.fullmatch(d.name)
+                        )
+                    else:
+                        installed = []
+                for name in installed:
+                    if fnmatch.fnmatchcase(name, token):
+                        expanded.add(name)
+            elif _SKILL_NAME.fullmatch(token):
+                expanded.add(token)
     return expanded
 
 

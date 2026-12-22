@@ -307,6 +307,14 @@ class AntigravityAdapterTest(unittest.TestCase):
         })
         self.assertEqual(cx.parse(cx_glob_out, glob_wd).read_skill, {"debugging-failures", "verifying-changes"})
         self.assertEqual(cx.parse(cx_glob_out, self.tmp / "empty-wd").read_skill, set())
+        cx_brace_out = json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": '/bin/bash -lc "cat .agents/skills/{debugging-failures,writing-tests,verifying-changes}/SKILL.md"'},
+        })
+        self.assertEqual(
+            cx.parse(cx_brace_out, glob_wd).read_skill,
+            {"debugging-failures", "writing-tests", "verifying-changes"},
+        )
 
         if unshare_available():
             from sandbox import wrap_confined

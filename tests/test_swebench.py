@@ -162,6 +162,28 @@ class SweBenchHarnessTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), "confined-ok")
 
+    def test_swebench_report_metadata_renders_markdown(self) -> None:
+        from eval_lib.workbench import aggregate_workbench, render_workbench_markdown
+        run_root = self.tmp / "sb-rep"
+        run_root.mkdir()
+        meta = {
+            "timestamp": "2026-12-22T08:33:01Z",
+            "agent": "codex",
+            "model": None,
+            "confinement": "unshare",
+            "pool": "swebench-verified",
+            "arms": ["bare", "riff"],
+            "runs": 1,
+            "retries": 1,
+            "git_sha": "deadbee",
+            "riff_version": None,
+        }
+        compat_tasks = [{"id": "django__django-17084", "pool": "swebench-verified", "stack": "django/django"}]
+        rep = aggregate_workbench(run_root, meta, compat_tasks, ["bare", "riff"])
+        md = render_workbench_markdown(rep)
+        self.assertIn("Coding Agent Workbench Report (2026-12-22T08:33:01Z)", md)
+        self.assertIn("django__django-17084", md)
+
 
 if __name__ == "__main__":
     unittest.main()
