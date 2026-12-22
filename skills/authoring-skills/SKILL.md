@@ -1,6 +1,6 @@
 ---
 name: authoring-skills
-description: Creates, trims, and audits Agent Skills and agent instruction prose. Use when writing/fixing skills, turning rules into checks, or pruning AGENTS.md/rules prose. Not for evaluating-skills.
+description: Creates, trims, and restructures Agent Skills or AGENTS.md prose. Use when writing skills, turning instruction prose into lints/tests, or pruning bloated rules. Not for reviewing/evaluating skills.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

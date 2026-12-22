@@ -1,6 +1,6 @@
 ---
 name: reframing-problems
-description: Reframes vague ideas with expert terms, analogies, and throwaway prototypes. Use when naming a problem, deepening/rewriting a prompt, or prototyping a design fork. Not for reviewing-designs.
+description: Reframes vague ideas with domain terms, analogies, and throwaway prototypes. Use when ideas are blurry, learning expert terms, sharpening prompts, or prototyping forks. Not for reviewing-designs.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

@@ -1,6 +1,6 @@
 ---
 name: explaining-codebases
-description: Explains how code works, where it belongs, and why choices exist via source, git history, and staged diagrams. Use when asking how/why code works or where logic should live. Not for reviewing-code.
+description: Explains how code works, module ownership, and git rationale with staged diagrams. Use when onboarding, tracing a subsystem, checking 'why' in git, or mapping ownership. Not for reviewing-code.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"
