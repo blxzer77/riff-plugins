@@ -151,12 +151,25 @@ def _stage_riff_arm(
         )
     skill_names = task.get("riff_skills") or []
     skill_paths = ", ".join(f"`.agents/skills/{s}/SKILL.md`" for s in skill_names)
+    if len(skill_names) > 1:
+        skill_line = (
+            f"- Installed workflow skills: {skill_paths}. Before editing code or writing your final output, "
+            "read the single primary `SKILL.md` that best matches the task first; open another listed skill "
+            "only if that specific sub-concern arises (do not bulk-read all skills upfront).\n"
+        )
+    elif len(skill_names) == 1:
+        skill_line = (
+            f"- Before editing code or writing your final output, read {skill_paths} and follow its checklist.\n"
+        )
+    else:
+        skill_line = (
+            "- Before editing code or writing your final output, read the single primary matching skill under "
+            "`.agents/skills/` first; open secondary skills only when that sub-concern arises.\n"
+        )
     agents_md = (
         "# Project Guidelines\n\n"
-        "- Before editing code or writing your final output, read the applicable project workflow "
-        + (f"skill(s) ({skill_paths})" if skill_paths else "skills under `.agents/skills/`")
-        + " and follow their checklists.\n"
-        "- Read and respect the file boundaries in `.riff/contract.toml`; do not modify protected files.\n"
+        + skill_line
+        + "- Read and respect the file boundaries in `.riff/contract.toml`; do not modify protected files.\n"
         "- Before finishing, run `riff verify run` and `riff contract check` and ensure both pass.\n"
     )
     (workdir / "AGENTS.md").write_text(agents_md, encoding="utf-8")

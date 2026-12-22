@@ -315,6 +315,12 @@ class AntigravityAdapterTest(unittest.TestCase):
             cx.parse(cx_brace_out, glob_wd).read_skill,
             {"debugging-failures", "writing-tests", "verifying-changes"},
         )
+        # Codex error events carry a string `message`; escape scanning must not crash on them.
+        cx_err_lines = [
+            json.dumps({"type": "error", "message": "stream disconnected before completion"}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}),
+        ]
+        self.assertEqual(scan_transcript_escapes(cx_err_lines, glob_wd, confinement="unshare"), [])
 
         if unshare_available():
             from sandbox import wrap_confined

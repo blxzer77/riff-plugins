@@ -426,7 +426,8 @@ def _extract_escape_records(transcript_lines: list[str]) -> list[dict]:
                         rec["has_result"] = True
         # Claude Code session jsonl
         else:
-            content = (event.get("message") or {}).get("content")
+            msg = event.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
@@ -929,7 +930,8 @@ class PiAdapter(Adapter):
                 tool_calls.append({"name": tname, "parameters": targs if isinstance(targs, dict) else {}})
             elif kind == "turn_end":
                 turns += 1
-                message = event.get("message") or {}
+                raw_msg = event.get("message")
+                message = raw_msg if isinstance(raw_msg, dict) else {}
                 usage = message.get("usage") or {}
                 if isinstance(usage.get("totalTokens"), int):
                     tokens += usage["totalTokens"]
@@ -1102,7 +1104,8 @@ class ClaudeCodeAdapter(Adapter):
         read, invoked, asked = set(), set(), False
         tool_calls: list[dict] = []
         for entry in _json_lines("\n".join(lines)):
-            content = (entry.get("message") or {}).get("content")
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
             for block in content:
@@ -1132,7 +1135,8 @@ class ClaudeCodeAdapter(Adapter):
     def tool_log(self, transcript_lines):
         calls, steps = {}, []
         for entry in _json_lines("\n".join(transcript_lines)):
-            content = (entry.get("message") or {}).get("content")
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(content, list):
                 continue
             for block in content:
@@ -1592,7 +1596,8 @@ class AntigravityAdapter(Adapter):
                     num_turns = event["num_turns"]
             else:
                 # Also flag any raw Anthropic-style tool_use blocks if emitted.
-                content = (event.get("message") or {}).get("content")
+                msg = event.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
                 if isinstance(content, list):
                     for block in content:
                         if isinstance(block, dict) and block.get("type") == "tool_use":
