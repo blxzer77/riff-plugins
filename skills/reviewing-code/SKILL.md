@@ -33,26 +33,29 @@ post comments unless the requester explicitly asks.
       still pass. Separate narrow passes work better than one broad read: one for
       project-rule violations, one for bugs and logic errors in the changed code,
       and one for security when the change touches untrusted input, auth/authz,
-      data access, file paths, processes, or outbound network calls (read
-      `references/security.md` when this pass applies, and before keeping any
-      security candidate). If independent workers are available, run the passes
-      in parallel with fresh context; otherwise run them one after another.
-- [ ] **Verify each candidate by trying to disprove it.** Skip `references/verification.md`
-      and `references/false-positives.md` when a small change has zero candidates;
-      otherwise read both before keeping any candidate. For risky or subtle diffs,
+      data access, file paths, processes, or outbound network calls (open
+      `references/security.md` only when an exploit path or trust boundary is
+      ambiguous, not before inspecting the diff). If independent workers are
+      available, run the passes in parallel with fresh context; otherwise run
+      them one after another.
+- [ ] **Verify each candidate by trying to disprove it.** Do not pre-load
+      `references/` before inspecting the diff; open `references/verification.md`
+      or `references/false-positives.md` only when a candidate is ambiguous,
+      disputed, or borderline. For risky or subtle diffs,
       identify the one or two load-bearing facts the change's safety depends on and
-      push verification as far down the proof ladder in `references/verification.md`
-      as is cheap (up to running a real script or live check), separating confirmed
-      findings from checked-and-cleared paths under `Checked`. Read the code the claim
-      depends on, including callers, guards, and the pre-change version, and prove
-      the defect with a targeted scratch-copy check (such as a short script or
-      race-detector run outside the tree) when existing tests do not exercise the
-      changed path. Keep the candidate only if you can cite the `file:line` that
-      makes it true and found no mitigation that defeats it. If independent
-      workers are available, verify each candidate in a fresh context that sees
-      the claim and the code but not the reasoning that produced it.
-- [ ] **Classify.** Drop candidates that failed verification or match
-      `references/false-positives.md`. Mark a real defect as pre-existing only when
+      push verification as far down the proof ladder (read guards/callers → trace
+      concrete input state → run targeted scratch check) as is cheap, separating
+      confirmed findings from checked-and-cleared paths under `Checked`. Read the
+      code the claim depends on, including callers, guards, and the pre-change
+      version, and prove the defect with a targeted scratch-copy check (such as a
+      short script or race-detector run outside the tree) when existing tests do
+      not exercise the changed path. Keep the candidate only if you can cite the
+      `file:line` that makes it true and found no mitigation that defeats it. If
+      independent workers are available, verify each candidate in a fresh context
+      that sees the claim and the code but not the reasoning that produced it.
+- [ ] **Classify.** Drop candidates that failed verification or are already
+      mitigated (check `references/false-positives.md` if unsure). Mark a real
+      defect as pre-existing only when
       the change leaves its source, sink, guards, and routes as they were; a new
       caller or input reaching old code is the change taking part. Merge duplicates.
 - [ ] **Report** in the format below, highest impact first.
@@ -130,8 +133,11 @@ do not invent findings to fill the report.
 
 ## References
 
-- `references/verification.md` — read before keeping any candidate; the refute-first standard.
-- `references/false-positives.md` — read while classifying; categories that are not findings.
-- `references/security.md` — read when the change touches untrusted input, auth/authz, data access, file paths, processes, or outbound network calls (and before keeping any security candidate).
+Do not pre-load these files before inspecting the diff; read only the one that
+resolves an ambiguous or disputed candidate.
+
+- `references/verification.md` — read when a subtle claim needs the full refute-first proof ladder.
+- `references/false-positives.md` — read when unsure whether a candidate belongs to a non-finding category.
+- `references/security.md` — read when a security candidate has a non-obvious trust boundary or mitigation.
 - `references/sources.md` — the published review designs this skill follows, with pinned versions.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on review defaults.

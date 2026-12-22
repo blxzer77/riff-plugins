@@ -32,17 +32,20 @@ counterexample you can replay or a pass whose bounds you can state.
       | Does it hold for every input? | Generated inputs against the real code; exhaustive for small domains |
       | Must it hold at every size? | A proof; say that a bounded check is not one |
 
-      When considering TLC, run `scripts/tlc.py` from this skill's directory
-      (`<skill-dir>/scripts/tlc.py check`) first. If Java 11+ is present and
-      only `tla2tools.jar` is missing, install the pinned SHA-256 verified jar
-      with `python3 <skill-dir>/scripts/tlc.py install` (ask first if network
-      downloads require confirmation). If Java 11+ or network access is
-      unavailable—or when checking real-code sequences directly—use a bounded
-      state-space enumerator in the project's language (`references/state-enumeration.md`)
-      rather than falling back to prose reasoning alone. If the repository already
-      keeps a `.tla` model and TLC cannot run locally, report that clearly, give
-      the setup command, and still check the code and core interleavings
-      mechanically.
+      When implementing or fixing a small single-service component whose real
+      code can be driven directly (race detector, multi-process/crash harness,
+      or bounded stateful sequence test in the repo's own test runner), check
+      the invariants directly against the real code first instead of building a
+      separate TLA+ model. Reserve TLC (`scripts/tlc.py`, `references/tla-quickstart.md`)
+      for pre-implementation designs, multi-service protocols, or repositories
+      that already keep `.tla` specs. When TLC is the right tool, run
+      `<skill-dir>/scripts/tlc.py check` first (and `install` if only
+      `tla2tools.jar` is missing, asking first if network downloads require
+      confirmation); otherwise use a bounded code-level state-space enumerator
+      (`references/state-enumeration.md`) rather than prose reasoning alone. If
+      the repository already keeps a `.tla` model and TLC cannot run locally,
+      report that clearly, give the setup command, and still check the code and
+      core interleavings mechanically.
 
 - [ ] **Make the model true to the code or the design.** One action is one atomic
       step: one store call, one message, one method. Two calls modeled as one action
