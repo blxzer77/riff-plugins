@@ -7,7 +7,7 @@
 | Layer | Purpose | Entry point |
 |---|---|---|
 | **L0: Static & Fault-Injection Gates** | Skill spec, manifest sync, check-script unit tests, Rust fmt/clippy/tests, `riff verify` fault injection (WB-1–WB-4) | `scripts/validate.py --strict`, `cargo test --workspace --locked`, `scripts/run-workbenches.py` |
-| **L1: Skill Routing & Micro-Benchmarks** | Single-skill trigger rates (`train`/`validation`), 19-skill routing confusion matrix, paired `with_skill` vs `without_skill`/`old_skill` output evals | `scripts/eval_suite.py triggers`, `routing`, `skill` |
+| **L1: Skill Routing & Micro-Benchmarks** | Single-skill trigger rates (`train`/`validation`), 21-skill routing confusion matrix, paired `with_skill` vs `without_skill`/`old_skill` output evals | `scripts/eval_suite.py triggers`, `routing`, `skill` |
 | **L2: OS-Confined Polyglot Workbenches** | End-to-end Coding Agent tasks (`bare` vs `riff`) graded by untouched external deterministic oracles across `regression` / `capability` / `holdout` pools | `scripts/eval_suite.py workbench`, `compare` |
 | **L3: Real-World Failure Capture** | Convert real `riff insights` telemetry & failed `.riff/evidence/runs/` receipts into redacted regression task drafts | `scripts/eval_suite.py capture-failure` |
 

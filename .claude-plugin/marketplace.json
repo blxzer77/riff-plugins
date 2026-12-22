@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "riff",
-      "description": "Engineering skills: writing tests, TypeScript and ADRs, debugging failures, verifying changes, building verification harnesses, checking invariants, fanning out work, measuring performance, selecting technologies, designing modules, reviewing code and designs, building LLM applications, and authoring and evaluating skills",
+      "description": "Engineering skills: writing tests, TypeScript and ADRs, debugging failures, verifying changes, building verification harnesses, checking invariants, fanning out work, measuring performance, selecting technologies, designing modules, reviewing code and designs, reframing problems, explaining codebases, building LLM applications, and authoring and evaluating skills",
       "source": "./",
       "skills": [
         "./skills/authoring-skills",
@@ -28,7 +28,9 @@
         "./skills/building-llm-applications",
         "./skills/searching-the-web",
         "./skills/framing-acceptance-contracts",
-        "./skills/evolving-data-schemas"
+        "./skills/evolving-data-schemas",
+        "./skills/reframing-problems",
+        "./skills/explaining-codebases"
       ]
     },
     {

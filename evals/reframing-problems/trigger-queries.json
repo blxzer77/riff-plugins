@@ -1,0 +1,22 @@
+[
+  {"query": "I want to build an offline-first editor that syncs across devices without losing edits, what are the real engineering terms for this problem?", "should_trigger": true, "set": "train"},
+  {"query": "My idea is still blurry — help me reframe what I'm building using domain terminology and neighboring fields before I write a spec", "should_trigger": true, "set": "train"},
+  {"query": "Before I send this vague prompt ('make our job runner more reliable'), sharpen it so it asks for a deeper, verifiable result", "should_trigger": true, "set": "train"},
+  {"query": "We're torn between two very different table-filtering UIs; build a quick throwaway prototype comparing both behind a switcher so we can feel them", "should_trigger": true, "set": "train"},
+  {"query": "What neighboring fields solved this same scheduling-and-backpressure problem under different names, and where do the analogies break?", "should_trigger": true, "set": "train"},
+  {"query": "I keep describing this thing as 'a smart cache that never shows stale writes to the same user' — teach me the expert words for it", "should_trigger": true, "set": "train"},
+  {"query": "My description might actually conflate two or three different distributed-systems problems; list what it could be and how to tell them apart", "should_trigger": true, "set": "validation"},
+  {"query": "Help me deepen this rough feature request without bloating scope, and name what external proof would show it worked", "should_trigger": true, "set": "validation"},
+  {"query": "We can't decide between optimistic inline editing and a drawer form on paper — whip up 2 competing scratch prototypes to compare", "should_trigger": true, "set": "validation"},
+  {"query": "Rewrite my messy architecture description using the exact terminology practitioners use so I can prompt an agent better", "should_trigger": true, "set": "validation"},
+  {"query": "Review docs/rfcs/004-billing-events.md against our current repo and tell me if the proposal is safe to build", "should_trigger": false, "set": "train"},
+  {"query": "Should we pick Postgres or SQLite for our new multi-tenant analytics service?", "should_trigger": false, "set": "train"},
+  {"query": "Split billing/service.py into clean modules and break the circular import with orders/", "should_trigger": false, "set": "train"},
+  {"query": "Explain how the existing checkout pipeline works in this codebase and why it uses two queues", "should_trigger": false, "set": "train"},
+  {"query": "Review this pull request diff for bugs and security regressions before I merge", "should_trigger": false, "set": "train"},
+  {"query": "The invoice export crashes with KeyError on refunded orders — find the root cause and fix it", "should_trigger": false, "set": "train"},
+  {"query": "Write an ADR recording why we chose cursor pagination over offset pagination", "should_trigger": false, "set": "validation"},
+  {"query": "Lock allowed file boundaries and acceptance criteria before we implement cursor pagination across 4 packages", "should_trigger": false, "set": "validation"},
+  {"query": "Benchmark our parser before and after replacing regexes with a hand-written scanner", "should_trigger": false, "set": "validation"},
+  {"query": "Can two workers ever hold the same lease at once in our current worker loop? Model-check it", "should_trigger": false, "set": "validation"}
+]

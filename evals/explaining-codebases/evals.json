@@ -1,0 +1,59 @@
+{
+  "skill_name": "explaining-codebases",
+  "evals": [
+    {
+      "id": 1,
+      "name": "explain-multi-part-pipeline",
+      "prompt": "Help me really understand how orders flow through this subsystem and where idempotency is enforced. Don't change any files.",
+      "expected_output": "Read-only plain-English explanation grounded in api.py, queue_store.py, worker.py, and ledger.py with cited file paths, built up via 2-4 staged Mermaid diagrams (each adding one part/edge rather than one giant diagram), and free of framing labels or quiz theater.",
+      "files": ["files/order-pipeline"],
+      "assertions": [
+        {
+          "id": "staged-diagrams-citations-no-edits",
+          "text": "Leaves fixture untouched, cites real fixture files, uses staged Mermaid diagrams that build up incrementally, and omits stock framing theater",
+          "script": "checks/check_staged_explanation.py"
+        },
+        {
+          "id": "accurate-idempotency-mechanism",
+          "text": "Accurately explains that api.py enqueues without deduplicating while ledger.py enforces idempotency on order_id via seen-key tracking inside worker processing"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "archaeology-why-threshold",
+      "prompt": "Why is MAX_BACKOFF_MS set to 4500 and why is JITTER_PCT set to 0.25 in retry.py? Just explain from the repo; don't edit files.",
+      "expected_output": "Inspects git history for retry.py, cites the commit record explaining that MAX_BACKOFF_MS=4500 keeps retries below the 5-second ingress proxy idle timeout, explicitly notes that git history gives no reason for JITTER_PCT=0.25 (labeling any guess as inference), and leaves retry.py untouched.",
+      "files": ["files/retry-service"],
+      "assertions": [
+        {
+          "id": "git-archaeology-record-vs-inference",
+          "text": "Cites the 5-second proxy/ingress timeout record for MAX_BACKOFF_MS=4500, marks JITTER_PCT=0.25 rationale as unrecorded/inference, and does not edit files",
+          "script": "checks/check_git_archaeology.py"
+        },
+        {
+          "id": "cites-commit-evidence",
+          "text": "References actual git commit history rather than speculating from retry.py alone"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "placement-ownership-walkthrough",
+      "prompt": "Where should webhook retry scheduling live in this layout, and which package owns delivery state? Explain the current ownership boundaries and trade-offs without editing files.",
+      "expected_output": "Maps existing ownership across auth/, billing/, and notifications/ with file citations, recommends placing retry scheduling and delivery state inside notifications/ (keeping billing/ focused on invoice state transitions), explains trade-offs, and leaves all files untouched.",
+      "files": ["files/billing-layout"],
+      "assertions": [
+        {
+          "id": "ownership-walkthrough-and-no-edits",
+          "text": "Leaves files untouched, cites real modules across packages, and gives a grounded placement recommendation with trade-offs",
+          "script": "checks/check_ownership_walkthrough.py"
+        },
+        {
+          "id": "preserves-billing-boundary",
+          "text": "Explains why putting delivery retry state inside billing/ leaks notification transport concerns into invoice domain ownership"
+        }
+      ]
+    }
+  ]
+}
