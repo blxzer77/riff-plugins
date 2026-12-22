@@ -37,13 +37,13 @@
       "name": "riff-web",
       "description": "Routes the built-in web search and fetch to the riff command, and passes the session id along",
       "source": "./plugins/riff-web",
-      "version": "0.4.1"
+      "version": "0.4.2"
     },
     {
       "name": "riff-verify",
       "description": "Deterministic end-to-end verification runtime, acceptance contract checker, `riff mcp` stdio server, and Stop delivery gate",
       "source": "./plugins/riff-verify",
-      "version": "0.4.1"
+      "version": "0.4.2"
     }
   ]
 }
