@@ -34,7 +34,11 @@ survive someone running them again.
       target: (1) don't do unused work, (2) don't repeat it (cache/dedupe), (3) do
       less (narrow scope/allocations), (4) do it later (defer/lazy), (5) do it off
       the critical path (precompute/background), (6) do it concurrently, (7) use a
-      cheaper algorithm or implementation. Compare the output of the new code with
+      cheaper algorithm or implementation. After removing the top limiter,
+      re-profile once on the real workload before stopping—secondary limiters
+      (unused JSON or field parsing, slow date parsers, leftover allocations)
+      often stay masked behind the first bottleneck and dominate the remaining
+      time. Compare the output of the new code with
       the old on the same input (byte for byte when it is data). A faster function
       that returns something different is a different function. For sustained
       multi-round optimization against a target metric, follow the hillclimbing loop
