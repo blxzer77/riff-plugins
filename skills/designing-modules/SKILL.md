@@ -31,9 +31,12 @@ are kept from depending on what is behind it.
       usually mirrors today's code. Encode stateful domain rules in a data
       structure (state machine, discriminated union, table, or registry) rather
       than scattered conditionals or synced booleans, and apply **boundary
-      discipline**: parse and validate raw inputs once at system edges, trust
-      domain types inside, and keep business logic in pure functions called by
-      thin shells. Decide what callers may use, keep everything else private, and
+      discipline**: parse and validate raw inputs once at system edges —
+      enforcing domain invariants (format, range, protocol, and state legality,
+      not merely non-empty strings or compile-time types that vanish at runtime)
+      — trust domain types inside, and keep business logic in pure functions
+      called by thin shells. Decide what callers may use, keep everything else
+      private, and
       give each module sole ownership of its data. Other modules reach that data
       only through the owner's interface — return values or read-only views rather
       than live references to mutable internals, and keep invariants inside the
@@ -45,7 +48,10 @@ are kept from depending on what is behind it.
       across many files, do the first unit by hand, then write a small rerunnable
       script or codemod and prove it by rerunning on that unit. Introduce the new
       interface, switch callers to it, then move the implementation and delete the
-      old path. When every caller is in this repository, switch them all and
+      old path. Check non-symbol consumers too (wire codecs, declarative
+      config/rule field paths, template placeholders, string-dispatched handlers)
+      and run an unmocked end-to-end check alongside unit tests. When every caller
+      is in this repository, switch them all and
       delete the old interface in the same change, with no shim and no second
       path; keep a compatibility window only for callers you cannot change. Read
       `references/migration.md` for a replacement or an extraction that cannot be

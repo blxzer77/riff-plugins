@@ -48,7 +48,11 @@ and show that the original failure is gone.
 - [ ] **Look for the same fault elsewhere.** Search the other callers of the broken
       code and other copies of the pattern. Name who else was affected: another
       endpoint or job, data already written wrong, a long-running process that
-      keeps the bad state until restarted.
+      keeps the bad state until restarted. When fixing a duplicate-action, retry,
+      or crash-recovery bug, audit every state write and side-effect boundary
+      along the path (remote calls, local status updates, outbox/event enqueues,
+      and consumer acks) for idempotency and monotonicity—fixing only the
+      upstream call leaves downstream duplicates intact.
 - [ ] **Verify with the original reproduction.** The command or test that failed now
       passes, for the reason you fixed, and the rest of the suite passes. If you
       cannot rerun the original, say what you ran instead.
