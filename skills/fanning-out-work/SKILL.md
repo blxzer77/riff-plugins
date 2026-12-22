@@ -23,8 +23,13 @@ trustworthy whether the slices run in parallel or one after another.
       correct, then fastest" or "first to pass".
 - [ ] **List the slices.** Name every one explicitly. The list is the coverage
       contract; the report must account for each entry.
-- [ ] **Isolate.** A worker that writes, builds or applies anything gets its own
-      copy (a directory, a worktree, a branch). Never apply candidates one after
+- [ ] **Isolate.** Eliminate shared mutable targets before reaching for locks:
+      every worker that writes, builds, or applies anything gets its own copy (a
+      directory, a worktree, a branch, or its own output file/key merged only at
+      aggregation). Two workers editing different fields of one shared state file
+      is still shared mutation, and instructions are not concurrency control; use
+      structural serialization (lockfile, CAS, or single writer) only when a single
+      shared write target is a true invariant. Never apply candidates one after
       another to one tree and judge each in the state the previous one left.
       Read-only workers may share. Read `references/isolation-and-aggregation.md`
       when checking git branches, patches, or migrations for pairwise conflicts,

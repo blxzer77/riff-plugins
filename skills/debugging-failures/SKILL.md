@@ -3,7 +3,7 @@ name: debugging-failures
 description: Finds and fixes root causes. Use when code crashes, gives wrong output, fails tests/jobs, or a bug's cause is unknown. Not for features, perf, flaky tests, or diff review.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-21"
 ---
 
 # Debugging failures
@@ -29,12 +29,19 @@ and show that the original failure is gone.
 - [ ] **Find the cause.** Work back from the symptom to where the wrong value or
       decision first appears. Treat each idea as a hypothesis and rule it in or out
       by running code and reading the actual state, changing one thing at a time.
-      When a known good version exists, bisect. Stop at a decision in the code that
-      is wrong in itself, not one that only passes on an earlier mistake. Read
-      `references/isolation-and-bisect.md` when the cause is not obvious from the
-      traceback—such as regressions across many commits, large failing inputs,
-      intermittent or concurrency bugs, or failures that appear only in CI or after
-      a restart; skip for small single-file bugs with a clear reproduction.
+      **Attack the premise** when two or more fixes sharing the same assumption fail
+      the same check: write the shared premise down in one sentence, design an
+      observation that would turn out differently if it were false (check the
+      distribution of failures, not just their size), and test the premise directly
+      before writing another patch. When investigating *why* surprising behavior exists,
+      read the introducing commits and PR history rather than guessing from current
+      code alone. When a known good version exists, bisect. Stop at a decision in
+      the code that is wrong in itself, not one that only passes on an earlier
+      mistake. Read `references/isolation-and-bisect.md` when the cause is not
+      obvious from the traceback—such as regressions across many commits, large
+      failing inputs, CPU/heap traces or live hangs, intermittent or concurrency
+      bugs, or failures that appear only in CI or after a restart; skip for small
+      single-file bugs with a clear reproduction.
 - [ ] **Fix it at the origin.** Ask whether the state that broke the code is
       legitimate. If it is, handle it where it broke. If it should never exist, fix
       what produced it; a guard at the crash site only hides it.
@@ -90,6 +97,6 @@ When the user's guess was wrong, say so in the first lines of the report.
 
 ## References
 
-- `references/isolation-and-bisect.md` — read when hunting regressions across many commits (`git bisect run`), shrinking large failing inputs, isolating non-obvious persisted/environment state, or diagnosing concurrency and production-only bugs; skip for small single-file bugs with a clear reproduction.
+- `references/isolation-and-bisect.md` — read when hunting regressions across many commits (`git bisect run`), shrinking large failing inputs, analyzing CPU/heap/trace captures or live hangs, isolating non-obvious persisted/environment state, or diagnosing concurrency and production-only bugs; skip for small single-file bugs with a clear reproduction.
 - `references/sources.md` — the debugging literature this skill follows; read only when auditing citations.
 - `assets/agents-snippet.md` — copy into the project's agent instruction file for always-on debugging defaults.

@@ -3,7 +3,7 @@ name: designing-modules
 description: Enforces module boundaries. Use when splitting modules, breaking cyclic imports, swapping seams, weighing packages vs services, or untangling code. Not for small edits or tech choice.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-05"
+  verified-on: "2026-12-21"
 ---
 
 # Designing modules
@@ -28,15 +28,25 @@ are kept from depending on what is behind it.
 - [ ] **Define the public interface before moving code.** Sketch at least two
       structurally different interfaces before choosing (one call that takes the
       whole request vs. several small steps, for example); the first sketch
-      usually mirrors today's code. Decide what callers may use, keep everything
-      else private, and give each module sole ownership of its data. Other modules
-      reach that data only through the owner's interface — return values or
-      read-only views rather than live references to mutable internals, and keep
-      invariants inside the owning module instead of duplicating them in callers.
-- [ ] **Move incrementally.** Introduce the new interface, switch callers to it,
-      then move the implementation and delete the old path. Keep the build and tests
-      passing at each step. When every caller is in this repository, switch them all
-      and delete the old interface in the same change, with no shim and no second
+      usually mirrors today's code. Encode stateful domain rules in a data
+      structure (state machine, discriminated union, table, or registry) rather
+      than scattered conditionals or synced booleans, and apply **boundary
+      discipline**: parse and validate raw inputs once at system edges, trust
+      domain types inside, and keep business logic in pure functions called by
+      thin shells. Decide what callers may use, keep everything else private, and
+      give each module sole ownership of its data. Other modules reach that data
+      only through the owner's interface — return values or read-only views rather
+      than live references to mutable internals, and keep invariants inside the
+      owning module instead of duplicating them in callers.
+- [ ] **Move incrementally.** **Subtract before you add**: delete dead code,
+      one-caller pass-through wrappers, and redundant internal validators before
+      introducing the new shape. Sequence edits into small verifiable units where
+      each step keeps the build and tests green; for non-trivial mechanical sweeps
+      across many files, do the first unit by hand, then write a small rerunnable
+      script or codemod and prove it by rerunning on that unit. Introduce the new
+      interface, switch callers to it, then move the implementation and delete the
+      old path. When every caller is in this repository, switch them all and
+      delete the old interface in the same change, with no shim and no second
       path; keep a compatibility window only for callers you cannot change. Read
       `references/migration.md` for a replacement or an extraction that cannot be
       done in one change.
@@ -86,6 +96,15 @@ to record the decision in the same change.
 - Code that moved but is still reached through its old internal path or a leftover
   re-export shim has not been extracted. Update internal callers to the new public
   interface and remove the old access.
+- **Reader-load test:** if a new reader cannot answer "where does X come from?" and
+  "what can change X?" in under 30 seconds, collapse forwarding layers and shrink
+  mutable state scope (return values > locals > fields > module state > globals).
+- **Concurrent writers and crash recovery:** before adding a lock around shared
+  state, ask whether actors can write separate files, keys, or branches merged on
+  read (two writers updating different keys in one shared file is still shared
+  mutation). Design state-changing commands and migrations to be **idempotent**:
+  derive the next step from current observed state, detect stale leftovers after
+  partial crashes, and write via temp file + atomic rename.
 
 ## References
 

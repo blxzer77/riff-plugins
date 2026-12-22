@@ -1,5 +1,7 @@
 # Verifying a candidate
 
+Contents: [The standard](#the-standard) · [Proof ladder and cleared paths](#proof-ladder-and-cleared-paths) · [Run it when you can](#run-it-when-you-can) · [Consumers a search does not show](#consumers-a-search-does-not-show) · [Pre-existing or introduced](#pre-existing-or-introduced) · [Confidence and severity](#confidence-and-severity) · [Independence](#independence)
+
 Verified on 2026-12-21. Adapted from the verifier designs listed in `sources.md`.
 
 Each candidate gets one job: try to disprove it. It is reported only if that fails.
@@ -32,6 +34,21 @@ services in the repository as proof of "no defense" for missing upstream
 authorization or unverified ID predictability. When the exploit depends on unseen
 callers or out-of-repo contracts, you could not trace the full path—drop the
 finding and state the gap under `Checked` limits.
+
+## Proof ladder and cleared paths
+
+For risky changes, identify the one or two load-bearing facts the change's safety
+depends on first rather than writing a long list of speculative "maybes". Push each
+safety fact as far down this ladder as is cheap, and state plainly where you stopped:
+
+1. **Stated only** — worthless on its own.
+2. **Code cited** — exact `file:line` or pinned dependency source (not assumed library behavior).
+3. **Path traced** — step-by-step walk proving the bad case reaches or cannot reach the sink.
+4. **Executed in isolation** — a small script or test running the real code and pinned dependency that fails loudly if the assumption is wrong.
+5. **Reproduced live** — observed on the running system.
+
+List paths you actively checked and proved safe separately under `Checked` (cleared),
+distinct from confirmed findings and unverified limits.
 
 ## Run it when you can
 

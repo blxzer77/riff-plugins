@@ -39,7 +39,11 @@ post comments unless the requester explicitly asks.
       in parallel with fresh context; otherwise run them one after another.
 - [ ] **Verify each candidate by trying to disprove it.** Skip `references/verification.md`
       and `references/false-positives.md` when a small change has zero candidates;
-      otherwise read both before keeping any candidate. Read the code the claim
+      otherwise read both before keeping any candidate. For risky or subtle diffs,
+      identify the one or two load-bearing facts the change's safety depends on and
+      push verification as far down the proof ladder in `references/verification.md`
+      as is cheap (up to running a real script or live check), separating confirmed
+      findings from checked-and-cleared paths under `Checked`. Read the code the claim
       depends on, including callers, guards, and the pre-change version, and prove
       the defect with a targeted scratch-copy check (such as a short script or
       race-detector run outside the tree) when existing tests do not exercise the

@@ -1,6 +1,6 @@
 ---
 name: authoring-skills
-description: Creates and revises Agent Skills. Use when writing a skill, turning workflows/corrections into one, trimming a skill, or fixing triggers. Not for evaluating-skills.
+description: Creates, trims, and audits Agent Skills and agent instruction prose. Use when writing/fixing skills, turning rules into checks, or pruning AGENTS.md/rules prose. Not for evaluating-skills.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-21"

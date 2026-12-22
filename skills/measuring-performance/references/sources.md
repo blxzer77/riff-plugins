@@ -13,6 +13,7 @@ and checked against the sources below. Re-verified on 2026-12-04.
 | Node.js CLI documentation (`--cpu-prof`, `--heap-prof`) | Built-in V8 CPU and heap profilers (`--heap-prof` stable since Node 20.16 / 22.4) |
 | SQLite `EXPLAIN QUERY PLAN` and PostgreSQL `Using EXPLAIN` documentation | Reading scan/index/temp-B-tree plans, `EXPLAIN ANALYZE` actual rows/buffers, wrapping mutating queries in `BEGIN ... ROLLBACK`, and not extrapolating from tiny tables |
 | pstack `skills/benchmark-checklist/SKILL.md`, `skills/principle-explain-the-number/SKILL.md` (`cursor/plugins` `bf0c7cd`, MIT) | Write the claim first; "why not double?"; check limits, errors, repeatability (alternate sides, median and range) and that the work happened; verdicts include "no measurable difference" and "inconclusive" |
+| pstack `playbooks/perf-issue.md` and `playbooks/hillclimb.md` (`cursor/plugins` `aa9d1df`, MIT; read 2026-12-21) | Cheapest-first optimization ladder (don't do it -> cache -> do less -> defer -> background -> concurrent -> cheaper); one-change-one-measurement hillclimbing loop with plateau category-switching and simplicity tie-breakers |
 
 URLs:
 

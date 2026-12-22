@@ -45,6 +45,16 @@
     "set": "train"
   },
   {
+    "query": "Audit our AGENTS.md and repo instruction docs: convert mechanically checkable rules into lints/tests and delete the replaced prose",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "Our project rules and agent instructions have bloated to 15KB and half of them restate code — help prune them and check what survives",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
     "query": "run the evals for writing-tests against pi and show me the benchmark",
     "should_trigger": false,
     "set": "train"
@@ -88,5 +98,15 @@
     "query": "optimize the trigger rate of the writing-adrs description using the query set",
     "should_trigger": false,
     "set": "train"
+  },
+  {
+    "query": "add an onboarding and build troubleshooting section to README.md for new engineers",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "run a blinded A/B comparison between two snapshots of our reviewing-code skill",
+    "should_trigger": false,
+    "set": "validation"
   }
 ]
