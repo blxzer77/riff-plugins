@@ -84,9 +84,17 @@ not a confinement; see [Filesystem access](#filesystem-access).
 
 - Verified against `codex-cli 0.179.0` inside Linux `unshare` confinement.
 - Each trial receives an ephemeral `HOME` / `CODEX_HOME` (`<sandbox>/u-home/.codex`)
-  carrying only a mode-0600 copy of `auth.json` (from `--agent-home`, `$CODEX_HOME`,
-  or `~/.codex`), plus `--ignore-user-config --ignore-rules` so host `config.toml`,
-  `AGENTS.md`, execpolicy rules, and `~/.agents/skills` never leak into runs.
+  carrying a mode-0600 copy of `auth.json` (from `--agent-home`, `$CODEX_HOME`,
+  or `~/.codex`), plus `--ignore-user-config --ignore-rules` for default models so
+  host `config.toml`, `AGENTS.md`, execpolicy rules, `mcp_servers`, `plugins`, and
+  `~/.agents/skills` never leak into runs.
+- Custom providers and profiles (for example `--model <profile>` matching
+  `<profile>.config.toml` or `--model <provider>/<model>` matching
+  `[model_providers.<provider>]`) stage a minimal sanitized `config.toml` (only
+  `[model_providers.*]`, with `cat <file>` auth rewritten to a mode-0600 copy
+  under `$CODEX_HOME`) and model/provider-only `<profile>.config.toml` files into
+  the isolated `CODEX_HOME`, keeping `--ignore-rules` and omitting `mcp_servers`,
+  `plugins`, `projects`, and host `AGENTS.md`.
 - `sandbox.py` dereferences symlinked binaries under masked roots (such as
   `~/.local/bin/codex -> ~/.codex/packages/.../bin/codex`) and mounts only the
   binary's parent `bin/` directory read-only — never the `~/.codex` config root.

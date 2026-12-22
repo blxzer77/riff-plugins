@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1179,28 +1180,211 @@ class CodexAdapter(Adapter):
         "exec", "--json", "--ephemeral", "--skip-git-repo-check",
         "--ignore-user-config", "--ignore-rules",
     ]
+    _base_with_isolated_config = [
+        "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+        "--ignore-rules",
+    ]
+    _PROVIDER_ALLOWED_KEYS = (
+        "name", "base_url", "wire_api", "env_key", "requires_openai_auth",
+        "stream_idle_timeout_ms", "request_max_retries", "stream_max_retries",
+        "http_headers", "query_params",
+    )
+    _PROFILE_ALLOWED_KEYS = (
+        "model", "model_provider", "model_reasoning_effort",
+        "model_context_window", "model_auto_compact_token_limit",
+    )
 
     def __init__(self, bin=None, home=None):
         super().__init__(bin or "codex")
         self.home_override = home
 
-    def _source_codex_auth(self) -> Path | None:
+    def _source_codex_dir(self) -> Path | None:
         candidates: list[Path] = []
         if self.home_override:
             base = Path(self.home_override).expanduser()
-            candidates.extend([base / "auth.json", base / ".codex" / "auth.json"])
+            candidates.extend([base, base / ".codex"])
         env_home = os.environ.get("CODEX_HOME")
         if env_home:
-            candidates.append(Path(env_home).expanduser() / "auth.json")
-        candidates.append(Path.home() / ".codex" / "auth.json")
+            candidates.append(Path(env_home).expanduser())
+        candidates.append(Path.home() / ".codex")
         for cand in candidates:
-            if cand.is_file():
+            if cand.is_dir() and (
+                (cand / "auth.json").is_file()
+                or (cand / "config.toml").is_file()
+                or any(cand.glob("*.config.toml"))
+            ):
                 return cand
         return None
+
+    def _source_codex_auth(self) -> Path | None:
+        src_dir = self._source_codex_dir()
+        if src_dir is not None and (src_dir / "auth.json").is_file():
+            return src_dir / "auth.json"
+        return None
+
+    @staticmethod
+    def _toml_key(key: str) -> str:
+        return key if re.match(r"^[A-Za-z0-9_-]+$", key) else json.dumps(key)
+
+    @classmethod
+    def _toml_val(cls, val) -> str | None:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        if isinstance(val, str):
+            return json.dumps(val)
+        if isinstance(val, list):
+            items = [cls._toml_val(x) for x in val]
+            if all(i is not None for i in items):
+                return "[" + ", ".join(i for i in items if i is not None) + "]"
+        return None
+
+    def _source_profiles_and_providers(self) -> tuple[set[str], set[str]]:
+        src_dir = self._source_codex_dir()
+        if src_dir is None:
+            return set(), set()
+        profiles = {
+            p.name[:-len(".config.toml")]
+            for p in src_dir.glob("*.config.toml")
+            if p.is_file() and p.name != "config.toml"
+        }
+        providers: set[str] = set()
+        cfg = src_dir / "config.toml"
+        if cfg.is_file():
+            try:
+                parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
+                mp = parsed.get("model_providers")
+                if isinstance(mp, dict):
+                    providers = {str(k) for k, v in mp.items() if isinstance(v, dict)}
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+        return profiles, providers
+
+    def _stage_sanitized_providers_and_profiles(self, src_dir: Path, codex_dir: Path) -> None:
+        """Copy ONLY `[model_providers.*]` and model/provider profile keys into the
+        isolated `CODEX_HOME`, stripping user `mcp_servers`, `plugins`, `projects`,
+        `marketplaces`, and rules so eval sandboxes stay clean while supporting custom
+        providers (e.g., Tokenflow) inside `linux-unshare`."""
+        cfg_src = src_dir / "config.toml"
+        if cfg_src.is_file():
+            try:
+                parsed = tomllib.loads(cfg_src.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                parsed = {}
+            mp = parsed.get("model_providers")
+            if isinstance(mp, dict) and mp:
+                lines: list[str] = []
+                for pname, pcfg in sorted(mp.items()):
+                    if not isinstance(pcfg, dict):
+                        continue
+                    pkey = self._toml_key(str(pname))
+                    lines.append(f"[model_providers.{pkey}]")
+                    subtables: list[tuple[str, dict]] = []
+                    for k in self._PROVIDER_ALLOWED_KEYS:
+                        if k not in pcfg:
+                            continue
+                        v = pcfg[k]
+                        if isinstance(v, dict):
+                            subtables.append((k, v))
+                        else:
+                            tv = self._toml_val(v)
+                            if tv is not None:
+                                lines.append(f"{self._toml_key(k)} = {tv}")
+                    for sk, sv in subtables:
+                        lines.append(f"\n[model_providers.{pkey}.{self._toml_key(sk)}]")
+                        for ik, iv in sorted(sv.items()):
+                            tv = self._toml_val(iv)
+                            if tv is not None:
+                                lines.append(f"{self._toml_key(str(ik))} = {tv}")
+                    auth = pcfg.get("auth")
+                    if isinstance(auth, dict):
+                        cmd = auth.get("command")
+                        args = auth.get("args")
+                        staged_auth: dict = {}
+                        if (
+                            cmd == "cat"
+                            and isinstance(args, list)
+                            and len(args) == 1
+                            and isinstance(args[0], str)
+                        ):
+                            token_src = Path(args[0]).expanduser()
+                            if token_src.is_file():
+                                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pname))
+                                dst_name = f".provider-auth-{safe}"
+                                dst_path = codex_dir / dst_name
+                                shutil.copy2(token_src, dst_path)
+                                try:
+                                    os.chmod(dst_path, 0o600)
+                                except OSError:
+                                    pass
+                                staged_auth = {
+                                    "command": "sh",
+                                    "args": ["-c", f'cat "$CODEX_HOME/{dst_name}"'],
+                                }
+                        if not staged_auth:
+                            for ak in ("command", "args"):
+                                if ak in auth:
+                                    staged_auth[ak] = auth[ak]
+                        if staged_auth:
+                            lines.append(f"\n[model_providers.{pkey}.auth]")
+                            for ak, av in staged_auth.items():
+                                tv = self._toml_val(av)
+                                if tv is not None:
+                                    lines.append(f"{self._toml_key(ak)} = {tv}")
+                    lines.append("")
+                if lines:
+                    cfg_dst = codex_dir / "config.toml"
+                    cfg_dst.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+                    try:
+                        os.chmod(cfg_dst, 0o600)
+                    except OSError:
+                        pass
+
+        for prof_src in sorted(src_dir.glob("*.config.toml")):
+            if not prof_src.is_file() or prof_src.name == "config.toml":
+                continue
+            try:
+                pdata = tomllib.loads(prof_src.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            plines: list[str] = []
+            for k in self._PROFILE_ALLOWED_KEYS:
+                if k in pdata:
+                    tv = self._toml_val(pdata[k])
+                    if tv is not None:
+                        plines.append(f"{self._toml_key(k)} = {tv}")
+            if plines:
+                prof_dst = codex_dir / prof_src.name
+                prof_dst.write_text("\n".join(plines) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(prof_dst, 0o600)
+                except OSError:
+                    pass
+
+    def _resolve_model_args(self, model: str | None) -> tuple[bool, list[str]]:
+        """Return `(use_isolated_config, cli_flags)` for `model`.
+
+        - Known Codex profile (`<name>.config.toml`): uses isolated sanitized config + `-p <name>`.
+        - Explicit `<provider>/<model>` matching `[model_providers.<provider>]`: uses isolated
+          sanitized config + `-c model_provider=<provider> -m <model>`.
+        - Default / OpenAI model: keeps `--ignore-user-config` + optional `-m <model>`.
+        """
+        if not model:
+            return False, []
+        profiles, providers = self._source_profiles_and_providers()
+        if model in profiles:
+            return True, ["-p", model]
+        if "/" in model:
+            prov, model_id = model.split("/", 1)
+            if prov in providers and model_id:
+                return True, ["-c", f"model_provider={prov}", "-m", model_id]
+        return False, ["-m", model]
 
     def _prepare_isolated_home(self, target_home: Path) -> dict[str, str]:
         codex_dir = target_home / ".codex"
         codex_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = self._source_codex_dir()
         auth_src = self._source_codex_auth()
         if auth_src is not None:
             auth_dst = codex_dir / "auth.json"
@@ -1209,6 +1393,8 @@ class CodexAdapter(Adapter):
                 os.chmod(auth_dst, 0o600)
             except OSError:
                 pass
+        if src_dir is not None:
+            self._stage_sanitized_providers_and_profiles(src_dir, codex_dir)
         env = dict(os.environ)
         for leaked in (
             "CODEX_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE",
@@ -1224,9 +1410,9 @@ class CodexAdapter(Adapter):
         return self._prepare_isolated_home(Path(workdir).resolve().parent / "u-home")
 
     def command(self, prompt, workdir, model, extra_args=None):
-        argv = [self.bin, *self._base, "--dangerously-bypass-approvals-and-sandbox", *(extra_args or [])]
-        if model:
-            argv += ["-m", model]
+        use_cfg, model_args = self._resolve_model_args(model)
+        base = self._base_with_isolated_config if use_cfg else self._base
+        argv = [self.bin, *base, "--dangerously-bypass-approvals-and-sandbox", *(extra_args or []), *model_args]
         return argv + ["-"], prompt
 
     @staticmethod
@@ -1308,9 +1494,9 @@ class CodexAdapter(Adapter):
         return format_steps(steps)
 
     def complete(self, prompt, model, timeout=600):
-        argv = [self.bin, *self._base, "--dangerously-bypass-approvals-and-sandbox"]
-        if model:
-            argv += ["-m", model]
+        use_cfg, model_args = self._resolve_model_args(model)
+        base = self._base_with_isolated_config if use_cfg else self._base
+        argv = [self.bin, *base, "--dangerously-bypass-approvals-and-sandbox", *model_args]
         confinement = "unshare" if unshare_available() else "none"
         with tempfile.TemporaryDirectory(prefix="proj-") as tmp:
             base = Path(tmp)

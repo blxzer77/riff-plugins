@@ -340,6 +340,73 @@ class AntigravityAdapterTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stdout.strip(), "ok")
 
+    def test_codex_adapter_stages_sanitized_custom_providers_and_profiles(self):
+        fake_host = self.tmp / "fake-codex-tf"
+        codex_dir = fake_host / ".codex"
+        codex_dir.mkdir(parents=True)
+        fake_key = fake_host / "provider.key"
+        fake_key.write_text("dummy-provider-token\n", encoding="utf-8")
+        (codex_dir / "auth.json").write_text('{"token":"dummy"}', encoding="utf-8")
+        (codex_dir / "AGENTS.md").write_text("HOST RULES MUST NOT LEAK\n", encoding="utf-8")
+        (codex_dir / "config.toml").write_text(
+            'model_reasoning_effort = "high"\n\n'
+            '[model_providers.tokenflow]\n'
+            'name = "Tokenflow"\n'
+            'base_url = "https://api.example.invalid/v1"\n'
+            'wire_api = "responses"\n\n'
+            '[model_providers.tokenflow.auth]\n'
+            'command = "cat"\n'
+            f'args = ["{fake_key}"]\n\n'
+            '[mcp_servers.leaked]\n'
+            'command = "should-not-copy"\n\n'
+            '[plugins."riff@riff-plugins"]\n'
+            'enabled = true\n',
+            encoding="utf-8",
+        )
+        (codex_dir / "tf-astra.config.toml").write_text(
+            'model_provider = "tokenflow"\n'
+            'model = "gpt-6.3-astra"\n'
+            'model_catalog_json = "/host/secret/catalog.json"\n',
+            encoding="utf-8",
+        )
+
+        cx = CodexAdapter(home=str(fake_host))
+        with sandbox(self.tmp / "cx-tf-runs") as workdir:
+            env = cx.run_env(workdir)
+            iso_codex = Path(env["CODEX_HOME"])
+            cfg_text = (iso_codex / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[model_providers.tokenflow]", cfg_text)
+            self.assertIn('base_url = "https://api.example.invalid/v1"', cfg_text)
+            self.assertIn('$CODEX_HOME/.provider-auth-tokenflow', cfg_text)
+            self.assertNotIn(str(fake_key), cfg_text)
+            self.assertNotIn("mcp_servers", cfg_text)
+            self.assertNotIn("plugins", cfg_text)
+            self.assertFalse((iso_codex / "AGENTS.md").exists())
+            staged_key = iso_codex / ".provider-auth-tokenflow"
+            self.assertTrue(staged_key.is_file())
+            self.assertEqual(staged_key.stat().st_mode & 0o777, 0o600)
+
+            prof_text = (iso_codex / "tf-astra.config.toml").read_text(encoding="utf-8")
+            self.assertIn('model = "gpt-6.3-astra"', prof_text)
+            self.assertIn('model_provider = "tokenflow"', prof_text)
+            self.assertNotIn("model_catalog_json", prof_text)
+
+            argv_prof, _ = cx.command("hi", workdir, "tf-astra")
+            self.assertNotIn("--ignore-user-config", argv_prof)
+            self.assertIn("--ignore-rules", argv_prof)
+            self.assertIn("-p", argv_prof)
+            self.assertIn("tf-astra", argv_prof)
+
+            argv_prov, _ = cx.command("hi", workdir, "tokenflow/gpt-6.3-astra")
+            self.assertNotIn("--ignore-user-config", argv_prov)
+            self.assertIn("model_provider=tokenflow", argv_prov)
+            self.assertIn("gpt-6.3-astra", argv_prov)
+
+            argv_default, _ = cx.command("hi", workdir, "o3")
+            self.assertIn("--ignore-user-config", argv_default)
+            self.assertIn("-m", argv_default)
+            self.assertIn("o3", argv_default)
+
     def test_optional_global_prompt_injection_and_safe_toolless_complete(self):
         cand_prompt = self.tmp / "candidate.md"
         cand_prompt.write_text("CANDIDATE GLOBAL PROMPT", encoding="utf-8")
