@@ -13,7 +13,17 @@ Classify tests by what they are allowed to do, not by how much code they touch
 | Medium | one machine; localhost services, a real DB in a container | handlers, repositories, framework wiring |
 | Large | multiple machines or real external services | a few critical end-to-end flows |
 
-Write the smallest test that gives confidence in the behavior.
+Default to the smallest level that exercises the behavior with real collaborators:
+
+| Situation | Test at | Why |
+|---|---|---|
+| Pure logic, parsing, pricing, state machines | unit | fast, precise failures |
+| Wiring: handlers, queries, UI components | integration (real DB, real framework, in-process server) | mocks here test assumptions, not the system |
+| User-visible flow across processes | a few end-to-end tests | slow and brittle; cover only critical paths |
+| Contract between two services you own | consumer-driven contract test | catches breaking changes without a full environment |
+
+If a higher-level test catches a bug no lower-level test catches, add the lower
+one; do not duplicate the same assertion at every level.
 
 ## Shape
 
