@@ -40,7 +40,11 @@ EVAL_SCRIPTS = REPO_ROOT / "skills" / "evaluating-skills" / "scripts"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(EVAL_SCRIPTS))
 
-from eval_lib.capture import collect_failure_candidates  # noqa: E402
+from eval_lib.capture import (  # noqa: E402
+    collect_failure_candidates,
+    default_private_evals_dir,
+    render_capture_markdown,
+)
 from eval_lib.compare import compare_reports, render_comparison_markdown  # noqa: E402
 from eval_lib.global_prompt import (  # noqa: E402
     DEFAULT_ARMS as GP_DEFAULT_ARMS,
@@ -399,10 +403,22 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
+    private_dir = None
+    if args.private_out is not None:
+        private_dir = args.private_out.resolve()
+    elif args.git_repo is not None or args.write_private:
+        private_dir = default_private_evals_dir().resolve()
+
     result = collect_failure_candidates(
         telemetry_path=args.telemetry,
+        bundle_paths=args.bundle or None,
         workspace_dir=args.workspace,
         limit=args.limit,
+        days=args.days,
+        triage_path=args.triage,
+        private_out_dir=private_dir,
+        git_repo=args.git_repo,
+        since_days=args.since,
     )
     if args.out:
         out_path = args.out.resolve()
@@ -411,11 +427,28 @@ def cmd_capture(args: argparse.Namespace) -> int:
         out_path = (REPO_ROOT / ".workspace" / "captured-failures" / f"{stamp}.json").resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    md_path = args.markdown_out.resolve() if args.markdown_out else out_path.with_suffix(".md")
+    md_text = render_capture_markdown(result)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(md_text, encoding="utf-8")
+
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
-        print(f"captured {result['incident_count']} incident(s) -> {result['unique_draft_count']} unique draft(s)")
+        print(
+            f"captured {result['incident_count']} incident(s) -> "
+            f"{result['unique_draft_count']} unique draft(s) "
+            f"({result.get('suppressed_count', 0)} suppressed)"
+        )
         print(f"written: {out_path}")
+        print(f"digest:  {md_path}")
+        if private_dir is not None:
+            print(
+                f"private: {private_dir} "
+                f"(+{result.get('private_candidates_written', 0)} candidates, "
+                f"+{result.get('git_seeds_written', 0)} git seeds)"
+            )
     return 0
 
 
@@ -555,11 +588,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--json", action="store_true")
     p_cmp.set_defaults(func=cmd_compare)
 
-    p_cap = sub.add_parser("capture-failure", help="capture redacted regression drafts from telemetry/receipts")
+    p_cap = sub.add_parser(
+        "capture-failure",
+        help="harvest fingerprinted failure, high-rework, and routing drafts from telemetry/bundles/receipts",
+    )
     p_cap.add_argument("--telemetry", type=Path, help="path to events.jsonl (default: $RIFF_HOME/state/telemetry/events.jsonl)")
+    p_cap.add_argument("--bundle", type=Path, action="append", default=[], help="exported `riff insights export` JSON bundle (repeatable)")
     p_cap.add_argument("--workspace", type=Path, help="optional workspace containing .riff/evidence/runs/")
+    p_cap.add_argument("--days", type=int, help="restrict scan to the last N days")
+    p_cap.add_argument("--triage", type=Path, help="append-only triage.tsv suppressing curated/ignored fingerprints")
+    p_cap.add_argument("--write-private", action="store_true", help="route repo-anchored candidates to $RIFF_HOME/private-evals/")
+    p_cap.add_argument("--private-out", type=Path, help="explicit private replay queue directory (outside repo)")
+    p_cap.add_argument("--git-repo", type=Path, help="optional local git repository to scan for bugfix/revert private seeds")
+    p_cap.add_argument("--since", type=int, default=14, help="days of git history to scan with --git-repo (default: 14)")
     p_cap.add_argument("--limit", type=int, default=20)
     p_cap.add_argument("--out", type=Path)
+    p_cap.add_argument("--markdown-out", type=Path)
     p_cap.add_argument("--json", action="store_true")
     p_cap.set_defaults(func=cmd_capture)
 

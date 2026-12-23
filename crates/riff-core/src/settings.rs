@@ -751,6 +751,45 @@ impl GateSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default)]
+pub struct TelemetrySettings {
+    /// Privacy-safe short machine label stamped onto local telemetry events
+    /// and multi-machine exports (defaults to sanitized local hostname).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    /// Retention days for local telemetry events in `$RIFF_HOME/state/telemetry/`
+    /// (falls back to `verify.telemetryRetentionDays`, default `30`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
+    /// Record privacy-safe `skill_read` events when hooks observe skill reads
+    /// (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_skill_reads: Option<bool>,
+    /// Record per-turn `turn_summary` telemetry on turn completion (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_turn_summary: Option<bool>,
+}
+
+impl TelemetrySettings {
+    pub fn machine_name(&self) -> Option<&str> {
+        self.machine_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    pub fn retention_days(&self) -> Option<u32> {
+        self.retention_days.map(|d| d.clamp(1, 365))
+    }
+    pub fn record_skill_reads(&self) -> bool {
+        self.record_skill_reads.unwrap_or(true)
+    }
+    pub fn record_turn_summary(&self) -> bool {
+        self.record_turn_summary.unwrap_or(true)
+    }
+}
+
 // ════════════════════════════════════════════════════════════
 // Config file
 // ════════════════════════════════════════════════════════════
@@ -768,6 +807,22 @@ pub struct Config {
     pub verify: Option<VerifySettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetrySettings>,
+}
+
+impl Config {
+    pub fn telemetry_settings(&self) -> TelemetrySettings {
+        self.telemetry.clone().unwrap_or_default()
+    }
+
+    pub fn effective_telemetry_retention_days(&self) -> u32 {
+        self.telemetry
+            .as_ref()
+            .and_then(TelemetrySettings::retention_days)
+            .or_else(|| self.verify.as_ref().map(|v| v.telemetry_retention_days()))
+            .unwrap_or(30)
+    }
 }
 
 #[cfg(test)]
@@ -867,6 +922,38 @@ mod tests {
         let bad = serde_json::from_str::<Config>(
             r#"{"verify": {"review": {"mode": "advisory", "unknownKey": true}}}"#,
         );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn telemetry_settings_defaults_roundtrip_and_deny_unknown_fields() {
+        let cfg = Config::default();
+        let ts = cfg.telemetry_settings();
+        assert_eq!(ts.machine_name(), None);
+        assert_eq!(ts.retention_days(), None);
+        assert!(ts.record_skill_reads());
+        assert!(ts.record_turn_summary());
+        assert_eq!(cfg.effective_telemetry_retention_days(), 30);
+
+        let parsed: Config = serde_json::from_str(
+            r#"{
+                "telemetry": {
+                    "machineName": "nyan-dev",
+                    "retentionDays": 60,
+                    "recordSkillReads": true,
+                    "recordTurnSummary": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let pts = parsed.telemetry_settings();
+        assert_eq!(pts.machine_name(), Some("nyan-dev"));
+        assert_eq!(pts.retention_days(), Some(60));
+        assert!(pts.record_skill_reads());
+        assert!(!pts.record_turn_summary());
+        assert_eq!(parsed.effective_telemetry_retention_days(), 60);
+
+        let bad = serde_json::from_str::<Config>(r#"{"telemetry": {"unknownField": 1}}"#);
         assert!(bad.is_err());
     }
 }

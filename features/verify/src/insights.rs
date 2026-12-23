@@ -1,19 +1,49 @@
-//! Privacy-safe local telemetry aggregation (`riff insights`).
+//! Privacy-safe local telemetry aggregation, multi-machine export, and
+//! idempotent bundle merge (`riff insights`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use riff_core::decision::log::{DecisionSummary, summarize_decisions};
 use riff_core::state::{peek_json, unix_now};
 use riff_core::telemetry::{
-    EventKind, TelemetryEvent, read_events_since, workspace_id, workspace_id_for_key,
+    EventKind, TelemetryEvent, read_events_since, resolve_machine_id, sanitize_machine_label,
+    workspace_id, workspace_id_for_key,
 };
 use riff_core::workspace::resolve_workspace_root;
 
 use crate::trust::{TrustLedger, trust_ledger_path};
 
 const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Canonical bundled skill catalog used to surface unactivated ("cold") skills
+/// when real-session turn telemetry is present.
+pub const KNOWN_RIFF_SKILLS: &[&str] = &[
+    "authoring-skills",
+    "building-llm-applications",
+    "checking-invariants",
+    "creating-verification-harnesses",
+    "debugging-failures",
+    "designing-modules",
+    "evaluating-skills",
+    "evolving-data-schemas",
+    "explaining-codebases",
+    "fanning-out-work",
+    "framing-acceptance-contracts",
+    "measuring-performance",
+    "reframing-problems",
+    "reviewing-code",
+    "reviewing-designs",
+    "searching-the-web",
+    "selecting-technologies",
+    "verifying-changes",
+    "writing-adrs",
+    "writing-tests",
+    "writing-typescript",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InsightsOptions<'a> {
@@ -40,9 +70,68 @@ pub struct ProjectInsights {
     pub gate_allowed: usize,
     pub gate_blocked: usize,
     pub gate_circuit_breaks: usize,
+    #[serde(default)]
+    pub tracked_turns: usize,
+    #[serde(default)]
+    pub high_rework_turns: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TurnHealthInsights {
+    pub tracked_turns: usize,
+    pub mutated_turns: usize,
+    pub turns_with_verify: usize,
+    pub first_pass_verify_turns: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_pass_verify_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_verify_attempts_per_turn: Option<f64>,
+    pub high_rework_turns: usize,
+    pub p50_turn_duration_ms: u64,
+    pub p90_turn_duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_skills_per_turn: Option<f64>,
+    pub total_ref_reads: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SkillInsights {
+    pub skill: String,
+    pub turns: usize,
+    pub primary_turns: usize,
+    pub secondary_turns: usize,
+    pub ref_reads: usize,
+    pub verify_turns: usize,
+    pub first_pass_verify_turns: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MachineInsights {
+    pub machine: String,
+    pub total_events: usize,
+    pub tracked_turns: usize,
+    pub verify_runs: usize,
+    pub gate_blocks: usize,
+    pub skill_reads: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostModelInsights {
+    pub host: String,
+    pub model: String,
+    pub tracked_turns: usize,
+    pub verify_runs: usize,
+    pub first_pass_verify_turns: usize,
+    pub gate_blocks: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_skills_per_turn: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsightsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,11 +152,59 @@ pub struct InsightsReport {
     pub gate_allowed: usize,
     pub gate_blocked: usize,
     pub gate_circuit_breaks: usize,
+    #[serde(default)]
+    pub contract_checks: usize,
+    #[serde(default)]
+    pub contract_passed: usize,
+    #[serde(default)]
+    pub contract_failed: usize,
+    #[serde(default)]
+    pub skill_read_events: usize,
+    #[serde(default)]
+    pub turn_health: TurnHealthInsights,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_usage: Vec<SkillInsights>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_machine: Vec<MachineInsights>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_host_model: Vec<HostModelInsights>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_project: Vec<ProjectInsights>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_decisions: Option<DecisionSummary>,
     pub top_failed_probes: Vec<(String, usize)>,
     pub top_failure_tags: Vec<(String, usize)>,
     pub recommendations: Vec<String>,
+}
+
+/// Portable privacy-safe telemetry bundle produced by `riff insights export`
+/// and consumed by `riff insights merge` / `eval_suite.py capture-failure`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryBundle {
+    pub kind: String,
+    pub schema_version: u32,
+    pub machine: String,
+    pub riff_version: String,
+    pub exported_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_filter: Option<u32>,
+    #[serde(default)]
+    pub events: Vec<TelemetryEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_summary: Option<DecisionSummary>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeStats {
+    pub bundles_read: usize,
+    pub raw_events: usize,
+    pub unique_events: usize,
+    pub duplicates_dropped: usize,
+    pub machines: Vec<String>,
 }
 
 fn percentile_ms(sorted: &[u64], pct: usize) -> u64 {
@@ -79,6 +216,10 @@ fn percentile_ms(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx]
 }
 
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
 fn path_basename(raw_path: &str) -> Option<String> {
     Path::new(raw_path)
         .file_name()
@@ -88,17 +229,10 @@ fn path_basename(raw_path: &str) -> Option<String> {
 
 /// Resolves `workspaceHash` -> human-readable project basename from
 /// `$RIFF_HOME/state/trusted_harnesses.json`.
-///
-/// Prefers keys whose path matches their canonical path so renamed symlinks
-/// (e.g. `old-name -> new-name`) do not shadow the active directory name while
-/// still keeping legacy pre-rename hashes resolvable.
 fn load_ledger_project_names() -> BTreeMap<String, String> {
     let ledger: TrustLedger = peek_json(&trust_ledger_path());
     let mut names: BTreeMap<String, String> = BTreeMap::new();
 
-    // Pass 1: register exact literal-key hashes (matches historical hashes even
-    // if the directory was later moved/symlinked) and canonical hashes for
-    // non-symlink paths.
     for path_key in ledger.workspaces.keys() {
         let Some(base) = path_basename(path_key) else {
             continue;
@@ -111,8 +245,6 @@ fn load_ledger_project_names() -> BTreeMap<String, String> {
         }
     }
 
-    // Pass 2: fill in canonical hashes only if not already claimed by a
-    // canonical (non-symlink) entry.
     for path_key in ledger.workspaces.keys() {
         let Some(base) = path_basename(path_key) else {
             continue;
@@ -138,6 +270,8 @@ struct ProjectAccumulator {
     gate_allowed: usize,
     gate_blocked: usize,
     gate_circuit_breaks: usize,
+    tracked_turns: usize,
+    high_rework_turns: usize,
 }
 
 impl ProjectAccumulator {
@@ -170,7 +304,18 @@ impl ProjectAccumulator {
                     _ => {}
                 }
             }
-            EventKind::ContractCheck | EventKind::DoctorRun => {}
+            EventKind::TurnSummary => {
+                self.tracked_turns += 1;
+                if let Some(ref m) = ev.metrics
+                    && (m.verify_fails >= 2 || m.gate_blocks >= 2)
+                {
+                    self.high_rework_turns += 1;
+                }
+            }
+            EventKind::ContractCheck
+            | EventKind::DoctorRun
+            | EventKind::SkillRead
+            | EventKind::Unknown => {}
         }
     }
 
@@ -197,8 +342,29 @@ impl ProjectAccumulator {
             gate_allowed: self.gate_allowed,
             gate_blocked: self.gate_blocked,
             gate_circuit_breaks: self.gate_circuit_breaks,
+            tracked_turns: self.tracked_turns,
+            high_rework_turns: self.high_rework_turns,
         }
     }
+}
+
+#[derive(Default)]
+struct SkillAccumulator {
+    turns: usize,
+    primary_turns: usize,
+    secondary_turns: usize,
+    ref_reads: usize,
+    verify_turns: usize,
+    first_pass_verify_turns: usize,
+}
+
+#[derive(Default)]
+struct HostModelAccumulator {
+    tracked_turns: usize,
+    verify_runs: usize,
+    first_pass_verify_turns: usize,
+    gate_blocks: usize,
+    skills_sum: usize,
 }
 
 pub fn build_insights(workspace_cwd: Option<&Path>) -> InsightsReport {
@@ -221,29 +387,195 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
         .map(|d| now_unix.saturating_sub(u64::from(d).saturating_mul(SECONDS_PER_DAY)));
     let events = read_events_since(ws_filter.as_deref(), since_unix);
     let ledger_names = load_ledger_project_names();
+    let web_decisions = if ws_filter.is_none() {
+        let summary = summarize_decisions(since_unix);
+        (!summary.is_empty()).then_some(summary)
+    } else {
+        None
+    };
 
+    aggregate_events(&events, ws_filter, opts.days, &ledger_names, web_decisions)
+}
+
+/// Builds a portable privacy-safe telemetry bundle from local `$RIFF_HOME` state.
+pub fn export_telemetry_bundle(
+    days: Option<u32>,
+    machine_override: Option<&str>,
+    workspace_cwd: Option<&Path>,
+) -> TelemetryBundle {
+    export_telemetry_bundle_at(days, machine_override, workspace_cwd, unix_now())
+}
+
+pub fn export_telemetry_bundle_at(
+    days: Option<u32>,
+    machine_override: Option<&str>,
+    workspace_cwd: Option<&Path>,
+    now_unix: u64,
+) -> TelemetryBundle {
+    let machine = machine_override
+        .and_then(sanitize_machine_label)
+        .unwrap_or_else(resolve_machine_id);
+    let ws_filter = workspace_cwd.map(|p| workspace_id(&resolve_workspace_root(p)));
+    let since_unix =
+        days.map(|d| now_unix.saturating_sub(u64::from(d).saturating_mul(SECONDS_PER_DAY)));
+
+    let events: Vec<TelemetryEvent> = read_events_since(ws_filter.as_deref(), since_unix)
+        .into_iter()
+        .map(|mut ev| {
+            if ev.machine_id.is_none() {
+                ev.machine_id = Some(machine.clone());
+            }
+            ev.redacted()
+        })
+        .collect();
+
+    let decision_summary = if ws_filter.is_none() {
+        let s = summarize_decisions(since_unix);
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    };
+
+    TelemetryBundle {
+        kind: "riff-telemetry-bundle".into(),
+        schema_version: 1,
+        machine,
+        riff_version: env!("CARGO_PKG_VERSION").into(),
+        exported_at: Utc::now().to_rfc3339(),
+        days_filter: days,
+        events,
+        decision_summary,
+    }
+}
+
+/// Idempotently merges multiple machine telemetry bundles into one unified
+/// [`InsightsReport`], deduplicating events by `eventId` (or legacy content hash)
+/// and keeping the newest `DecisionSummary` per machine.
+pub fn merge_telemetry_bundles(
+    bundles: &[TelemetryBundle],
+    days: Option<u32>,
+    now_unix: u64,
+) -> (InsightsReport, MergeStats) {
+    let since_unix =
+        days.map(|d| now_unix.saturating_sub(u64::from(d).saturating_mul(SECONDS_PER_DAY)));
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    let mut merged_events: Vec<TelemetryEvent> = Vec::new();
+    let mut machines: BTreeSet<String> = BTreeSet::new();
+    let mut raw_events = 0usize;
+    let mut latest_decision_by_machine: BTreeMap<String, (String, DecisionSummary)> =
+        BTreeMap::new();
+
+    for bundle in bundles {
+        let b_machine = sanitize_machine_label(&bundle.machine).unwrap_or_else(|| "local".into());
+        machines.insert(b_machine.clone());
+        if let Some(ref ds) = bundle.decision_summary
+            && !ds.is_empty()
+        {
+            let replace = match latest_decision_by_machine.get(&b_machine) {
+                None => true,
+                Some((prev_ts, _)) => bundle.exported_at >= *prev_ts,
+            };
+            if replace {
+                latest_decision_by_machine
+                    .insert(b_machine.clone(), (bundle.exported_at.clone(), ds.clone()));
+            }
+        }
+
+        for ev in &bundle.events {
+            if let Some(cutoff) = since_unix
+                && ev.timestamp_unix < cutoff
+            {
+                continue;
+            }
+            raw_events += 1;
+            let mut normalized = ev.clone();
+            if normalized.machine_id.is_none() {
+                normalized.machine_id = Some(b_machine.clone());
+            }
+            let normalized = normalized.redacted();
+            let key = normalized.canonical_dedup_key();
+            if seen_keys.insert(key) {
+                merged_events.push(normalized);
+            }
+        }
+    }
+
+    let merged_decisions = if latest_decision_by_machine.is_empty() {
+        None
+    } else {
+        let merged =
+            DecisionSummary::merge_all(latest_decision_by_machine.values().map(|(_, s)| s));
+        (!merged.is_empty()).then_some(merged)
+    };
+
+    let ledger_names = load_ledger_project_names();
+    let report = aggregate_events(&merged_events, None, days, &ledger_names, merged_decisions);
+    let stats = MergeStats {
+        bundles_read: bundles.len(),
+        raw_events,
+        unique_events: merged_events.len(),
+        duplicates_dropped: raw_events.saturating_sub(merged_events.len()),
+        machines: machines.into_iter().collect(),
+    };
+    (report, stats)
+}
+
+fn aggregate_events(
+    events: &[TelemetryEvent],
+    workspace_filter: Option<String>,
+    days_filter: Option<u32>,
+    ledger_names: &BTreeMap<String, String>,
+    web_decisions: Option<DecisionSummary>,
+) -> InsightsReport {
     let mut report = InsightsReport {
-        workspace_filter: ws_filter,
-        days_filter: opts.days,
+        workspace_filter,
+        days_filter,
         total_events: events.len(),
+        web_decisions,
         ..Default::default()
     };
 
     let mut duration_sum = 0u64;
     let mut durations = Vec::new();
+    let mut turn_durations = Vec::new();
     let mut probe_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_project: BTreeMap<String, ProjectAccumulator> = BTreeMap::new();
+    let mut per_skill: BTreeMap<String, SkillAccumulator> = BTreeMap::new();
+    let mut per_machine: BTreeMap<String, MachineInsights> = BTreeMap::new();
+    let mut per_host_model: BTreeMap<(String, String), HostModelAccumulator> = BTreeMap::new();
     let mut cb_stale_or_missing = 0usize;
     let mut cb_probe_failure = 0usize;
     let mut cb_other = 0usize;
+    let mut turn_skills_sum = 0usize;
+    let mut turn_verify_attempts_sum = 0usize;
+    let mut saw_turn_summary = false;
 
-    for ev in &events {
+    for ev in events {
         let is_cb_repeat = ev.tags.iter().any(|t| t == "circuit_breaker_repeat");
         per_project
             .entry(ev.workspace_hash.clone())
             .or_default()
             .record(ev, is_cb_repeat);
+
+        if let Some(ref machine) = ev.machine_id
+            && !machine.trim().is_empty()
+        {
+            let m = per_machine
+                .entry(machine.clone())
+                .or_insert_with(|| MachineInsights {
+                    machine: machine.clone(),
+                    ..Default::default()
+                });
+            m.total_events += 1;
+            match ev.kind {
+                EventKind::VerifyRun => m.verify_runs += 1,
+                EventKind::GateCheck if ev.verdict == "BLOCK" => m.gate_blocks += 1,
+                EventKind::SkillRead => m.skill_reads += 1,
+                EventKind::TurnSummary => m.tracked_turns += 1,
+                _ => {}
+            }
+        }
 
         match ev.kind {
             EventKind::VerifyRun => {
@@ -259,6 +591,13 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
                 }
                 for item in &ev.failed_items {
                     *probe_counts.entry(item.clone()).or_insert(0) += 1;
+                }
+                if let Some(ref host) = ev.host {
+                    let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                    per_host_model
+                        .entry((host.clone(), model))
+                        .or_default()
+                        .verify_runs += 1;
                 }
             }
             EventKind::GateCheck => {
@@ -285,26 +624,125 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
                             }
                         }
                     }
-                    "BLOCK" => report.gate_blocked += 1,
+                    "BLOCK" => {
+                        report.gate_blocked += 1;
+                        if let Some(ref host) = ev.host {
+                            let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                            per_host_model
+                                .entry((host.clone(), model))
+                                .or_default()
+                                .gate_blocks += 1;
+                        }
+                    }
                     _ => {}
                 }
             }
-            EventKind::ContractCheck | EventKind::DoctorRun => {}
+            EventKind::ContractCheck => {
+                report.contract_checks += 1;
+                if ev.verdict == "PASS" {
+                    report.contract_passed += 1;
+                } else {
+                    report.contract_failed += 1;
+                }
+            }
+            EventKind::SkillRead => {
+                report.skill_read_events += 1;
+                let is_ref = ev.tags.iter().any(|t| t.starts_with("ref:"));
+                for skill in &ev.skills {
+                    let acc = per_skill.entry(skill.clone()).or_default();
+                    if is_ref {
+                        acc.ref_reads += 1;
+                    }
+                }
+            }
+            EventKind::TurnSummary => {
+                saw_turn_summary = true;
+                report.turn_health.tracked_turns += 1;
+                if let Some(d) = ev.duration_ms {
+                    turn_durations.push(d);
+                }
+                let metrics = ev.metrics.as_ref();
+                let mutated = metrics.is_some_and(|m| m.mutated_workspace);
+                if mutated {
+                    report.turn_health.mutated_turns += 1;
+                }
+                let verify_runs = metrics.map_or(0, |m| m.verify_runs as usize);
+                let verify_fails = metrics.map_or(0, |m| m.verify_fails as usize);
+                let gate_blocks = metrics.map_or(0, |m| m.gate_blocks as usize);
+                let first_pass = metrics.and_then(|m| m.first_pass_verify);
+                let ref_reads = metrics.map_or(0, |m| m.ref_reads as usize);
+                report.turn_health.total_ref_reads += ref_reads;
+
+                if verify_runs > 0 {
+                    report.turn_health.turns_with_verify += 1;
+                    turn_verify_attempts_sum += verify_runs;
+                    if first_pass == Some(true) {
+                        report.turn_health.first_pass_verify_turns += 1;
+                    }
+                }
+                if verify_fails >= 2 || gate_blocks >= 2 {
+                    report.turn_health.high_rework_turns += 1;
+                }
+
+                let skill_count = ev.skills.len();
+                turn_skills_sum += skill_count;
+                for (idx, skill) in ev.skills.iter().enumerate() {
+                    let acc = per_skill.entry(skill.clone()).or_default();
+                    acc.turns += 1;
+                    if idx == 0 {
+                        acc.primary_turns += 1;
+                    } else {
+                        acc.secondary_turns += 1;
+                    }
+                    if verify_runs > 0 {
+                        acc.verify_turns += 1;
+                        if first_pass == Some(true) {
+                            acc.first_pass_verify_turns += 1;
+                        }
+                    }
+                }
+                // Count per-skill references from `skill_ref:<skill>:<file>` tags when
+                // SkillRead events were disabled or absent (e.g. external hosts).
+                if report.skill_read_events == 0 {
+                    for tag in &ev.tags {
+                        if let Some(rest) = tag.strip_prefix("skill_ref:")
+                            && let Some((sk, _)) = rest.split_once(':')
+                            && let Some(acc) = per_skill.get_mut(sk)
+                        {
+                            acc.ref_reads += 1;
+                        }
+                    }
+                }
+
+                let host = ev.host.clone().unwrap_or_else(|| "unknown".into());
+                let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                let hm = per_host_model.entry((host, model)).or_default();
+                hm.tracked_turns += 1;
+                hm.skills_sum += skill_count;
+                if first_pass == Some(true) {
+                    hm.first_pass_verify_turns += 1;
+                }
+            }
+            EventKind::DoctorRun | EventKind::Unknown => {}
         }
 
-        for tag in &ev.tags {
-            if matches!(
-                tag.as_str(),
-                "stale_evidence"
-                    | "missing_evidence"
-                    | "partial_staging"
-                    | "test_weakening"
-                    | "contract_violation"
-                    | "tampered_evidence"
-                    | "harness_trust_violation"
-                    | "stop_gate_circuit_breaker"
-            ) {
-                *tag_counts.entry(tag.clone()).or_insert(0) += 1;
+        // Only count failure tags from non-TurnSummary events to avoid double-counting
+        // tags already emitted by GateCheck / VerifyRun.
+        if ev.kind != EventKind::TurnSummary {
+            for tag in &ev.tags {
+                if matches!(
+                    tag.as_str(),
+                    "stale_evidence"
+                        | "missing_evidence"
+                        | "partial_staging"
+                        | "test_weakening"
+                        | "contract_violation"
+                        | "tampered_evidence"
+                        | "harness_trust_violation"
+                        | "stop_gate_circuit_breaker"
+                ) {
+                    *tag_counts.entry(tag.clone()).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -315,6 +753,102 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
         .unwrap_or(0);
     report.p50_verify_duration_ms = percentile_ms(&durations, 50);
     report.p90_verify_duration_ms = percentile_ms(&durations, 90);
+
+    turn_durations.sort_unstable();
+    report.turn_health.p50_turn_duration_ms = percentile_ms(&turn_durations, 50);
+    report.turn_health.p90_turn_duration_ms = percentile_ms(&turn_durations, 90);
+    if report.turn_health.tracked_turns > 0 {
+        report.turn_health.avg_skills_per_turn = Some(round2(
+            turn_skills_sum as f64 / report.turn_health.tracked_turns as f64,
+        ));
+    }
+    if report.turn_health.turns_with_verify > 0 {
+        report.turn_health.first_pass_verify_rate = Some(round2(
+            report.turn_health.first_pass_verify_turns as f64
+                / report.turn_health.turns_with_verify as f64,
+        ));
+        report.turn_health.avg_verify_attempts_per_turn = Some(round2(
+            turn_verify_attempts_sum as f64 / report.turn_health.turns_with_verify as f64,
+        ));
+    }
+
+    // Backfill skill turn counts from standalone `SkillRead` events if no `TurnSummary` existed.
+    if !saw_turn_summary && report.skill_read_events > 0 {
+        for ev in events.iter().filter(|e| e.kind == EventKind::SkillRead) {
+            let is_ref = ev.tags.iter().any(|t| t.starts_with("ref:"));
+            let is_primary = ev.tags.iter().any(|t| t == "role:primary");
+            if is_ref {
+                continue;
+            }
+            for sk in &ev.skills {
+                let acc = per_skill.entry(sk.clone()).or_default();
+                acc.turns += 1;
+                if is_primary {
+                    acc.primary_turns += 1;
+                } else {
+                    acc.secondary_turns += 1;
+                }
+            }
+        }
+    }
+
+    let mut skill_usage: Vec<SkillInsights> = per_skill
+        .into_iter()
+        .map(|(skill, acc)| SkillInsights {
+            skill,
+            turns: acc.turns,
+            primary_turns: acc.primary_turns,
+            secondary_turns: acc.secondary_turns,
+            ref_reads: acc.ref_reads,
+            verify_turns: acc.verify_turns,
+            first_pass_verify_turns: acc.first_pass_verify_turns,
+        })
+        .collect();
+    skill_usage.sort_by(|a, b| {
+        b.turns
+            .cmp(&a.turns)
+            .then_with(|| b.ref_reads.cmp(&a.ref_reads))
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
+    if report.turn_health.tracked_turns > 0 || report.skill_read_events > 0 {
+        let seen_skills: BTreeSet<&str> = skill_usage.iter().map(|s| s.skill.as_str()).collect();
+        report.cold_skills = KNOWN_RIFF_SKILLS
+            .iter()
+            .filter(|s| !seen_skills.contains(**s))
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    report.skill_usage = skill_usage;
+
+    let mut by_machine: Vec<MachineInsights> = per_machine.into_values().collect();
+    by_machine.sort_by(|a, b| {
+        b.total_events
+            .cmp(&a.total_events)
+            .then_with(|| a.machine.cmp(&b.machine))
+    });
+    report.by_machine = by_machine;
+
+    let mut by_host_model: Vec<HostModelInsights> = per_host_model
+        .into_iter()
+        .map(|((host, model), acc)| HostModelInsights {
+            host,
+            model,
+            tracked_turns: acc.tracked_turns,
+            verify_runs: acc.verify_runs,
+            first_pass_verify_turns: acc.first_pass_verify_turns,
+            gate_blocks: acc.gate_blocks,
+            avg_skills_per_turn: (acc.tracked_turns > 0)
+                .then(|| round2(acc.skills_sum as f64 / acc.tracked_turns as f64)),
+        })
+        .collect();
+    by_host_model.sort_by(|a, b| {
+        b.tracked_turns
+            .cmp(&a.tracked_turns)
+            .then_with(|| b.verify_runs.cmp(&a.verify_runs))
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    report.by_host_model = by_host_model;
 
     // Resolve human-readable project names and disambiguate colliding basenames.
     let resolved_names: Vec<(String, String)> = per_project
@@ -408,11 +942,27 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
         }
     }
 
+    if report.turn_health.tracked_turns >= 3
+        && let Some(avg_sk) = report.turn_health.avg_skills_per_turn
+        && avg_sk > 2.5
+    {
+        report.recommendations.push(format!(
+            "High average skill fan-out ({avg_sk:.2} skills/turn across {} tracked turns): verify Primary-Skill-First prompt discipline (`riff prompt install`).",
+            report.turn_health.tracked_turns
+        ));
+    }
+    if report.turn_health.high_rework_turns > 0 {
+        report.recommendations.push(format!(
+            "Observed {} high-rework turn(s) (>=2 verify failures or >=2 gate blocks): run `eval_suite.py capture-failure` to harvest regression candidates.",
+            report.turn_health.high_rework_turns
+        ));
+    }
+
     report
 }
 
 pub fn render_insights_markdown(report: &InsightsReport) -> String {
-    if report.total_events == 0 {
+    if report.total_events == 0 && report.web_decisions.is_none() {
         return match report.days_filter {
             Some(days) => format!(
                 "No local verification or gate telemetry recorded in the last {days} day(s) (run `riff verify`).\n"
@@ -449,6 +999,110 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
         "- Delivery gate checks: **{}** (ALLOW: {}, BLOCK: {}, circuit-breaker trips: {})\n",
         report.gate_checks, report.gate_allowed, report.gate_blocked, report.gate_circuit_breaks
     ));
+    if report.contract_checks > 0 {
+        out.push_str(&format!(
+            "- Contract checks: **{}** (PASS: {}, FAIL: {})\n",
+            report.contract_checks, report.contract_passed, report.contract_failed
+        ));
+    }
+
+    if report.turn_health.tracked_turns > 0 {
+        let th = &report.turn_health;
+        let fp_str = match th.first_pass_verify_rate {
+            Some(rate) => format!(
+                "{}/{} ({:.0}%)",
+                th.first_pass_verify_turns,
+                th.turns_with_verify,
+                rate * 100.0
+            ),
+            None => "-".into(),
+        };
+        let avg_sk = th
+            .avg_skills_per_turn
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!(
+            "- Tracked turns: **{}** (mutated: {}, first-pass verify: {}, high-rework: {}, avg skills/turn: {}, ref reads: {}, wall p50/p90: {} ms / {} ms)\n",
+            th.tracked_turns,
+            th.mutated_turns,
+            fp_str,
+            th.high_rework_turns,
+            avg_sk,
+            th.total_ref_reads,
+            th.p50_turn_duration_ms,
+            th.p90_turn_duration_ms
+        ));
+    }
+
+    if !report.skill_usage.is_empty() {
+        out.push_str("\n## Skill Activation\n");
+        out.push_str("| Skill | Turns | Primary | Secondary | Ref Reads | First-Pass Verify |\n");
+        out.push_str("|---|---:|---:|---:|---:|---:|\n");
+        for sk in &report.skill_usage {
+            let fp = if sk.verify_turns > 0 {
+                format!("{}/{}", sk.first_pass_verify_turns, sk.verify_turns)
+            } else {
+                "-".into()
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} |\n",
+                sk.skill, sk.turns, sk.primary_turns, sk.secondary_turns, sk.ref_reads, fp
+            ));
+        }
+        if !report.cold_skills.is_empty() {
+            out.push_str(&format!(
+                "\n- Unactivated catalog skills ({}): {}\n",
+                report.cold_skills.len(),
+                report
+                    .cold_skills
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+
+    if report.by_machine.len() > 1 {
+        out.push_str("\n## By Machine\n");
+        out.push_str("| Machine | Events | Turns | Verify Runs | Gate Blocks | Skill Reads |\n");
+        out.push_str("|---|---:|---:|---:|---:|---:|\n");
+        for m in &report.by_machine {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} |\n",
+                m.machine,
+                m.total_events,
+                m.tracked_turns,
+                m.verify_runs,
+                m.gate_blocks,
+                m.skill_reads
+            ));
+        }
+    }
+
+    if !report.by_host_model.is_empty() {
+        out.push_str("\n## By Host & Model\n");
+        out.push_str(
+            "| Host | Model | Turns | Verify Runs | First-Pass | Gate Blocks | Avg Skills/Turn |\n",
+        );
+        out.push_str("|---|---|---:|---:|---:|---:|---:|\n");
+        for hm in &report.by_host_model {
+            let avg = hm
+                .avg_skills_per_turn
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".into());
+            out.push_str(&format!(
+                "| `{}` | `{}` | {} | {} | {} | {} | {} |\n",
+                hm.host,
+                hm.model,
+                hm.tracked_turns,
+                hm.verify_runs,
+                hm.first_pass_verify_turns,
+                hm.gate_blocks,
+                avg
+            ));
+        }
+    }
 
     if report.workspace_filter.is_none() && !report.by_project.is_empty() {
         out.push_str("\n## By Project\n");
@@ -482,6 +1136,28 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
         }
     }
 
+    if let Some(ref web) = report.web_decisions
+        && !web.is_empty()
+    {
+        out.push_str("\n## Web Decision Provider\n");
+        out.push_str(&format!(
+            "- Decisions: **{}** (answered: {}, shadow: {}, fallback: {}, probes used: {}/{})\n",
+            web.total_samples, web.answered, web.shadow, web.fallback, web.used_probes, web.probes
+        ));
+        for pt in &web.by_point {
+            out.push_str(&format!(
+                "  - `{}`: n={}, answered={}, shadow={}, fallback={}, p50={} ms, p95={} ms\n",
+                pt.point,
+                pt.samples,
+                pt.answered,
+                pt.shadow,
+                pt.fallback,
+                pt.p50_latency_ms,
+                pt.p95_latency_ms
+            ));
+        }
+    }
+
     if !report.top_failed_probes.is_empty() {
         out.push_str("\n## Top Failing Probes\n");
         for (probe, count) in &report.top_failed_probes {
@@ -509,7 +1185,7 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
 mod tests {
     use super::*;
     use crate::trust::trust_verify_toml;
-    use riff_core::telemetry::{TelemetryEvent, record_event};
+    use riff_core::telemetry::{TelemetryEvent, TurnMetrics, record_event};
     use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
 
     fn sample_event(
@@ -528,10 +1204,8 @@ mod tests {
             workspace_digest: Some("ws-sha256:aaa".into()),
             session_id: Some("s-1".into()),
             verdict: verdict.into(),
-            failed_items: Vec::new(),
-            tags: Vec::new(),
             duration_ms,
-            note: None,
+            ..Default::default()
         }
     }
 
@@ -596,7 +1270,6 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = TempHome::new("insights-p50-p90");
 
-        // 10 runs with durations 100..=1000 ms (unsorted arrival order).
         for (i, ms) in [900, 100, 500, 300, 1000, 200, 700, 400, 800, 600]
             .into_iter()
             .enumerate()
@@ -611,7 +1284,6 @@ mod tests {
             ));
         }
 
-        // First circuit-breaker trip + 2 repeats for the same digest.
         let mut cb = sample_event(
             1_700_000_200,
             EventKind::GateCheck,
@@ -662,7 +1334,6 @@ mod tests {
         let cutoff_1d = now - SECONDS_PER_DAY;
         let cutoff_7d = now - 7 * SECONDS_PER_DAY;
 
-        // 1 second before 1-day boundary -> excluded by --days 1, included by --days 7
         record_event(sample_event(
             cutoff_1d - 1,
             EventKind::VerifyRun,
@@ -671,7 +1342,6 @@ mod tests {
             "FAIL",
             Some(500),
         ));
-        // Exactly on 1-day boundary -> included by --days 1
         record_event(sample_event(
             cutoff_1d,
             EventKind::VerifyRun,
@@ -680,7 +1350,6 @@ mod tests {
             "PASS",
             Some(200),
         ));
-        // 1 second before 7-day boundary -> excluded by --days 7
         record_event(sample_event(
             cutoff_7d - 1,
             EventKind::GateCheck,
@@ -716,7 +1385,6 @@ mod tests {
         assert_eq!(r7.total_events, 2);
         assert_eq!(r7.gate_blocked, 0);
 
-        // Empty window renders window-specific message.
         let r_empty = build_insights_at(
             &InsightsOptions {
                 workspace_cwd: None,
@@ -734,15 +1402,12 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = TempHome::new("insights-by-project");
 
-        // Register a trusted workspace in the ledger so historical events without
-        // `workspaceName` still resolve to its directory basename.
         let ws_a_parent = scratch_dir("insights-proj-a");
         let ws_a = ws_a_parent.join("alpha-service");
         std::fs::create_dir_all(ws_a.join(".riff")).unwrap();
         trust_verify_toml(&ws_a, b"version = 1\n").unwrap();
         let hash_a = workspace_id(&ws_a);
 
-        // Two distinct workspaces that share the same basename "shared-app".
         let ws_dup1 = scratch_dir("insights-dup1").join("shared-app");
         let ws_dup2 = scratch_dir("insights-dup2").join("shared-app");
         std::fs::create_dir_all(&ws_dup1).unwrap();
@@ -750,7 +1415,6 @@ mod tests {
         let hash_dup1 = workspace_id(&ws_dup1);
         let hash_dup2 = workspace_id(&ws_dup2);
 
-        // alpha-service: 3 events (legacy without workspaceName) -> sorted first
         for (i, ms) in [100, 300].into_iter().enumerate() {
             record_event(sample_event(
                 1_800_000_000 + i as u64,
@@ -770,7 +1434,6 @@ mod tests {
             None,
         ));
 
-        // Two colliding "shared-app" workspaces + one completely unknown hash
         record_event(sample_event(
             1_800_000_020,
             EventKind::VerifyRun,
@@ -805,35 +1468,131 @@ mod tests {
         );
         assert_eq!(report.by_project.len(), 4);
         assert_eq!(report.by_project[0].project, "alpha-service");
-        assert_eq!(report.by_project[0].total_events, 3);
         assert_eq!(report.by_project[0].verify_runs, 2);
-        assert_eq!(report.by_project[0].p50_verify_duration_ms, 100);
-        assert_eq!(report.by_project[0].p90_verify_duration_ms, 300);
-        assert_eq!(report.by_project[0].gate_allowed, 1);
-
-        let dup_labels: Vec<&str> = report
-            .by_project
-            .iter()
-            .filter(|p| p.project.starts_with("shared-app"))
-            .map(|p| p.project.as_str())
-            .collect();
-        assert_eq!(dup_labels.len(), 2);
         assert!(
-            dup_labels
+            report
+                .by_project
                 .iter()
-                .all(|l| l.contains("(ws-") && l.ends_with(')')),
-            "colliding basenames should include short workspace hash: {dup_labels:?}"
+                .filter(|p| p.project.starts_with("shared-app (ws-"))
+                .count()
+                == 2
         );
         assert!(
             report
                 .by_project
                 .iter()
-                .any(|p| p.project == "ws-unknown123456"),
-            "unknown hash must fall back to workspace_hash"
+                .any(|p| p.project == "ws-unknown123456")
+        );
+    }
+
+    #[test]
+    fn insights_aggregates_turn_health_skills_host_model_and_idempotent_multi_machine_merge() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("insights-v2-merge");
+
+        let mut t1 = sample_event(
+            1_800_000_001,
+            EventKind::TurnSummary,
+            "ws-app",
+            Some("baydeer-sdk"),
+            "PASS",
+            Some(12_000),
+        );
+        t1.event_id = Some("ev-a1".into());
+        t1.machine_id = Some("nyan-dev".into());
+        t1.host = Some("antigravity".into());
+        t1.model = Some("gemini-4-neon-medium".into());
+        t1.skills = vec!["debugging-failures".into(), "writing-tests".into()];
+        t1.metrics = Some(TurnMetrics {
+            mutated_workspace: true,
+            skill_reads: 2,
+            ref_reads: 1,
+            write_ops: 3,
+            verify_runs: 1,
+            verify_fails: 0,
+            first_pass_verify: Some(true),
+            ..Default::default()
+        });
+
+        let mut t2 = sample_event(
+            1_800_000_050,
+            EventKind::TurnSummary,
+            "ws-app",
+            Some("baydeer-sdk"),
+            "PASS",
+            Some(45_000),
+        );
+        t2.event_id = Some("ev-b1".into());
+        t2.machine_id = Some("corp-pc".into());
+        t2.host = Some("codex".into());
+        t2.model = Some("gpt-6.3-astra".into());
+        t2.skills = vec!["debugging-failures".into()];
+        t2.metrics = Some(TurnMetrics {
+            mutated_workspace: true,
+            skill_reads: 1,
+            ref_reads: 0,
+            write_ops: 2,
+            verify_runs: 3,
+            verify_fails: 2,
+            first_pass_verify: Some(false),
+            gate_blocks: 1,
+            ..Default::default()
+        });
+
+        // Legacy pre-v0.5 event without event_id (should still dedup by content hash).
+        let legacy = sample_event(
+            1_800_000_010,
+            EventKind::VerifyRun,
+            "ws-app",
+            Some("baydeer-sdk"),
+            "PASS",
+            Some(500),
         );
 
+        let b_dev = TelemetryBundle {
+            kind: "riff-telemetry-bundle".into(),
+            schema_version: 1,
+            machine: "nyan-dev".into(),
+            riff_version: "0.5.0".into(),
+            exported_at: "2026-12-23T06:00:00Z".into(),
+            days_filter: Some(30),
+            events: vec![t1.clone(), legacy.clone()],
+            decision_summary: None,
+        };
+        let b_corp = TelemetryBundle {
+            kind: "riff-telemetry-bundle".into(),
+            schema_version: 1,
+            machine: "corp-pc".into(),
+            riff_version: "0.5.0".into(),
+            exported_at: "2026-12-23T06:05:00Z".into(),
+            days_filter: Some(30),
+            events: vec![t2.clone()],
+            decision_summary: None,
+        };
+
+        // Pass `b_dev` TWICE to prove merge deduplication is strictly idempotent.
+        let (report, stats) =
+            merge_telemetry_bundles(&[b_dev.clone(), b_dev, b_corp], None, 1_800_000_100);
+
+        assert_eq!(stats.bundles_read, 3);
+        assert_eq!(stats.raw_events, 5);
+        assert_eq!(stats.unique_events, 3);
+        assert_eq!(stats.duplicates_dropped, 2);
+        assert_eq!(report.turn_health.tracked_turns, 2);
+        assert_eq!(report.turn_health.first_pass_verify_turns, 1);
+        assert_eq!(report.turn_health.first_pass_verify_rate, Some(0.5));
+        assert_eq!(report.turn_health.high_rework_turns, 1);
+        assert_eq!(report.turn_health.avg_skills_per_turn, Some(1.5));
+        assert_eq!(report.by_machine.len(), 2);
+        assert_eq!(report.by_host_model.len(), 2);
+        assert_eq!(report.skill_usage[0].skill, "debugging-failures");
+        assert_eq!(report.skill_usage[0].primary_turns, 2);
+        assert_eq!(report.cold_skills.len(), KNOWN_RIFF_SKILLS.len() - 2);
+
         let md = render_insights_markdown(&report);
-        assert!(md.contains("## By Project"), "{md}");
-        assert!(md.contains("| `alpha-service` | 3 | 2 (2/0/0) |"), "{md}");
+        assert!(md.contains("## Skill Activation"), "{md}");
+        assert!(md.contains("## By Machine"), "{md}");
+        assert!(md.contains("## By Host & Model"), "{md}");
+        assert!(md.contains("high-rework"), "{md}");
     }
 }

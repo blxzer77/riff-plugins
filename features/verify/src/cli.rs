@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use riff_core::state::unix_now;
+use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{compute_digest, ensure_no_symlink_components, resolve_workspace_root};
 
 use crate::contract::{
@@ -18,13 +20,17 @@ use crate::gate::{
     GateDecision, GateOptions, GateStage, evaluate_gate_with_options, install_git_pre_commit_hook,
 };
 use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
-use crate::insights::{InsightsOptions, build_insights_with_options, render_insights_markdown};
+use crate::insights::{
+    InsightsOptions, TelemetryBundle, build_insights_with_options, export_telemetry_bundle,
+    merge_telemetry_bundles, render_insights_markdown,
+};
 use crate::overlay::{
     TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
     task_contract_locked_or_present,
 };
 use crate::review::{ReviewVerdict, render_review_summary, run_independent_review};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
+use crate::session_mutations::read_session_telemetry_context;
 use crate::trust::{
     check_contract_lock, check_verify_trust, lock_contract_toml, lock_task_contract,
     trust_verify_toml, unlock_contract_toml,
@@ -78,9 +84,17 @@ Options:
 
 pub const INSIGHTS_HELP: &str = "\
 Usage: riff insights [options]
+       riff insights export [--days <N>] [--machine <alias>] [--workspace] [--cwd <dir>] [--out <path>]
+       riff insights merge <bundle1.json> [<bundle2.json> ...] [--days <N>] [--json]
+
+Subcommands:
+  export             Export a privacy-safe JSON telemetry bundle for multi-machine rollups
+  merge              Idempotently merge one or more exported bundles into a unified report
 
 Options:
   --days <N>         Filter telemetry to the last N days (positive integer >= 1)
+  --machine <alias>  Override privacy-safe machine alias on `export`
+  --out <path>       Write exported bundle JSON to `<path>` instead of stdout
   --workspace        Filter telemetry to the current workspace only
   --cwd <dir>        Target workspace directory (used with `--workspace`)
   --json             Emit machine-readable JSON
@@ -401,21 +415,13 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             }
         },
         "check" => {
-            let snap = match compute_digest(&root) {
-                Ok(s) => s,
+            let report = match evaluate_and_record_contract_check(&root, flags.session.as_deref()) {
+                Ok(r) => r,
                 Err(e) => {
                     eprintln!("riff contract check: {e}");
                     return 1;
                 }
             };
-            let verified = load_verified_latest_receipt(&root);
-            let (receipt_opt, receipt_err) = match &verified {
-                VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
-                VerifiedReceipt::Missing => (None, None),
-                VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
-            };
-            let report =
-                evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
             if flags.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else if !report.present {
@@ -443,6 +449,13 @@ pub fn run_insights_cli(args: Vec<String>) -> i32 {
         print!("{INSIGHTS_HELP}");
         return 0;
     }
+
+    match args.first().map(String::as_str) {
+        Some("export") => return cmd_insights_export(&args[1..]),
+        Some("merge") => return cmd_insights_merge(&args[1..]),
+        _ => {}
+    }
+
     let mut flags = CommonFlags::default();
     if let Err(msg) = flags.parse(&args) {
         eprintln!("riff insights: {msg}");
@@ -464,6 +477,249 @@ pub fn run_insights_cli(args: Vec<String>) -> i32 {
         print!("{}", render_insights_markdown(&report));
     }
     0
+}
+
+fn cmd_insights_export(args: &[String]) -> i32 {
+    let mut days: Option<u32> = None;
+    let mut machine: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut workspace_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => workspace_only = true,
+            "--days" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("riff insights export: `--days` requires a positive integer (>= 1)");
+                    return 2;
+                };
+                match parse_days(raw) {
+                    Ok(n) => days = Some(n),
+                    Err(e) => {
+                        eprintln!("riff insights export: {e}");
+                        return 2;
+                    }
+                }
+            }
+            "--machine" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("riff insights export: `--machine` requires a machine alias");
+                    return 2;
+                };
+                machine = Some(v.clone());
+            }
+            "--out" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("riff insights export: `--out` requires a file path");
+                    return 2;
+                };
+                out_path = Some(PathBuf::from(v));
+            }
+            "--cwd" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("riff insights export: `--cwd` requires a directory path");
+                    return 2;
+                };
+                cwd = Some(PathBuf::from(v));
+            }
+            other if other.starts_with("--days=") => match parse_days(&other["--days=".len()..]) {
+                Ok(n) => days = Some(n),
+                Err(e) => {
+                    eprintln!("riff insights export: {e}");
+                    return 2;
+                }
+            },
+            other if other.starts_with("--machine=") => {
+                machine = Some(other["--machine=".len()..].to_string());
+            }
+            other if other.starts_with("--out=") => {
+                out_path = Some(PathBuf::from(&other["--out=".len()..]));
+            }
+            other if other.starts_with("--cwd=") => {
+                cwd = Some(PathBuf::from(&other["--cwd=".len()..]));
+            }
+            other => {
+                eprintln!("riff insights export: unknown option `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_cwd = cwd
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let filter_cwd = workspace_only.then_some(resolved_cwd.as_path());
+    let bundle = export_telemetry_bundle(days, machine.as_deref(), filter_cwd);
+    let rendered = match serde_json::to_string_pretty(&bundle) {
+        Ok(s) => format!("{s}\n"),
+        Err(e) => {
+            eprintln!("riff insights export: failed to serialize bundle: {e}");
+            return 1;
+        }
+    };
+
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "riff insights export: cannot create {}: {e}",
+                parent.display()
+            );
+            return 1;
+        }
+        if let Err(e) = std::fs::write(&path, rendered.as_bytes()) {
+            eprintln!("riff insights export: cannot write {}: {e}", path.display());
+            return 1;
+        }
+        riff_core::state::set_private(&path);
+        eprintln!(
+            "exported {} event(s) for `{}` to {}",
+            bundle.events.len(),
+            bundle.machine,
+            path.display()
+        );
+    } else {
+        print!("{rendered}");
+    }
+    0
+}
+
+fn cmd_insights_merge(args: &[String]) -> i32 {
+    let mut days: Option<u32> = None;
+    let mut as_json = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--days" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("riff insights merge: `--days` requires a positive integer (>= 1)");
+                    return 2;
+                };
+                match parse_days(raw) {
+                    Ok(n) => days = Some(n),
+                    Err(e) => {
+                        eprintln!("riff insights merge: {e}");
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("--days=") => match parse_days(&other["--days=".len()..]) {
+                Ok(n) => days = Some(n),
+                Err(e) => {
+                    eprintln!("riff insights merge: {e}");
+                    return 2;
+                }
+            },
+            other if other.starts_with('-') => {
+                eprintln!("riff insights merge: unknown option `{other}`");
+                return 2;
+            }
+            path => paths.push(PathBuf::from(path)),
+        }
+        i += 1;
+    }
+
+    if paths.is_empty() {
+        eprintln!("riff insights merge: provide at least one exported bundle JSON file");
+        return 2;
+    }
+
+    let mut bundles = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("riff insights merge: cannot read {}: {e}", path.display());
+                return 1;
+            }
+        };
+        let bundle: TelemetryBundle = match serde_json::from_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "riff insights merge: invalid bundle {}: {e}",
+                    path.display()
+                );
+                return 2;
+            }
+        };
+        bundles.push(bundle);
+    }
+
+    let (report, stats) = merge_telemetry_bundles(&bundles, days, unix_now());
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mergeStats": stats,
+                "report": report,
+            }))
+            .unwrap()
+        );
+    } else {
+        print!("{}", render_insights_markdown(&report));
+        println!(
+            "\n_Merged {} bundle(s) ({}) — {} unique event(s), {} duplicate(s) dropped._",
+            stats.bundles_read,
+            stats.machines.join(", "),
+            stats.unique_events,
+            stats.duplicates_dropped
+        );
+    }
+    0
+}
+
+fn evaluate_and_record_contract_check(
+    root: &Path,
+    session_override: Option<&str>,
+) -> Result<crate::contract::ContractCheckReport, String> {
+    let snap = compute_digest(root)?;
+    let verified = load_verified_latest_receipt(root);
+    let (receipt_opt, receipt_err) = match &verified {
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
+    };
+    let report = evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
+    if report.present {
+        let sess_ctx = read_session_telemetry_context(root, session_override);
+        let mut tags = Vec::new();
+        if !report.weakening_findings.is_empty() {
+            tags.push("test_weakening".into());
+        }
+        if !report.passed {
+            tags.push("contract_violation".into());
+        }
+        record_event(TelemetryEvent {
+            timestamp_unix: unix_now(),
+            kind: EventKind::ContractCheck,
+            workspace_hash: workspace_id(root),
+            workspace_name: workspace_name(root),
+            workspace_digest: Some(snap.digest),
+            session_id: session_override.map(str::to_string),
+            turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
+            host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
+            model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
+            verdict: if report.passed { "PASS" } else { "FAIL" }.into(),
+            skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
+            tags,
+            ..Default::default()
+        });
+    }
+    Ok(report)
 }
 
 fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
@@ -899,14 +1155,7 @@ pub fn mcp_verify_status(cwd: &Path) -> Result<Value, String> {
 pub fn mcp_contract_check(cwd: &Path) -> Result<Value, String> {
     let _ = load_optional_config();
     let root = resolve_workspace_root(cwd);
-    let snap = compute_digest(&root)?;
-    let verified = load_verified_latest_receipt(&root);
-    let (receipt_opt, receipt_err) = match &verified {
-        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
-        VerifiedReceipt::Missing => (None, None),
-        VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
-    };
-    let report = evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
+    let report = evaluate_and_record_contract_check(&root, None)?;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 

@@ -26,6 +26,7 @@ use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
 use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan};
+use crate::session_mutations::{read_session_telemetry_context, record_verify_outcome_in_session};
 use crate::trust::{TrustError, check_verify_trust};
 
 #[derive(Debug, thiserror::Error)]
@@ -318,6 +319,18 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         .map(|p| p.id.clone())
         .collect();
 
+    let sess_ctx =
+        read_session_telemetry_context(&workspace_root, opts.session_override.as_deref());
+    let passed = receipt.verdict == Verdict::Pass;
+    let weakening_detected = !receipt.weakening_findings.is_empty();
+    record_verify_outcome_in_session(
+        &workspace_root,
+        opts.session_override.as_deref(),
+        passed,
+        &failed_items,
+        weakening_detected,
+    );
+
     record_event(TelemetryEvent {
         timestamp_unix: receipt.timestamp_unix,
         kind: EventKind::VerifyRun,
@@ -325,11 +338,16 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         workspace_name: workspace_name(&workspace_root),
         workspace_digest: Some(receipt.workspace_digest.clone()),
         session_id: opts.session_override.clone(),
+        turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
+        host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
+        model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
         verdict: receipt.verdict.as_str().to_string(),
+        skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
         failed_items,
         tags,
         duration_ms: Some(receipt.duration_ms),
         note: None,
+        ..Default::default()
     });
 
     Ok(receipt)

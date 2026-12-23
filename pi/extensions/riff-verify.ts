@@ -41,6 +41,8 @@ const WRITE_TOOL_NAMES = new Set([
   "write_to_file",
 ]);
 
+const READ_TOOL_NAMES = new Set(["read", "read_file", "view_file"]);
+
 const PATH_INPUT_KEYS = [
   "path",
   "file_path",
@@ -50,6 +52,83 @@ const PATH_INPUT_KEYS = [
   "target_file",
   "notebook_path",
 ] as const;
+
+interface SkillReadRef {
+  skill: string;
+  reference?: string;
+}
+
+function isValidSkillSlug(raw: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,63}$/.test(raw);
+}
+
+function isValidRefFilename(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    raw.length <= 80 &&
+    !raw.includes("..") &&
+    raw.endsWith(".md") &&
+    /^[A-Za-z0-9._-]+$/.test(raw)
+  );
+}
+
+function expandSimpleBraces(token: string, maxItems = 16): string[] {
+  const open = token.indexOf("{");
+  if (open < 0) return [token];
+  const close = token.indexOf("}", open + 1);
+  if (close < 0) return [token];
+  const body = token.slice(open + 1, close);
+  if (!body.includes(",") || body.includes("{")) return [token];
+  const prefix = token.slice(0, open);
+  const suffix = token.slice(close + 1);
+  return body
+    .split(",")
+    .slice(0, maxItems)
+    .map((part) => `${prefix}${part.trim()}${suffix}`);
+}
+
+function extractSkillReads(text: string): SkillReadRef[] {
+  if (!text.includes("skills/") && !text.includes("skills\\")) return [];
+  const normalized = text.replace(/\\/g, "/");
+  const seen = new Set<string>();
+  const found: SkillReadRef[] = [];
+
+  for (const rawToken of normalized.split(/[\s"';|&()<>]+/)) {
+    if (!rawToken.includes("skills/")) continue;
+    for (const token of expandSimpleBraces(rawToken)) {
+      let searchFrom = 0;
+      while (true) {
+        const idx = token.indexOf("skills/", searchFrom);
+        if (idx < 0) break;
+        const validBoundary =
+          idx === 0 || ["/", "=", ":", ",", "["].includes(token[idx - 1]);
+        searchFrom = idx + "skills/".length;
+        if (!validBoundary) continue;
+        const parts = token.slice(searchFrom).split("/");
+        const skill = parts[0];
+        const next = (parts[1] ?? "").replace(/[,.:)]+$/, "");
+        if (!skill || !isValidSkillSlug(skill)) continue;
+        if (next === "SKILL.md") {
+          const key = `${skill}:`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            found.push({ skill });
+          }
+        } else if (next === "references" && parts[2]) {
+          const refFile = parts[2].replace(/[,:)]+$/, "");
+          if (isValidRefFilename(refFile)) {
+            const key = `${skill}:${refFile}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              found.push({ skill, reference: refFile });
+            }
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
 
 function extractTouchedPath(input?: Record<string, unknown>): string | undefined {
   if (!input) return undefined;
@@ -369,12 +448,48 @@ export default function (pi: ExtensionAPI) {
   let turnMutated = false;
   let baselineDigest: string | undefined;
   let baselineRoot: string | undefined;
+  let turnStartedAtMs = 0;
+  let skillsLoaded: string[] = [];
+  let skillRefsLoaded: string[] = [];
+  let writeOps = 0;
+  let shellOps = 0;
+  let verifyRuns = 0;
+  let verifyFails = 0;
+  let firstPassVerify: boolean | undefined;
+  let gateBlocks = 0;
+  let circuitBreakers = 0;
+  let turnSummarySent = false;
+
+  const recordSkillRefs = (refs: SkillReadRef[]) => {
+    for (const r of refs) {
+      if (!skillsLoaded.includes(r.skill) && skillsLoaded.length < 32) {
+        skillsLoaded.push(r.skill);
+      }
+      if (r.reference) {
+        const key = `${r.skill}:${r.reference}`;
+        if (!skillRefsLoaded.includes(key) && skillRefsLoaded.length < 64) {
+          skillRefsLoaded.push(key);
+        }
+      }
+    }
+  };
 
   pi.on("before_agent_start", async (_event, ctx) => {
     trackedTurn = true;
     turnMutated = false;
     baselineDigest = undefined;
     baselineRoot = ctx.cwd;
+    turnStartedAtMs = Date.now();
+    skillsLoaded = [];
+    skillRefsLoaded = [];
+    writeOps = 0;
+    shellOps = 0;
+    verifyRuns = 0;
+    verifyFails = 0;
+    firstPassVerify = undefined;
+    gateBlocks = 0;
+    circuitBreakers = 0;
+    turnSummarySent = false;
     const status = await fetchWorkspaceStatus(pi, ctx.cwd);
     if (status) {
       baselineDigest = status.workspaceDigest;
@@ -385,22 +500,50 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    if (turnMutated) return;
     const rawName = (event as { toolName?: unknown }).toolName;
     const name = typeof rawName === "string" ? rawName.toLowerCase() : "";
     const input = (event as { input?: Record<string, unknown> }).input;
+    const isErr = Boolean((event as { isError?: unknown }).isError);
+
+    if (name === "verify_run") {
+      verifyRuns += 1;
+      if (firstPassVerify === undefined) {
+        firstPassVerify = !isErr;
+      }
+      if (isErr) {
+        verifyFails += 1;
+      }
+      return;
+    }
+
+    if (READ_TOOL_NAMES.has(name)) {
+      const targetPath = extractTouchedPath(input);
+      if (targetPath) {
+        recordSkillRefs(extractSkillReads(targetPath));
+      }
+      return;
+    }
+
     if (WRITE_TOOL_NAMES.has(name)) {
       const targetPath = extractTouchedPath(input);
       if (!targetPath || isTargetInsideWorkspace(targetPath, ctx.cwd, baselineRoot)) {
         turnMutated = true;
+        writeOps += 1;
       }
       return;
     }
+
     if (name === "bash" || name === "shell" || name === "powershell") {
       const cmd = typeof input?.command === "string" ? input.command : "";
+      const refs = extractSkillReads(cmd);
+      if (refs.length > 0) {
+        recordSkillRefs(refs);
+      }
       if (isObviousReadOnlyShellCommand(cmd)) {
         return;
       }
+      shellOps += 1;
+      if (turnMutated) return;
       const current = await fetchWorkspaceStatus(pi, ctx.cwd);
       if (baselineDigest && current?.workspaceDigest) {
         if (current.workspaceDigest !== baselineDigest) {
@@ -526,7 +669,11 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    if (parsed?.decision === "degraded_allow") {
+      circuitBreakers += 1;
+    }
     if (parsed?.decision === "block" && parsed.reason) {
+      gateBlocks += 1;
       return {
         entries: [
           ...event.entries,
@@ -539,6 +686,62 @@ export default function (pi: ExtensionAPI) {
         ],
         continue: true,
       };
+    }
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    if (event.aborted || turnSummarySent) return;
+    const hasSignal =
+      turnMutated ||
+      skillsLoaded.length > 0 ||
+      verifyRuns > 0 ||
+      gateBlocks > 0 ||
+      circuitBreakers > 0;
+    if (!hasSignal) return;
+    turnSummarySent = true;
+
+    const session = ctx.sessionManager.getSessionId();
+    const modelObj = ctx.model as { id?: string; provider?: string } | undefined;
+    const model =
+      modelObj?.id && modelObj?.provider
+        ? `${modelObj.provider}/${modelObj.id}`
+        : modelObj?.id;
+    const durationMs = turnStartedAtMs > 0 ? Math.max(0, Date.now() - turnStartedAtMs) : undefined;
+    const payload = JSON.stringify({
+      host: "pi",
+      model,
+      sessionId: session,
+      mutatedWorkspace: turnMutated,
+      skills: skillsLoaded,
+      skillRefs: skillRefsLoaded,
+      writeOps,
+      shellOps,
+      verifyRuns,
+      verifyFails,
+      firstPassVerify,
+      gateBlocks,
+      circuitBreakers,
+      durationMs,
+    });
+    try {
+      await pi.exec(
+        "riff",
+        [
+          "hook",
+          "turn-summary",
+          "--agent",
+          "pi",
+          "--cwd",
+          ctx.cwd,
+          "--session",
+          session,
+          "--payload",
+          payload,
+        ],
+        { timeout: 5_000, signal: undefined },
+      );
+    } catch {
+      // Telemetry is best-effort and must never disturb Pi settlement.
     }
   });
 }

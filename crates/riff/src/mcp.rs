@@ -843,6 +843,21 @@ fn summarize_insights(val: &Value) -> String {
     let mut s = format!(
         "riff insights ({scope}): {runs} verify ({passed} PASS, {failed} FAIL, {blocked} BLOCKED, avg {avg_ms}ms); {gate_checks} gate ({gate_allow} ALLOW, {gate_block} BLOCK, {cb} circuit-breaks)."
     );
+    if let Some(th) = val.get("turnHealth")
+        && let Some(turns) = th.get("trackedTurns").and_then(Value::as_u64)
+        && turns > 0
+    {
+        let rework = th
+            .get("highReworkTurns")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let avg_sk = th
+            .get("avgSkillsPerTurn")
+            .and_then(Value::as_f64)
+            .map(|v| format!(", avg {v:.1} skills/turn"))
+            .unwrap_or_default();
+        s.push_str(&format!(" Turns: {turns} (rework {rework}{avg_sk})."));
+    }
     if let Some(projects) = val.get("byProject").and_then(Value::as_array)
         && !projects.is_empty()
     {

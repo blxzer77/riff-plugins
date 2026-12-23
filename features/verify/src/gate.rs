@@ -32,6 +32,7 @@ use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
     scan_high_risk_diff,
 };
+use crate::session_mutations::{read_session_telemetry_context, record_gate_outcome_in_session};
 use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
@@ -102,6 +103,47 @@ impl GateDecision {
     pub fn is_blocking(&self) -> bool {
         matches!(self, GateDecision::Block { .. })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gate_event(
+    workspace_root: &Path,
+    digest: &str,
+    session_override: Option<&str>,
+    sid: &SessionId,
+    verdict: &str,
+    tags: Vec<String>,
+    note: Option<String>,
+) {
+    let sess_ctx = read_session_telemetry_context(workspace_root, session_override);
+    let is_block = verdict == "BLOCK";
+    let is_cb = tags.iter().any(|t| t == "stop_gate_circuit_breaker");
+    let is_weakening = tags.iter().any(|t| t == "test_weakening");
+    record_gate_outcome_in_session(
+        workspace_root,
+        session_override,
+        is_block,
+        is_cb,
+        is_weakening,
+    );
+    record_event(TelemetryEvent {
+        timestamp_unix: unix_now(),
+        kind: EventKind::GateCheck,
+        workspace_hash: workspace_id(workspace_root),
+        workspace_name: workspace_name(workspace_root),
+        workspace_digest: Some(digest.to_string()),
+        session_id: Some(sid.as_str().to_string()),
+        turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
+        host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
+        model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
+        verdict: verdict.to_string(),
+        skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
+        failed_items: Vec::new(),
+        tags,
+        duration_ms: None,
+        note,
+        ..Default::default()
+    });
 }
 
 fn gate_state_path(session_id: &SessionId, workspace_root: &Path) -> PathBuf {
@@ -258,22 +300,18 @@ pub fn evaluate_gate_with_options(
                 &workspace_root,
                 std::time::SystemTime::now(),
             );
-            record_event(TelemetryEvent {
-                timestamp_unix: unix_now(),
-                kind: EventKind::GateCheck,
-                workspace_hash: workspace_id(&workspace_root),
-                workspace_name: workspace_name(&workspace_root),
-                workspace_digest: Some(snapshot.digest.clone()),
-                session_id: Some(sid.as_str().to_string()),
-                verdict: "ALLOW".into(),
-                failed_items: Vec::new(),
-                tags: vec![
+            record_gate_event(
+                &workspace_root,
+                &snapshot.digest,
+                session_override,
+                &sid,
+                "ALLOW",
+                vec![
                     "read_only_session".into(),
                     format!("stage:{}", stage.as_str()),
                 ],
-                duration_ms: None,
-                note: None,
-            });
+                None,
+            );
         }
         return GateDecision::Allow {
             note: "read-only session: no workspace mutations in this turn".into(),
@@ -370,22 +408,18 @@ pub fn evaluate_gate_with_options(
             &workspace_root,
             std::time::SystemTime::now(),
         );
-        record_event(TelemetryEvent {
-            timestamp_unix: unix_now(),
-            kind: EventKind::GateCheck,
-            workspace_hash: workspace_id(&workspace_root),
-            workspace_name: workspace_name(&workspace_root),
-            workspace_digest: Some(snapshot.digest.clone()),
-            session_id: Some(sid.as_str().to_string()),
-            verdict: "ALLOW".into(),
-            failed_items: Vec::new(),
-            tags: vec![
+        record_gate_event(
+            &workspace_root,
+            &snapshot.digest,
+            session_override,
+            &sid,
+            "ALLOW",
+            vec![
                 "fast_path:trivial_docs".into(),
                 format!("stage:{}", stage.as_str()),
             ],
-            duration_ms: None,
-            note: None,
-        });
+            None,
+        );
         return GateDecision::Allow {
             note: "only documentation paths changed (`fast_path:trivial_docs`)".into(),
         };
@@ -604,19 +638,15 @@ pub fn evaluate_gate_with_options(
                 advisory_tags,
             );
         }
-        record_event(TelemetryEvent {
-            timestamp_unix: unix_now(),
-            kind: EventKind::GateCheck,
-            workspace_hash: workspace_id(&workspace_root),
-            workspace_name: workspace_name(&workspace_root),
-            workspace_digest: Some(snapshot.digest.clone()),
-            session_id: Some(sid.as_str().to_string()),
-            verdict: "ALLOW".into(),
-            failed_items: Vec::new(),
-            tags: vec![format!("stage:{}", stage.as_str())],
-            duration_ms: None,
-            note: None,
-        });
+        record_gate_event(
+            &workspace_root,
+            &snapshot.digest,
+            session_override,
+            &sid,
+            "ALLOW",
+            vec![format!("stage:{}", stage.as_str())],
+            None,
+        );
         return GateDecision::Allow {
             note: format!(
                 "fresh PASS verification receipt matches `{}`",
@@ -980,19 +1010,15 @@ fn emit_advisory_warn(
         std::time::SystemTime::now(),
     );
     tags.push(format!("stage:{}", stage.as_str()));
-    record_event(TelemetryEvent {
-        timestamp_unix: unix_now(),
-        kind: EventKind::GateCheck,
-        workspace_hash: workspace_id(workspace_root),
-        workspace_name: workspace_name(workspace_root),
-        workspace_digest: Some(digest.to_string()),
-        session_id: Some(sid.as_str().to_string()),
-        verdict: "WARN".into(),
-        failed_items: Vec::new(),
+    record_gate_event(
+        workspace_root,
+        digest,
+        session_override,
+        &sid,
+        "WARN",
         tags,
-        duration_ms: None,
-        note: Some(summary.clone()),
-    });
+        Some(summary.clone()),
+    );
     GateDecision::Warn { reason: summary }
 }
 
@@ -1026,19 +1052,15 @@ fn finalize_failure(
     if mode == GateMode::Warn && matches!(stage, GateStage::Stop | GateStage::PreCommit) {
         let reason = packet_hook_reason
             .unwrap_or_else(|| truncate_utf8_bytes(&summary, MAX_HOOK_REASON_BYTES));
-        record_event(TelemetryEvent {
-            timestamp_unix: unix_now(),
-            kind: EventKind::GateCheck,
-            workspace_hash: workspace_id(workspace_root),
-            workspace_name: workspace_name(workspace_root),
-            workspace_digest: Some(digest.to_string()),
-            session_id: Some(sid.as_str().to_string()),
-            verdict: "WARN".into(),
-            failed_items: Vec::new(),
+        record_gate_event(
+            workspace_root,
+            digest,
+            session_override,
+            &sid,
+            "WARN",
             tags,
-            duration_ms: None,
-            note: Some(reason.clone()),
-        });
+            Some(reason.clone()),
+        );
         return GateDecision::Warn { reason };
     }
 
@@ -1081,19 +1103,15 @@ fn finalize_failure(
                     short_digest(digest)
                 );
                 let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
-                record_event(TelemetryEvent {
-                    timestamp_unix: unix_now(),
-                    kind: EventKind::GateCheck,
-                    workspace_hash: workspace_id(workspace_root),
-                    workspace_name: workspace_name(workspace_root),
-                    workspace_digest: Some(digest.to_string()),
-                    session_id: Some(sid.as_str().to_string()),
-                    verdict: "DEGRADED_ALLOW".into(),
-                    failed_items: Vec::new(),
+                record_gate_event(
+                    workspace_root,
+                    digest,
+                    session_override,
+                    &sid,
+                    "DEGRADED_ALLOW",
                     tags,
-                    duration_ms: None,
-                    note: Some(warning.clone()),
-                });
+                    Some(warning.clone()),
+                );
                 return GateDecision::DegradedAllow { warning };
             }
 
@@ -1121,19 +1139,15 @@ fn finalize_failure(
                     short_digest(digest)
                 );
                 let warning = truncate_utf8_bytes(&raw_warning, MAX_HOOK_REASON_BYTES);
-                record_event(TelemetryEvent {
-                    timestamp_unix: unix_now(),
-                    kind: EventKind::GateCheck,
-                    workspace_hash: workspace_id(workspace_root),
-                    workspace_name: workspace_name(workspace_root),
-                    workspace_digest: Some(digest.to_string()),
-                    session_id: Some(sid.as_str().to_string()),
-                    verdict: "DEGRADED_ALLOW".into(),
-                    failed_items: Vec::new(),
+                record_gate_event(
+                    workspace_root,
+                    digest,
+                    session_override,
+                    &sid,
+                    "DEGRADED_ALLOW",
                     tags,
-                    duration_ms: None,
-                    note: Some(warning.clone()),
-                });
+                    Some(warning.clone()),
+                );
                 return GateDecision::DegradedAllow { warning };
             }
             let _ = locked.store();
@@ -1158,19 +1172,15 @@ fn finalize_failure(
         }
     };
 
-    record_event(TelemetryEvent {
-        timestamp_unix: unix_now(),
-        kind: EventKind::GateCheck,
-        workspace_hash: workspace_id(workspace_root),
-        workspace_name: workspace_name(workspace_root),
-        workspace_digest: Some(digest.to_string()),
-        session_id: Some(sid.as_str().to_string()),
-        verdict: "BLOCK".into(),
-        failed_items: Vec::new(),
+    record_gate_event(
+        workspace_root,
+        digest,
+        session_override,
+        &sid,
+        "BLOCK",
         tags,
-        duration_ms: None,
-        note: Some(reason.clone()),
-    });
+        Some(reason.clone()),
+    );
 
     GateDecision::Block { reason, reasons }
 }
