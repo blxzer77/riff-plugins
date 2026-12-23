@@ -1,6 +1,6 @@
 {
   "name": "riff-plugins",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Engineering skills, deterministic verification gates, and web search/fetch extensions for pi.",
   "private": true,
   "pi": {
