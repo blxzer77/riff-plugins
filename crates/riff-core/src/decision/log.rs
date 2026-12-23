@@ -6,10 +6,11 @@
 //! plus the calling `agent` and `session` (design 5), so the log can be
 //! aggregated without knowing point-specific payloads.
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::decision::{DecisionOutcome, DecisionPoint, FallbackReason};
@@ -147,6 +148,221 @@ pub fn log_outcome(point: DecisionPoint, outcome: &DecisionOutcome) {
     }
 }
 
+/// Aggregated summary for a single DecisionProvider point (`web.answers`, etc.).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionPointSummary {
+    pub point: String,
+    pub samples: usize,
+    pub answered: usize,
+    pub shadow: usize,
+    pub fallback: usize,
+    pub agree: usize,
+    pub disagree: usize,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub probes: usize,
+    pub used_probes: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallback_reasons: BTreeMap<String, usize>,
+}
+
+/// Privacy-safe aggregate summary over `$RIFF_HOME/decision/decisions.jsonl`.
+///
+/// Lives in `riff-core` so both `features/web` (`riff web decisions`) and
+/// `features/verify` (`riff insights`) can aggregate web decisions without
+/// introducing a cross-feature crate dependency.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionSummary {
+    pub total_samples: usize,
+    pub answered: usize,
+    pub shadow: usize,
+    pub fallback: usize,
+    pub probes: usize,
+    pub used_probes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_point: Vec<DecisionPointSummary>,
+}
+
+impl DecisionSummary {
+    pub fn is_empty(&self) -> bool {
+        self.total_samples == 0 && self.probes == 0 && self.by_point.is_empty()
+    }
+
+    /// Combines multiple privacy-safe summaries (used by `riff insights merge`).
+    pub fn merge_all<'a>(summaries: impl IntoIterator<Item = &'a DecisionSummary>) -> Self {
+        let mut by_point: BTreeMap<String, DecisionPointSummary> = BTreeMap::new();
+        for s in summaries {
+            for pt in &s.by_point {
+                let entry =
+                    by_point
+                        .entry(pt.point.clone())
+                        .or_insert_with(|| DecisionPointSummary {
+                            point: pt.point.clone(),
+                            ..Default::default()
+                        });
+                entry.samples = entry.samples.saturating_add(pt.samples);
+                entry.answered = entry.answered.saturating_add(pt.answered);
+                entry.shadow = entry.shadow.saturating_add(pt.shadow);
+                entry.fallback = entry.fallback.saturating_add(pt.fallback);
+                entry.agree = entry.agree.saturating_add(pt.agree);
+                entry.disagree = entry.disagree.saturating_add(pt.disagree);
+                entry.probes = entry.probes.saturating_add(pt.probes);
+                entry.used_probes = entry.used_probes.saturating_add(pt.used_probes);
+                // Conservative upper envelope across pre-aggregated machine bundles.
+                entry.p50_latency_ms = entry.p50_latency_ms.max(pt.p50_latency_ms);
+                entry.p95_latency_ms = entry.p95_latency_ms.max(pt.p95_latency_ms);
+                for (reason, count) in &pt.fallback_reasons {
+                    *entry.fallback_reasons.entry(reason.clone()).or_insert(0) += count;
+                }
+            }
+        }
+        let mut out = DecisionSummary::default();
+        for pt in by_point.into_values() {
+            out.total_samples = out.total_samples.saturating_add(pt.samples);
+            out.answered = out.answered.saturating_add(pt.answered);
+            out.shadow = out.shadow.saturating_add(pt.shadow);
+            out.fallback = out.fallback.saturating_add(pt.fallback);
+            out.probes = out.probes.saturating_add(pt.probes);
+            out.used_probes = out.used_probes.saturating_add(pt.used_probes);
+            out.by_point.push(pt);
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct DecisionPointAcc {
+    samples: usize,
+    answered: usize,
+    shadow: usize,
+    fallback: usize,
+    fallback_reasons: BTreeMap<String, usize>,
+    agree: usize,
+    disagree: usize,
+    probes: usize,
+    used_probes: BTreeSet<String>,
+    latencies: Vec<u64>,
+}
+
+impl DecisionPointAcc {
+    fn percentile(&mut self, pct: f64) -> u64 {
+        if self.latencies.is_empty() {
+            return 0;
+        }
+        self.latencies.sort_unstable();
+        let index = ((self.latencies.len() as f64 - 1.0) * pct).round() as usize;
+        self.latencies[index]
+    }
+}
+
+/// Summarizes `$RIFF_HOME/decision/decisions.jsonl`, optionally restricted to
+/// records whose RFC 3339 `timestamp` is `>= since_unix`.
+pub fn summarize_decisions(since_unix: Option<u64>) -> DecisionSummary {
+    summarize_decisions_from_path(&log_path(), since_unix)
+}
+
+pub fn summarize_decisions_from_path(path: &Path, since_unix: Option<u64>) -> DecisionSummary {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return DecisionSummary::default();
+    };
+    let mut by_point: BTreeMap<String, DecisionPointAcc> = BTreeMap::new();
+    for line in content.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(cutoff) = since_unix
+            && let Some(ts_str) = record.get("timestamp").and_then(Value::as_str)
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_str)
+            && (dt.timestamp().max(0) as u64) < cutoff
+        {
+            continue;
+        }
+        let Some(point) = record.get("point").and_then(Value::as_str) else {
+            continue;
+        };
+        let acc = by_point.entry(point.to_string()).or_default();
+        match record.get("event").and_then(Value::as_str) {
+            Some("probe") => {
+                acc.probes += 1;
+                continue;
+            }
+            Some("posthoc") => {
+                if let Some(id) = record.get("probeId").and_then(Value::as_str) {
+                    acc.used_probes.insert(id.to_string());
+                }
+                continue;
+            }
+            Some(_) => continue,
+            None => {}
+        }
+        acc.samples += 1;
+        match record.get("outcome").and_then(Value::as_str) {
+            Some("fallback") => {
+                acc.fallback += 1;
+                let reason = record
+                    .get("fallbackReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                *acc.fallback_reasons.entry(reason.to_string()).or_default() += 1;
+            }
+            Some("shadow") => acc.shadow += 1,
+            _ => acc.answered += 1,
+        }
+        if let Some(latency) = record.get("latencyMs").and_then(Value::as_u64)
+            && latency > 0
+        {
+            acc.latencies.push(latency);
+        }
+        if let Some(agree) = record
+            .get("detail")
+            .and_then(|detail| detail.get("agrees"))
+            .and_then(Value::as_bool)
+        {
+            if agree {
+                acc.agree += 1;
+            } else {
+                acc.disagree += 1;
+            }
+        }
+        let agreed = record.get("agreedCount").and_then(Value::as_u64);
+        let differed = record.get("differedCount").and_then(Value::as_u64);
+        if agreed.is_some() || differed.is_some() {
+            acc.agree += agreed.unwrap_or(0) as usize;
+            acc.disagree += differed.unwrap_or(0) as usize;
+        }
+    }
+
+    let mut out = DecisionSummary::default();
+    for (point, mut acc) in by_point {
+        let p50 = acc.percentile(0.50);
+        let p95 = acc.percentile(0.95);
+        let used = acc.used_probes.len();
+        out.total_samples = out.total_samples.saturating_add(acc.samples);
+        out.answered = out.answered.saturating_add(acc.answered);
+        out.shadow = out.shadow.saturating_add(acc.shadow);
+        out.fallback = out.fallback.saturating_add(acc.fallback);
+        out.probes = out.probes.saturating_add(acc.probes);
+        out.used_probes = out.used_probes.saturating_add(used);
+        out.by_point.push(DecisionPointSummary {
+            point,
+            samples: acc.samples,
+            answered: acc.answered,
+            shadow: acc.shadow,
+            fallback: acc.fallback,
+            agree: acc.agree,
+            disagree: acc.disagree,
+            p50_latency_ms: p50,
+            p95_latency_ms: p95,
+            probes: acc.probes,
+            used_probes: used,
+            fallback_reasons: acc.fallback_reasons,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +466,55 @@ mod tests {
             },
         );
         assert!(!log_path().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarize_decisions_filters_by_since_unix_counts_probes_and_merges() {
+        let dir = crate::test_env::scratch_root().join(format!(
+            "riff-decision-summary-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("decisions.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"timestamp":"2026-01-01T00:00:00Z","point":"web.query_kind","outcome":"answered","latencyMs":12,"detail":{"agrees":true}}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-20T00:00:00Z","point":"web.answers","outcome":"answered","latencyMs":40,"agreedCount":2,"differedCount":1}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-20T00:00:01Z","point":"web.answers","outcome":"fallback","fallbackReason":"timeout","latencyMs":0}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-20T00:00:02Z","point":"web.answers","event":"probe","probeId":"p1"}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-20T00:00:03Z","point":"web.answers","event":"posthoc","probeId":"p1"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let summary = summarize_decisions_from_path(&path, Some(cutoff));
+        assert_eq!(summary.total_samples, 2);
+        assert_eq!(summary.answered, 1);
+        assert_eq!(summary.fallback, 1);
+        assert_eq!(summary.probes, 1);
+        assert_eq!(summary.used_probes, 1);
+        assert_eq!(summary.by_point.len(), 1);
+        assert_eq!(summary.by_point[0].point, "web.answers");
+        assert_eq!(summary.by_point[0].p50_latency_ms, 40);
+        assert_eq!(
+            summary.by_point[0].fallback_reasons.get("timeout"),
+            Some(&1)
+        );
+
+        let merged = DecisionSummary::merge_all([&summary, &summary]);
+        assert_eq!(merged.total_samples, 4);
+        assert_eq!(merged.probes, 2);
+        assert_eq!(merged.used_probes, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

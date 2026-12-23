@@ -11,7 +11,7 @@
         "timeout": 10
       },
       "PostToolUse": {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Skill",
         "command": "riff hook posttooluse --agent claude-code",
         "timeout": 10
       },
@@ -47,7 +47,7 @@
         "timeout": 10
       },
       "PostToolUse": {
-        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|read_file|view_file",
         "command": "riff hook posttooluse --agent antigravity",
         "timeout": 10
       },

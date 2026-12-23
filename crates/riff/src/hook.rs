@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 
 use riff_verify::gate::{GateDecision, GateOptions, GateStage, evaluate_gate_with_options};
 use riff_verify::session_mutations::{
-    query_session_mutated, record_post_tool_use, record_turn_baseline,
+    ExternalTurnSummaryInput, TurnContext, emit_turn_summary_once, query_session_mutated,
+    record_external_turn_summary, record_post_tool_use_with_context,
+    record_turn_baseline_with_context,
 };
 
 pub const HELP: &str = "\
@@ -35,18 +37,19 @@ Usage: riff hook pretooluse --agent <claude-code|codex|antigravity>
        riff hook sessionstart --agent claude-code
        riff hook stop --agent <claude-code|codex|antigravity>
        riff hook afteragent --agent antigravity
+       riff hook turn-summary --agent <pi|claude-code|codex|antigravity> [--cwd <dir>] [--session <id>] [--payload <json>]
 
 Events:
   pretooluse        Intercepts built-in web tools (`riff web`) and guards `git commit`
                     with the PreCommit delivery gate when `.riff/verify.toml` or `.riff/contract.toml` is active
-  posttooluse       Records per-turn workspace mutations (write tools immediately; shell
-                    commands via digest comparison, fast-skipping obvious read-only commands)
-  userpromptsubmit  Silently records the turn baseline digest for session mutation attribution
+  posttooluse       Records per-turn workspace mutations and skill reads (read tools use a
+                    zero-I/O in-memory fast path for non-skill files)
+  userpromptsubmit  Silently records the turn baseline digest, host/model, and git base SHA
                     (for Antigravity `PreInvocation`, only records when `invocationNum == 0`)
   sessionstart      Exports RIFF_SESSION via CLAUDE_ENV_FILE and resets session state on /clear
-  stop              Delivery gate: blocks premature task completion when `.riff/verify.toml` or
-                    `.riff/contract.toml` lacks a fresh PASS receipt for the current workspace digest
+  stop              Delivery gate + once-per-turn `TurnSummary` emission when a turn settles
   afteragent        Alias of `stop` for Antigravity's AfterAgent lifecycle hook
+  turn-summary      Records a privacy-safe `TurnSummary` from an in-process host extension (e.g. Pi)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,14 @@ impl StopHost {
             "codex" => Some(Self::Codex),
             "antigravity" => Some(Self::Antigravity),
             _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -96,9 +107,10 @@ pub fn run(args: &[String]) -> i32 {
         Some("posttooluse") => run_posttooluse_hook(args),
         Some("userpromptsubmit" | "preinvocation") => run_userpromptsubmit_hook(args),
         Some("stop" | "afteragent") => run_stop_hook(args),
+        Some("turn-summary") => run_turn_summary_hook(args),
         _ => {
             eprintln!(
-                "riff hook: expected `pretooluse|posttooluse|userpromptsubmit|sessionstart|stop|afteragent --agent <host>`\n\n{HELP}"
+                "riff hook: expected `pretooluse|posttooluse|userpromptsubmit|sessionstart|stop|afteragent|turn-summary --agent <host>`\n\n{HELP}"
             );
             2
         }
@@ -301,7 +313,7 @@ fn run_userpromptsubmit_hook(args: &[String]) -> i32 {
     emit(handle_userpromptsubmit_payload(host, &input))
 }
 
-/// Silently records the turn baseline digest for session mutation attribution.
+/// Silently records the turn baseline digest, host/model, and git base SHA.
 ///
 /// For Antigravity `PreInvocation`, only records when `invocationNum == 0`
 /// (or omitted), and NEVER emits `systemMessage` or modifies the prompt prefix.
@@ -318,7 +330,16 @@ pub fn handle_userpromptsubmit_payload(host: StopHost, input: &Value) -> Option<
         .unwrap_or_else(|| PathBuf::from("."));
     let session = extract_session_id(host, input);
     let turn_key = extract_turn_key(host, input);
-    let _ = record_turn_baseline(&cwd, session.as_deref(), turn_key.as_deref());
+    let model = extract_model(host, input);
+    let _ = record_turn_baseline_with_context(
+        &cwd,
+        session.as_deref(),
+        TurnContext {
+            host: Some(host.as_str()),
+            model: model.as_deref(),
+            turn_key: turn_key.as_deref(),
+        },
+    );
     format_silent_hook_ok(host)
 }
 
@@ -331,6 +352,10 @@ fn run_posttooluse_hook(args: &[String]) -> i32 {
         }
     };
 
+    if let Ok(cfg) = riff_core::home::load_config(None) {
+        riff_core::runtime::set_config(Some(cfg));
+    }
+
     let input = match read_hook_stdin("posttooluse") {
         Ok(v) => v,
         Err(msg) => {
@@ -342,8 +367,9 @@ fn run_posttooluse_hook(args: &[String]) -> i32 {
     emit(handle_posttooluse_payload(host, &input))
 }
 
-/// Records write-tool or workspace-mutating shell activity in `$RIFF_HOME/state/session_activity/`.
-/// Always returns silently (never emits `systemMessage`).
+/// Records write-tool, workspace-mutating shell, and skill-read activity in
+/// `$RIFF_HOME/state/session_activity/`. Always returns silently (never emits
+/// `systemMessage`). Non-skill read tools exit immediately with zero disk I/O.
 pub fn handle_posttooluse_payload(host: StopHost, input: &Value) -> Option<Value> {
     let tool_name = input
         .get("toolCall")
@@ -361,18 +387,60 @@ pub fn handle_posttooluse_payload(host: StopHost, input: &Value) -> Option<Value
         .unwrap_or_else(|| PathBuf::from("."));
     let session = extract_session_id(host, input);
     let turn_key = extract_turn_key(host, input);
+    let model = extract_model(host, input);
     let touched_path = extract_touched_file_path(input);
     let shell_command = extract_shell_command(input);
+    let explicit_skill = extract_skill_tool_name(tool_name, input);
 
-    let _ = record_post_tool_use(
+    let _ = record_post_tool_use_with_context(
         &cwd,
         session.as_deref(),
-        turn_key.as_deref(),
+        TurnContext {
+            host: Some(host.as_str()),
+            model: model.as_deref(),
+            turn_key: turn_key.as_deref(),
+        },
         tool_name,
         touched_path.as_deref(),
         shell_command.as_deref(),
+        explicit_skill.as_deref(),
     );
     format_silent_hook_ok(host)
+}
+
+fn extract_skill_tool_name(tool_name: &str, input: &Value) -> Option<String> {
+    if !tool_name.eq_ignore_ascii_case("skill") {
+        return None;
+    }
+    let tool_input = input
+        .get("toolCall")
+        .and_then(|tc| tc.get("args"))
+        .or_else(|| input.get("tool_input"))
+        .or_else(|| input.get("toolInput"))
+        .or_else(|| input.get("input"))?;
+    for key in ["skill", "name", "skill_name"] {
+        if let Some(s) = tool_input.get(key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_model(host: StopHost, input: &Value) -> Option<String> {
+    let keys: &[&str] = match host {
+        StopHost::Antigravity => &["modelName", "model"],
+        StopHost::Codex | StopHost::ClaudeCode => &["model", "modelName"],
+    };
+    for key in keys {
+        if let Some(s) = input.get(*key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
 }
 
 fn extract_touched_file_path(input: &Value) -> Option<String> {
@@ -441,12 +509,32 @@ fn run_stop_hook(args: &[String]) -> i32 {
 }
 
 pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
+    let cwd = extract_cwd(input)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let session = extract_session_id(host, input);
+    let model = extract_model(host, input);
+
     // Respect host re-entry guard flags so a continuation turn never loops indefinitely.
     if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        emit_turn_summary_once(
+            &cwd,
+            session.as_deref(),
+            Some(host.as_str()),
+            model.as_deref(),
+            "PASS",
+        );
         return format_stop_allow(host, None);
     }
     if host == StopHost::Antigravity {
         if input.get("continuationActive").and_then(Value::as_bool) == Some(true) {
+            emit_turn_summary_once(
+                &cwd,
+                session.as_deref(),
+                Some(host.as_str()),
+                model.as_deref(),
+                "PASS",
+            );
             return format_stop_allow(host, None);
         }
         if let Some(reason) = input.get("terminationReason").and_then(Value::as_str)
@@ -460,10 +548,6 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
         }
     }
 
-    let cwd = extract_cwd(input)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let session = extract_session_id(host, input);
     let session_mutated = query_session_mutated(&cwd, session.as_deref());
 
     let decision = evaluate_gate_with_options(
@@ -476,7 +560,111 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
             session_mutated,
         },
     );
+    match &decision {
+        GateDecision::Allow { .. } | GateDecision::Warn { .. } => {
+            emit_turn_summary_once(
+                &cwd,
+                session.as_deref(),
+                Some(host.as_str()),
+                model.as_deref(),
+                "PASS",
+            );
+        }
+        GateDecision::DegradedAllow { .. } => {
+            emit_turn_summary_once(
+                &cwd,
+                session.as_deref(),
+                Some(host.as_str()),
+                model.as_deref(),
+                "DEGRADED",
+            );
+        }
+        GateDecision::Block { .. } => {}
+    }
     format_stop_decision(host, &decision)
+}
+
+fn run_turn_summary_hook(args: &[String]) -> i32 {
+    if let Ok(cfg) = riff_core::home::load_config(None) {
+        riff_core::runtime::set_config(Some(cfg));
+    }
+
+    let mut agent: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut session: Option<String> = None;
+    let mut payload_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "turn-summary" => {}
+            "--agent" => {
+                i += 1;
+                agent = args.get(i).cloned();
+            }
+            "--cwd" => {
+                i += 1;
+                cwd = args.get(i).map(PathBuf::from);
+            }
+            "--session" => {
+                i += 1;
+                session = args.get(i).cloned();
+            }
+            "--payload" => {
+                i += 1;
+                payload_arg = args.get(i).cloned();
+            }
+            other if other.starts_with("--agent=") => {
+                agent = Some(other["--agent=".len()..].to_string());
+            }
+            other if other.starts_with("--cwd=") => {
+                cwd = Some(PathBuf::from(&other["--cwd=".len()..]));
+            }
+            other if other.starts_with("--session=") => {
+                session = Some(other["--session=".len()..].to_string());
+            }
+            other if other.starts_with("--payload=") => {
+                payload_arg = Some(other["--payload=".len()..].to_string());
+            }
+            other => {
+                eprintln!("riff hook turn-summary: unexpected argument `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let raw_json = match payload_arg {
+        Some(s) => s,
+        None => {
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("riff hook turn-summary: stdin read error ({err})");
+                return 0;
+            }
+            buf
+        }
+    };
+    if raw_json.trim().is_empty() {
+        return 0;
+    }
+    let mut parsed: ExternalTurnSummaryInput = match serde_json::from_str(&raw_json) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("riff hook turn-summary: invalid JSON payload ({err})");
+            return 2;
+        }
+    };
+    if parsed.host.is_none() {
+        parsed.host = agent;
+    }
+    if parsed.session_id.is_none() {
+        parsed.session_id = session;
+    }
+    let target_cwd = cwd
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = record_external_turn_summary(&target_cwd, parsed);
+    0
 }
 
 pub fn format_stop_decision(host: StopHost, decision: &GateDecision) -> Option<Value> {
@@ -989,5 +1177,141 @@ mod tests {
             ag_cont["decision"], "stop",
             "continuationActive=true must allow Stop: {ag_cont:?}"
         );
+    }
+
+    #[test]
+    fn skill_only_repo_without_verify_toml_records_skill_reads_and_turn_summary_across_hosts() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-skill-telemetry");
+        let ws = scratch_dir("hook-skill-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.py"), "print(1)\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // Antigravity: PreInvocation(0) with modelName + read_file(skill) + write_file + Stop
+        handle_userpromptsubmit_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-sk-1",
+                "invocationNum": 0,
+                "modelName": "gemini-4-neon-medium",
+                "workspacePaths": [ws],
+            }),
+        );
+        handle_posttooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-sk-1",
+                "modelName": "gemini-4-neon-medium",
+                "workspacePaths": [ws],
+                "toolCall": {
+                    "name": "read_file",
+                    "args": { "Path": "/root/.gemini/config/plugins/riff-web/skills/debugging-failures/SKILL.md" }
+                }
+            }),
+        );
+        handle_posttooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-sk-1",
+                "modelName": "gemini-4-neon-medium",
+                "workspacePaths": [ws],
+                "toolCall": { "name": "write_file", "args": { "Path": ws.join("main.py") } }
+            }),
+        );
+        let settled = handle_stop_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-sk-1",
+                "modelName": "gemini-4-neon-medium",
+                "workspacePaths": [ws],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(settled["decision"], "stop");
+
+        // Codex: UserPromptSubmit + Bash reading skill + Stop
+        handle_userpromptsubmit_payload(
+            StopHost::Codex,
+            &json!({ "session_id": "cx-sk-1", "turn_id": "t-cx", "model": "gpt-6.3-astra", "cwd": ws }),
+        );
+        handle_posttooluse_payload(
+            StopHost::Codex,
+            &json!({
+                "session_id": "cx-sk-1",
+                "turn_id": "t-cx",
+                "model": "gpt-6.3-astra",
+                "cwd": ws,
+                "tool_name": "Bash",
+                "tool_input": { "command": "cat ~/.agents/skills/writing-tests/SKILL.md" }
+            }),
+        );
+        assert!(
+            handle_stop_payload(
+                StopHost::Codex,
+                &json!({ "session_id": "cx-sk-1", "model": "gpt-6.3-astra", "cwd": ws }),
+            )
+            .is_none()
+        );
+
+        // Pi external turn-summary sub-event via `--payload`
+        let pi_code = run_turn_summary_hook(&[
+            "turn-summary".into(),
+            "--agent".into(),
+            "pi".into(),
+            "--cwd".into(),
+            ws.display().to_string(),
+            "--session".into(),
+            "pi-s1".into(),
+            "--payload".into(),
+            r#"{"model":"claude-sonnet","mutatedWorkspace":true,"skills":["reviewing-code"],"writeOps":2,"durationMs":4200}"#.into(),
+        ]);
+        assert_eq!(pi_code, 0);
+
+        let events =
+            riff_core::telemetry::read_events(Some(&riff_core::telemetry::workspace_id(&ws)));
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == riff_core::telemetry::EventKind::TurnSummary)
+            .collect();
+        assert_eq!(
+            summaries.len(),
+            3,
+            "expected 3 TurnSummary events: {summaries:?}"
+        );
+        assert!(summaries.iter().any(|e| {
+            e.host.as_deref() == Some("antigravity")
+                && e.model.as_deref() == Some("gemini-4-neon-medium")
+                && e.skills == vec!["debugging-failures"]
+        }));
+        assert!(summaries.iter().any(|e| {
+            e.host.as_deref() == Some("codex")
+                && e.model.as_deref() == Some("gpt-6.3-astra")
+                && e.skills == vec!["writing-tests"]
+        }));
+        assert!(summaries.iter().any(|e| {
+            e.host.as_deref() == Some("pi")
+                && e.model.as_deref() == Some("claude-sonnet")
+                && e.skills == vec!["reviewing-code"]
+        }));
     }
 }

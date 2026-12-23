@@ -46,18 +46,19 @@ pub(crate) const CLAUDE_STOP_CMD: &str = "riff hook stop --agent claude-code";
 pub(crate) const CLAUDE_PRETOOL_CMD: &str = "riff hook pretooluse --agent claude-code";
 pub(crate) const CLAUDE_POSTTOOL_CMD: &str = "riff hook posttooluse --agent claude-code";
 pub(crate) const CLAUDE_PROMPT_CMD: &str = "riff hook userpromptsubmit --agent claude-code";
-pub(crate) const CLAUDE_POSTTOOL_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+pub(crate) const CLAUDE_POSTTOOL_MATCHER: &str =
+    "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Skill";
 pub(crate) const CODEX_STOP_CMD: &str = "riff hook stop --agent codex";
 pub(crate) const CODEX_PRETOOL_CMD: &str = "riff hook pretooluse --agent codex";
 pub(crate) const CODEX_POSTTOOL_CMD: &str = "riff hook posttooluse --agent codex";
 pub(crate) const CODEX_PROMPT_CMD: &str = "riff hook userpromptsubmit --agent codex";
-pub(crate) const CODEX_POSTTOOL_MATCHER: &str = "apply_patch|Edit|Write|Bash";
+pub(crate) const CODEX_POSTTOOL_MATCHER: &str = "apply_patch|Edit|Write|Bash|Read|read_file";
 pub(crate) const AG_STOP_CMD: &str = "riff hook stop --agent antigravity";
 pub(crate) const AG_AFTERAGENT_CMD: &str = "riff hook afteragent --agent antigravity";
 pub(crate) const AG_PRETOOL_CMD: &str = "riff hook pretooluse --agent antigravity";
 pub(crate) const AG_POSTTOOL_CMD: &str = "riff hook posttooluse --agent antigravity";
 pub(crate) const AG_PREINVOCATION_CMD: &str = "riff hook userpromptsubmit --agent antigravity";
-pub(crate) const AG_POSTTOOL_MATCHER: &str = "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command";
+pub(crate) const AG_POSTTOOL_MATCHER: &str = "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|read_file|view_file";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
