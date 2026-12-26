@@ -32,7 +32,9 @@ use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
     scan_high_risk_diff,
 };
-use crate::session_mutations::{read_session_telemetry_context, record_gate_outcome_in_session};
+use crate::session_mutations::{
+    read_session_telemetry_context, record_gate_outcome_in_session, resolve_telemetry_context,
+};
 use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
@@ -105,17 +107,28 @@ impl GateDecision {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GateAttribution<'a> {
+    host: Option<&'a str>,
+    model: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_gate_event(
     workspace_root: &Path,
     digest: &str,
     session_override: Option<&str>,
     sid: &SessionId,
+    attr: GateAttribution<'_>,
     verdict: &str,
     tags: Vec<String>,
     note: Option<String>,
 ) {
-    let sess_ctx = read_session_telemetry_context(workspace_root, session_override);
+    let sess_ctx = resolve_telemetry_context(
+        attr.host,
+        attr.model,
+        read_session_telemetry_context(workspace_root, session_override),
+    );
     let is_block = verdict == "BLOCK";
     let is_cb = tags.iter().any(|t| t == "stop_gate_circuit_breaker");
     let is_weakening = tags.iter().any(|t| t == "test_weakening");
@@ -133,11 +146,11 @@ fn record_gate_event(
         workspace_name: workspace_name(workspace_root),
         workspace_digest: Some(digest.to_string()),
         session_id: Some(sid.as_str().to_string()),
-        turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
-        host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
-        model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
+        turn_id: sess_ctx.turn_id,
+        host: sess_ctx.host,
+        model: sess_ctx.model,
         verdict: verdict.to_string(),
-        skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
+        skills: sess_ctx.skills,
         failed_items: Vec::new(),
         tags,
         duration_ms: None,
@@ -210,6 +223,21 @@ pub fn evaluate_gate_with_options(
     session_override: Option<&str>,
     opts: GateOptions,
 ) -> GateDecision {
+    evaluate_gate_with_attribution(cwd, stage, session_override, opts, None, None)
+}
+
+pub fn evaluate_gate_with_attribution(
+    cwd: &Path,
+    stage: GateStage,
+    session_override: Option<&str>,
+    opts: GateOptions,
+    host_override: Option<&str>,
+    model_override: Option<&str>,
+) -> GateDecision {
+    let attr = GateAttribution {
+        host: host_override,
+        model: model_override,
+    };
     let require_harness = opts.require_harness;
     let workspace_root = resolve_workspace_root(cwd);
     let gate_cfg = riff_core::runtime::config()
@@ -305,6 +333,7 @@ pub fn evaluate_gate_with_options(
                 &snapshot.digest,
                 session_override,
                 &sid,
+                attr,
                 "ALLOW",
                 vec![
                     "read_only_session".into(),
@@ -343,6 +372,7 @@ pub fn evaluate_gate_with_options(
                     gate_cfg.max_stop_blocks_per_digest(),
                     gate_cfg.max_total_stop_blocks(),
                     session_override,
+                    attr,
                     blocking,
                     Vec::new(),
                     None,
@@ -355,6 +385,7 @@ pub fn evaluate_gate_with_options(
                     &snapshot.digest,
                     stage,
                     session_override,
+                    attr,
                     advisory,
                     vec!["assertion_reduction_warn".into()],
                 );
@@ -413,6 +444,7 @@ pub fn evaluate_gate_with_options(
             &snapshot.digest,
             session_override,
             &sid,
+            attr,
             "ALLOW",
             vec![
                 "fast_path:trivial_docs".into(),
@@ -634,6 +666,7 @@ pub fn evaluate_gate_with_options(
                 &snapshot.digest,
                 stage,
                 session_override,
+                attr,
                 advisory_warnings,
                 advisory_tags,
             );
@@ -643,6 +676,7 @@ pub fn evaluate_gate_with_options(
             &snapshot.digest,
             session_override,
             &sid,
+            attr,
             "ALLOW",
             vec![format!("stage:{}", stage.as_str())],
             None,
@@ -663,6 +697,7 @@ pub fn evaluate_gate_with_options(
         gate_cfg.max_stop_blocks_per_digest(),
         gate_cfg.max_total_stop_blocks(),
         session_override,
+        attr,
         reasons,
         non_verdict_reasons,
         failure_packet.as_ref(),
@@ -994,6 +1029,7 @@ fn emit_advisory_warn(
     digest: &str,
     stage: GateStage,
     session_override: Option<&str>,
+    attr: GateAttribution<'_>,
     warnings: Vec<String>,
     mut tags: Vec<String>,
 ) -> GateDecision {
@@ -1015,6 +1051,7 @@ fn emit_advisory_warn(
         digest,
         session_override,
         &sid,
+        attr,
         "WARN",
         tags,
         Some(summary.clone()),
@@ -1031,6 +1068,7 @@ fn finalize_failure(
     max_per_digest: u32,
     max_total: u32,
     session_override: Option<&str>,
+    attr: GateAttribution<'_>,
     reasons: Vec<String>,
     non_verdict_reasons: Vec<String>,
     failure_packet: Option<&FailurePacket>,
@@ -1057,6 +1095,7 @@ fn finalize_failure(
             digest,
             session_override,
             &sid,
+            attr,
             "WARN",
             tags,
             Some(reason.clone()),
@@ -1108,6 +1147,7 @@ fn finalize_failure(
                     digest,
                     session_override,
                     &sid,
+                    attr,
                     "DEGRADED_ALLOW",
                     tags,
                     Some(warning.clone()),
@@ -1144,6 +1184,7 @@ fn finalize_failure(
                     digest,
                     session_override,
                     &sid,
+                    attr,
                     "DEGRADED_ALLOW",
                     tags,
                     Some(warning.clone()),
@@ -1177,6 +1218,7 @@ fn finalize_failure(
         digest,
         session_override,
         &sid,
+        attr,
         "BLOCK",
         tags,
         Some(reason.clone()),
@@ -1321,6 +1363,7 @@ contains = ["pub fn add"]
                 probe_filter: None,
                 session_override: Some("sess-1".into()),
                 force_full: false,
+                ..RunOptions::default()
             },
         )
         .unwrap();
@@ -1477,6 +1520,7 @@ contains = ["pub fn add"]
                 probe_filter: None,
                 session_override: Some("s-vonly".into()),
                 force_full: false,
+                ..RunOptions::default()
             },
         )
         .unwrap();

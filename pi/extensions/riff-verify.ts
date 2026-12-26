@@ -409,6 +409,22 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
   return true;
 }
 
+function formatModelId(model: unknown): string | undefined {
+  const modelObj = model as { id?: unknown; provider?: unknown } | undefined;
+  const id = typeof modelObj?.id === "string" ? modelObj.id.trim() : "";
+  if (!id) return undefined;
+  const provider = typeof modelObj?.provider === "string" ? modelObj.provider.trim() : "";
+  return provider ? `${provider}/${id}` : id;
+}
+
+function appendHostModelArgs(args: string[], model: unknown): void {
+  args.push("--host", "pi");
+  const formattedModel = formatModelId(model);
+  if (formattedModel) {
+    args.push("--model", formattedModel);
+  }
+}
+
 async function execRiff(
   pi: ExtensionAPI,
   args: string[],
@@ -533,13 +549,13 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    if (name === "bash" || name === "shell" || name === "powershell") {
+    if (name === "bash" || name === "shell" || name === "powershell" || name === "nu") {
       const cmd = typeof input?.command === "string" ? input.command : "";
       const refs = extractSkillReads(cmd);
       if (refs.length > 0) {
         recordSkillRefs(refs);
       }
-      if (isObviousReadOnlyShellCommand(cmd)) {
+      if (name !== "nu" && isObviousReadOnlyShellCommand(cmd)) {
         return;
       }
       shellOps += 1;
@@ -574,6 +590,7 @@ export default function (pi: ExtensionAPI) {
       const session = ctx.sessionManager.getSessionId();
       const targetCwd = params.cwd ?? ctx.cwd;
       const args = ["verify", "run", "--cwd", targetCwd, "--session", session];
+      appendHostModelArgs(args, ctx.model);
       if (params.probe) args.push("--probe", params.probe);
       if (params.full) args.push("--full");
       return execRiff(pi, args, 180_000);
@@ -603,36 +620,38 @@ export default function (pi: ExtensionAPI) {
       cwd: Type.Optional(Type.String({ description: "Target workspace directory (defaults to session cwd)" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionToolContext) {
+      const session = ctx.sessionManager.getSessionId();
       const targetCwd = params.cwd ?? ctx.cwd;
-      return execRiff(pi, ["contract", "check", "--cwd", targetCwd, "--json"], 15_000);
+      const args = ["contract", "check", "--cwd", targetCwd, "--session", session, "--json"];
+      appendHostModelArgs(args, ctx.model);
+      return execRiff(pi, args, 15_000);
     },
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash") return;
-    const cmd = typeof event.input?.command === "string" ? event.input.command : "";
+    if (event.toolName !== "bash" && event.toolName !== "nu") return;
+    const rawCmd = (event.input as { command?: unknown } | undefined)?.command;
+    const cmd = typeof rawCmd === "string" ? rawCmd : "";
     if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
       return;
     }
     const session = ctx.sessionManager.getSessionId();
+    const args = [
+      "verify",
+      "gate",
+      "--stage",
+      "pre-commit",
+      "--skip-staging-check",
+      "--cwd",
+      ctx.cwd,
+      "--session",
+      session,
+      "--json",
+    ];
+    appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
-      result = await pi.exec(
-        "riff",
-        [
-          "verify",
-          "gate",
-          "--stage",
-          "pre-commit",
-          "--skip-staging-check",
-          "--cwd",
-          ctx.cwd,
-          "--session",
-          session,
-          "--json",
-        ],
-        { timeout: 15_000, signal: undefined },
-      );
+      result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
     }
@@ -651,13 +670,11 @@ export default function (pi: ExtensionAPI) {
     if (event.outcome !== "completed") return;
     if (trackedTurn && !turnMutated) return;
     const session = ctx.sessionManager.getSessionId();
+    const args = ["verify", "gate", "--stage", "stop", "--cwd", ctx.cwd, "--session", session, "--json"];
+    appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
-      result = await pi.exec(
-        "riff",
-        ["verify", "gate", "--stage", "stop", "--cwd", ctx.cwd, "--session", session, "--json"],
-        { timeout: 15_000, signal: undefined },
-      );
+      result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
     }
@@ -701,11 +718,7 @@ export default function (pi: ExtensionAPI) {
     turnSummarySent = true;
 
     const session = ctx.sessionManager.getSessionId();
-    const modelObj = ctx.model as { id?: string; provider?: string } | undefined;
-    const model =
-      modelObj?.id && modelObj?.provider
-        ? `${modelObj.provider}/${modelObj.id}`
-        : modelObj?.id;
+    const model = formatModelId(ctx.model);
     const durationMs = turnStartedAtMs > 0 ? Math.max(0, Date.now() - turnStartedAtMs) : undefined;
     const payload = JSON.stringify({
       host: "pi",

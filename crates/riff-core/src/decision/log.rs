@@ -148,6 +148,13 @@ pub fn log_outcome(point: DecisionPoint, outcome: &DecisionOutcome) {
     }
 }
 
+/// Returns `true` when `reason` means the decision model returned a valid
+/// answer that policy declined to act on (`out_of_safe_set`, `low_confidence`),
+/// rather than a runtime or backend error.
+pub fn is_policy_decline_reason(reason: &str) -> bool {
+    matches!(reason, "out_of_safe_set" | "low_confidence")
+}
+
 /// Aggregated summary for a single DecisionProvider point (`web.answers`, etc.).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +172,29 @@ pub struct DecisionPointSummary {
     pub used_probes: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fallback_reasons: BTreeMap<String, usize>,
+}
+
+impl DecisionPointSummary {
+    /// Count of non-error fallbacks where the model answered, but safe-set or
+    /// confidence policy kept the deterministic path (`out_of_safe_set`,
+    /// `low_confidence`).
+    pub fn policy_decline_count(&self) -> usize {
+        self.fallback_reasons
+            .iter()
+            .filter(|(reason, _)| is_policy_decline_reason(reason.as_str()))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    /// Count of runtime / operational fallback reasons (every reason outside
+    /// [`is_policy_decline_reason`]).
+    pub fn error_fallback_count(&self) -> usize {
+        self.fallback_reasons
+            .iter()
+            .filter(|(reason, _)| !is_policy_decline_reason(reason.as_str()))
+            .map(|(_, count)| *count)
+            .sum()
+    }
 }
 
 /// Privacy-safe aggregate summary over `$RIFF_HOME/decision/decisions.jsonl`.
@@ -516,5 +546,39 @@ mod tests {
         assert_eq!(merged.probes, 2);
         assert_eq!(merged.used_probes, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_decline_classification_separates_safe_set_noops_from_errors() {
+        assert!(is_policy_decline_reason("out_of_safe_set"));
+        assert!(is_policy_decline_reason("low_confidence"));
+        for err in [
+            "backend_down",
+            "timeout",
+            "rate_limited",
+            "budget_exhausted",
+            "model_not_found",
+            "egress_denied",
+            "invalid_response",
+            "cancelled",
+            "unknown",
+        ] {
+            assert!(!is_policy_decline_reason(err), "{err}");
+        }
+
+        let pt = DecisionPointSummary {
+            point: "web.answers".into(),
+            samples: 10,
+            fallback: 7,
+            fallback_reasons: BTreeMap::from([
+                ("out_of_safe_set".into(), 3),
+                ("low_confidence".into(), 2),
+                ("timeout".into(), 1),
+                ("backend_down".into(), 1),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(pt.policy_decline_count(), 5);
+        assert_eq!(pt.error_fallback_count(), 2);
     }
 }

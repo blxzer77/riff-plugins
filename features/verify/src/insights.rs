@@ -361,9 +361,11 @@ struct SkillAccumulator {
 #[derive(Default)]
 struct HostModelAccumulator {
     tracked_turns: usize,
-    verify_runs: usize,
+    event_verify_runs: usize,
+    turn_verify_runs: usize,
     first_pass_verify_turns: usize,
-    gate_blocks: usize,
+    event_gate_blocks: usize,
+    turn_gate_blocks: usize,
     skills_sum: usize,
 }
 
@@ -592,12 +594,17 @@ fn aggregate_events(
                 for item in &ev.failed_items {
                     *probe_counts.entry(item.clone()).or_insert(0) += 1;
                 }
-                if let Some(ref host) = ev.host {
-                    let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                if let Some(host) = ev.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let model = ev
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
                     per_host_model
-                        .entry((host.clone(), model))
+                        .entry((host.to_string(), model.to_string()))
                         .or_default()
-                        .verify_runs += 1;
+                        .event_verify_runs += 1;
                 }
             }
             EventKind::GateCheck => {
@@ -626,12 +633,19 @@ fn aggregate_events(
                     }
                     "BLOCK" => {
                         report.gate_blocked += 1;
-                        if let Some(ref host) = ev.host {
-                            let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                        if let Some(host) =
+                            ev.host.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let model = ev
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("unknown");
                             per_host_model
-                                .entry((host.clone(), model))
+                                .entry((host.to_string(), model.to_string()))
                                 .or_default()
-                                .gate_blocks += 1;
+                                .event_gate_blocks += 1;
                         }
                     }
                     _ => {}
@@ -714,11 +728,25 @@ fn aggregate_events(
                     }
                 }
 
-                let host = ev.host.clone().unwrap_or_else(|| "unknown".into());
-                let model = ev.model.clone().unwrap_or_else(|| "unknown".into());
+                let host = ev
+                    .host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let model = ev
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
                 let hm = per_host_model.entry((host, model)).or_default();
                 hm.tracked_turns += 1;
                 hm.skills_sum += skill_count;
+                hm.turn_verify_runs += verify_runs;
+                hm.turn_gate_blocks += gate_blocks;
                 if first_pass == Some(true) {
                     hm.first_pass_verify_turns += 1;
                 }
@@ -834,9 +862,9 @@ fn aggregate_events(
             host,
             model,
             tracked_turns: acc.tracked_turns,
-            verify_runs: acc.verify_runs,
+            verify_runs: acc.event_verify_runs.max(acc.turn_verify_runs),
             first_pass_verify_turns: acc.first_pass_verify_turns,
-            gate_blocks: acc.gate_blocks,
+            gate_blocks: acc.event_gate_blocks.max(acc.turn_gate_blocks),
             avg_skills_per_turn: (acc.tracked_turns > 0)
                 .then(|| round2(acc.skills_sum as f64 / acc.tracked_turns as f64)),
         })
@@ -1585,6 +1613,18 @@ mod tests {
         assert_eq!(report.turn_health.avg_skills_per_turn, Some(1.5));
         assert_eq!(report.by_machine.len(), 2);
         assert_eq!(report.by_host_model.len(), 2);
+        assert_eq!(report.by_host_model[0].host, "codex");
+        assert_eq!(report.by_host_model[0].model, "gpt-6.3-astra");
+        assert_eq!(report.by_host_model[0].tracked_turns, 1);
+        assert_eq!(report.by_host_model[0].verify_runs, 3);
+        assert_eq!(report.by_host_model[0].first_pass_verify_turns, 0);
+        assert_eq!(report.by_host_model[0].gate_blocks, 1);
+        assert_eq!(report.by_host_model[1].host, "antigravity");
+        assert_eq!(report.by_host_model[1].model, "gemini-4-neon-medium");
+        assert_eq!(report.by_host_model[1].tracked_turns, 1);
+        assert_eq!(report.by_host_model[1].verify_runs, 1);
+        assert_eq!(report.by_host_model[1].first_pass_verify_turns, 1);
+        assert_eq!(report.by_host_model[1].gate_blocks, 0);
         assert_eq!(report.skill_usage[0].skill, "debugging-failures");
         assert_eq!(report.skill_usage[0].primary_turns, 2);
         assert_eq!(report.cold_skills.len(), KNOWN_RIFF_SKILLS.len() - 2);
@@ -1594,5 +1634,158 @@ mod tests {
         assert!(md.contains("## By Machine"), "{md}");
         assert!(md.contains("## By Host & Model"), "{md}");
         assert!(md.contains("high-rework"), "{md}");
+    }
+
+    #[test]
+    fn insights_by_host_model_reconciles_turn_summary_and_verify_events_without_double_counting() {
+        let mut events = Vec::new();
+
+        // 1. Historical Pi telemetry: TurnSummary carries verify_runs=1 (3x) and gate_blocks=1 (1x),
+        //    while the underlying VerifyRun / GateCheck events lack `host`/`model`.
+        for i in 0..3u64 {
+            let mut ts = sample_event(
+                1_800_000_000 + i,
+                EventKind::TurnSummary,
+                "ws-pi",
+                Some("baydeer-sdk"),
+                "PASS",
+                Some(10_000),
+            );
+            ts.host = Some("pi".into());
+            ts.model = Some("tokenflow/gpt-6.3-astra".into());
+            ts.metrics = Some(TurnMetrics {
+                mutated_workspace: true,
+                verify_runs: 1,
+                first_pass_verify: Some(true),
+                gate_blocks: if i == 0 { 1 } else { 0 },
+                ..Default::default()
+            });
+            events.push(ts);
+
+            events.push(sample_event(
+                1_800_000_010 + i,
+                EventKind::VerifyRun,
+                "ws-pi",
+                Some("baydeer-sdk"),
+                "PASS",
+                Some(300),
+            ));
+        }
+        events.push(sample_event(
+            1_800_000_020,
+            EventKind::GateCheck,
+            "ws-pi",
+            Some("baydeer-sdk"),
+            "BLOCK",
+            None,
+        ));
+
+        // 2. Future attributed telemetry: BOTH attributed VerifyRun/GateCheck AND matching
+        //    TurnSummary metrics exist for the same (host, model) -> must NOT double-count.
+        for i in 0..3u64 {
+            let mut vr = sample_event(
+                1_800_000_100 + i,
+                EventKind::VerifyRun,
+                "ws-codex",
+                Some("riff-plugins"),
+                if i == 0 { "FAIL" } else { "PASS" },
+                Some(400),
+            );
+            vr.host = Some("codex".into());
+            vr.model = Some("gpt-6.3-astra".into());
+            events.push(vr);
+        }
+        for i in 0..2u64 {
+            let mut gb = sample_event(
+                1_800_000_110 + i,
+                EventKind::GateCheck,
+                "ws-codex",
+                Some("riff-plugins"),
+                "BLOCK",
+                None,
+            );
+            gb.host = Some("codex".into());
+            gb.model = Some("gpt-6.3-astra".into());
+            events.push(gb);
+        }
+        for (i, (runs, fails, first_pass)) in [(2u32, 1u32, false), (1u32, 0u32, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut ts = sample_event(
+                1_800_000_120 + i as u64,
+                EventKind::TurnSummary,
+                "ws-codex",
+                Some("riff-plugins"),
+                "PASS",
+                Some(15_000),
+            );
+            ts.host = Some("codex".into());
+            ts.model = Some("gpt-6.3-astra".into());
+            ts.metrics = Some(TurnMetrics {
+                mutated_workspace: true,
+                verify_runs: runs,
+                verify_fails: fails,
+                first_pass_verify: Some(first_pass),
+                gate_blocks: 1,
+                ..Default::default()
+            });
+            events.push(ts);
+        }
+
+        // 3. Standalone attributed VerifyRun & GateCheck with NO TurnSummary.
+        for i in 0..2u64 {
+            let mut vr = sample_event(
+                1_800_000_200 + i,
+                EventKind::VerifyRun,
+                "ws-cc",
+                Some("demo"),
+                "PASS",
+                Some(250),
+            );
+            vr.host = Some("claude-code".into());
+            vr.model = Some("claude-sonnet-4".into());
+            events.push(vr);
+        }
+        let mut cc_gb = sample_event(
+            1_800_000_210,
+            EventKind::GateCheck,
+            "ws-cc",
+            Some("demo"),
+            "BLOCK",
+            None,
+        );
+        cc_gb.host = Some("claude-code".into());
+        cc_gb.model = Some("claude-sonnet-4".into());
+        events.push(cc_gb);
+
+        let report = aggregate_events(&events, None, Some(7), &BTreeMap::new(), None);
+        assert_eq!(report.by_host_model.len(), 3);
+
+        // Sorted by tracked_turns desc: pi (3), codex (2), claude-code (0).
+        let pi = &report.by_host_model[0];
+        assert_eq!(pi.host, "pi");
+        assert_eq!(pi.model, "tokenflow/gpt-6.3-astra");
+        assert_eq!(pi.tracked_turns, 3);
+        assert_eq!(pi.verify_runs, 3);
+        assert_eq!(pi.first_pass_verify_turns, 3);
+        assert_eq!(pi.gate_blocks, 1);
+
+        let codex = &report.by_host_model[1];
+        assert_eq!(codex.host, "codex");
+        assert_eq!(codex.model, "gpt-6.3-astra");
+        assert_eq!(codex.tracked_turns, 2);
+        assert_eq!(codex.verify_runs, 3, "must not double-count paired runs");
+        assert_eq!(codex.first_pass_verify_turns, 1);
+        assert_eq!(codex.gate_blocks, 2, "must not double-count paired blocks");
+
+        let cc = &report.by_host_model[2];
+        assert_eq!(cc.host, "claude-code");
+        assert_eq!(cc.model, "claude-sonnet-4");
+        assert_eq!(cc.tracked_turns, 0);
+        assert_eq!(cc.verify_runs, 2);
+        assert_eq!(cc.first_pass_verify_turns, 0);
+        assert_eq!(cc.gate_blocks, 1);
+        assert_eq!(cc.avg_skills_per_turn, None);
     }
 }

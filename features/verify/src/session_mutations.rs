@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,7 @@ const MAX_TOUCHED_PATHS: usize = 256;
 const MAX_SKILLS_PER_TURN: usize = 32;
 const MAX_REFS_PER_TURN: usize = 64;
 const MAX_FAILED_PROBES_PER_TURN: usize = 16;
+const TELEMETRY_FALLBACK_MAX_AGE_SECS: u64 = 5 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -179,6 +180,53 @@ fn clean_opt(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolves final telemetry attribution with precedence:
+/// explicit override (`--host`/`--model`) -> `RIFF_HOST`/`RIFF_MODEL` env ->
+/// `sess_ctx`. When an explicit/env host disagrees with `sess_ctx.host`,
+/// `sess_ctx`'s model, turn id, and skills are not borrowed across hosts.
+pub fn resolve_telemetry_context(
+    host_override: Option<&str>,
+    model_override: Option<&str>,
+    sess_ctx: Option<SessionTelemetryContext>,
+) -> SessionTelemetryContext {
+    let explicit_host = clean_opt(host_override).or_else(|| env_non_empty("RIFF_HOST"));
+    let explicit_model = clean_opt(model_override).or_else(|| env_non_empty("RIFF_MODEL"));
+    let sess_host = sess_ctx.as_ref().and_then(|c| clean_opt(c.host.as_deref()));
+
+    let host = explicit_host.or_else(|| sess_host.clone());
+    let sess_matches = match (&host, &sess_host) {
+        (Some(h), Some(sh)) => h == sh,
+        _ => true,
+    };
+
+    if sess_matches {
+        let (sess_model, turn_id, skills) = match sess_ctx {
+            Some(c) => (clean_opt(c.model.as_deref()), c.turn_id, c.skills),
+            None => (None, None, Vec::new()),
+        };
+        SessionTelemetryContext {
+            host,
+            model: explicit_model.or(sess_model),
+            turn_id,
+            skills,
+        }
+    } else {
+        SessionTelemetryContext {
+            host,
+            model: explicit_model,
+            turn_id: None,
+            skills: Vec::new(),
+        }
+    }
 }
 
 /// Fast best-effort 12-char Git HEAD SHA reader. Reads `.git/HEAD` directly
@@ -651,14 +699,99 @@ pub fn record_post_tool_use_with_context(
 
 /// Reads host/model/turn/skill attribution for the current `(session_id, workspace)`
 /// without creating or locking any state file.
+///
+/// When `session_override` is `None`, the resolved session fell back to a `cwd-...`
+/// slot, and the direct lookup has no `host`, falls back **only for telemetry
+/// attribution** (never for [`query_session_mutated`] gate safety) to the most
+/// recently updated fresh (<= 5 min) session activity file for the same
+/// `workspace_hash`, provided all fresh candidates agree on `(host, model)`.
 pub fn read_session_telemetry_context(
     cwd: &Path,
     session_override: Option<&str>,
 ) -> Option<SessionTelemetryContext> {
-    let act = read_session_activity(cwd, session_override)?;
-    Some(SessionTelemetryContext {
-        host: act.host,
-        model: act.model,
+    read_session_telemetry_context_at(cwd, session_override, unix_now())
+}
+
+fn read_session_telemetry_context_at(
+    cwd: &Path,
+    session_override: Option<&str>,
+    now_unix: u64,
+) -> Option<SessionTelemetryContext> {
+    let workspace_root = resolve_workspace_root(cwd);
+    let now_time = UNIX_EPOCH + Duration::from_secs(now_unix);
+    let sid = SessionId::resolve(session_override, &workspace_root, now_time);
+    let direct = read_activity_file(&activity_path(&sid, &workspace_root));
+
+    if let Some(ref act) = direct
+        && clean_opt(act.host.as_deref()).is_some()
+    {
+        return Some(SessionTelemetryContext {
+            host: clean_opt(act.host.as_deref()),
+            model: clean_opt(act.model.as_deref()),
+            turn_id: act.turn_key.clone(),
+            skills: act.skills_loaded.clone(),
+        });
+    }
+
+    if clean_opt(session_override).is_none()
+        && sid.as_str().starts_with("cwd-")
+        && let Some(fallback) = find_recent_workspace_telemetry_context(&workspace_root, now_unix)
+    {
+        return Some(fallback);
+    }
+
+    direct.map(|act| SessionTelemetryContext {
+        host: clean_opt(act.host.as_deref()),
+        model: clean_opt(act.model.as_deref()),
+        turn_id: act.turn_key,
+        skills: act.skills_loaded,
+    })
+}
+
+fn find_recent_workspace_telemetry_context(
+    workspace_root: &Path,
+    now_unix: u64,
+) -> Option<SessionTelemetryContext> {
+    let entries = std::fs::read_dir(session_activity_dir()).ok()?;
+    let suffix = format!("-{}.json", workspace_id(workspace_root));
+    let cutoff = now_unix.saturating_sub(TELEMETRY_FALLBACK_MAX_AGE_SECS);
+
+    let mut best: Option<(u64, String, SessionActivity)> = None;
+    let mut seen_identities: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(&suffix) {
+            continue;
+        }
+        let Some(act) = read_activity_file(&entry.path()) else {
+            continue;
+        };
+        if act.updated_at < cutoff {
+            continue;
+        }
+        let Some(host) = clean_opt(act.host.as_deref()) else {
+            continue;
+        };
+        let model = clean_opt(act.model.as_deref());
+        seen_identities.insert((host, model));
+        if seen_identities.len() > 1 {
+            return None;
+        }
+        let replace = best.as_ref().is_none_or(|(best_ts, best_name, _)| {
+            (act.updated_at, name_str) > (*best_ts, best_name.as_str())
+        });
+        if replace {
+            best = Some((act.updated_at, name_str.to_string(), act));
+        }
+    }
+
+    best.map(|(_, _, act)| SessionTelemetryContext {
+        host: clean_opt(act.host.as_deref()),
+        model: clean_opt(act.model.as_deref()),
         turn_id: act.turn_key,
         skills: act.skills_loaded,
     })
@@ -1007,6 +1140,18 @@ pub fn query_session_mutated(cwd: &Path, session_override: Option<&str>) -> Opti
     }
 }
 
+fn read_activity_file(path: &Path) -> Option<SessionActivity> {
+    if !path.is_file() {
+        return None;
+    }
+    let activity: SessionActivity = peek_json(path);
+    if activity.updated_at == 0 && activity.baseline_digest.is_none() && !activity.mutated_workspace
+    {
+        return None;
+    }
+    Some(activity)
+}
+
 pub fn read_session_activity(
     cwd: &Path,
     session_override: Option<&str>,
@@ -1014,15 +1159,7 @@ pub fn read_session_activity(
     let workspace_root = resolve_workspace_root(cwd);
     let sid = SessionId::resolve(session_override, &workspace_root, SystemTime::now());
     let path = activity_path(&sid, &workspace_root);
-    if !path.is_file() {
-        return None;
-    }
-    let activity: SessionActivity = peek_json(&path);
-    if activity.updated_at == 0 && activity.baseline_digest.is_none() && !activity.mutated_workspace
-    {
-        return None;
-    }
-    Some(activity)
+    read_activity_file(&path)
 }
 
 pub fn clear_session_activity(cwd: &Path, session_override: Option<&str>) {
@@ -1589,5 +1726,180 @@ mod tests {
         assert_eq!(parsed.skills_loaded.len(), 0);
         assert_eq!(parsed.verify_runs, 0);
         assert!(!parsed.turn_summary_emitted);
+    }
+
+    #[test]
+    fn telemetry_context_falls_back_to_fresh_unambiguous_workspace_session_without_affecting_gate_mutation_safety()
+     {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("sess-telemetry-fallback");
+        let _riff = EnvVarGuard::unset("RIFF_SESSION");
+        let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_CONVERSATION_ID");
+        let _host = EnvVarGuard::unset("RIFF_HOST");
+        let _model = EnvVarGuard::unset("RIFF_MODEL");
+
+        let ws = scratch_dir("sess-fb-ws");
+        let other_ws = scratch_dir("sess-fb-other-ws");
+        init_git_repo(&ws);
+        init_git_repo(&other_ws);
+
+        // Fresh session in a DIFFERENT workspace must never bleed into `ws`.
+        let other_act = record_turn_baseline_with_context(
+            &other_ws,
+            Some("other-sess"),
+            TurnContext {
+                host: Some("codex"),
+                model: Some("gpt-6.3-astra"),
+                turn_key: Some("t-other"),
+            },
+        )
+        .unwrap();
+        assert!(
+            read_session_telemetry_context_at(&ws, None, other_act.updated_at).is_none(),
+            "other workspace session must not leak attribution"
+        );
+
+        // Record a fresh mutated session in `ws` under an explicit host session id (`s-...`).
+        let ag_act = record_turn_baseline_with_context(
+            &ws,
+            Some("ag-conv-1"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("t-ag-1"),
+            },
+        )
+        .unwrap();
+        record_post_tool_use_with_context(
+            &ws,
+            Some("ag-conv-1"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("t-ag-1"),
+            },
+            "Edit",
+            Some("app.rs"),
+            None,
+            None,
+        )
+        .unwrap();
+        let now = ag_act.updated_at.max(unix_now());
+
+        // Without session env / --session, telemetry falls back to the fresh workspace session.
+        let fb = read_session_telemetry_context_at(&ws, None, now)
+            .expect("expected fresh workspace session fallback");
+        assert_eq!(fb.host.as_deref(), Some("antigravity"));
+        assert_eq!(fb.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(fb.turn_id.as_deref(), Some("t-ag-1"));
+
+        // CRITICAL: gate mutation safety (`query_session_mutated`) must remain completely untouched.
+        assert_eq!(query_session_mutated(&ws, Some("ag-conv-1")), Some(true));
+        assert_eq!(query_session_mutated(&ws, None), None);
+
+        // Explicit --session that has no activity file must NOT borrow another session's context.
+        assert!(read_session_telemetry_context_at(&ws, Some("pi-unrelated"), now).is_none());
+
+        // Exact 5-minute freshness boundary is included; 1 second past expires.
+        let latest_ts = read_session_activity(&ws, Some("ag-conv-1"))
+            .unwrap()
+            .updated_at;
+        assert!(
+            read_session_telemetry_context_at(
+                &ws,
+                None,
+                latest_ts + TELEMETRY_FALLBACK_MAX_AGE_SECS
+            )
+            .is_some()
+        );
+        assert!(
+            read_session_telemetry_context_at(
+                &ws,
+                None,
+                latest_ts + TELEMETRY_FALLBACK_MAX_AGE_SECS + 1
+            )
+            .is_none()
+        );
+
+        // A second fresh session with the SAME (host, model) remains unambiguous.
+        let ag2_act = record_turn_baseline_with_context(
+            &ws,
+            Some("ag-conv-2"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("t-ag-2"),
+            },
+        )
+        .unwrap();
+        let fb_same = read_session_telemetry_context_at(&ws, None, ag2_act.updated_at)
+            .expect("same (host, model) across fresh sessions stays unambiguous");
+        assert_eq!(fb_same.host.as_deref(), Some("antigravity"));
+        assert_eq!(fb_same.model.as_deref(), Some("gemini-4-neon-medium"));
+
+        // A second concurrent session with a DIFFERENT (host, model) in the same workspace
+        // within 5 minutes makes attribution ambiguous -> fallback returns None.
+        let cx_act = record_turn_baseline_with_context(
+            &ws,
+            Some("cx-conv-2"),
+            TurnContext {
+                host: Some("codex"),
+                model: Some("gpt-6.3-astra"),
+                turn_key: Some("t-cx-1"),
+            },
+        )
+        .unwrap();
+        assert!(
+            read_session_telemetry_context_at(&ws, None, cx_act.updated_at).is_none(),
+            "concurrent distinct hosts in the same workspace must not guess"
+        );
+    }
+
+    #[test]
+    fn resolve_telemetry_context_applies_precedence_and_prevents_cross_host_model_bleed() {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _host = EnvVarGuard::unset("RIFF_HOST");
+        let _model = EnvVarGuard::unset("RIFF_MODEL");
+
+        let sess = SessionTelemetryContext {
+            host: Some("antigravity".into()),
+            model: Some("gemini-4-neon-medium".into()),
+            turn_id: Some("t-1".into()),
+            skills: vec!["debugging-failures".into()],
+        };
+
+        // Explicit host override without model must NOT inherit a different host's model/skills.
+        let cross = resolve_telemetry_context(Some("pi"), None, Some(sess.clone()));
+        assert_eq!(cross.host.as_deref(), Some("pi"));
+        assert_eq!(cross.model, None);
+        assert_eq!(cross.turn_id, None);
+        assert!(cross.skills.is_empty());
+
+        // Matching host override preserves session model/turn/skills when model override is absent.
+        let same = resolve_telemetry_context(Some("antigravity"), None, Some(sess.clone()));
+        assert_eq!(same.host.as_deref(), Some("antigravity"));
+        assert_eq!(same.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(same.turn_id.as_deref(), Some("t-1"));
+        assert_eq!(same.skills, vec!["debugging-failures"]);
+
+        // RIFF_HOST / RIFF_MODEL env vars apply when explicit overrides are None.
+        {
+            let _env_h = EnvVarGuard::set("RIFF_HOST", "pi");
+            let _env_m = EnvVarGuard::set("RIFF_MODEL", "tokenflow/gpt-6.3-astra");
+            let from_env = resolve_telemetry_context(None, None, Some(sess.clone()));
+            assert_eq!(from_env.host.as_deref(), Some("pi"));
+            assert_eq!(from_env.model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
+
+            // Explicit overrides beat env vars.
+            let from_cli =
+                resolve_telemetry_context(Some("codex"), Some("gpt-6.3-astra"), Some(sess));
+            assert_eq!(from_cli.host.as_deref(), Some("codex"));
+            assert_eq!(from_cli.model.as_deref(), Some("gpt-6.3-astra"));
+        }
     }
 }

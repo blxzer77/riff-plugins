@@ -22,6 +22,63 @@ use crate::settings::WebSettings;
 /// Bodies shorter than this look like JS shells or challenge pages.
 const MIN_BODY_CHARS: usize = 200;
 
+/// Direct pages shorter than this (but `>= MIN_BODY_CHARS`) still invoke
+/// `web.fetch_fallback` because bot-challenge interstitials, cookie walls,
+/// and JS-required stubs are typically compact. Longer pages skip the
+/// classifier unless their leading window contains a challenge/block cue.
+const CHALLENGE_CHECK_MAX_CHARS: usize = 2500;
+
+/// Leading character window scanned for challenge cues. Matches
+/// `CHALLENGE_CHARS` in `web/decision.rs`, since the classifier itself only
+/// inspects the first 3000 characters.
+const CHALLENGE_CUE_SCAN_CHARS: usize = 3000;
+
+/// Lowercase substrings indicating a bot-challenge, block page, cookie wall,
+/// or JS-required shell in an otherwise long body.
+const CHALLENGE_CUES: &[&str] = &[
+    "enable javascript",
+    "javascript is required",
+    "javascript must be enabled",
+    "checking your browser",
+    "just a moment",
+    "attention required",
+    "verify you are human",
+    "are you a robot",
+    "human verification",
+    "cf-browser-verification",
+    "cloudflare",
+    "ray id",
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "access denied",
+    "bot detection",
+    "ddos-guard",
+    "perimeterx",
+    "datadome",
+    "incapsula",
+    "please wait while we verify",
+    "cookies must be enabled",
+    "enable cookies",
+    "unusual traffic",
+    "pardon our interruption",
+];
+
+/// Cheap deterministic pre-filter for `web.fetch_fallback`.
+///
+/// Normal long documents (`>= CHALLENGE_CHECK_MAX_CHARS` with no challenge
+/// cues in the leading window) skip the classifier entirely, avoiding wasted
+/// latency and `out_of_safe_set` calls.
+fn should_check_challenge(text: &str) -> bool {
+    if text.trim().chars().take(CHALLENGE_CHECK_MAX_CHARS).count() < CHALLENGE_CHECK_MAX_CHARS {
+        return true;
+    }
+    let prefix: String = text.chars().take(CHALLENGE_CUE_SCAN_CHARS).collect();
+    let lower = prefix.to_lowercase();
+    CHALLENGE_CUES.iter().any(|cue| lower.contains(cue))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchChainFailure {
     pub direct: String,
@@ -67,8 +124,10 @@ pub async fn fetch_chain(
         }
         Ok(page) => {
             let challenge = match decisions {
-                Some(decisions) => decisions.looks_like_challenge(&page.text).await,
-                None => false,
+                Some(decisions) if should_check_challenge(&page.text) => {
+                    decisions.looks_like_challenge(&page.text).await
+                }
+                _ => false,
             };
             if challenge {
                 return challenge_fallback(raw_url, page, abort_controller, web).await;
@@ -806,6 +865,130 @@ mod tests {
             "no page, nothing to classify"
         );
         assert!(provider.seen().is_empty());
+    }
+
+    #[test]
+    fn should_check_challenge_gates_on_length_and_leading_cues() {
+        assert!(should_check_challenge(
+            &"a".repeat(CHALLENGE_CHECK_MAX_CHARS - 1)
+        ));
+        assert!(!should_check_challenge(
+            &"a".repeat(CHALLENGE_CHECK_MAX_CHARS)
+        ));
+        // Whitespace-padded short stubs still get checked.
+        assert!(should_check_challenge(&format!(
+            "{}short body{}",
+            " ".repeat(2000),
+            " ".repeat(2000)
+        )));
+        // Multibyte UTF-8 long docs are handled safely without cues.
+        assert!(!should_check_challenge(&"文档正文内容。".repeat(450)));
+
+        // Case-insensitive cues within the leading 3000-char scan window trigger the check.
+        for cue in [
+            "Just a moment",
+            "ENABLE JAVASCRIPT",
+            "Cloudflare",
+            "Access Denied",
+            "Cookies Must Be Enabled",
+        ] {
+            let long_with_cue = format!("{}{}{}", "文档正文。".repeat(200), cue, "a".repeat(2500));
+            assert!(should_check_challenge(&long_with_cue), "cue={cue}");
+        }
+
+        // Cues appearing only past the classifier's 3000-char window do not trigger a call.
+        let cue_past_window = format!(
+            "{}Checking your browser",
+            "a".repeat(CHALLENGE_CUE_SCAN_CHARS + 50)
+        );
+        assert!(!should_check_challenge(&cue_past_window));
+    }
+
+    #[tokio::test]
+    async fn long_normal_doc_page_skips_challenge_classifier() {
+        let (_env, _health) = test_lock();
+        let doc_html = format!(
+            "<html><body><h1>API Reference</h1><p>{}</p></body></html>",
+            "Technical documentation paragraph explaining API usage. ".repeat(60)
+        );
+        let site = serve(vec![("/docs", Route::html(&doc_html))]).await;
+        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
+        let settings = web(
+            json!({"firecrawl": provider_json(&provider.origin)}),
+            json!(["firecrawl"]),
+        );
+        // Even if the backend would answer "challenge", the pre-filter skips calling it.
+        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
+        let abort = AbortController::default();
+        let decisions = WebDecisions::new(&decision_provider, &abort);
+        let result = chain(&site.url("/docs"), &settings, Some(&decisions))
+            .await
+            .unwrap();
+        assert!(result.snapshot.text.chars().count() >= CHALLENGE_CHECK_MAX_CHARS);
+        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
+        assert_eq!(result.direct_reason, None);
+        assert!(
+            backend.requests().is_empty(),
+            "normal long page should skip looks_like_challenge"
+        );
+        assert!(provider.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn short_page_above_min_body_still_invokes_challenge_classifier() {
+        let (_env, _health) = test_lock();
+        let short_html = format!(
+            "<html><body><p>{}</p></body></html>",
+            "Short interstitial content block. ".repeat(12)
+        );
+        let site = serve(vec![("/short", Route::html(&short_html))]).await;
+        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
+        let settings = web(
+            json!({"firecrawl": provider_json(&provider.origin)}),
+            json!(["firecrawl"]),
+        );
+        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.02));
+        let abort = AbortController::default();
+        let decisions = WebDecisions::new(&decision_provider, &abort);
+        let result = chain(&site.url("/short"), &settings, Some(&decisions))
+            .await
+            .unwrap();
+        let chars = result.snapshot.text.chars().count();
+        assert!(chars >= MIN_BODY_CHARS, "chars={chars}");
+        assert!(chars < CHALLENGE_CHECK_MAX_CHARS, "chars={chars}");
+        assert_eq!(backend.requests().len(), 1);
+        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
+        assert!(provider.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn long_page_with_challenge_cue_still_invokes_challenge_classifier() {
+        let (_env, _health) = test_lock();
+        let challenge_html = format!(
+            "<html><body><h1>Just a moment</h1><p>Checking your browser before accessing the site.</p><p>{}</p></body></html>",
+            "Supplemental notice paragraph for browser verification flow. ".repeat(60)
+        );
+        let site = serve(vec![("/challenge", Route::html(&challenge_html))]).await;
+        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
+        let settings = web(
+            json!({"firecrawl": provider_json(&provider.origin)}),
+            json!(["firecrawl"]),
+        );
+        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
+        let abort = AbortController::default();
+        let decisions = WebDecisions::new(&decision_provider, &abort);
+        let result = chain(&site.url("/challenge"), &settings, Some(&decisions))
+            .await
+            .unwrap();
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].state["page"].as_str().unwrap().chars().count(),
+            CHALLENGE_CUE_SCAN_CHARS
+        );
+        assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
+        assert_eq!(result.direct_reason.as_deref(), Some("challenge_page"));
+        assert_eq!(provider.seen().len(), 1);
     }
 
     // ── Provider health on the fetch path (H3) ─────────────────
