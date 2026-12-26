@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use super::providers::QueryKind;
 use super::search::SearchHit;
 use crate::decision::{
-    Answer, DecisionOutcome, DecisionPoint, DecisionProvider, NOUL_THRESHOLD, Question, SafeAnswer,
-    SafeSet, probe,
+    Answer, ConfidenceGate, DecisionOutcome, DecisionPoint, DecisionProvider, NOUL_THRESHOLD,
+    Question, SafeAnswer, SafeSet, probe,
 };
 use crate::runtime::AbortController;
 
@@ -104,11 +104,29 @@ impl<'a> WebDecisions<'a> {
         questions: BTreeMap<String, Question>,
         safe: SafeSet,
     ) -> DecisionOutcome {
+        self.ask_with_gate(point, state, questions, safe, ConfidenceGate::AllOrNothing)
+            .await
+    }
+
+    async fn ask_with_gate(
+        &self,
+        point: DecisionPoint,
+        state: Value,
+        questions: BTreeMap<String, Question>,
+        safe: SafeSet,
+        gate: ConfidenceGate,
+    ) -> DecisionOutcome {
         let limit = self.provider.settings().deadline(true) + GUARD_SLACK;
         let deterministic = BTreeMap::new();
-        let request =
-            self.provider
-                .decide(point, state, questions, &deterministic, &safe, self.abort);
+        let request = self.provider.decide_with_gate(
+            point,
+            state,
+            questions,
+            &deterministic,
+            &safe,
+            gate,
+            self.abort,
+        );
         let outcome = match tokio::time::timeout(limit, request).await {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -160,19 +178,32 @@ impl<'a> WebDecisions<'a> {
 
     /// `web.answers`: one flag per candidate, index-aligned with the first
     /// `maxBatch` hits. The caller may only reorder and annotate.
+    ///
+    /// Uses [`ConfidenceGate::PerQuestion`] because this point is purely
+    /// additive: gray-zone candidates stay unmarked (`false`) instead of
+    /// discarding confident hits in the same batch.
     pub async fn answers(&self, query: &str, hits: &[SearchHit]) -> Option<Vec<bool>> {
         let (state, questions, count) = self.candidate_batch(query, hits, "directly answer");
         if count == 0 {
             return None;
         }
         let outcome = self
-            .ask(DecisionPoint::WebAnswers, state, questions, SafeSet::any())
+            .ask_with_gate(
+                DecisionPoint::WebAnswers,
+                state,
+                questions,
+                SafeSet::any(),
+                ConfidenceGate::PerQuestion,
+            )
             .await;
         let answers = outcome.answers()?;
         (0..count)
-            .map(|index| match answers.get(&format!("c{index}"))? {
-                Answer::Noul { probability } => Some(*probability >= NOUL_THRESHOLD),
-                _ => None,
+            .map(|index| match answers.get(&format!("c{index}")) {
+                Some(Answer::Noul { probability }) => Some(*probability >= NOUL_THRESHOLD),
+                // Uncertain gray-zone candidates omitted by per-question gating
+                // stay unmarked (false), preserving additive-only semantics.
+                None => Some(false),
+                Some(_) => None,
             })
             .collect()
     }
@@ -419,6 +450,116 @@ mod tests {
             .unwrap();
         assert_eq!(flags.len(), 30);
         assert_eq!(backend.requests()[0].questions.len(), 30);
+    }
+
+    fn noul_batch_provider(probabilities: &'static [f64]) -> DecisionProvider {
+        let (provider, _) = ScriptedBackend::provider(move |request| {
+            request
+                .questions
+                .keys()
+                .map(|id| {
+                    let index: usize = id.strip_prefix('c').unwrap().parse().unwrap();
+                    (
+                        id.clone(),
+                        Answer::Noul {
+                            probability: probabilities[index],
+                        },
+                    )
+                })
+                .collect()
+        });
+        provider
+    }
+
+    #[tokio::test]
+    async fn answers_keeps_confident_hits_when_marginal_candidates_are_present() {
+        // Repro matching docs/design.md (20 candidates, default minConfidence=0.6):
+        // 7 confident relevant (0.89..=0.96), 10 confident irrelevant (0.05..=0.15),
+        // and 3 marginal candidates (0.34, 0.45, plus a marginal 0.62 above 0.5).
+        const PROBABILITIES: &[f64] = &[
+            0.96, // c0  relevant
+            0.05, // c1  irrelevant
+            0.94, // c2  relevant
+            0.08, // c3  irrelevant
+            0.34, // c4  marginal irrelevant (docs/design.md max irrelevant)
+            0.92, // c5  relevant
+            0.10, // c6  irrelevant
+            0.12, // c7  irrelevant
+            0.91, // c8  relevant
+            0.45, // c9  marginal irrelevant
+            0.07, // c10 irrelevant
+            0.90, // c11 relevant
+            0.14, // c12 irrelevant
+            0.15, // c13 irrelevant
+            0.89, // c14 relevant (docs/design.md min relevant)
+            0.06, // c15 irrelevant
+            0.62, // c16 marginal slightly-positive (must stay false)
+            0.11, // c17 irrelevant
+            0.95, // c18 relevant
+            0.09, // c19 irrelevant
+        ];
+        let provider = noul_batch_provider(PROBABILITIES);
+        let abort = AbortController::default();
+        let hits = (0..PROBABILITIES.len()).map(hit).collect::<Vec<_>>();
+        let flags = WebDecisions::new(&provider, &abort)
+            .answers("what is x", &hits)
+            .await
+            .expect("batch with confident candidates should succeed");
+        assert_eq!(
+            flags,
+            [
+                true, false, true, false, false, true, false, false, true, false, false, true,
+                false, false, true, false, false, false, true, false,
+            ]
+        );
+        assert_eq!(flags.iter().filter(|flag| **flag).count(), 7);
+    }
+
+    #[tokio::test]
+    async fn answers_returns_none_when_every_candidate_is_marginal() {
+        const PROBABILITIES: &[f64] = &[0.35, 0.42, 0.50, 0.58, 0.65];
+        let provider = noul_batch_provider(PROBABILITIES);
+        let abort = AbortController::default();
+        let hits = (0..PROBABILITIES.len()).map(hit).collect::<Vec<_>>();
+        assert_eq!(
+            WebDecisions::new(&provider, &abort)
+                .answers("q", &hits)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_returns_all_false_when_every_candidate_is_confidently_negative() {
+        const PROBABILITIES: &[f64] = &[0.03, 0.08, 0.12, 0.15];
+        let provider = noul_batch_provider(PROBABILITIES);
+        let abort = AbortController::default();
+        let hits = (0..PROBABILITIES.len()).map(hit).collect::<Vec<_>>();
+        assert_eq!(
+            WebDecisions::new(&provider, &abort)
+                .answers("q", &hits)
+                .await,
+            Some(vec![false; 4])
+        );
+    }
+
+    #[tokio::test]
+    async fn query_kind_still_rejects_low_confidence_answers() {
+        let (provider, _) = ScriptedBackend::provider(|_| {
+            BTreeMap::from([(
+                "kind".to_string(),
+                Answer::Choice {
+                    choice: "tech_docs".to_string(),
+                    probabilities: BTreeMap::from([("tech_docs".to_string(), 0.55)]),
+                    confidence: 0.55,
+                },
+            )])
+        });
+        let abort = AbortController::default();
+        assert_eq!(
+            WebDecisions::new(&provider, &abort).query_kind("q").await,
+            None
+        );
     }
 
     #[tokio::test]

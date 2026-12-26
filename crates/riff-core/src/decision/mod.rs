@@ -403,20 +403,48 @@ impl SafeSet {
     }
 }
 
-/// Every answer's confidence must clear the point's threshold. For a batch
-/// this is all-or-nothing: one uncertain candidate sends the whole request back
-/// to the deterministic path, which is the conservative reading of §3.
+/// How a point's `minConfidence` threshold is enforced across the returned
+/// answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConfidenceGate {
+    /// Every answer must clear `minConfidence`; one uncertain candidate sends
+    /// the whole decision back to the deterministic path (§3 default).
+    #[default]
+    AllOrNothing,
+    /// Filter uncertain answers out per question. Succeeds as long as at least
+    /// one answer clears `minConfidence`; falls back with
+    /// [`FallbackReason::LowConfidence`] only when zero answers clear it.
+    ///
+    /// Intended for additive batch points such as `web.answers`, where omitting
+    /// gray-zone candidates leaves them unmarked instead of discarding
+    /// confident hits in the same batch. `receipt.answers` retains the complete
+    /// service-reported answers in deterministic `BTreeMap` order.
+    PerQuestion,
+}
+
 fn confidence_gate(
-    answers: &BTreeMap<String, Answer>,
+    mut answers: BTreeMap<String, Answer>,
     min_confidence: f64,
-) -> Result<(), FallbackReason> {
-    if answers
-        .values()
-        .any(|answer| answer.confidence() < min_confidence)
-    {
-        return Err(FallbackReason::LowConfidence);
+    gate: ConfidenceGate,
+) -> Result<BTreeMap<String, Answer>, FallbackReason> {
+    match gate {
+        ConfidenceGate::AllOrNothing => {
+            if answers
+                .values()
+                .any(|answer| answer.confidence() < min_confidence)
+            {
+                return Err(FallbackReason::LowConfidence);
+            }
+            Ok(answers)
+        }
+        ConfidenceGate::PerQuestion => {
+            answers.retain(|_, answer| answer.confidence() >= min_confidence);
+            if answers.is_empty() {
+                return Err(FallbackReason::LowConfidence);
+            }
+            Ok(answers)
+        }
     }
-    Ok(())
 }
 
 // ════════════════════════════════════════════════════════════
@@ -634,9 +662,10 @@ impl DecisionProvider {
         }
     }
 
-    /// Ask the backend. `deterministic` is only used for receipt agreement;
-    /// the caller applies its own fallback. `safe` and the point's configured
-    /// `minConfidence` gate an `active` answer.
+    /// Ask the backend with strict all-or-nothing confidence gating.
+    /// `deterministic` is only used for receipt agreement; the caller applies
+    /// its own fallback. `safe` and the point's configured `minConfidence`
+    /// gate an `active` answer.
     pub async fn decide(
         &self,
         point: DecisionPoint,
@@ -644,6 +673,36 @@ impl DecisionProvider {
         questions: BTreeMap<String, Question>,
         deterministic: &BTreeMap<String, DeterministicAnswer>,
         safe: &SafeSet,
+        abort: &AbortController,
+    ) -> DecisionOutcome {
+        self.decide_with_gate(
+            point,
+            state,
+            questions,
+            deterministic,
+            safe,
+            ConfidenceGate::AllOrNothing,
+            abort,
+        )
+        .await
+    }
+
+    /// Ask the backend using an explicit [`ConfidenceGate`] policy.
+    ///
+    /// [`SafeSet`] always runs against the full response. Under
+    /// [`ConfidenceGate::PerQuestion`], uncertain answers below `minConfidence`
+    /// are omitted from `DecisionOutcome::Answered::answers`, while
+    /// `receipt.answers` keeps the complete service-reported answers in
+    /// `BTreeMap` order.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide_with_gate(
+        &self,
+        point: DecisionPoint,
+        state: Value,
+        questions: BTreeMap<String, Question>,
+        deterministic: &BTreeMap<String, DeterministicAnswer>,
+        safe: &SafeSet,
+        gate: ConfidenceGate,
         abort: &AbortController,
     ) -> DecisionOutcome {
         let digest = digest_state(&state);
@@ -762,12 +821,13 @@ impl DecisionProvider {
                     };
                 }
 
-                if let Err(reason) = safe
-                    .check(&answers)
-                    .and_then(|()| confidence_gate(&answers, point_settings.min_confidence))
-                {
+                if let Err(reason) = safe.check(&answers) {
                     return DecisionOutcome::Fallback { reason, receipt };
                 }
+                let answers = match confidence_gate(answers, point_settings.min_confidence, gate) {
+                    Ok(answers) => answers,
+                    Err(reason) => return DecisionOutcome::Fallback { reason, receipt },
+                };
 
                 DecisionOutcome::Answered { answers, receipt }
             }
@@ -827,8 +887,14 @@ mod tests {
     }
 
     fn answered(answer: Answer) -> DecisionOutcome {
-        let mut answers = BTreeMap::new();
-        answers.insert("q".to_string(), answer);
+        answered_batch(&[("q", answer)])
+    }
+
+    fn answered_batch(entries: &[(&str, Answer)]) -> DecisionOutcome {
+        let answers: BTreeMap<String, Answer> = entries
+            .iter()
+            .map(|(id, answer)| (id.to_string(), answer.clone()))
+            .collect();
         DecisionOutcome::Answered {
             receipt: Receipt {
                 backend: "mock".into(),
@@ -842,6 +908,12 @@ mod tests {
             },
             answers,
         }
+    }
+
+    fn batch_questions(ids: &[&str]) -> BTreeMap<String, Question> {
+        ids.iter()
+            .map(|id| (id.to_string(), Question::noul("Does it answer?")))
+            .collect()
     }
 
     fn settings_with(mode: DecisionMode, min_confidence: f64) -> DecisionSettings {
@@ -1217,6 +1289,187 @@ mod tests {
             }
             .confidence(),
             0.8
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_remains_strict_all_or_nothing_on_multi_question_batches() {
+        // One marginal candidate (p=0.34, confidence=0.32 < 0.6) rejects the
+        // entire batch under the default AllOrNothing gate.
+        let entries = [
+            ("c0", Answer::Noul { probability: 0.92 }),
+            ("c1", Answer::Noul { probability: 0.10 }),
+            ("c2", Answer::Noul { probability: 0.34 }),
+        ];
+        let backend = MockBackend::new(answered_batch(&entries));
+        let provider = build_provider(settings_with(DecisionMode::Active, 0.6), backend);
+        let verdict = provider
+            .decide(
+                DecisionPoint::WebAnswers,
+                json!({}),
+                batch_questions(&["c0", "c1", "c2"]),
+                &BTreeMap::new(),
+                &SafeSet::any(),
+                &AbortController::default(),
+            )
+            .await;
+        assert_eq!(
+            verdict.fallback_reason(),
+            Some(FallbackReason::LowConfidence)
+        );
+        assert!(verdict.answers().is_none());
+        assert_eq!(
+            verdict
+                .receipt()
+                .answers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["c0", "c1", "c2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn per_question_gate_keeps_confident_answers_and_omits_gray_zone() {
+        // Matches docs/design.md: confident relevant (0.89..0.96), confident
+        // irrelevant (0.05..0.15), and marginal gray-zone (0.34, 0.45, 0.65).
+        let entries = [
+            ("c0", Answer::Noul { probability: 0.96 }),
+            ("c1", Answer::Noul { probability: 0.89 }),
+            ("c2", Answer::Noul { probability: 0.05 }),
+            ("c3", Answer::Noul { probability: 0.15 }),
+            ("c4", Answer::Noul { probability: 0.34 }),
+            ("c5", Answer::Noul { probability: 0.45 }),
+            ("c6", Answer::Noul { probability: 0.65 }),
+        ];
+        let ids = ["c0", "c1", "c2", "c3", "c4", "c5", "c6"];
+        let deterministic: BTreeMap<String, DeterministicAnswer> = ids
+            .iter()
+            .map(|id| (id.to_string(), DeterministicAnswer::Noul(false)))
+            .collect();
+        let backend = MockBackend::new(answered_batch(&entries));
+        let provider = build_provider(settings_with(DecisionMode::Active, 0.6), backend);
+        let verdict = provider
+            .decide_with_gate(
+                DecisionPoint::WebAnswers,
+                json!({}),
+                batch_questions(&ids),
+                &deterministic,
+                &SafeSet::any(),
+                ConfidenceGate::PerQuestion,
+                &AbortController::default(),
+            )
+            .await;
+
+        let DecisionOutcome::Answered { answers, receipt } = verdict else {
+            panic!("expected an answer, got {:?}", verdict.fallback_reason());
+        };
+        assert_eq!(
+            answers.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["c0", "c1", "c2", "c3"]
+        );
+        assert_eq!(answers["c0"].noul_decision(NOUL_THRESHOLD), Some(true));
+        assert_eq!(answers["c1"].noul_decision(NOUL_THRESHOLD), Some(true));
+        assert_eq!(answers["c2"].noul_decision(NOUL_THRESHOLD), Some(false));
+        assert_eq!(answers["c3"].noul_decision(NOUL_THRESHOLD), Some(false));
+        assert!(!answers.contains_key("c4"));
+        assert!(!answers.contains_key("c5"));
+        assert!(!answers.contains_key("c6"));
+        // Receipt retains every service-reported answer in deterministic order.
+        assert_eq!(
+            receipt
+                .answers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["c0", "c1", "c2", "c3", "c4", "c5", "c6"]
+        );
+        assert_eq!(receipt.agreement.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn per_question_gate_returns_low_confidence_when_all_answers_are_marginal() {
+        let entries = [
+            ("c0", Answer::Noul { probability: 0.35 }),
+            ("c1", Answer::Noul { probability: 0.45 }),
+            ("c2", Answer::Noul { probability: 0.55 }),
+            ("c3", Answer::Noul { probability: 0.65 }),
+        ];
+        let backend = MockBackend::new(answered_batch(&entries));
+        let provider = build_provider(settings_with(DecisionMode::Active, 0.6), backend);
+        let verdict = provider
+            .decide_with_gate(
+                DecisionPoint::WebAnswers,
+                json!({}),
+                batch_questions(&["c0", "c1", "c2", "c3"]),
+                &BTreeMap::new(),
+                &SafeSet::any(),
+                ConfidenceGate::PerQuestion,
+                &AbortController::default(),
+            )
+            .await;
+        assert_eq!(
+            verdict.fallback_reason(),
+            Some(FallbackReason::LowConfidence)
+        );
+        assert!(verdict.answers().is_none());
+        assert_eq!(verdict.receipt().answers.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn per_question_gate_succeeds_on_all_confident_negative_batch() {
+        let entries = [
+            ("c0", Answer::Noul { probability: 0.05 }),
+            ("c1", Answer::Noul { probability: 0.10 }),
+            ("c2", Answer::Noul { probability: 0.15 }),
+        ];
+        let backend = MockBackend::new(answered_batch(&entries));
+        let provider = build_provider(settings_with(DecisionMode::Active, 0.6), backend);
+        let verdict = provider
+            .decide_with_gate(
+                DecisionPoint::WebAnswers,
+                json!({}),
+                batch_questions(&["c0", "c1", "c2"]),
+                &BTreeMap::new(),
+                &SafeSet::any(),
+                ConfidenceGate::PerQuestion,
+                &AbortController::default(),
+            )
+            .await;
+        let DecisionOutcome::Answered { answers, .. } = verdict else {
+            panic!("expected an answer, got {:?}", verdict.fallback_reason());
+        };
+        assert_eq!(answers.len(), 3);
+        assert!(
+            answers
+                .values()
+                .all(|answer| answer.noul_decision(NOUL_THRESHOLD) == Some(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn per_question_gate_still_enforces_safe_set() {
+        let entries = [
+            ("c0", Answer::Noul { probability: 0.95 }),
+            ("c1", Answer::Noul { probability: 0.08 }),
+            ("c2", Answer::Noul { probability: 0.34 }),
+        ];
+        let backend = MockBackend::new(answered_batch(&entries));
+        let provider = build_provider(settings_with(DecisionMode::Active, 0.6), backend);
+        let verdict = provider
+            .decide_with_gate(
+                DecisionPoint::WebAnswers,
+                json!({}),
+                batch_questions(&["c0", "c1", "c2"]),
+                &BTreeMap::new(),
+                &SafeSet::any().with("c0", SafeAnswer::Bool(false)),
+                ConfidenceGate::PerQuestion,
+                &AbortController::default(),
+            )
+            .await;
+        assert_eq!(
+            verdict.fallback_reason(),
+            Some(FallbackReason::OutOfSafeSet)
         );
     }
 }
