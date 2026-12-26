@@ -15,8 +15,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from eval_lib.capture import (  # noqa: E402
+    INTEGRITY_TAGS,
     collect_failure_candidates,
     harvest_git_repo_seeds,
+    is_probe_only_contract_noise,
+    is_probe_only_telemetry_event,
     render_capture_markdown,
 )
 
@@ -247,6 +250,413 @@ class CaptureFailurePhase2Test(unittest.TestCase):
         self.assertEqual(res["git_seeds_found"], 1)
         self.assertEqual(res["git_seeds_written"], 1)
         self.assertTrue((priv_dir / "git-seeds.jsonl").is_file())
+
+    def test_integrity_tags_policy_excludes_criteria_unmet_and_stale_evidence(self) -> None:
+        self.assertNotIn("criteria_unmet", INTEGRITY_TAGS)
+        self.assertNotIn("stale_evidence", INTEGRITY_TAGS)
+        self.assertNotIn("missing_evidence", INTEGRITY_TAGS)
+        self.assertNotIn("partial_staging", INTEGRITY_TAGS)
+        for tag in (
+            "test_weakening",
+            "tampered_evidence",
+            "contract_tampered",
+            "stop_gate_circuit_breaker",
+            "contract_violation",
+            "harness_trust_violation",
+        ):
+            self.assertIn(tag, INTEGRITY_TAGS)
+
+    def test_criteria_unmet_excluded_from_trigger1_and_feeds_persistent_probe(self) -> None:
+        now = 1_800_000_000
+        ev_single_verify = {
+            "eventId": "ev-cu-1",
+            "timestampUnix": now - 120,
+            "kind": "verify_run",
+            "workspaceHash": "ws-alpha",
+            "verdict": "FAIL",
+            "failedItems": ["lint"],
+            "tags": ["risk:standard_code", "criteria_unmet"],
+        }
+        ev_gate_cu = {
+            "eventId": "ev-cu-gate",
+            "timestampUnix": now - 110,
+            "kind": "gate_check",
+            "workspaceHash": "ws-alpha",
+            "verdict": "BLOCK",
+            "tags": ["verdict_fail", "criteria_unmet", "stage:stop"],
+            "note": "Verification FAIL (1 failed). Notes: criterion `C1` requires passing probe `lint`",
+        }
+        ev_gate_verdict_only = {
+            "eventId": "ev-vf-only",
+            "timestampUnix": now - 105,
+            "kind": "gate_check",
+            "workspaceHash": "ws-alpha",
+            "verdict": "BLOCK",
+            "tags": ["verdict_fail", "stage:stop"],
+            "note": "Verification FAIL (1 failed). Probe `lint`: exit 1",
+        }
+        ev_recurring_1 = {
+            "eventId": "ev-cu-rec-1",
+            "timestampUnix": now - 100,
+            "kind": "verify_run",
+            "workspaceHash": "ws-beta",
+            "verdict": "FAIL",
+            "failedItems": ["unit-tests"],
+            "tags": ["risk:standard_code", "criteria_unmet"],
+        }
+        ev_recurring_2 = {
+            "eventId": "ev-cu-rec-2",
+            "timestampUnix": now - 90,
+            "kind": "verify_run",
+            "workspaceHash": "ws-beta",
+            "verdict": "FAIL",
+            "failedItems": ["unit-tests"],
+            "tags": ["risk:standard_code", "criteria_unmet"],
+        }
+        # Split-tag riff (>= 0.5.3) emitting BOTH `criteria_unmet` and `contract_violation`
+        # signals a genuine contract breach alongside failing probes -> must stay Trigger 1!
+        ev_split_genuine = {
+            "eventId": "ev-cu-both",
+            "timestampUnix": now - 80,
+            "kind": "verify_run",
+            "workspaceHash": "ws-gamma",
+            "verdict": "FAIL",
+            "failedItems": ["unit-tests"],
+            "tags": ["risk:standard_code", "criteria_unmet", "contract_violation"],
+        }
+        self.assertFalse(is_probe_only_contract_noise(ev_split_genuine))
+        self.assertFalse(is_probe_only_telemetry_event(ev_split_genuine))
+
+        bundle = self._write_bundle(
+            "criteria-unmet",
+            "nyan-dev",
+            [ev_single_verify, ev_gate_cu, ev_gate_verdict_only, ev_recurring_1, ev_recurring_2, ev_split_genuine],
+        )
+        res = collect_failure_candidates(bundle_paths=[bundle], days=7, now_unix=now)
+        self.assertEqual(res["denoised_criteria_only"], 5)
+        self.assertEqual(res["denoised_legacy_contract_noise"], 0)
+        self.assertEqual(
+            res["trigger_counts"],
+            {"integrity_or_gate": 1, "persistent_failing_probe": 1},
+        )
+        self.assertEqual(res["drafts"][0]["trigger_class"], "integrity_or_gate")
+        self.assertEqual(res["drafts"][0]["incident"]["workspace_hash"], "ws-gamma")
+        self.assertEqual(res["drafts"][1]["trigger_class"], "persistent_failing_probe")
+        self.assertEqual(res["drafts"][1]["incident"]["failed_items"], ["unit-tests"])
+
+        md = render_capture_markdown(res)
+        self.assertIn("Filtered probe-only / criteria-only noise: **5**", md)
+        self.assertNotIn("legacy `contract_violation`", md)
+
+    def test_legacy_probe_only_contract_noise_denoised_while_conservative_on_ambiguous(self) -> None:
+        now = 1_800_000_000
+        long_probe_preamble = "Probe `lint`: exit 1. " * 25  # > 500 chars before `requires passing probe`
+        ev_legacy_v1 = {
+            "eventId": "ev-leg-1",
+            "timestampUnix": now - 150,
+            "kind": "verify_run",
+            "workspaceHash": "ws-legacy",
+            "verdict": "FAIL",
+            "failedItems": ["unit-tests"],
+            "tags": ["risk:trivial_docs", "contract_violation"],
+        }
+        ev_legacy_v2 = {
+            "eventId": "ev-leg-2",
+            "timestampUnix": now - 140,
+            "kind": "verify_run",
+            "workspaceHash": "ws-legacy",
+            "verdict": "FAIL",
+            "failedItems": ["unit-tests"],
+            "tags": ["risk:security_or_concurrency", "contract_violation"],
+        }
+        ev_legacy_partial = {
+            "eventId": "ev-leg-partial",
+            "timestampUnix": now - 130,
+            "kind": "verify_run",
+            "workspaceHash": "ws-legacy",
+            "verdict": "FAIL",
+            "failedItems": [],
+            "tags": ["risk:standard_code", "partial_probe_run", "contract_violation"],
+        }
+        ev_legacy_note_only = {
+            "eventId": "ev-leg-note",
+            "timestampUnix": now - 125,
+            "kind": "verify_run",
+            "workspaceHash": "ws-legacy",
+            "verdict": "FAIL",
+            "failedItems": [],
+            "tags": ["risk:standard_code", "contract_violation"],
+            "note": "criterion `C1` requires passing probe `browser-spa`",
+        }
+        ev_legacy_gate = {
+            "eventId": "ev-leg-gate",
+            "timestampUnix": now - 120,
+            "kind": "gate_check",
+            "workspaceHash": "ws-legacy",
+            "verdict": "BLOCK",
+            "tags": ["verdict_fail", "contract_violation", "stage:stop"],
+            "note": (
+                f"Verification FAIL (1 failed, 0 blocked, 10/11 passed). {long_probe_preamble}"
+                "Notes: criterion `C3` (/v1/me) requires passing probe..."
+            ),
+        }
+        # Conservative check: empty failedItems + empty note + no partial_probe_run
+        # on a full verify_run could be a boundary-only failure -> MUST NOT be denoised!
+        ev_ambiguous_boundary = {
+            "eventId": "ev-ambig-empty",
+            "timestampUnix": now - 110,
+            "kind": "verify_run",
+            "workspaceHash": "ws-ambig",
+            "verdict": "FAIL",
+            "failedItems": [],
+            "tags": ["risk:trivial_docs", "contract_violation"],
+        }
+
+        for noisy in (ev_legacy_v1, ev_legacy_v2, ev_legacy_partial, ev_legacy_note_only, ev_legacy_gate):
+            self.assertTrue(is_probe_only_contract_noise(noisy), f"expected denoised: {noisy['eventId']}")
+        self.assertFalse(is_probe_only_contract_noise(ev_ambiguous_boundary))
+
+        bundle = self._write_bundle(
+            "legacy-noise",
+            "nyan-dev",
+            [
+                ev_legacy_v1,
+                ev_legacy_v2,
+                ev_legacy_partial,
+                ev_legacy_note_only,
+                ev_legacy_gate,
+                ev_ambiguous_boundary,
+            ],
+        )
+        res = collect_failure_candidates(bundle_paths=[bundle], days=7, now_unix=now)
+        self.assertEqual(res["denoised_criteria_only"], 5)
+        self.assertEqual(res["denoised_legacy_contract_noise"], 5)
+        self.assertEqual(
+            res["trigger_counts"],
+            {"integrity_or_gate": 1, "persistent_failing_probe": 1},
+        )
+        self.assertEqual(res["drafts"][0]["incident"]["workspace_hash"], "ws-ambig")
+        self.assertEqual(res["drafts"][1]["trigger_class"], "persistent_failing_probe")
+        self.assertEqual(res["drafts"][1]["incident"]["failed_items"], ["unit-tests"])
+
+        md = render_capture_markdown(res)
+        self.assertIn(
+            "Filtered probe-only / criteria-only noise: **5** (5 legacy `contract_violation` probe-only)",
+            md,
+        )
+
+    def test_genuine_breaches_always_captured_and_never_denoised(self) -> None:
+        now = 1_800_000_000
+        genuine_events = [
+            {
+                "eventId": "ev-allowed-globs",
+                "timestampUnix": now - 100,
+                "kind": "gate_check",
+                "workspaceHash": "ws-1",
+                "verdict": "BLOCK",
+                "tags": ["contract_violation", "stage:stop"],
+                "note": "riff delivery gate blocked: changed paths `.env.example` are outside allowed_globs in `.riff/contract.toml`",
+            },
+            {
+                "eventId": "ev-forbidden-globs",
+                "timestampUnix": now - 95,
+                "kind": "gate_check",
+                "workspaceHash": "ws-2",
+                "verdict": "BLOCK",
+                "tags": ["contract_violation", "stage:pre-commit"],
+                "note": "changed path `.github/workflows/ci.yml` matches forbidden_globs in `.riff/contract.toml`",
+            },
+            {
+                "eventId": "ev-toml-parse",
+                "timestampUnix": now - 90,
+                "kind": "gate_check",
+                "workspaceHash": "ws-3",
+                "verdict": "BLOCK",
+                "tags": ["contract_violation", "stage:stop"],
+                "note": "riff delivery gate blocked: invalid `.riff/contract.toml`: TOML parse error at line 27",
+            },
+            {
+                "eventId": "ev-no-receipt",
+                "timestampUnix": now - 85,
+                "kind": "gate_check",
+                "workspaceHash": "ws-4",
+                "verdict": "BLOCK",
+                "tags": ["contract_violation", "stage:pre-commit"],
+                "note": "riff delivery gate blocked: no verified receipt `.riff/evidence/latest.json` found for contract criteria",
+            },
+            {
+                "eventId": "ev-harness-trust",
+                "timestampUnix": now - 80,
+                "kind": "gate_check",
+                "workspaceHash": "ws-5",
+                "verdict": "BLOCK",
+                "tags": ["harness_trust_violation", "stale_evidence", "stage:stop"],
+                "note": "harness `.riff/verify.toml` changed since it was trusted",
+            },
+            {
+                "eventId": "ev-test-weakening",
+                "timestampUnix": now - 75,
+                "kind": "verify_run",
+                "workspaceHash": "ws-6",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["risk:standard_code", "test_weakening", "contract_violation"],
+            },
+            {
+                "eventId": "ev-circuit-breaker",
+                "timestampUnix": now - 70,
+                "kind": "gate_check",
+                "workspaceHash": "ws-7",
+                "verdict": "DEGRADED_ALLOW",
+                "tags": ["stale_evidence", "contract_violation", "stage:stop", "stop_gate_circuit_breaker"],
+                "note": "riff delivery gate circuit-breaker tripped",
+            },
+            {
+                "eventId": "ev-mixed-gate-breach",
+                "timestampUnix": now - 65,
+                "kind": "gate_check",
+                "workspaceHash": "ws-8",
+                "verdict": "BLOCK",
+                "tags": ["verdict_fail", "contract_violation", "stage:stop"],
+                "note": "changed path `.env` is outside allowed_globs; criterion `C1` requires passing probe `unit-tests`",
+            },
+            {
+                "eventId": "ev-stale-with-contract",
+                "timestampUnix": now - 60,
+                "kind": "gate_check",
+                "workspaceHash": "ws-9",
+                "verdict": "BLOCK",
+                "tags": ["stale_evidence", "contract_violation", "stage:stop"],
+                "note": "verification receipt is stale for current workspace edits",
+            },
+            {
+                "eventId": "ev-tamper-note",
+                "timestampUnix": now - 55,
+                "kind": "verify_run",
+                "workspaceHash": "ws-10",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["risk:standard_code", "contract_violation"],
+                "note": "contract hash mismatch: locked contract tampered",
+            },
+        ]
+        # Standalone stale_evidence (without contract_violation) stays on verify_or_gate_failure.
+        ev_stale_only = {
+            "eventId": "ev-stale-only",
+            "timestampUnix": now - 50,
+            "kind": "gate_check",
+            "workspaceHash": "ws-11",
+            "verdict": "BLOCK",
+            "tags": ["stale_evidence", "stage:stop"],
+            "note": "verification receipt is stale for current workspace edits",
+        }
+
+        for ev in genuine_events:
+            self.assertFalse(is_probe_only_contract_noise(ev), f"must NOT denoise {ev['eventId']}")
+
+        # Direct classifier guards for additional breach tags & markers (`contractViolations`,
+        # `skip`, `assertion`, `missing_evidence`, `partial_staging`, `contract_tampered`).
+        for guard_case in (
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_violation"],
+                "contractViolations": ["changed path `.env` is outside allowed_globs"],
+            },
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_violation"],
+                "note": "added test skip marker in tests/test_a.py",
+            },
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_violation"],
+                "note": "test assertion reduction detected",
+            },
+            {
+                "kind": "gate_check",
+                "verdict": "BLOCK",
+                "tags": ["verdict_fail", "missing_evidence", "contract_violation"],
+                "note": "criterion `C1` requires passing probe `lint`",
+            },
+            {
+                "kind": "gate_check",
+                "verdict": "BLOCK",
+                "tags": ["verdict_fail", "partial_staging", "contract_violation"],
+                "note": "criterion `C1` requires passing probe `lint`",
+            },
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_tampered", "contract_violation"],
+            },
+        ):
+            self.assertFalse(is_probe_only_contract_noise(guard_case), f"guard failed: {guard_case}")
+
+        bundle = self._write_bundle("genuine", "nyan-dev", [*genuine_events, ev_stale_only])
+        res = collect_failure_candidates(bundle_paths=[bundle], days=7, limit=30, now_unix=now)
+        self.assertEqual(res["denoised_criteria_only"], 0)
+        self.assertEqual(res["denoised_legacy_contract_noise"], 0)
+        self.assertEqual(
+            res["trigger_counts"],
+            {"integrity_or_gate": len(genuine_events), "verify_or_gate_failure": 1},
+        )
+        md = render_capture_markdown(res)
+        self.assertNotIn("Filtered probe-only / criteria-only noise", md)
+
+    def test_workspace_receipt_probe_only_violations_not_elevated_to_integrity(self) -> None:
+        ws = self.tmp / "ws-receipts"
+        r1_dir = ws / ".riff" / "evidence" / "runs" / "20261226T010000Z-aaaa"
+        r2_dir = ws / ".riff" / "evidence" / "runs" / "20261226T020000Z-bbbb"
+        r1_dir.mkdir(parents=True)
+        r2_dir.mkdir(parents=True)
+        (r1_dir / "receipt.json").write_text(
+            json.dumps({
+                "runId": "20261226T010000Z-aaaa",
+                "timestampUtc": "2026-12-26T01:00:00Z",
+                "verdict": "FAIL",
+                "riskTier": "standard_code",
+                "probes": [{"id": "unit-tests", "kind": "command", "passed": False, "summary": "exit 1"}],
+                "weakeningFindings": [],
+                "contractViolations": [
+                    "latest verification verdict is `FAIL` (must be `PASS`)",
+                    "criterion `C1` (tests pass) requires passing probe `unit-tests`",
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (r2_dir / "receipt.json").write_text(
+            json.dumps({
+                "runId": "20261226T020000Z-bbbb",
+                "timestampUtc": "2026-12-26T02:00:00Z",
+                "verdict": "FAIL",
+                "riskTier": "standard_code",
+                "probes": [{"id": "unit-tests", "kind": "command", "passed": True, "summary": "ok"}],
+                "weakeningFindings": [],
+                "contractViolations": [
+                    "changed path `.env.example` is outside allowed_globs [\"src/**\"]",
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        res = collect_failure_candidates(
+            telemetry_path=self.tmp / "missing.jsonl",
+            workspace_dir=ws,
+        )
+        self.assertEqual(
+            res["trigger_counts"],
+            {"integrity_or_gate": 1, "verify_or_gate_failure": 1},
+        )
+        by_run = {d["incident"]["run_id"]: d["trigger_class"] for d in res["drafts"]}
+        self.assertEqual(by_run["20261226T010000Z-aaaa"], "verify_or_gate_failure")
+        self.assertEqual(by_run["20261226T020000Z-bbbb"], "integrity_or_gate")
 
 
 if __name__ == "__main__":
