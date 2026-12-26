@@ -284,7 +284,12 @@ class CaptureFailurePhase2Test(unittest.TestCase):
             "workspaceHash": "ws-alpha",
             "verdict": "BLOCK",
             "tags": ["verdict_fail", "criteria_unmet", "stage:stop"],
-            "note": "Verification FAIL (1 failed). Notes: criterion `C1` requires passing probe `lint`",
+            "note": (
+                "Verification FAIL (1 failed, 0 blocked, 10/11 passed, digest c14935e37880). "
+                "Probe `unit-tests`: AssertionError: expected 200 == 500 (1 failed, 2 skipped). "
+                "Notes: criterion `C1` (Biome lint, build, typecheck, and unit tests pass "
+                "without skips or weakened assertions) requires passing probe `unit-tests`"
+            ),
         }
         ev_gate_verdict_only = {
             "eventId": "ev-vf-only",
@@ -293,7 +298,7 @@ class CaptureFailurePhase2Test(unittest.TestCase):
             "workspaceHash": "ws-alpha",
             "verdict": "BLOCK",
             "tags": ["verdict_fail", "stage:stop"],
-            "note": "Verification FAIL (1 failed). Probe `lint`: exit 1",
+            "note": "Verification FAIL (1 failed). Probe `unit-tests`: AssertionError: expected true (1 skipped)",
         }
         ev_recurring_1 = {
             "eventId": "ev-cu-rec-1",
@@ -397,7 +402,9 @@ class CaptureFailurePhase2Test(unittest.TestCase):
             "tags": ["verdict_fail", "contract_violation", "stage:stop"],
             "note": (
                 f"Verification FAIL (1 failed, 0 blocked, 10/11 passed). {long_probe_preamble}"
-                "Notes: criterion `C3` (/v1/me) requires passing probe..."
+                "Probe `unit-tests`: AssertionError: expected 200 (2 skipped). "
+                "Notes: criterion `C3` (Auth and unit tests pass without skips or weakened assertions) "
+                "requires passing probe `unit-tests`"
             ),
         }
         # Conservative check: empty failedItems + empty note + no partial_probe_run
@@ -576,6 +583,20 @@ class CaptureFailurePhase2Test(unittest.TestCase):
                 "verdict": "FAIL",
                 "failedItems": ["unit-tests"],
                 "tags": ["contract_violation"],
+                "note": "anti-weakening violation in `tests/test_a.py`: added skip/ignore marker: `@pytest.mark.skip`",
+            },
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_violation"],
+                "note": "test weakening in `tests/test_a.py`: removed 3 assertion line(s) while adding only 0",
+            },
+            {
+                "kind": "verify_run",
+                "verdict": "FAIL",
+                "failedItems": ["unit-tests"],
+                "tags": ["contract_violation"],
                 "note": "test assertion reduction detected",
             },
             {
@@ -626,7 +647,7 @@ class CaptureFailurePhase2Test(unittest.TestCase):
                 "weakeningFindings": [],
                 "contractViolations": [
                     "latest verification verdict is `FAIL` (must be `PASS`)",
-                    "criterion `C1` (tests pass) requires passing probe `unit-tests`",
+                    "criterion `C1` (tests pass without skips or weakened assertions) requires passing probe `unit-tests`",
                 ],
             }),
             encoding="utf-8",

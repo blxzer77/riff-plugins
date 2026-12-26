@@ -90,9 +90,16 @@ GENUINE_CONTRACT_BREACH_MARKERS = (
     "was deleted from workspace",
     "tampered",
     "hash mismatch",
-    "weakening",
-    "skip",
-    "assertion",
+    "test weakening",
+    "anti-weakening",
+    "test skip",
+    "added skip/ignore marker",
+    "added_test_skip",
+    "forbid_test_skips",
+    "assertion reduction",
+    "assertion_reduction",
+    "forbid_assertion_reduction",
+    "assertion line(s)",
 )
 
 TRIGGER_PRIORITIES = {
