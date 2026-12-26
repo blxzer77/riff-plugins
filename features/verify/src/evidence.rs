@@ -99,6 +99,8 @@ pub struct EvidenceReceipt {
     pub weakening_findings: Vec<WeakeningFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_criteria: Vec<String>,
 }
 
 impl EvidenceReceipt {
@@ -117,6 +119,11 @@ impl EvidenceReceipt {
             .contract_violations
             .into_iter()
             .map(|v| redact_text(&v))
+            .collect();
+        self.unmet_criteria = self
+            .unmet_criteria
+            .into_iter()
+            .map(|c| redact_text(&c))
             .collect();
         for finding in &mut self.weakening_findings {
             finding.detail = redact_text(&finding.detail);
@@ -289,6 +296,7 @@ mod tests {
             service_logs_tail: BTreeMap::new(),
             weakening_findings: Vec::new(),
             contract_violations: Vec::new(),
+            unmet_criteria: Vec::new(),
         }
     }
 
@@ -302,9 +310,11 @@ mod tests {
         assert!(!rec.probe_passed("missing"));
         assert_eq!(rec.skipped_count(), 1);
 
-        // Non-incremental receipt omits `incremental`; non-skipped probe omits `skipped`/`skipReason`.
+        // Non-incremental receipt omits `incremental` and empty `unmetCriteria`;
+        // non-skipped probe omits `skipped`/`skipReason`.
         let json_val = serde_json::to_value(&rec).unwrap();
         assert!(json_val.get("incremental").is_none());
+        assert!(json_val.get("unmetCriteria").is_none());
         assert!(json_val["probes"][0].get("skipped").is_none());
         assert!(json_val["probes"][0].get("skipReason").is_none());
         assert_eq!(json_val["probes"][1]["skipped"], true);
@@ -313,14 +323,35 @@ mod tests {
             "unaffected by changed paths"
         );
 
-        // Incremental receipt serializes `incremental: true`.
+        // Incremental receipt serializes `incremental: true`, and non-empty `unmetCriteria`
+        // round-trips and redacts credentials.
         rec.incremental = true;
-        let inc_json = serde_json::to_string(&rec).unwrap();
+        rec.unmet_criteria.push(
+            "criterion `C1` (token sk-proj-abcdefghijklmnopqrstuvwxyz012345) requires passing probe `failed`"
+                .into(),
+        );
+        let redacted = rec.clone().redacted();
+        assert!(
+            !redacted.unmet_criteria[0].contains("sk-proj-abcdefghijklmnopqrstuvwxyz012345"),
+            "unmet_criteria must be redacted: {:?}",
+            redacted.unmet_criteria
+        );
+        assert!(redacted.unmet_criteria[0].contains("<redacted>"));
+
+        let inc_json = serde_json::to_string(&redacted).unwrap();
+        let inc_val: serde_json::Value = serde_json::from_str(&inc_json).unwrap();
+        assert_eq!(
+            inc_val["unmetCriteria"].as_array().map(Vec::len),
+            Some(1),
+            "{inc_val}"
+        );
         let roundtrip: EvidenceReceipt = serde_json::from_str(&inc_json).unwrap();
         assert!(roundtrip.incremental);
         assert_eq!(roundtrip.skipped_count(), 1);
+        assert_eq!(roundtrip.unmet_criteria, redacted.unmet_criteria);
 
-        // Legacy receipt JSON without `incremental`/`skipped`/`skipReason` deserializes cleanly.
+        // Legacy receipt JSON without `incremental`/`skipped`/`skipReason`/`unmetCriteria`
+        // deserializes cleanly.
         let legacy = r#"{
             "schemaVersion": 1,
             "runId": "old",
@@ -345,5 +376,7 @@ mod tests {
         assert!(!parsed.probes[0].skipped);
         assert_eq!(parsed.probes[0].skip_reason, None);
         assert_eq!(parsed.skipped_count(), 0);
+        assert!(parsed.contract_violations.is_empty());
+        assert!(parsed.unmet_criteria.is_empty());
     }
 }

@@ -588,7 +588,7 @@ pub fn evaluate_gate_with_attribution(
         let report =
             evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
         if !report.passed {
-            let deduped = compact_contract_violations(
+            let deduped_violations = compact_contract_violations(
                 report.violations,
                 reported_missing_receipt,
                 reported_tampered_receipt,
@@ -596,13 +596,20 @@ pub fn evaluate_gate_with_attribution(
                 reported_failed_verdict,
                 receipt_tamper_err,
             );
+            let deduped_unmet =
+                compact_unmet_criteria(report.unmet_criteria, reported_failed_verdict);
             if !report.weakening_findings.is_empty() {
                 tags.push("test_weakening".into());
             }
-            if !deduped.is_empty() {
+            if !deduped_violations.is_empty() {
                 tags.push("contract_violation".into());
-                non_verdict_reasons.extend(deduped.iter().cloned());
-                reasons.extend(deduped);
+                non_verdict_reasons.extend(deduped_violations.iter().cloned());
+                reasons.extend(deduped_violations);
+            }
+            if !deduped_unmet.is_empty() {
+                tags.push("criteria_unmet".into());
+                non_verdict_reasons.extend(deduped_unmet.iter().cloned());
+                reasons.extend(deduped_unmet);
             }
         }
     } else if snapshot.is_git
@@ -644,13 +651,15 @@ pub fn evaluate_gate_with_attribution(
     }
 
     // If a FAIL/BLOCKED receipt has zero failing probes (e.g. contract-only FAIL) and no
-    // other gate reasons were collected, surface the receipt's own contract violations.
+    // other gate reasons were collected, surface the receipt's own contract violations
+    // and unmet criteria.
     if let Some(ref pkt) = failure_packet
         && pkt.items.is_empty()
         && non_verdict_reasons.is_empty()
         && let Some(rec) = receipt_opt
     {
         non_verdict_reasons.extend(rec.contract_violations.iter().cloned());
+        non_verdict_reasons.extend(rec.unmet_criteria.iter().cloned());
     }
 
     if reasons.is_empty() {
@@ -994,6 +1003,13 @@ fn compact_contract_violations(
         ));
     }
     out
+}
+
+fn compact_unmet_criteria(unmet: Vec<String>, reported_verdict: bool) -> Vec<String> {
+    unmet
+        .into_iter()
+        .filter(|item| !(reported_verdict && item.starts_with("latest verification verdict is ")))
+        .collect()
 }
 
 fn dedup_and_shorten_reasons(reasons: Vec<String>) -> Vec<String> {
@@ -2049,5 +2065,192 @@ probes = ["check"]
             "Stop hook reason exceeded {MAX_HOOK_REASON_BYTES} bytes (got {}): {reason}",
             reason.len()
         );
+    }
+
+    #[test]
+    fn gate_tags_criteria_unmet_for_failing_probe_and_contract_violation_for_boundary_or_missing_receipt()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-criteria-split");
+        let ws = scratch_dir("gate-criteria-split-ws");
+        init_repo(&ws);
+
+        let contract = r#"version = 1
+goal = "Separate probe-driven criteria_unmet from boundary contract_violation"
+
+[boundaries]
+allowed_globs = ["app.rs"]
+forbidden_globs = ["secrets/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "check probe passes"
+probes = ["check"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "add contract"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // 1. Failing probe with valid in-scope edit -> gate STILL blocks, tags `criteria_unmet`, NOT `contract_violation`.
+        std::fs::write(ws.join("app.rs"), "pub fn broken() -> i32 { 0 }\n").unwrap();
+        let fail_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(fail_rec.verdict, Verdict::Fail);
+
+        let d_probe = evaluate_gate(&ws, GateStage::Stop, Some("s-probe"), false);
+        let GateDecision::Block { reason, reasons } = d_probe else {
+            panic!("failing probe must block gate, got: {d_probe:?}");
+        };
+        assert!(
+            reason.contains("check"),
+            "hook reason must include failing probe feedback: {reason}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("requires passing probe `check`")),
+            "block reasons should include unmet criterion: {reasons:?}"
+        );
+        let events = riff_core::telemetry::read_events(Some(&workspace_id(&ws)));
+        let gate_ev1 = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::GateCheck)
+            .expect("gate event 1");
+        assert!(
+            gate_ev1.tags.iter().any(|t| t == "criteria_unmet"),
+            "expected criteria_unmet tag: {:?}",
+            gate_ev1.tags
+        );
+        assert!(
+            !gate_ev1.tags.iter().any(|t| t == "contract_violation"),
+            "failing probe must NOT tag contract_violation: {:?}",
+            gate_ev1.tags
+        );
+
+        // 2. Passing probe + boundary breach (`forbidden_globs`) -> gate blocks and tags `contract_violation`, NOT `criteria_unmet`.
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 3 }\n").unwrap();
+        std::fs::create_dir_all(ws.join("secrets")).unwrap();
+        std::fs::write(ws.join("secrets/token.txt"), "secret\n").unwrap();
+        let _ = run_verification(&ws, &RunOptions::default()).unwrap();
+
+        let d_boundary = evaluate_gate(&ws, GateStage::Stop, Some("s-boundary"), false);
+        assert!(d_boundary.is_blocking(), "{d_boundary:?}");
+        let events = riff_core::telemetry::read_events(Some(&workspace_id(&ws)));
+        let gate_ev2 = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::GateCheck)
+            .expect("gate event 2");
+        assert!(
+            gate_ev2.tags.iter().any(|t| t == "contract_violation"),
+            "expected contract_violation tag: {:?}",
+            gate_ev2.tags
+        );
+        assert!(
+            !gate_ev2.tags.iter().any(|t| t == "criteria_unmet"),
+            "boundary-only breach must NOT tag criteria_unmet: {:?}",
+            gate_ev2.tags
+        );
+
+        // 3. Unmet-criteria-only (all harness probes pass, but contract requires an unrun probe) -> gate MUST still block with `criteria_unmet`.
+        std::fs::remove_dir_all(ws.join("secrets")).unwrap();
+        let missing_probe_contract = r#"version = 1
+goal = "Require unrun probe"
+
+[boundaries]
+allowed_globs = ["app.rs"]
+
+[[criteria]]
+id = "C2"
+requirement = "Extra e2e probe passes"
+probes = ["check", "missing-e2e"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), missing_probe_contract).unwrap();
+        Command::new("git")
+            .args(["add", ".riff/contract.toml"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "require missing-e2e"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        let _ = run_verification(&ws, &RunOptions::default()).unwrap();
+
+        let d_missing_probe = evaluate_gate(&ws, GateStage::Stop, Some("s-unrun"), false);
+        let GateDecision::Block { reasons, .. } = d_missing_probe else {
+            panic!("missing criterion probe must block gate, got: {d_missing_probe:?}");
+        };
+        assert!(
+            reasons.iter().any(|r| r.contains("missing-e2e")),
+            "{reasons:?}"
+        );
+        let events = riff_core::telemetry::read_events(Some(&workspace_id(&ws)));
+        let gate_ev3 = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::GateCheck)
+            .expect("gate event 3");
+        assert!(gate_ev3.tags.iter().any(|t| t == "criteria_unmet"));
+        assert!(!gate_ev3.tags.iter().any(|t| t == "contract_violation"));
+
+        // 4. Contract-only repo with missing receipt -> gate blocks and tags `contract_violation`, NOT `criteria_unmet`.
+        let ws_only = scratch_dir("gate-contract-only-ws");
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws_only)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@example.com"])
+            .current_dir(&ws_only)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "T"])
+            .current_dir(&ws_only)
+            .status()
+            .unwrap();
+        std::fs::create_dir_all(ws_only.join(".riff")).unwrap();
+        std::fs::write(ws_only.join("app.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(ws_only.join(".riff/contract.toml"), contract).unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws_only)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws_only)
+            .status()
+            .unwrap();
+        std::fs::write(ws_only.join("app.rs"), "pub fn x() { let _ = 1; }\n").unwrap();
+
+        let d_missing_rec = evaluate_gate(&ws_only, GateStage::Stop, Some("s-norec"), false);
+        assert!(d_missing_rec.is_blocking(), "{d_missing_rec:?}");
+        let events = riff_core::telemetry::read_events(Some(&workspace_id(&ws_only)));
+        let gate_ev4 = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::GateCheck)
+            .expect("gate event 4");
+        assert!(
+            gate_ev4.tags.iter().any(|t| t == "contract_violation"),
+            "missing receipt in contract-only repo must tag contract_violation: {:?}",
+            gate_ev4.tags
+        );
+        assert!(!gate_ev4.tags.iter().any(|t| t == "criteria_unmet"));
     }
 }

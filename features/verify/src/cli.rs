@@ -438,8 +438,17 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                 println!("contract: PASS");
             } else {
                 println!("contract: FAIL");
-                for v in &report.violations {
-                    println!("  - {v}");
+                if !report.violations.is_empty() {
+                    println!("  violations:");
+                    for v in &report.violations {
+                        println!("    - {v}");
+                    }
+                }
+                if !report.unmet_criteria.is_empty() {
+                    println!("  unmet criteria:");
+                    for c in &report.unmet_criteria {
+                        println!("    - {c}");
+                    }
                 }
             }
             if report.passed { 0 } else { 1 }
@@ -714,8 +723,11 @@ fn evaluate_and_record_contract_check(
         if !report.weakening_findings.is_empty() {
             tags.push("test_weakening".into());
         }
-        if !report.passed {
+        if !report.violations.is_empty() {
             tags.push("contract_violation".into());
+        }
+        if !report.unmet_criteria.is_empty() {
+            tags.push("criteria_unmet".into());
         }
         record_event(TelemetryEvent {
             timestamp_unix: unix_now(),
@@ -823,6 +835,15 @@ fn compact_verify_status_json(st: &VerifyStatusPayload) -> Value {
         if rec.incremental {
             map.insert("incremental".into(), json!(true));
         }
+        if !rec.contract_violations.is_empty() {
+            map.insert(
+                "contractViolationCount".into(),
+                json!(rec.contract_violations.len()),
+            );
+        }
+        if !rec.unmet_criteria.is_empty() {
+            map.insert("unmetCriteriaCount".into(), json!(rec.unmet_criteria.len()));
+        }
     } else {
         map.insert("verdict".into(), Value::Null);
     }
@@ -901,6 +922,12 @@ fn cmd_verify_status(cwd: &Path, as_json: bool, verbose: bool) -> i32 {
                                     "  [{badge}] {} ({}, {} ms): {}",
                                     p.id, p.kind, p.duration_ms, p.summary
                                 );
+                            }
+                            for v in &rec.contract_violations {
+                                println!("  [CONTRACT] {v}");
+                            }
+                            for c in &rec.unmet_criteria {
+                                println!("  [CRITERION] {c}");
                             }
                         }
                     }
@@ -1131,6 +1158,9 @@ pub fn render_receipt_markdown(receipt: &EvidenceReceipt) -> String {
     }
     for v in &receipt.contract_violations {
         out.push_str(&format!("  [CONTRACT] {v}\n"));
+    }
+    for c in &receipt.unmet_criteria {
+        out.push_str(&format!("  [CRITERION] {c}\n"));
     }
     for (svc, tail) in &receipt.service_logs_tail {
         out.push_str(&format!("  [SERVICE `{svc}` LOGS]\n"));
@@ -1527,5 +1557,98 @@ stdout_contains = ["ok"]
         assert_eq!(events[1].kind, EventKind::GateCheck);
         assert_eq!(events[1].host.as_deref(), Some("pi"));
         assert_eq!(events[1].model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn contract_check_splits_criteria_unmet_and_contract_violation_tags_and_renders_receipt() {
+        use riff_core::telemetry::read_events;
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-contract-split");
+        let ws = scratch_dir("cli-contract-split-ws");
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@example.com"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "T"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "PASS\n").unwrap();
+        let verify = r#"version = 1
+[[probes]]
+id = "unit-tests"
+kind = "file"
+path = "app.txt"
+contains = ["PASS"]
+"#;
+        let contract = r#"version = 1
+goal = "Split criteria_unmet and contract_violation in CLI"
+
+[boundaries]
+allowed_globs = ["app.txt"]
+
+[[criteria]]
+id = "C1"
+requirement = "Unit tests pass"
+probes = ["unit-tests"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify).unwrap();
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        trust_verify_toml(&ws, verify.as_bytes()).unwrap();
+
+        // 1. Missing receipt -> `contract check` fails with `contract_violation` (NOT `criteria_unmet`).
+        let r_missing = evaluate_and_record_contract_check(&ws, None, None, None).unwrap();
+        assert!(!r_missing.passed);
+        assert!(!r_missing.violations.is_empty());
+        assert!(r_missing.unmet_criteria.is_empty());
+        let events = read_events(Some(&workspace_id(&ws)));
+        let ev_missing = events.last().expect("missing event");
+        assert_eq!(ev_missing.kind, EventKind::ContractCheck);
+        assert!(ev_missing.tags.iter().any(|t| t == "contract_violation"));
+        assert!(!ev_missing.tags.iter().any(|t| t == "criteria_unmet"));
+
+        // 2. Failing probe -> `contract check` fails with `criteria_unmet` (NOT `contract_violation`).
+        std::fs::write(ws.join("app.txt"), "BROKEN\n").unwrap();
+        let rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Fail);
+        let md = render_receipt_markdown(&rec);
+        assert!(md.contains("[CRITERION]"), "{md}");
+        assert!(!md.contains("[CONTRACT]"), "{md}");
+
+        let status = build_verify_status(&ws).unwrap();
+        let compact = compact_verify_status_json(&status);
+        assert_eq!(compact["unmetCriteriaCount"], 1);
+        assert!(compact.get("contractViolationCount").is_none());
+
+        let r_probe = evaluate_and_record_contract_check(&ws, None, None, None).unwrap();
+        assert!(!r_probe.passed);
+        assert!(r_probe.violations.is_empty());
+        assert_eq!(r_probe.unmet_criteria.len(), 1);
+        let events = read_events(Some(&workspace_id(&ws)));
+        let ev_probe = events.last().expect("probe event");
+        assert_eq!(ev_probe.kind, EventKind::ContractCheck);
+        assert!(ev_probe.tags.iter().any(|t| t == "criteria_unmet"));
+        assert!(!ev_probe.tags.iter().any(|t| t == "contract_violation"));
     }
 }

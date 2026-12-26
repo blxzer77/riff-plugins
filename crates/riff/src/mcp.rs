@@ -743,26 +743,32 @@ fn summarize_contract_check(val: &Value) -> String {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let unmet_criteria: Vec<&str> = val
+        .get("unmetCriteria")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     let weakening = val
         .get("weakeningFindings")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
+    let mut parts = vec![format!("{} violation(s)", violations.len())];
+    if !unmet_criteria.is_empty() {
+        parts.push(format!("{} unmet criteria", unmet_criteria.len()));
+    }
+    parts.push(format!("{weakening} weakening"));
+    let counts = parts.join(", ");
     let sample = violations
         .iter()
+        .chain(unmet_criteria.iter())
         .take(2)
         .copied()
         .collect::<Vec<_>>()
         .join("; ");
     let summary = if sample.is_empty() {
-        format!(
-            "contract_check: FAIL ({} violation(s), {weakening} weakening finding(s)).",
-            violations.len()
-        )
+        format!("contract_check: FAIL ({counts}).")
     } else {
-        format!(
-            "contract_check: FAIL ({} violation(s), {weakening} weakening): {sample}",
-            violations.len()
-        )
+        format!("contract_check: FAIL ({counts}): {sample}")
     };
     truncate_chars(&summary, 400)
 }
@@ -1483,5 +1489,66 @@ cmd = "printf 'AssertionError: full suite boom\n' >&2; exit 1"
                 resp
             );
         }
+    }
+
+    #[test]
+    fn summarize_contract_check_surfaces_unmet_criteria_and_violations_within_400_chars() {
+        // 1. Unmet-criteria-only FAIL surfaces count + sample clearly.
+        let unmet_only = json!({
+            "present": true,
+            "lockedSha256": "abc123",
+            "passed": false,
+            "violations": [],
+            "unmetCriteria": [
+                "criterion `C1` (Unit tests pass) requires passing probe `unit-tests`"
+            ],
+            "weakeningFindings": []
+        });
+        let s1 = summarize_contract_check(&unmet_only);
+        assert!(s1.chars().count() <= 400, "{s1}");
+        assert!(
+            s1.contains("FAIL (0 violation(s), 1 unmet criteria, 0 weakening)"),
+            "{s1}"
+        );
+        assert!(s1.contains("requires passing probe `unit-tests`"), "{s1}");
+
+        // 2. Violations-only FAIL omits `unmet criteria` count when empty.
+        let violations_only = json!({
+            "present": true,
+            "lockedSha256": null,
+            "passed": false,
+            "violations": ["changed path `secrets/key` matches forbidden_globs"],
+            "weakeningFindings": []
+        });
+        let s2 = summarize_contract_check(&violations_only);
+        assert!(s2.chars().count() <= 400, "{s2}");
+        assert!(s2.contains("FAIL (1 violation(s), 0 weakening)"), "{s2}");
+        assert!(!s2.contains("unmet criteria"), "{s2}");
+        assert!(s2.contains("secrets/key"), "{s2}");
+
+        // 3. Both violations and unmetCriteria appear together and clamp at 400 chars.
+        let long_msg = format!(
+            "criterion `C2` ({}) requires passing probe `e2e`",
+            "x".repeat(420)
+        );
+        let both = json!({
+            "present": true,
+            "lockedSha256": "abc123",
+            "passed": false,
+            "violations": ["changed path `prod.env` is outside allowed_globs"],
+            "unmetCriteria": [long_msg],
+            "weakeningFindings": [{"kind": "added_test_skip", "file": "tests/a.rs", "detail": "skip"}]
+        });
+        let s3 = summarize_contract_check(&both);
+        assert!(
+            s3.chars().count() <= 400,
+            "len={}: {s3}",
+            s3.chars().count()
+        );
+        assert!(
+            s3.contains("FAIL (1 violation(s), 1 unmet criteria, 1 weakening)"),
+            "{s3}"
+        );
+        assert!(s3.contains("prod.env"), "{s3}");
     }
 }
