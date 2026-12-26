@@ -8,9 +8,9 @@
 //! Different from nyan: shadow answers have their own column instead of
 //! counting as answered; the latency percentiles leave out rows that sent no
 //! request (`latencyMs` 0, as for `backend_down`), which would otherwise drag
-//! them toward zero; and fallbacks are broken down by reason, because a
-//! fallback is often the model's answer rather than a failure
-//! (`out_of_safe_set`, `low_confidence`).
+//! them toward zero; and fallbacks are split into non-error policy declines
+//! (`out_of_safe_set`, `low_confidence`) vs runtime/operational errors so
+//! healthy safe-set no-ops are never confused with backend failures.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +18,10 @@ use serde_json::Value;
 
 use super::web::exit;
 use crate::decision::DecisionPoint;
+use crate::decision::log::is_policy_decline_reason;
+
+const POLICY_DECLINES_HEADER: &str = "Policy declines (non-error; model answered, rule path kept):";
+const ERROR_FALLBACKS_HEADER: &str = "Errors / operational fallbacks:";
 
 pub const HELP: &str = "\
 Usage: riff web decisions [--point <name>]
@@ -26,7 +30,8 @@ Summarizes $RIFF_HOME/decision/decisions.jsonl, one row per decision point:
   n          decisions made (requests answered, shadowed or fallen back)
   answered   the answer was used
   shadow     the answer was recorded only; behaviour was the rule's
-  fallback   the rule decided; see \"Fallbacks by reason\"
+  fallback   the rule decided; broken down below into policy declines
+             (non-error: out_of_safe_set, low_confidence) vs operational errors
   agree / disagree   answers that matched / contradicted the rule
   p50 / p95  latency in ms of the decisions that sent a request
   probes     decisions that kept candidates for a later fetch
@@ -217,7 +222,8 @@ fn summarize(filter: Option<DecisionPoint>) -> Result<String, String> {
     output.push_str(
         "point                  n answered shadow fallback agree disagree   p50   p95 probes  used\n",
     );
-    let mut reasons = String::new();
+    let mut declines = String::new();
+    let mut errors = String::new();
     for (point, mut stats) in by_point {
         let p50 = stats.percentile(0.50);
         let p95 = stats.percentile(0.95);
@@ -234,21 +240,39 @@ fn summarize(filter: Option<DecisionPoint>) -> Result<String, String> {
             stats.probes,
             stats.used_probes.len(),
         ));
-        if !stats.fallback_reasons.is_empty() {
-            let list = stats
-                .fallback_reasons
-                .iter()
-                .map(|(reason, count)| format!("{reason} {count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            reasons.push_str(&format!("{point:<20} {list}\n"));
+        let decline_list = format_reasons(&stats.fallback_reasons, is_policy_decline_reason);
+        if !decline_list.is_empty() {
+            declines.push_str(&format!("{point:<20} {decline_list}\n"));
+        }
+        let error_list = format_reasons(&stats.fallback_reasons, |reason| {
+            !is_policy_decline_reason(reason)
+        });
+        if !error_list.is_empty() {
+            errors.push_str(&format!("{point:<20} {error_list}\n"));
         }
     }
-    if !reasons.is_empty() {
-        output.push_str("\nFallbacks by reason:\n");
-        output.push_str(&reasons);
+    if !declines.is_empty() {
+        output.push('\n');
+        output.push_str(POLICY_DECLINES_HEADER);
+        output.push('\n');
+        output.push_str(&declines);
+    }
+    if !errors.is_empty() {
+        output.push('\n');
+        output.push_str(ERROR_FALLBACKS_HEADER);
+        output.push('\n');
+        output.push_str(&errors);
     }
     Ok(output)
+}
+
+fn format_reasons(reasons: &BTreeMap<String, usize>, predicate: impl Fn(&str) -> bool) -> String {
+    reasons
+        .iter()
+        .filter(|(reason, _)| predicate(reason.as_str()))
+        .map(|(reason, count)| format!("{reason} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -276,6 +300,16 @@ mod tests {
             .unwrap_or_else(|| panic!("no row for {point} in:\n{text}"))
             .split_whitespace()
             .collect()
+    }
+
+    fn section<'a>(text: &'a str, header: &str) -> &'a str {
+        let marker = format!("{header}\n");
+        let (_, rest) = text
+            .split_once(&marker)
+            .unwrap_or_else(|| panic!("missing section `{header}` in:\n{text}"));
+        rest.split_once("\n\n")
+            .map_or(rest, |(body, _)| body)
+            .trim_end_matches('\n')
     }
 
     #[test]
@@ -389,11 +423,88 @@ mod tests {
                 "0"
             ]
         );
-        let reasons = text.split("Fallbacks by reason:\n").nth(1).unwrap();
         assert_eq!(
-            reasons,
-            "web.fetch_fallback   out_of_safe_set 1\nweb.prune            backend_down 2, timeout 1\n"
+            section(&text, POLICY_DECLINES_HEADER),
+            "web.fetch_fallback   out_of_safe_set 1"
         );
+        assert_eq!(
+            section(&text, ERROR_FALLBACKS_HEADER),
+            "web.prune            backend_down 2, timeout 1"
+        );
+    }
+
+    #[test]
+    fn separates_policy_declines_from_operational_errors_with_deterministic_sorting() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = home_with_log(
+            "decisions-mixed-sorted",
+            &[
+                r#"{"point":"web.query_kind","outcome":"fallback","fallbackReason":"timeout","latencyMs":3000}"#,
+                r#"{"point":"web.query_kind","outcome":"fallback","fallbackReason":"rate_limited","latencyMs":120}"#,
+                r#"{"point":"web.query_kind","outcome":"fallback","fallbackReason":"low_confidence","latencyMs":410}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"out_of_safe_set","latencyMs":500}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"low_confidence","latencyMs":480}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"cancelled","latencyMs":0}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"invalid_response","latencyMs":210}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"egress_denied","latencyMs":0}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"model_not_found","latencyMs":180}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"budget_exhausted","latencyMs":0}"#,
+                r#"{"point":"web.answers","outcome":"fallback","fallbackReason":"backend_down","latencyMs":0}"#,
+                r#"{"point":"web.fetch_fallback","outcome":"fallback","fallbackReason":"out_of_safe_set","latencyMs":450}"#,
+                r#"{"point":"web.fetch_fallback","outcome":"fallback","fallbackReason":"out_of_safe_set","latencyMs":440}"#,
+            ],
+        );
+
+        let text = summarize(None).unwrap();
+        assert_eq!(
+            section(&text, POLICY_DECLINES_HEADER),
+            concat!(
+                "web.answers          low_confidence 1, out_of_safe_set 1\n",
+                "web.fetch_fallback   out_of_safe_set 2\n",
+                "web.query_kind       low_confidence 1"
+            )
+        );
+        assert_eq!(
+            section(&text, ERROR_FALLBACKS_HEADER),
+            concat!(
+                "web.answers          backend_down 1, budget_exhausted 1, cancelled 1, egress_denied 1, invalid_response 1, model_not_found 1\n",
+                "web.query_kind       rate_limited 1, timeout 1"
+            )
+        );
+    }
+
+    #[test]
+    fn omits_empty_breakdown_subsection_when_only_declines_or_only_errors_exist() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _home = home_with_log(
+                "decisions-declines-only",
+                &[
+                    r#"{"point":"web.fetch_fallback","outcome":"fallback","fallbackReason":"out_of_safe_set","latencyMs":450}"#,
+                    r#"{"point":"web.fetch_fallback","outcome":"fallback","fallbackReason":"low_confidence","latencyMs":430}"#,
+                ],
+            );
+            let text = summarize(None).unwrap();
+            assert_eq!(
+                section(&text, POLICY_DECLINES_HEADER),
+                "web.fetch_fallback   low_confidence 1, out_of_safe_set 1"
+            );
+            assert!(!text.contains(ERROR_FALLBACKS_HEADER), "{text}");
+        }
+        {
+            let _home = home_with_log(
+                "decisions-errors-only",
+                &[
+                    r#"{"point":"web.prune","outcome":"fallback","fallbackReason":"timeout","latencyMs":3001}"#,
+                ],
+            );
+            let text = summarize(None).unwrap();
+            assert!(!text.contains(POLICY_DECLINES_HEADER), "{text}");
+            assert_eq!(
+                section(&text, ERROR_FALLBACKS_HEADER),
+                "web.prune            timeout 1"
+            );
+        }
     }
 
     #[test]
@@ -404,7 +515,9 @@ mod tests {
                 "decisions-clean",
                 &[r#"{"point":"web.query_kind","outcome":"answered","latencyMs":10}"#],
             );
-            assert!(!summarize(None).unwrap().contains("Fallbacks by reason"));
+            let clean = summarize(None).unwrap();
+            assert!(!clean.contains(POLICY_DECLINES_HEADER), "{clean}");
+            assert!(!clean.contains(ERROR_FALLBACKS_HEADER), "{clean}");
         }
         let empty = crate::test_env::scratch_dir("decisions-none");
         let _home = HomeGuard::set(&empty);
