@@ -159,6 +159,8 @@ pub struct ContractCheckReport {
     pub task_locked_sha256: Option<String>,
     pub passed: bool,
     pub violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_criteria: Vec<String>,
     pub weakening_findings: Vec<WeakeningFinding>,
 }
 
@@ -193,6 +195,7 @@ pub fn evaluate_contract_with_receipt_error(
                 task_locked_sha256: err.task_sha256,
                 passed: false,
                 violations: err.violations,
+                unmet_criteria: Vec::new(),
                 weakening_findings: Vec::new(),
             };
         }
@@ -206,6 +209,7 @@ pub fn evaluate_contract_with_receipt_error(
             task_locked_sha256: None,
             passed: true,
             violations: Vec::new(),
+            unmet_criteria: Vec::new(),
             weakening_findings: Vec::new(),
         };
     };
@@ -230,12 +234,14 @@ pub fn evaluate_contract_with_receipt_error(
                 task_locked_sha256,
                 passed: false,
                 violations: vec![format!("failed to compute diff against `{base_ref}`: {e}")],
+                unmet_criteria: Vec::new(),
                 weakening_findings: Vec::new(),
             };
         }
     };
 
     let mut violations = Vec::new();
+    let mut unmet_criteria = Vec::new();
 
     for rel in &changed_paths {
         // `.riff/contract.toml` itself may reside in the working tree on initial creation;
@@ -301,20 +307,27 @@ pub fn evaluate_contract_with_receipt_error(
                             rec.workspace_digest, snapshot.digest
                         ));
                     }
-                    if rec.verdict != Verdict::Pass {
-                        violations.push(format!(
-                            "latest verification verdict is `{}` (must be `PASS`)",
-                            rec.verdict.as_str()
-                        ));
-                    }
                     for crit in &contract.criteria {
                         for probe_id in &crit.probes {
                             if !rec.probe_passed(probe_id) {
-                                violations.push(format!(
+                                unmet_criteria.push(format!(
                                     "criterion `{}` ({}) requires passing probe `{probe_id}`",
                                     crit.id, crit.requirement
                                 ));
                             }
+                        }
+                    }
+                    if rec.verdict != Verdict::Pass && unmet_criteria.is_empty() {
+                        let has_probe_failure = rec.probes.is_empty()
+                            || rec.probes.iter().any(|p| !p.passed || p.blocked);
+                        let msg = format!(
+                            "latest verification verdict is `{}` (must be `PASS`)",
+                            rec.verdict.as_str()
+                        );
+                        if has_probe_failure {
+                            unmet_criteria.push(msg);
+                        } else if violations.is_empty() {
+                            violations.push(msg);
                         }
                     }
                 }
@@ -327,8 +340,9 @@ pub fn evaluate_contract_with_receipt_error(
         locked_sha256: contract_sha,
         task_overlay_present,
         task_locked_sha256,
-        passed: violations.is_empty(),
+        passed: violations.is_empty() && unmet_criteria.is_empty(),
         violations,
+        unmet_criteria,
         weakening_findings: weakening,
     }
 }
@@ -427,7 +441,7 @@ mod tests {
 
     use crate::evidence::ProbeReceipt;
     use crate::overlay::task_contract_path;
-    use crate::trust::lock_task_contract;
+    use crate::trust::{lock_contract_toml, lock_task_contract};
 
     fn init_git_repo(dir: &Path) {
         Command::new("git")
@@ -480,6 +494,7 @@ mod tests {
             service_logs_tail: BTreeMap::new(),
             weakening_findings: Vec::new(),
             contract_violations: Vec::new(),
+            unmet_criteria: Vec::new(),
         }
     }
 
@@ -594,12 +609,17 @@ probes = ["auth-e2e"]
         let report_missing_probe = evaluate_contract(&snap_auth, Some(&only_unit), true);
         assert!(!report_missing_probe.passed);
         assert!(
+            report_missing_probe.violations.is_empty(),
+            "{:?}",
+            report_missing_probe.violations
+        );
+        assert!(
             report_missing_probe
-                .violations
+                .unmet_criteria
                 .iter()
                 .any(|v| v.contains("auth-e2e")),
             "{:?}",
-            report_missing_probe.violations
+            report_missing_probe.unmet_criteria
         );
 
         // Both probes passing satisfies merged C1!
@@ -712,9 +732,13 @@ probes = ["unit", "frontend-lint"]
             ],
         );
         let r_ok = evaluate_contract(&snap, Some(&skipped_ok), true);
-        assert!(r_ok.passed, "{:?}", r_ok.violations);
+        assert!(
+            r_ok.passed,
+            "violations={:?} unmet={:?}",
+            r_ok.violations, r_ok.unmet_criteria
+        );
 
-        // 2. Failed probe MUST still fail contract evaluation.
+        // 2. Failed probe MUST still fail contract evaluation via `unmet_criteria` (not `violations`).
         let failed_rec = make_receipt(
             &snap.digest,
             Verdict::Fail,
@@ -725,16 +749,17 @@ probes = ["unit", "frontend-lint"]
         );
         let r_fail = evaluate_contract(&snap, Some(&failed_rec), true);
         assert!(!r_fail.passed);
+        assert!(r_fail.violations.is_empty(), "{:?}", r_fail.violations);
         assert!(
             r_fail
-                .violations
+                .unmet_criteria
                 .iter()
                 .any(|v| v.contains("frontend-lint")),
             "{:?}",
-            r_fail.violations
+            r_fail.unmet_criteria
         );
 
-        // 3. Blocked probe MUST fail contract evaluation even if `passed` were erroneously true.
+        // 3. Blocked probe MUST fail contract evaluation via `unmet_criteria` even if `passed` were erroneously true.
         let blocked_rec = make_receipt(
             &snap.digest,
             Verdict::Pass,
@@ -746,12 +771,17 @@ probes = ["unit", "frontend-lint"]
         let r_blocked = evaluate_contract(&snap, Some(&blocked_rec), true);
         assert!(!r_blocked.passed);
         assert!(
+            r_blocked.violations.is_empty(),
+            "{:?}",
+            r_blocked.violations
+        );
+        assert!(
             r_blocked
-                .violations
+                .unmet_criteria
                 .iter()
                 .any(|v| v.contains("frontend-lint")),
             "{:?}",
-            r_blocked.violations
+            r_blocked.unmet_criteria
         );
     }
 
@@ -905,6 +935,199 @@ forbid_test_skips = false
                 .any(|v| v.contains("test weakening")),
             "{:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn evaluate_contract_separates_probe_unmet_criteria_from_integrity_violations() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-split-unmet");
+        let ws = scratch_dir("contract-split-unmet-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            ws.join("tests/test_lib.py"),
+            "def test_ok():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+
+        let contract_toml = r#"
+version = 1
+goal = "Separate probe failures from integrity violations"
+
+[boundaries]
+allowed_globs = ["**"]
+forbidden_globs = ["secrets/**"]
+forbid_test_skips = true
+
+[[criteria]]
+id = "C1"
+requirement = "Unit tests pass"
+probes = ["unit-tests"]
+"#;
+        std::fs::write(contract_toml_path(&ws), contract_toml).unwrap();
+        git_commit_all(&ws, "init");
+
+        // (a) Failing probe with valid `allowed_globs = ["**"]` -> unmet_criteria only, violations empty, passed == false.
+        std::fs::write(ws.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+        let failed_probe_rec = make_receipt(
+            &snap.digest,
+            Verdict::Fail,
+            vec![probe("unit-tests", false, false, false)],
+        );
+        let r_probe_fail = evaluate_contract(&snap, Some(&failed_probe_rec), true);
+        assert!(!r_probe_fail.passed);
+        assert!(
+            r_probe_fail.violations.is_empty(),
+            "probe failure must not populate violations: {:?}",
+            r_probe_fail.violations
+        );
+        assert_eq!(r_probe_fail.unmet_criteria.len(), 1);
+        assert!(
+            r_probe_fail.unmet_criteria[0].contains("criterion `C1`")
+                && r_probe_fail.unmet_criteria[0].contains("requires passing probe `unit-tests`"),
+            "{:?}",
+            r_probe_fail.unmet_criteria
+        );
+
+        // Non-criterion probe failing (`lint` fails while `unit-tests` passes) -> still fails via unmet_criteria, not violations.
+        let non_crit_fail = make_receipt(
+            &snap.digest,
+            Verdict::Fail,
+            vec![
+                probe("unit-tests", true, false, false),
+                probe("lint", false, false, false),
+            ],
+        );
+        let r_non_crit = evaluate_contract(&snap, Some(&non_crit_fail), true);
+        assert!(!r_non_crit.passed);
+        assert!(
+            r_non_crit.violations.is_empty(),
+            "{:?}",
+            r_non_crit.violations
+        );
+        assert!(
+            r_non_crit
+                .unmet_criteria
+                .iter()
+                .any(|m| m.contains("latest verification verdict is `FAIL`")),
+            "{:?}",
+            r_non_crit.unmet_criteria
+        );
+
+        // (b) Missing receipt -> genuine violation in `violations`, `passed == false`.
+        let r_missing = evaluate_contract(&snap, None, true);
+        assert!(!r_missing.passed);
+        assert!(r_missing.unmet_criteria.is_empty());
+        assert!(
+            r_missing
+                .violations
+                .iter()
+                .any(|v| v.contains("no verified receipt")),
+            "{:?}",
+            r_missing.violations
+        );
+
+        // Stale receipt -> genuine violation in `violations`, `passed == false`.
+        let stale_rec = make_receipt(
+            "ws-sha256:stale",
+            Verdict::Pass,
+            vec![probe("unit-tests", true, false, false)],
+        );
+        let r_stale = evaluate_contract(&snap, Some(&stale_rec), true);
+        assert!(!r_stale.passed);
+        assert!(r_stale.unmet_criteria.is_empty());
+        assert!(
+            r_stale
+                .violations
+                .iter()
+                .any(|v| v.contains("stale verification receipt")),
+            "{:?}",
+            r_stale.violations
+        );
+
+        // Out-of-scope edit (`forbidden_globs`) + test weakening -> `violations`, while failing probe goes to `unmet_criteria`.
+        std::fs::create_dir_all(ws.join("secrets")).unwrap();
+        std::fs::write(ws.join("secrets/prod.key"), "top-secret\n").unwrap();
+        std::fs::write(
+            ws.join("tests/test_lib.py"),
+            "@pytest.mark.skip(reason='skip')\ndef test_ok():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+        let snap_breach = compute_digest(&ws).unwrap();
+        let passing_rec = make_receipt(
+            &snap_breach.digest,
+            Verdict::Pass,
+            vec![probe("unit-tests", true, false, false)],
+        );
+        let r_breach = evaluate_contract(&snap_breach, Some(&passing_rec), true);
+        assert!(!r_breach.passed);
+        assert!(r_breach.unmet_criteria.is_empty());
+        assert!(
+            r_breach
+                .violations
+                .iter()
+                .any(|v| v.contains("secrets/prod.key") && v.contains("forbidden_globs")),
+            "{:?}",
+            r_breach.violations
+        );
+        assert!(
+            r_breach
+                .violations
+                .iter()
+                .any(|v| v.contains("test weakening")),
+            "{:?}",
+            r_breach.violations
+        );
+
+        // Combined breach + failing probe populates BOTH fields separately.
+        let both_fail_rec = make_receipt(
+            &snap_breach.digest,
+            Verdict::Fail,
+            vec![probe("unit-tests", false, false, false)],
+        );
+        let r_both = evaluate_contract(&snap_breach, Some(&both_fail_rec), true);
+        assert!(!r_both.passed);
+        assert!(!r_both.violations.is_empty());
+        assert_eq!(r_both.unmet_criteria.len(), 1);
+
+        // Bad TOML -> `violations`, `passed == false`.
+        std::fs::write(contract_toml_path(&ws), "version = [bad toml").unwrap();
+        let r_bad_toml = evaluate_contract(&snap_breach, Some(&passing_rec), true);
+        assert!(!r_bad_toml.passed);
+        assert!(r_bad_toml.unmet_criteria.is_empty());
+        assert!(
+            r_bad_toml
+                .violations
+                .iter()
+                .any(|v| v.contains("invalid `.riff/contract.toml`")),
+            "{:?}",
+            r_bad_toml.violations
+        );
+
+        // Locked contract hash mismatch -> `violations`, `passed == false`.
+        std::fs::write(contract_toml_path(&ws), contract_toml).unwrap();
+        lock_contract_toml(&ws, contract_toml.as_bytes()).unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            "version = 1\ngoal = \"tampered\"\n",
+        )
+        .unwrap();
+        let r_tamper = evaluate_contract(&snap_breach, Some(&passing_rec), true);
+        assert!(!r_tamper.passed);
+        assert!(r_tamper.unmet_criteria.is_empty());
+        assert!(
+            r_tamper
+                .violations
+                .iter()
+                .any(|v| v.contains("modified") || v.contains("tamper") || v.contains("locked")),
+            "{:?}",
+            r_tamper.violations
         );
     }
 }

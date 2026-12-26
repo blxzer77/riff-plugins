@@ -390,7 +390,13 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
         String::new()
     };
 
-    let contract_section = render_contract_violations_section(&receipt.contract_violations, 460);
+    let contract_section = render_bullet_section(
+        "\n### Contract violations\n",
+        &receipt.contract_violations,
+        460,
+    );
+    let unmet_criteria_section =
+        render_bullet_section("\n### Unmet criteria\n", &receipt.unmet_criteria, 320);
     let service_section = packet
         .service_log_tail
         .as_deref()
@@ -420,6 +426,7 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
         + item_metas.iter().map(String::len).sum::<usize>()
         + truncation_section.len()
         + contract_section.len()
+        + unmet_criteria_section.len()
         + service_section.len();
 
     let excerpt_pool = CLI_FAILURE_MAX_BYTES.saturating_sub(fixed_bytes);
@@ -454,6 +461,7 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
 
     out.push_str(&truncation_section);
     out.push_str(&contract_section);
+    out.push_str(&unmet_criteria_section);
     out.push_str(&service_section);
 
     clamp_markdown_bytes(&out, CLI_FAILURE_MAX_BYTES)
@@ -909,22 +917,22 @@ fn append_extra_reasons(out: &mut String, reasons: &[String], max_bytes: usize) 
     }
 }
 
-fn render_contract_violations_section(violations: &[String], max_bytes: usize) -> String {
-    if violations.is_empty() {
+fn render_bullet_section(heading: &str, items: &[String], max_bytes: usize) -> String {
+    if items.is_empty() {
         return String::new();
     }
-    let mut out = String::from("\n### Contract violations\n");
+    let mut out = String::from(heading);
     let shown_cap = 3usize;
-    for v in violations.iter().take(shown_cap) {
-        let cleaned = normalize_single_line(&strip_ansi(v));
+    for item in items.iter().take(shown_cap) {
+        let cleaned = normalize_single_line(&strip_ansi(item));
         let line = format!("- {}\n", truncate_utf8_bytes(&cleaned, 128));
         if out.len() + line.len() > max_bytes {
             break;
         }
         out.push_str(&line);
     }
-    if violations.len() > shown_cap {
-        let more = format!("- (+{} more)\n", violations.len() - shown_cap);
+    if items.len() > shown_cap {
+        let more = format!("- (+{} more)\n", items.len() - shown_cap);
         if out.len() + more.len() <= max_bytes {
             out.push_str(&more);
         }
@@ -1741,5 +1749,74 @@ mod tests {
         let err = save_probe_log(&run_dir, "unit", "out", "err")
             .expect_err("symlink probes dir must be rejected");
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn render_cli_summary_surfaces_unmet_criteria_separately_within_budget() {
+        // 1. Failing probe + unmet_criteria only (no contract_violations)
+        let mut probe_only = make_receipt(
+            "20261219T120000Z-crit0001",
+            Verdict::Fail,
+            vec![make_probe(
+                "unit-tests",
+                "command",
+                false,
+                false,
+                "exit code 1 != expected 0 for `pytest`",
+                Some("AssertionError: expected 200"),
+            )],
+            vec![],
+            vec![],
+        );
+        probe_only.unmet_criteria =
+            vec!["criterion `C1` (Unit tests pass) requires passing probe `unit-tests`".into()];
+        let md1 = render_cli_summary(&probe_only, None);
+        assert!(md1.len() <= CLI_FAILURE_MAX_BYTES);
+        assert!(md1.contains("### Unmet criteria"), "{md1}");
+        assert!(md1.contains("requires passing probe `unit-tests`"), "{md1}");
+        assert!(
+            !md1.contains("### Contract violations"),
+            "probe-only failure must not show Contract violations heading: {md1}"
+        );
+
+        // 2. Unmet-criteria-only FAIL (all probes passed, missing required criterion probe)
+        let mut unmet_only = make_receipt(
+            "20261219T120000Z-crit0002",
+            Verdict::Fail,
+            vec![make_probe("unit", "command", true, false, "exit 0", None)],
+            vec![],
+            vec![],
+        );
+        unmet_only.unmet_criteria =
+            vec!["criterion `C2` (Auth E2E) requires passing probe `auth-e2e`".into()];
+        let md2 = render_cli_summary(&unmet_only, None);
+        assert!(md2.len() <= CLI_FAILURE_MAX_BYTES);
+        assert!(md2.contains("**FAIL**"), "{md2}");
+        assert!(md2.contains("### Unmet criteria"), "{md2}");
+        assert!(md2.contains("auth-e2e"), "{md2}");
+
+        // 3. Both contract_violations and unmet_criteria rendered cleanly under budget
+        let mut both = make_receipt(
+            "20261219T120000Z-crit0003",
+            Verdict::Fail,
+            vec![make_probe(
+                "unit-tests",
+                "command",
+                false,
+                false,
+                "exit code 1",
+                Some("FAILED test_x"),
+            )],
+            vec![],
+            vec!["changed path `secrets/prod.env` matches forbidden_globs"],
+        );
+        both.unmet_criteria =
+            vec!["criterion `C1` (Unit tests pass) requires passing probe `unit-tests`".into()];
+        let md3 = render_cli_summary(&both, None);
+        assert!(md3.len() <= CLI_FAILURE_MAX_BYTES);
+        assert!(md3.contains("### Contract violations"), "{md3}");
+        assert!(md3.contains("secrets/prod.env"), "{md3}");
+        assert!(md3.contains("### Unmet criteria"), "{md3}");
+        assert!(md3.contains("requires passing probe `unit-tests`"), "{md3}");
     }
 }

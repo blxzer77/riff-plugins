@@ -225,6 +225,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         service_logs_tail: BTreeMap::new(),
         weakening_findings: Vec::new(),
         contract_violations: Vec::new(),
+        unmet_criteria: Vec::new(),
     };
 
     // Evaluate `.riff/contract.toml` (when present/locked) or zero-config diff anti-weakening.
@@ -237,6 +238,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         receipt.weakening_findings = contract_report.weakening_findings;
         if !contract_report.passed {
             receipt.contract_violations = contract_report.violations;
+            receipt.unmet_criteria = contract_report.unmet_criteria;
             receipt.verdict = Verdict::Fail;
         }
     } else if post_snap.is_git
@@ -315,6 +317,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     }
     if !receipt.contract_violations.is_empty() {
         tags.push("contract_violation".into());
+    }
+    if !receipt.unmet_criteria.is_empty() {
+        tags.push("criteria_unmet".into());
     }
     let failed_items: Vec<String> = receipt
         .probes
@@ -754,6 +759,7 @@ probes = ["backend-test", "frontend-test", "full-soak"]
         assert!(inc_rec.incremental);
         assert_eq!(inc_rec.skipped_count(), 2);
         assert!(inc_rec.contract_violations.is_empty());
+        assert!(inc_rec.unmet_criteria.is_empty());
 
         let ids: Vec<&str> = inc_rec.probes.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
@@ -1036,5 +1042,122 @@ stdout_contains = ["ok"]
         assert_eq!(events[1].model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(events[2].host.as_deref(), Some("claude-code"));
         assert_eq!(events[2].model.as_deref(), Some("claude-sonnet-4"));
+    }
+
+    #[test]
+    fn verify_run_emits_criteria_unmet_for_probe_failure_and_contract_violation_for_boundary_breach()
+     {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-criteria-split");
+        let ws = scratch_dir("runner-criteria-split-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/app.txt"), "PASS\n").unwrap();
+
+        let verify_toml = r#"
+version = 1
+[[probes]]
+id = "unit-tests"
+kind = "file"
+path = "src/app.txt"
+contains = ["PASS"]
+"#;
+        let contract_toml = r#"
+version = 1
+goal = "Separate probe-driven criteria_unmet from boundary contract_violation"
+
+[boundaries]
+allowed_globs = ["src/**"]
+forbidden_globs = ["secrets/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "Unit tests pass"
+probes = ["unit-tests"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        std::fs::write(ws.join(".riff/contract.toml"), contract_toml).unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+        lock_contract_toml(&ws, contract_toml.as_bytes()).unwrap();
+
+        // 1. Failing probe with valid in-scope edit -> `criteria_unmet` ONLY (NOT `contract_violation`).
+        std::fs::write(ws.join("src/app.txt"), "BROKEN\n").unwrap();
+        let probe_fail = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(probe_fail.verdict, Verdict::Fail);
+        assert!(
+            probe_fail.contract_violations.is_empty(),
+            "{:?}",
+            probe_fail.contract_violations
+        );
+        assert!(
+            probe_fail
+                .unmet_criteria
+                .iter()
+                .any(|c| c.contains("unit-tests")),
+            "{:?}",
+            probe_fail.unmet_criteria
+        );
+
+        let events = read_events(Some(&workspace_id(&ws)));
+        let e1 = events.last().expect("event 1");
+        assert!(
+            e1.tags.iter().any(|t| t == "criteria_unmet"),
+            "expected criteria_unmet tag: {:?}",
+            e1.tags
+        );
+        assert!(
+            !e1.tags.iter().any(|t| t == "contract_violation"),
+            "failing probe must NOT emit contract_violation: {:?}",
+            e1.tags
+        );
+
+        // 2. Passing probe + boundary breach -> `contract_violation` ONLY (NOT `criteria_unmet`).
+        std::fs::write(ws.join("src/app.txt"), "PASS\n").unwrap();
+        std::fs::create_dir_all(ws.join("secrets")).unwrap();
+        std::fs::write(ws.join("secrets/api.key"), "nope\n").unwrap();
+        let boundary_fail = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(boundary_fail.verdict, Verdict::Fail);
+        assert!(
+            boundary_fail
+                .contract_violations
+                .iter()
+                .any(|v| v.contains("secrets/api.key")),
+            "{:?}",
+            boundary_fail.contract_violations
+        );
+        assert!(
+            boundary_fail.unmet_criteria.is_empty(),
+            "{:?}",
+            boundary_fail.unmet_criteria
+        );
+
+        let events = read_events(Some(&workspace_id(&ws)));
+        let e2 = events.last().expect("event 2");
+        assert!(
+            e2.tags.iter().any(|t| t == "contract_violation"),
+            "expected contract_violation tag: {:?}",
+            e2.tags
+        );
+        assert!(
+            !e2.tags.iter().any(|t| t == "criteria_unmet"),
+            "boundary-only breach must NOT emit criteria_unmet: {:?}",
+            e2.tags
+        );
+
+        // 3. Failing probe + boundary breach simultaneously -> BOTH tags emitted.
+        std::fs::write(ws.join("src/app.txt"), "BROKEN\n").unwrap();
+        let both_fail = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(both_fail.verdict, Verdict::Fail);
+        assert!(!both_fail.contract_violations.is_empty());
+        assert!(!both_fail.unmet_criteria.is_empty());
+
+        let events = read_events(Some(&workspace_id(&ws)));
+        let e3 = events.last().expect("event 3");
+        assert!(e3.tags.iter().any(|t| t == "contract_violation"));
+        assert!(e3.tags.iter().any(|t| t == "criteria_unmet"));
     }
 }

@@ -614,15 +614,25 @@ fn aggregate_events(
                     "DEGRADED_ALLOW" => {
                         if !is_cb_repeat {
                             report.gate_circuit_breaks += 1;
-                            let has_verdict_fail = ev
-                                .tags
-                                .iter()
-                                .any(|t| t == "verdict_fail" || t == "verdict_blocked");
+                            let has_integrity_breach = ev.tags.iter().any(|t| {
+                                matches!(
+                                    t.as_str(),
+                                    "contract_violation"
+                                        | "harness_trust_violation"
+                                        | "tampered_evidence"
+                                        | "test_weakening"
+                                )
+                            });
+                            let has_probe_or_criteria_fail = ev.tags.iter().any(|t| {
+                                t == "verdict_fail"
+                                    || t == "verdict_blocked"
+                                    || (t == "criteria_unmet" && !has_integrity_breach)
+                            });
                             let has_stale_or_missing = ev
                                 .tags
                                 .iter()
                                 .any(|t| t == "stale_evidence" || t == "missing_evidence");
-                            if has_verdict_fail {
+                            if has_probe_or_criteria_fail {
                                 cb_probe_failure += 1;
                             } else if has_stale_or_missing {
                                 cb_stale_or_missing += 1;
@@ -765,6 +775,7 @@ fn aggregate_events(
                         | "partial_staging"
                         | "test_weakening"
                         | "contract_violation"
+                        | "criteria_unmet"
                         | "tampered_evidence"
                         | "harness_trust_violation"
                         | "stop_gate_circuit_breaker"
@@ -948,6 +959,11 @@ fn aggregate_events(
             "test_weakening" => {
                 report.recommendations.push(format!(
                     "Anti-weakening guard caught {count} attempt(s) to skip tests or drop assertions (`test_weakening`)."
+                ));
+            }
+            "contract_violation" => {
+                report.recommendations.push(format!(
+                    "Contract guard intercepted {count} boundary/integrity violation(s) (`contract_violation`): review `.riff/contract.toml` file-scope globs, lock integrity, and receipt validity."
                 ));
             }
             "stop_gate_circuit_breaker" => {
@@ -1787,5 +1803,124 @@ mod tests {
         assert_eq!(cc.first_pass_verify_turns, 0);
         assert_eq!(cc.gate_blocks, 1);
         assert_eq!(cc.avg_skills_per_turn, None);
+    }
+
+    #[test]
+    fn insights_separates_criteria_unmet_from_contract_violation_in_tags_recommendations_and_circuit_breaker()
+     {
+        let mut criteria_only_events = Vec::new();
+        for i in 0..3u64 {
+            let mut vr = sample_event(
+                1_800_000_000 + i,
+                EventKind::VerifyRun,
+                "ws-crit",
+                Some("demo-app"),
+                "FAIL",
+                Some(250),
+            );
+            vr.failed_items = vec!["unit-tests".into()];
+            vr.tags = vec!["risk:standard_code".into(), "criteria_unmet".into()];
+            criteria_only_events.push(vr);
+        }
+        // Circuit-breaker caused solely by unmet criteria (even without `verdict_fail`)
+        // must classify as failing verification, NOT contract/trust tampering.
+        let mut cb_crit = sample_event(
+            1_800_000_010,
+            EventKind::GateCheck,
+            "ws-crit",
+            Some("demo-app"),
+            "DEGRADED_ALLOW",
+            None,
+        );
+        cb_crit.tags = vec![
+            "criteria_unmet".into(),
+            "stop_gate_circuit_breaker".into(),
+            "stage:stop".into(),
+        ];
+        criteria_only_events.push(cb_crit);
+
+        let r_crit = aggregate_events(&criteria_only_events, None, Some(7), &BTreeMap::new(), None);
+        assert!(
+            r_crit
+                .top_failure_tags
+                .contains(&("criteria_unmet".into(), 4)),
+            "{:?}",
+            r_crit.top_failure_tags
+        );
+        assert!(
+            !r_crit
+                .top_failure_tags
+                .iter()
+                .any(|(tag, _)| tag == "contract_violation"),
+            "{:?}",
+            r_crit.top_failure_tags
+        );
+        assert!(
+            !r_crit
+                .recommendations
+                .iter()
+                .any(|rec| rec.contains("contract_violation") || rec.contains("contract/trust")),
+            "criteria_unmet must not be misclassified as contract violation/tampering: {:?}",
+            r_crit.recommendations
+        );
+        assert!(
+            r_crit
+                .recommendations
+                .iter()
+                .any(|rec| rec.contains("failing verification runs")),
+            "criteria_unmet circuit-breaker should classify under failing verification: {:?}",
+            r_crit.recommendations
+        );
+
+        // Now add genuine `contract_violation` events and verify both tags are tracked separately.
+        let mut mixed_events = criteria_only_events;
+        let mut gv = sample_event(
+            1_800_000_020,
+            EventKind::GateCheck,
+            "ws-crit",
+            Some("demo-app"),
+            "BLOCK",
+            None,
+        );
+        gv.tags = vec!["contract_violation".into(), "stage:stop".into()];
+        mixed_events.push(gv);
+
+        let mut cv = sample_event(
+            1_800_000_021,
+            EventKind::ContractCheck,
+            "ws-crit",
+            Some("demo-app"),
+            "FAIL",
+            None,
+        );
+        cv.tags = vec!["contract_violation".into()];
+        mixed_events.push(cv);
+
+        let r_mixed = aggregate_events(&mixed_events, None, Some(7), &BTreeMap::new(), None);
+        assert!(
+            r_mixed
+                .top_failure_tags
+                .contains(&("criteria_unmet".into(), 4)),
+            "{:?}",
+            r_mixed.top_failure_tags
+        );
+        assert!(
+            r_mixed
+                .top_failure_tags
+                .contains(&("contract_violation".into(), 2)),
+            "{:?}",
+            r_mixed.top_failure_tags
+        );
+        assert!(
+            r_mixed
+                .recommendations
+                .iter()
+                .any(|rec| rec.contains("boundary/integrity violation(s) (`contract_violation`)")),
+            "{:?}",
+            r_mixed.recommendations
+        );
+        let md = render_insights_markdown(&r_mixed);
+        assert!(md.contains("- `criteria_unmet`: 4"), "{md}");
+        assert!(md.contains("- `contract_violation`: 2"), "{md}");
     }
 }
