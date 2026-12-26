@@ -26,7 +26,9 @@ use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
 use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan};
-use crate::session_mutations::{read_session_telemetry_context, record_verify_outcome_in_session};
+use crate::session_mutations::{
+    read_session_telemetry_context, record_verify_outcome_in_session, resolve_telemetry_context,
+};
 use crate::trust::{TrustError, check_verify_trust};
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +47,8 @@ pub enum VerifyRunError {
 pub struct RunOptions {
     pub probe_filter: Option<String>,
     pub session_override: Option<String>,
+    pub host_override: Option<String>,
+    pub model_override: Option<String>,
     pub force_full: bool,
 }
 
@@ -319,8 +323,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         .map(|p| p.id.clone())
         .collect();
 
-    let sess_ctx =
-        read_session_telemetry_context(&workspace_root, opts.session_override.as_deref());
+    let sess_ctx = resolve_telemetry_context(
+        opts.host_override.as_deref(),
+        opts.model_override.as_deref(),
+        read_session_telemetry_context(&workspace_root, opts.session_override.as_deref()),
+    );
     let passed = receipt.verdict == Verdict::Pass;
     let weakening_detected = !receipt.weakening_findings.is_empty();
     record_verify_outcome_in_session(
@@ -338,11 +345,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         workspace_name: workspace_name(&workspace_root),
         workspace_digest: Some(receipt.workspace_digest.clone()),
         session_id: opts.session_override.clone(),
-        turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
-        host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
-        model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
+        turn_id: sess_ctx.turn_id,
+        host: sess_ctx.host,
+        model: sess_ctx.model,
         verdict: receipt.verdict.as_str().to_string(),
-        skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
+        skills: sess_ctx.skills,
         failed_items,
         tags,
         duration_ms: Some(receipt.duration_ms),
@@ -961,5 +968,73 @@ cmd = "printf 'ord2\n' >> \"${{RIFF_WORKSPACE_ROOT}}/phase2_order.log\""
             par_rec.duration_ms,
             seq_rec.duration_ms
         );
+    }
+
+    #[test]
+    fn verify_run_telemetry_applies_explicit_and_env_host_model_overrides() {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-host-model");
+        let _riff = EnvVarGuard::unset("RIFF_SESSION");
+        let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_CONVERSATION_ID");
+        let _host = EnvVarGuard::unset("RIFF_HOST");
+        let _model = EnvVarGuard::unset("RIFF_MODEL");
+
+        let ws = scratch_dir("runner-host-model-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let verify_toml = r#"
+version = 1
+[[probes]]
+id = "ok"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+
+        // 1. Explicit `--host` / `--model` overrides (e.g. Pi extension without session_activity).
+        let rec1 = run_verification(
+            &ws,
+            &RunOptions {
+                session_override: Some("pi-sess-1".into()),
+                host_override: Some("pi".into()),
+                model_override: Some("tokenflow/gpt-6.3-astra".into()),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec1.verdict, Verdict::Pass);
+
+        // 2. `RIFF_HOST` / `RIFF_MODEL` environment fallback when options are None.
+        {
+            let _env_h = EnvVarGuard::set("RIFF_HOST", "codex");
+            let _env_m = EnvVarGuard::set("RIFF_MODEL", "gpt-6.3-astra");
+            let rec2 = run_verification(&ws, &RunOptions::default()).unwrap();
+            assert_eq!(rec2.verdict, Verdict::Pass);
+
+            // 3. Explicit overrides take precedence over environment variables.
+            let rec3 = run_verification(
+                &ws,
+                &RunOptions {
+                    host_override: Some("claude-code".into()),
+                    model_override: Some("claude-sonnet-4".into()),
+                    ..RunOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rec3.verdict, Verdict::Pass);
+        }
+
+        let events = read_events(Some(&workspace_id(&ws)));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].host.as_deref(), Some("pi"));
+        assert_eq!(events[0].model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
+        assert_eq!(events[1].host.as_deref(), Some("codex"));
+        assert_eq!(events[1].model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(events[2].host.as_deref(), Some("claude-code"));
+        assert_eq!(events[2].model.as_deref(), Some("claude-sonnet-4"));
     }
 }

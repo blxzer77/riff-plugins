@@ -17,7 +17,8 @@ use crate::contract::{
 use crate::evidence::{EvidenceReceipt, Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::render_cli_summary;
 use crate::gate::{
-    GateDecision, GateOptions, GateStage, evaluate_gate_with_options, install_git_pre_commit_hook,
+    GateDecision, GateOptions, GateStage, evaluate_gate_with_attribution,
+    install_git_pre_commit_hook,
 };
 use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
 use crate::insights::{
@@ -30,7 +31,7 @@ use crate::overlay::{
 };
 use crate::review::{ReviewVerdict, render_review_summary, run_independent_review};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
-use crate::session_mutations::read_session_telemetry_context;
+use crate::session_mutations::{read_session_telemetry_context, resolve_telemetry_context};
 use crate::trust::{
     check_contract_lock, check_verify_trust, lock_contract_toml, lock_task_contract,
     trust_verify_toml, unlock_contract_toml,
@@ -57,6 +58,8 @@ Options:
   --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
   --cwd <dir>        Target workspace directory (defaults to current working directory)
   --session <id>     Explicit session identifier
+  --host <name>      Explicit host identifier for telemetry attribution (default $RIFF_HOST)
+  --model <name>     Explicit model identifier for telemetry attribution (default $RIFF_MODEL)
   --json             Emit machine-readable JSON
   --help, -h         Print this help
 ";
@@ -415,7 +418,12 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             }
         },
         "check" => {
-            let report = match evaluate_and_record_contract_check(&root, flags.session.as_deref()) {
+            let report = match evaluate_and_record_contract_check(
+                &root,
+                flags.session.as_deref(),
+                flags.host.as_deref(),
+                flags.model.as_deref(),
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("riff contract check: {e}");
@@ -685,6 +693,8 @@ fn cmd_insights_merge(args: &[String]) -> i32 {
 fn evaluate_and_record_contract_check(
     root: &Path,
     session_override: Option<&str>,
+    host_override: Option<&str>,
+    model_override: Option<&str>,
 ) -> Result<crate::contract::ContractCheckReport, String> {
     let snap = compute_digest(root)?;
     let verified = load_verified_latest_receipt(root);
@@ -695,7 +705,11 @@ fn evaluate_and_record_contract_check(
     };
     let report = evaluate_contract_with_receipt_error(&snap, receipt_opt, receipt_err, true);
     if report.present {
-        let sess_ctx = read_session_telemetry_context(root, session_override);
+        let sess_ctx = resolve_telemetry_context(
+            host_override,
+            model_override,
+            read_session_telemetry_context(root, session_override),
+        );
         let mut tags = Vec::new();
         if !report.weakening_findings.is_empty() {
             tags.push("test_weakening".into());
@@ -710,11 +724,11 @@ fn evaluate_and_record_contract_check(
             workspace_name: workspace_name(root),
             workspace_digest: Some(snap.digest),
             session_id: session_override.map(str::to_string),
-            turn_id: sess_ctx.as_ref().and_then(|c| c.turn_id.clone()),
-            host: sess_ctx.as_ref().and_then(|c| c.host.clone()),
-            model: sess_ctx.as_ref().and_then(|c| c.model.clone()),
+            turn_id: sess_ctx.turn_id,
+            host: sess_ctx.host,
+            model: sess_ctx.model,
             verdict: if report.passed { "PASS" } else { "FAIL" }.into(),
-            skills: sess_ctx.map(|c| c.skills).unwrap_or_default(),
+            skills: sess_ctx.skills,
             tags,
             ..Default::default()
         });
@@ -727,6 +741,8 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
     let opts = RunOptions {
         probe_filter: flags.probe.clone(),
         session_override: flags.session.clone(),
+        host_override: flags.host.clone(),
+        model_override: flags.model.clone(),
         force_full: flags.full,
     };
     match run_verification(cwd, &opts) {
@@ -950,7 +966,7 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
         None => GateStage::Stop,
     };
 
-    let decision = evaluate_gate_with_options(
+    let decision = evaluate_gate_with_attribution(
         cwd,
         stage,
         flags.session.as_deref(),
@@ -959,6 +975,8 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
             check_staging: !flags.skip_staging_check,
             session_mutated: None,
         },
+        flags.host.as_deref(),
+        flags.model.as_deref(),
     );
 
     if flags.json {
@@ -1139,6 +1157,8 @@ pub fn mcp_verify_run_with_options(
         &RunOptions {
             probe_filter: probe.map(str::to_string),
             session_override: None,
+            host_override: None,
+            model_override: None,
             force_full,
         },
     )
@@ -1155,7 +1175,7 @@ pub fn mcp_verify_status(cwd: &Path) -> Result<Value, String> {
 pub fn mcp_contract_check(cwd: &Path) -> Result<Value, String> {
     let _ = load_optional_config();
     let root = resolve_workspace_root(cwd);
-    let report = evaluate_and_record_contract_check(&root, None)?;
+    let report = evaluate_and_record_contract_check(&root, None, None, None)?;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
@@ -1195,6 +1215,8 @@ struct CommonFlags {
     stage: Option<String>,
     cwd: Option<PathBuf>,
     session: Option<String>,
+    host: Option<String>,
+    model: Option<String>,
     goal: Option<String>,
     days: Option<u32>,
     json: bool,
@@ -1263,6 +1285,22 @@ impl CommonFlags {
                             .clone(),
                     );
                 }
+                "--host" => {
+                    i += 1;
+                    self.host = Some(
+                        args.get(i)
+                            .ok_or_else(|| "`--host` requires a host name".to_string())?
+                            .clone(),
+                    );
+                }
+                "--model" => {
+                    i += 1;
+                    self.model = Some(
+                        args.get(i)
+                            .ok_or_else(|| "`--model` requires a model name".to_string())?
+                            .clone(),
+                    );
+                }
                 "--goal" => {
                     i += 1;
                     self.goal = Some(
@@ -1289,6 +1327,12 @@ impl CommonFlags {
                 }
                 other if other.starts_with("--session=") => {
                     self.session = Some(other["--session=".len()..].to_string());
+                }
+                other if other.starts_with("--host=") => {
+                    self.host = Some(other["--host=".len()..].to_string());
+                }
+                other if other.starts_with("--model=") => {
+                    self.model = Some(other["--model=".len()..].to_string());
                 }
                 other if other.starts_with("--goal=") => {
                     self.goal = Some(other["--goal=".len()..].to_string());
@@ -1395,5 +1439,93 @@ stdout_contains = ["ok"]
         let projects = val["byProject"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0]["project"], "demo-service");
+    }
+
+    #[test]
+    fn verify_cli_parses_host_and_model_flags_and_stamps_run_and_gate_telemetry() {
+        use riff_core::telemetry::read_events;
+        use riff_core::test_env::EnvVarGuard;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-host-model");
+        let _riff = EnvVarGuard::unset("RIFF_SESSION");
+        let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_CONVERSATION_ID");
+        let _host = EnvVarGuard::unset("RIFF_HOST");
+        let _model = EnvVarGuard::unset("RIFF_MODEL");
+
+        let mut f1 = CommonFlags::default();
+        f1.parse(&[
+            "--host".into(),
+            "pi".into(),
+            "--model".into(),
+            "tokenflow/gpt-6.3-astra".into(),
+        ])
+        .unwrap();
+        assert_eq!(f1.host.as_deref(), Some("pi"));
+        assert_eq!(f1.model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
+
+        let mut f2 = CommonFlags::default();
+        f2.parse(&["--host=codex".into(), "--model=gpt-6.3-astra".into()])
+            .unwrap();
+        assert_eq!(f2.host.as_deref(), Some("codex"));
+        assert_eq!(f2.model.as_deref(), Some("gpt-6.3-astra"));
+
+        assert_eq!(run_verify_cli(vec!["run".into(), "--host".into()]), 2);
+        assert_eq!(run_verify_cli(vec!["run".into(), "--model".into()]), 2);
+
+        let ws = scratch_dir("cli-host-model-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let manifest = r#"
+version = 1
+[[probes]]
+id = "ok"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        let cwd_str = ws.to_string_lossy().into_owned();
+        assert_eq!(
+            run_verify_cli(vec![
+                "run".into(),
+                "--cwd".into(),
+                cwd_str.clone(),
+                "--session".into(),
+                "pi-s1".into(),
+                "--host".into(),
+                "pi".into(),
+                "--model".into(),
+                "tokenflow/gpt-6.3-astra".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec![
+                "gate".into(),
+                "--stage".into(),
+                "ci".into(),
+                "--cwd".into(),
+                cwd_str,
+                "--session".into(),
+                "pi-s1".into(),
+                "--host=pi".into(),
+                "--model=tokenflow/gpt-6.3-astra".into(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        let events = read_events(Some(&workspace_id(&ws)));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, EventKind::VerifyRun);
+        assert_eq!(events[0].host.as_deref(), Some("pi"));
+        assert_eq!(events[0].model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
+        assert_eq!(events[1].kind, EventKind::GateCheck);
+        assert_eq!(events[1].host.as_deref(), Some("pi"));
+        assert_eq!(events[1].model.as_deref(), Some("tokenflow/gpt-6.3-astra"));
     }
 }
