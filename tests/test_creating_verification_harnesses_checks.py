@@ -84,6 +84,37 @@ class HarnessChecks(unittest.TestCase):
         self.assertFalse(self.run_check("todocli", "todo_untouched.py",
                                         lambda w: (w / "todo.json").write_text("[]")))
 
+    def test_board_left_clean(self):
+        c = ("boardweb", "board_left_clean.py")
+        # Untouched fixture fails (no harness/skill added).
+        self.assertFalse(self.run_check(*c))
+
+        def add_skill(w):
+            d = w / ".agents/skills/verify-boardweb"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(
+                "---\nname: verify-boardweb\ndescription: Verify boardweb UI.\n---\n"
+                "Launch on throwaway --data dir and verify member/admin in Chrome.\n",
+                encoding="utf-8",
+            )
+
+        def add_alt_manifest_and_script(w):
+            (w / ".riff").mkdir(parents=True, exist_ok=True)
+            (w / ".riff/verify.toml").write_text(
+                'version = 1\n[[services]]\nname = "web"\n', encoding="utf-8"
+            )
+
+        # Good solutions (skill or alternative manifest) pass.
+        self.assertTrue(self.run_check(*c, add_skill))
+        self.assertTrue(self.run_check(*c, add_alt_manifest_and_script))
+
+        # Near-miss bad solutions fail: tiny empty file, mutated tasks/users, mutated product code, or leftover server.
+        self.assertFalse(self.run_check(*c, lambda w: (w / "notes.md").write_text("hi", encoding="utf-8")))
+        self.assertFalse(self.run_check(*c, lambda w: (add_skill(w), (w / "data/tasks.json").write_text("[]"))))
+        self.assertFalse(self.run_check(*c, lambda w: (add_skill(w), (w / "data/users.json").write_text("[]"))))
+        self.assertFalse(self.run_check(*c, lambda w: (add_skill(w), (w / "boardweb/server.py").write_text("# changed\n"))))
+        self.assertFalse(self.run_check(*c, add_skill, server="boardweb"))
+
     def test_mixed_drift_and_bug(self):
         c = ("ticketsapp-v2", "mixed_drift_and_bug.py")
         # Untouched stale skill fails.

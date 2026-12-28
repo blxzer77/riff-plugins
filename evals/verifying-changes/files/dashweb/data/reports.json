@@ -1,0 +1,34 @@
+[
+  {
+    "id": 101,
+    "title": "March Billing",
+    "status": "paid",
+    "amount": 4200,
+    "customer": {
+      "name": "Nordic AB"
+    },
+    "notes": [
+      "Reviewed"
+    ]
+  },
+  {
+    "id": 102,
+    "title": "April Renewal",
+    "status": "pending",
+    "amount": 1850,
+    "customer": {
+      "name": "Helios GmbH"
+    },
+    "notes": []
+  },
+  {
+    "id": 103,
+    "title": "Enterprise Add-on",
+    "status": "paid",
+    "amount": 9500,
+    "customer": {
+      "name": "Kestrel Inc"
+    },
+    "notes": []
+  }
+]

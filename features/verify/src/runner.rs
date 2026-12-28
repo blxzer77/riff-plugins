@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -19,13 +21,21 @@ use riff_core::workspace::{
     ensure_no_symlink_components, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
+use crate::browser::coverage::run_route_coverage_check;
+use crate::browser::{
+    BrowserAuditReport, BrowserPool, BrowserProbeReport, BrowserProfileSpec,
+    active_browser_settings, persist_browser_report, write_private_file_atomic,
+};
 use crate::contract::evaluate_contract;
 use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
-use crate::harness::{VerifyManifest, parse_manifest, verify_toml_path};
+use crate::harness::{
+    ProbeTier, VerifyManifest, is_loopback_host, parse_manifest, record_url_secret_components,
+    verify_toml_path,
+};
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
-use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map};
-use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan};
+use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
+use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan_with_skipped};
 use crate::session_mutations::{
     read_session_telemetry_context, record_verify_outcome_in_session, resolve_telemetry_context,
 };
@@ -50,6 +60,7 @@ pub struct RunOptions {
     pub host_override: Option<String>,
     pub model_override: Option<String>,
     pub force_full: bool,
+    pub target_url: Option<String>,
 }
 
 struct ScratchCleanup(std::path::PathBuf);
@@ -122,15 +133,6 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         .unwrap_or_else(|| VerifySettings::default().max_parallel_probes())
         .clamp(1, 4);
 
-    let plan = select_plan(
-        &manifest,
-        &pre_snap.changed_paths,
-        opts.probe_filter.as_deref(),
-        opts.force_full,
-    );
-    let required_service_set: BTreeSet<&str> =
-        plan.required_services.iter().map(String::as_str).collect();
-
     let mut base_vars = BTreeMap::new();
     base_vars.insert("RIFF_VERIFY_RUN".into(), "1".into());
     base_vars.insert(
@@ -141,10 +143,69 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         "RIFF_WORKSPACE_ROOT".into(),
         workspace_root.to_string_lossy().into_owned(),
     );
-    // Allocate collision-free ephemeral loopback ports only for required services
-    // so `[env]` can reference them while static-only runs pay zero port overhead.
+    let shared_secrets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if let Some(ref target) = opts.target_url {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            {
+                let mut guard = shared_secrets.lock().unwrap_or_else(|e| e.into_inner());
+                record_url_secret_components(trimmed, &mut guard);
+            }
+            base_vars.insert("RIFF_TARGET_URL".into(), trimmed.to_string());
+        }
+    }
+
+    // Determine skipped services BEFORE scheduling so transitive `auto_port_var`
+    // helper services (e.g. a local DB only used by a skipped app) are excluded.
+    let skipped_services: BTreeSet<String> = manifest
+        .services
+        .iter()
+        .filter(|svc| {
+            svc.skip_if_env_set.as_deref().is_some_and(|env_name| {
+                let k = env_name.trim();
+                base_vars.get(k).is_some_and(|v| !v.trim().is_empty())
+                    || std::env::var(k).is_ok_and(|v| !v.trim().is_empty())
+            })
+        })
+        .map(|svc| svc.name.clone())
+        .collect();
+
+    let target_from_cli = opts
+        .target_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let target_from_env = std::env::var("RIFF_TARGET_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let target_url_active = target_from_cli.is_some() || target_from_env.is_some();
+    let target_url_hint: Option<String> = if let Some(cli_url) = target_from_cli {
+        // M5: Persist credential-free origin+path hint for accurate CLI repro commands.
+        Some(sanitize_target_url_hint(cli_url))
+    } else if target_from_env.is_some() {
+        Some("$RIFF_TARGET_URL".into())
+    } else {
+        None
+    };
+    let external_target = target_url_active || !skipped_services.is_empty();
+    let contacted_non_loopback_flag = AtomicBool::new(false);
+
+    let plan = select_plan_with_skipped(
+        &manifest,
+        &pre_snap.changed_paths,
+        opts.probe_filter.as_deref(),
+        opts.force_full,
+        &skipped_services,
+    );
+    let required_service_set: BTreeSet<&str> =
+        plan.required_services.iter().map(String::as_str).collect();
+
+    // Allocate collision-free ephemeral loopback ports only for required,
+    // non-skipped services so static-only and external-target runs pay zero port overhead.
     for svc in &manifest.services {
         if required_service_set.contains(svc.name.as_str())
+            && !skipped_services.contains(svc.name.as_str())
             && let Some(ref port_var) = svc.auto_port_var
         {
             let port = allocate_ephemeral_port()
@@ -152,20 +213,28 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
             base_vars.insert(port_var.clone(), port.to_string());
         }
     }
-    let vars = resolve_env_map(&base_vars, &manifest.env);
+    let vars = {
+        let mut guard = shared_secrets.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_env_map_with_secrets(&base_vars, &manifest.env, &mut guard)
+    };
 
     let start = Instant::now();
     let ProbeRunOutput {
         mut probe_receipts,
-        raw_probe_outputs,
-        mut service_logs_tail,
+        mut raw_probe_outputs,
+        service_logs_tail,
         startup_failure,
+        browser_reports,
     } = execute_plan(
         &manifest,
         &plan,
+        &skipped_services,
         &workspace_root,
         &scratch_dir,
+        &run_id,
         &vars,
+        &shared_secrets,
+        &contacted_non_loopback_flag,
         default_timeout,
         max_parallel,
     );
@@ -183,8 +252,156 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                 duration_ms: start.elapsed().as_millis() as u64,
                 summary: err_msg,
                 stderr_excerpt: service_logs_tail.get(&svc_name).cloned(),
+                artifacts: Vec::new(),
             },
         );
+    }
+
+    // Run mechanical `[route_coverage]` guard on full/audit runs (or when configured fast/always_run).
+    let mut route_coverage_report = None;
+    if opts.probe_filter.is_none()
+        && let Some(ref cov_spec) = manifest.route_coverage
+    {
+        let should_run_cov = opts.force_full
+            || !plan.is_incremental()
+            || cov_spec.always_run == Some(true)
+            || cov_spec.effective_tier() == ProbeTier::Fast;
+        if should_run_cov {
+            let cov_start = Instant::now();
+            let cov_pre_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
+            let mut cov_secrets = Vec::new();
+            let cov_res = run_route_coverage_check(
+                cov_spec,
+                &browser_reports,
+                &workspace_root,
+                &scratch_dir,
+                &vars,
+                &mut cov_secrets,
+                default_timeout,
+            );
+            let cov_post_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
+            if !cov_secrets.is_empty() {
+                let mut guard = shared_secrets.lock().unwrap_or_else(|e| e.into_inner());
+                for s in cov_secrets {
+                    if !guard.contains(&s) {
+                        guard.push(s);
+                    }
+                }
+            }
+            let cov_res = if cov_pre_snap.digest != cov_post_snap.digest {
+                Err("route_coverage discovery_cmd mutated workspace files during verification; discovery commands must be strictly read-only".into())
+            } else {
+                cov_res
+            };
+            match cov_res {
+                Ok(cov_rep) => {
+                    let dur = cov_start.elapsed().as_millis() as u64;
+                    if cov_rep.uncovered_routes.is_empty() {
+                        probe_receipts.push(ProbeReceipt {
+                            id: "route_coverage".into(),
+                            kind: "route_coverage".into(),
+                            passed: true,
+                            blocked: false,
+                            skipped: false,
+                            skip_reason: None,
+                            duration_ms: dur,
+                            summary: format!(
+                                "route_coverage: {}/{} discovered routes covered ({} ignored)",
+                                cov_rep.covered_count,
+                                cov_rep.discovered_count,
+                                cov_rep.ignored_count
+                            ),
+                            stderr_excerpt: None,
+                            artifacts: Vec::new(),
+                        });
+                    } else {
+                        let missing = cov_rep.uncovered_routes.join(", ");
+                        let detail = format!(
+                            "uncovered routes ({}): {}\nAdd them to a `browser_sweep`/`browser_flow` probe or `[route_coverage].ignore_routes`.",
+                            cov_rep.uncovered_routes.len(),
+                            missing
+                        );
+                        raw_probe_outputs
+                            .insert("route_coverage".into(), (String::new(), detail.clone()));
+                        probe_receipts.push(ProbeReceipt {
+                            id: "route_coverage".into(),
+                            kind: "route_coverage".into(),
+                            passed: false,
+                            blocked: false,
+                            skipped: false,
+                            skip_reason: None,
+                            duration_ms: dur,
+                            summary: format!(
+                                "route_coverage: {} uncovered route(s): {}",
+                                cov_rep.uncovered_routes.len(),
+                                missing
+                            ),
+                            stderr_excerpt: Some(detail),
+                            artifacts: Vec::new(),
+                        });
+                    }
+                    route_coverage_report = Some(cov_rep);
+                }
+                Err(e) => {
+                    raw_probe_outputs.insert("route_coverage".into(), (String::new(), e.clone()));
+                    probe_receipts.push(ProbeReceipt {
+                        id: "route_coverage".into(),
+                        kind: "route_coverage".into(),
+                        passed: false,
+                        blocked: false,
+                        skipped: false,
+                        skip_reason: None,
+                        duration_ms: cov_start.elapsed().as_millis() as u64,
+                        summary: e.clone(),
+                        stderr_excerpt: Some(e),
+                        artifacts: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let extra_secrets = shared_secrets
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // H6: Also mark `external_target = true` whenever ANY executed browser probe
+    // (including `browser_dom`, `browser_sweep`, `browser_flow`, and profile login URLs)
+    // contacted a non-loopback host directly so remote audits never overwrite `latest.json`.
+    let contacted_non_loopback = contacted_non_loopback_flag.load(Ordering::SeqCst)
+        || browser_reports.iter().any(|rep| {
+            rep.routes
+                .iter()
+                .flat_map(|r| std::iter::once(r.url.as_str()).chain(r.landed_url.as_deref()))
+                .chain(rep.visited_urls.iter().map(String::as_str))
+                .any(|u| {
+                    url::Url::parse(u)
+                        .ok()
+                        .and_then(|parsed| parsed.host_str().map(|h| !is_loopback_host(h)))
+                        .unwrap_or(false)
+                })
+        });
+    let external_target = external_target || contacted_non_loopback;
+
+    // C3: Scrub service logs on a 16 KiB tail BEFORE clamping to 4 KiB so secrets
+    // straddling the 4 KiB window boundary never leak partial suffixes.
+    let mut service_logs_tail: BTreeMap<String, String> = service_logs_tail
+        .into_iter()
+        .map(|(k, raw)| {
+            let scrubbed = crate::browser::scrub_text(&raw, &extra_secrets);
+            (k, tail_utf8_max_bytes(&scrubbed, 4096))
+        })
+        .collect();
+
+    // Persist structured browser audit report when any browser probe or route coverage check ran.
+    let audit_report = BrowserAuditReport {
+        run_id: run_id.clone(),
+        probes: browser_reports,
+        route_coverage: route_coverage_report,
+    };
+    if !audit_report.is_empty() {
+        persist_browser_report(&workspace_root, &audit_report, &extra_secrets)
+            .map_err(|e| VerifyRunError::Io(format!("cannot write browser report: {e}")))?;
     }
 
     // Compute post-run workspace snapshot (after services stop & flush, ignoring .riff/tmp and .riff/evidence).
@@ -220,6 +437,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
             Verdict::Fail
         },
         incremental: plan.is_incremental(),
+        external_target,
+        target_url_hint,
+        skipped_services: skipped_services.iter().cloned().collect(),
         duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         probes: probe_receipts,
         service_logs_tail: BTreeMap::new(),
@@ -268,16 +488,25 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     }
 
     // Always redact before both disk persistence AND returning to CLI stdout / MCP responses.
-    let receipt = receipt.redacted();
+    let receipt = receipt.redacted_with_secrets(&extra_secrets);
 
     // Persist per-probe untruncated raw logs under `.riff/evidence/runs/<run_id>/probes/<sanitized_id>.log`
     // for probes that failed, blocked, or produced non-empty output so `build_failure_packet`
     // and `render_cli_summary` immediately discover `log_path`.
-    persist_probe_logs(&workspace_root, &receipt, &raw_probe_outputs);
+    persist_probe_logs(
+        &workspace_root,
+        &receipt,
+        &raw_probe_outputs,
+        &extra_secrets,
+    );
 
-    // Persist receipt: partial `--probe` runs write only under `runs/<run_id>/receipt.json`
-    // so running one trivial probe can never overwrite `latest.json` to bypass delivery gates.
-    if is_full_suite {
+    // Persist receipt:
+    // - Partial `--probe` runs AND external-target runs (`--target-url`,
+    //   `RIFF_TARGET_URL`, or skipped local services) write ONLY under
+    //   `runs/<run_id>/receipt.json` so neither a single-probe rerun nor an
+    //   audit against an already-running server can overwrite `latest.json` or
+    //   clear local workspace delivery gates.
+    if is_full_suite && !external_target {
         write_receipt(&workspace_root, &receipt)
             .map_err(|e| VerifyRunError::Io(format!("cannot write receipt: {e}")))?;
         if receipt.verdict == Verdict::Pass {
@@ -298,15 +527,21 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         let run_path =
             ensure_no_symlink_components(&workspace_root, &run_rel).map_err(VerifyRunError::Io)?;
         if let Some(parent) = run_path.parent() {
-            let _ = riff_core::home::ensure_private_dir(parent);
+            riff_core::home::ensure_private_dir(parent).map_err(|e| {
+                VerifyRunError::Io(format!("cannot create {}: {e}", parent.display()))
+            })?;
         }
-        let _ = std::fs::write(run_path, bytes);
+        write_private_file_atomic(&run_path, &bytes)
+            .map_err(|e| VerifyRunError::Io(format!("cannot write run receipt: {e}")))?;
     }
 
     // Record local privacy-safe telemetry.
     let mut tags = vec![format!("risk:{}", risk_tier.as_str())];
     if !is_full_suite {
         tags.push("partial_probe_run".into());
+    }
+    if external_target {
+        tags.push("external_target".into());
     }
     if receipt.incremental {
         tags.push("incremental:true".into());
@@ -370,6 +605,7 @@ struct ProbeRunOutput {
     raw_probe_outputs: BTreeMap<String, (String, String)>,
     service_logs_tail: BTreeMap<String, String>,
     startup_failure: Option<(String, String)>,
+    browser_reports: Vec<BrowserProbeReport>,
 }
 
 fn collect_probe_outputs(
@@ -386,15 +622,26 @@ fn collect_probe_outputs(
     (receipts, raw_outputs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_plan(
     manifest: &VerifyManifest,
     plan: &ExecutionPlan,
+    skipped_services: &BTreeSet<String>,
     workspace_root: &Path,
     scratch_dir: &Path,
+    run_id: &str,
     vars: &BTreeMap<String, String>,
+    shared_secrets: &Mutex<Vec<String>>,
+    contacted_non_loopback: &AtomicBool,
     default_timeout: Duration,
     max_parallel: usize,
 ) -> ProbeRunOutput {
+    let browser_profiles: BTreeMap<String, BrowserProfileSpec> = manifest
+        .browser_profiles
+        .iter()
+        .map(|p| (p.name.clone(), p.clone()))
+        .collect();
+
     // Phase 1 (`StaticParallel`): run stateless probes in bounded parallel
     // topological waves BEFORE starting any services.
     let mut receipts_by_idx = execute_phase1_waves(&plan.phase1_waves, max_parallel, |idx| {
@@ -403,9 +650,16 @@ fn execute_plan(
         let mut ctx = ProbeContext {
             workspace_root,
             scratch_dir,
+            run_id,
             vars,
             services: &mut empty_services,
+            skipped_services,
             cookie_jars: &mut empty_cookie_jars,
+            browser_profiles: &browser_profiles,
+            browser_pool: None,
+            browser_reports: None,
+            extra_secrets: Some(shared_secrets),
+            contacted_non_loopback: Some(contacted_non_loopback),
             default_timeout,
         };
         execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx)
@@ -434,6 +688,7 @@ fn execute_plan(
                             duration_ms: 0,
                             summary: format!("skipped: {}", skipped.reason),
                             stderr_excerpt: None,
+                            artifacts: Vec::new(),
                         },
                         None,
                     ),
@@ -442,14 +697,16 @@ fn execute_plan(
         }
     }
 
-    // Phase 2 (`ServiceOrdered`): start ONLY required services, then run
-    // stateful/service-bound/serial probes strictly in declared order.
+    // Phase 2 (`ServiceOrdered`): start ONLY required non-skipped services,
+    // then run stateful/service-bound/browser probes on a single shared BrowserPool.
     let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
     if !plan.required_services.is_empty() {
         let required_set: BTreeSet<&str> =
             plan.required_services.iter().map(String::as_str).collect();
         for svc_spec in &manifest.services {
-            if !required_set.contains(svc_spec.name.as_str()) {
+            if !required_set.contains(svc_spec.name.as_str())
+                || skipped_services.contains(svc_spec.name.as_str())
+            {
                 continue;
             }
             let mut svc = match ManagedService::new(
@@ -468,12 +725,23 @@ fn execute_plan(
                         raw_probe_outputs,
                         service_logs_tail: tails,
                         startup_failure: Some((svc_spec.name.clone(), e.to_string())),
+                        browser_reports: Vec::new(),
                     };
                 }
             };
-            if let Err(err) = svc.start() {
+            let mut svc_secrets = Vec::new();
+            let start_res = svc.start_with_secrets(&mut svc_secrets);
+            if !svc_secrets.is_empty() {
+                let mut guard = shared_secrets.lock().unwrap_or_else(|e| e.into_inner());
+                for s in svc_secrets {
+                    if !guard.contains(&s) {
+                        guard.push(s);
+                    }
+                }
+            }
+            if let Err(err) = start_res {
                 let mut tails = collect_service_tails(&mut services);
-                let this_tail = svc.log_tail(4096);
+                let this_tail = svc.log_tail(16_384);
                 if !this_tail.is_empty() {
                     tails.insert(svc_spec.name.clone(), this_tail);
                 }
@@ -483,6 +751,7 @@ fn execute_plan(
                     raw_probe_outputs,
                     service_logs_tail: tails,
                     startup_failure: Some((svc_spec.name.clone(), err)),
+                    browser_reports: Vec::new(),
                 };
             }
             services.insert(svc_spec.name.clone(), svc);
@@ -490,13 +759,22 @@ fn execute_plan(
     }
 
     let mut cookie_jars = BTreeMap::new();
+    let mut browser_pool = BrowserPool::new(scratch_dir.to_path_buf(), active_browser_settings());
+    let mut browser_reports = Vec::new();
     {
         let mut ctx = ProbeContext {
             workspace_root,
             scratch_dir,
+            run_id,
             vars,
             services: &mut services,
+            skipped_services,
             cookie_jars: &mut cookie_jars,
+            browser_profiles: &browser_profiles,
+            browser_pool: Some(&mut browser_pool),
+            browser_reports: Some(&mut browser_reports),
+            extra_secrets: Some(shared_secrets),
+            contacted_non_loopback: Some(contacted_non_loopback),
             default_timeout,
         };
         for &idx in &plan.phase2_ordered {
@@ -506,6 +784,7 @@ fn execute_plan(
             );
         }
     }
+    drop(browser_pool);
 
     let tails = collect_service_tails(&mut services);
     let (probe_receipts, raw_probe_outputs) = collect_probe_outputs(receipts_by_idx);
@@ -514,6 +793,7 @@ fn execute_plan(
         raw_probe_outputs,
         service_logs_tail: tails,
         startup_failure: None,
+        browser_reports,
     }
 }
 
@@ -521,6 +801,7 @@ fn persist_probe_logs(
     workspace_root: &Path,
     receipt: &EvidenceReceipt,
     raw_probe_outputs: &BTreeMap<String, (String, String)>,
+    extra_secrets: &[String],
 ) {
     let run_rel = Path::new(crate::evidence::EVIDENCE_DIR_REL)
         .join("runs")
@@ -571,7 +852,13 @@ fn persist_probe_logs(
                     .unwrap_or(""),
             ),
         };
-        let _ = crate::feedback::save_probe_log(&run_dir, &probe.id, &stdout, stderr);
+        let _ = crate::feedback::save_probe_log_with_secrets(
+            &run_dir,
+            &probe.id,
+            &stdout,
+            stderr,
+            extra_secrets,
+        );
     }
 }
 
@@ -581,12 +868,39 @@ fn collect_service_tails(
     let mut tails = BTreeMap::new();
     for (name, svc) in services.iter_mut() {
         svc.stop();
-        let tail = svc.log_tail(4096);
+        // Read 16 KiB here so secret scrubbing runs BEFORE final 4 KiB clamping (C3).
+        let tail = svc.log_tail(16_384);
         if !tail.is_empty() {
             tails.insert(name.clone(), tail);
         }
     }
     tails
+}
+
+fn sanitize_target_url_hint(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let s = parsed.to_string();
+        if s.ends_with('/') && parsed.path() == "/" {
+            return s.trim_end_matches('/').to_string();
+        }
+        return s;
+    }
+    raw.to_string()
+}
+
+fn tail_utf8_max_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }
 
 const RISK_OPTIONS: [(&str, &str); 4] = [

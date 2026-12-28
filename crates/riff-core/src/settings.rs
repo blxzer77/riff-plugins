@@ -7,6 +7,7 @@
 //! distinguishable from "set to the default".
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -686,6 +687,174 @@ impl ReviewSettings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(default)]
+pub struct BrowserSettings {
+    /// Additional non-loopback hostnames (or `host:port`) explicitly trusted on
+    /// this machine for `browser_dom`/`browser_sweep`/`browser_flow` targets.
+    /// Never read from workspace files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Allow mutating `browser_flow` probes against allowlisted non-loopback hosts.
+    /// Defaults to `false` (loopback-only for mutating flows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_remote_flows: Option<bool>,
+    /// Maximum concurrent browser tabs per sweep (clamped `1..=6`, default `min(4, cpus)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_tabs: Option<usize>,
+    /// Default viewport width in CSS pixels (clamped `320..=3840`, default `1440`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_width: Option<u32>,
+    /// Default viewport height in CSS pixels (clamped `240..=2160`, default `900`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_height: Option<u32>,
+}
+
+impl BrowserSettings {
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        self.allowed_hosts
+            .as_ref()
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn allow_remote_flows(&self) -> bool {
+        self.allow_remote_flows.unwrap_or(false)
+    }
+
+    pub fn max_parallel_tabs(&self) -> usize {
+        let default_tabs = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2)
+            .min(4);
+        self.max_parallel_tabs.unwrap_or(default_tabs).clamp(1, 6)
+    }
+
+    pub fn viewport_width(&self) -> u32 {
+        self.viewport_width.unwrap_or(1440).clamp(320, 3840)
+    }
+
+    pub fn viewport_height(&self) -> u32 {
+        self.viewport_height.unwrap_or(900).clamp(240, 2160)
+    }
+
+    /// Returns `true` if `host` (and optional effective `port`) matches an entry
+    /// in `allowed_hosts`. Entries are parsed structurally into normalized host
+    /// (`IpAddr` or ASCII domain) + optional explicit port so IPv6 addresses
+    /// like `[2001:db8::1:443]` can never alias `[2001:db8::1]` on port `443`.
+    pub fn is_host_allowed(&self, host: &str, port: Option<u16>) -> bool {
+        let Some(target_host) = normalize_host_literal(host) else {
+            return false;
+        };
+        self.allowed_hosts().iter().any(|entry| {
+            let Some((allowed_host, allowed_port)) = parse_allowed_host_entry(entry) else {
+                return false;
+            };
+            allowed_host == target_host
+                && match allowed_port {
+                    Some(p) => port == Some(p),
+                    None => true,
+                }
+        })
+    }
+
+    /// Returns deduplicated normalized hostnames/IP literals (without port or
+    /// brackets) safe to embed in Chrome `--host-resolver-rules` `EXCLUDE` clauses.
+    pub fn normalized_resolver_hosts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in self.allowed_hosts() {
+            if let Some((host, _)) = parse_allowed_host_entry(&entry) {
+                let literal = match host {
+                    NormalizedHost::Ip(ip) => ip.to_string(),
+                    NormalizedHost::Domain(d) => d,
+                };
+                if !out.contains(&literal) {
+                    out.push(literal);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedHost {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+fn normalize_host_literal(raw: &str) -> Option<NormalizedHost> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Some(NormalizedHost::Ip(ip));
+    }
+    let lower = unbracketed.to_ascii_lowercase();
+    if lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        && !lower.contains("..")
+    {
+        return Some(NormalizedHost::Domain(lower));
+    }
+    None
+}
+
+/// Parses an `allowedHosts` entry into `(NormalizedHost, Option<u16>)`.
+/// Supports:
+/// - `staging.example.internal` / `staging.example.internal:8443`
+/// - `10.144.0.3` / `10.144.0.3:8080`
+/// - `[2001:db8::1]` / `[2001:db8::1]:8443` / bare `2001:db8::1`
+///
+/// Rejects malformed or ambiguous entries (e.g. invalid ports or control chars).
+fn parse_allowed_host_entry(raw: &str) -> Option<(NormalizedHost, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr_part, after_bracket) = rest.split_once(']')?;
+        let ip: IpAddr = addr_part.parse().ok()?;
+        if !ip.is_ipv6() {
+            return None;
+        }
+        if after_bracket.is_empty() {
+            return Some((NormalizedHost::Ip(ip), None));
+        }
+        let port_str = after_bracket.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        return (port > 0).then_some((NormalizedHost::Ip(ip), Some(port)));
+    }
+    // Unbracketed IPv6 literal (has >= 2 colons): no port permitted without brackets.
+    if trimmed.bytes().filter(|&b| b == b':').count() >= 2 {
+        let ip: IpAddr = trimmed.parse().ok()?;
+        return Some((NormalizedHost::Ip(ip), None));
+    }
+    if let Some((host_part, port_str)) = trimmed.rsplit_once(':') {
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let host = normalize_host_literal(host_part)?;
+        return Some((host, Some(port)));
+    }
+    let host = normalize_host_literal(trimmed)?;
+    Some((host, None))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default)]
 pub struct VerifySettings {
     /// Pass `--no-sandbox` when spawning headless Chrome for `browser_dom`
     /// probes (only for unprivileged container/root dev hosts; off by default).
@@ -703,6 +872,10 @@ pub struct VerifySettings {
     /// Optional risk-gated independent review settings (default `mode = "off"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewSettings>,
+    /// Optional host-level browser verification settings (remote host allowlist,
+    /// tab concurrency cap, default viewport).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserSettings>,
 }
 
 impl VerifySettings {
@@ -724,6 +897,9 @@ impl VerifySettings {
     }
     pub fn review(&self) -> ReviewSettings {
         self.review.clone().unwrap_or_default()
+    }
+    pub fn browser(&self) -> BrowserSettings {
+        self.browser.clone().unwrap_or_default()
     }
 }
 
@@ -955,5 +1131,64 @@ mod tests {
 
         let bad = serde_json::from_str::<Config>(r#"{"telemetry": {"unknownField": 1}}"#);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn browser_settings_defaults_clamping_allowlist_and_deny_unknown_fields() {
+        let default_browser = VerifySettings::default().browser();
+        assert!(default_browser.allowed_hosts().is_empty());
+        assert!(!default_browser.allow_remote_flows());
+        assert!((1..=6).contains(&default_browser.max_parallel_tabs()));
+        assert_eq!(default_browser.viewport_width(), 1440);
+        assert_eq!(default_browser.viewport_height(), 900);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "verify": {
+                    "browser": {
+                        "allowedHosts": ["staging.example.internal", "10.144.0.3:8080"],
+                        "allowRemoteFlows": true,
+                        "maxParallelTabs": 12,
+                        "viewportWidth": 1920,
+                        "viewportHeight": 1080
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let b = cfg.verify.as_ref().unwrap().browser();
+        assert!(b.is_host_allowed("staging.example.internal", Some(443)));
+        assert!(b.is_host_allowed("10.144.0.3", Some(8080)));
+        assert!(!b.is_host_allowed("10.144.0.3", Some(9090)));
+        assert!(!b.is_host_allowed("evil.example.com", Some(443)));
+        assert!(b.allow_remote_flows());
+        assert_eq!(b.max_parallel_tabs(), 6);
+        assert_eq!(b.viewport_width(), 1920);
+        assert_eq!(b.viewport_height(), 1080);
+
+        let bad = serde_json::from_str::<Config>(r#"{"verify": {"browser": {"bogusKey": 1}}}"#);
+        assert!(bad.is_err());
+
+        // IPv6 structured comparison: `[2001:db8::1:443]` must NEVER match `[2001:db8::1]` on port 443,
+        // and `[2001:db8::2]:8443` must match only port 8443.
+        let ipv6_cfg = BrowserSettings {
+            allowed_hosts: Some(vec![
+                "[2001:db8::1:443]".into(),
+                "[2001:db8::2]:8443".into(),
+                "2001:db8::3".into(),
+            ]),
+            ..Default::default()
+        };
+        assert!(ipv6_cfg.is_host_allowed("2001:db8::1:443", Some(443)));
+        assert!(ipv6_cfg.is_host_allowed("[2001:db8::1:443]", Some(8080)));
+        assert!(!ipv6_cfg.is_host_allowed("2001:db8::1", Some(443)));
+        assert!(!ipv6_cfg.is_host_allowed("[2001:db8::1]", Some(443)));
+        assert!(ipv6_cfg.is_host_allowed("[2001:db8::2]", Some(8443)));
+        assert!(!ipv6_cfg.is_host_allowed("[2001:db8::2]", Some(443)));
+        assert!(ipv6_cfg.is_host_allowed("2001:db8::0:3", Some(443)));
+        let resolver_hosts = ipv6_cfg.normalized_resolver_hosts();
+        assert!(resolver_hosts.contains(&"2001:db8::1:443".to_string()));
+        assert!(resolver_hosts.contains(&"2001:db8::2".to_string()));
+        assert!(resolver_hosts.contains(&"2001:db8::3".to_string()));
     }
 }
