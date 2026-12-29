@@ -81,15 +81,16 @@ jobs:
           import json, pathlib, sys
           cargo_ver = sys.argv[1]
           errors = []
-          plugin_names = set()
+          claude_plugin_names = set()
           for p in sorted(pathlib.Path("plugins").glob("*/source.json")):
               data = json.loads(p.read_text(encoding="utf-8"))
-              plugin_names.add(data["name"])
+              if "claude_code" in data:
+                  claude_plugin_names.add(data["name"])
               if data.get("version") != cargo_ver:
                   errors.append(f"{p} is at {data.get('version')}, Cargo.toml at {cargo_ver}")
           mkt = json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
           for entry in mkt.get("plugins", []):
-              if entry.get("name") in plugin_names and entry.get("version") != cargo_ver:
+              if entry.get("name") in claude_plugin_names and entry.get("version") != cargo_ver:
                   errors.append(
                       f".claude-plugin/marketplace.json `{entry['name']}` is at {entry.get('version')}, Cargo.toml at {cargo_ver}"
                   )
@@ -98,6 +99,7 @@ jobs:
                   print(f"::error::{e}", file=sys.stderr)
               sys.exit(1)
           PY
+          python3 scripts/build-kettu-plugin.py --check
 
           prerelease=false
           if [[ "$version" == *-* ]]; then prerelease=true; fi

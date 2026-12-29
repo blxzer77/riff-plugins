@@ -1,0 +1,119 @@
+format: 2
+name: Refactor & Schema Evolution
+short_name: Refactor
+description: Pin existing behavior and legacy data snapshots first, execute module restructuring or expand-contract schema migration incrementally, verify idempotency and compatibility in a fresh session, and audit module boundaries.
+when: Use when splitting monorepo packages/modules, breaking dependency cycles, refactoring public interfaces, or evolving live database/file schemas and state machines.
+limits:
+  send_back: 3
+  max_rounds: 12
+  max_minutes: 180
+locales:
+  zh-CN:
+    name: 模块重构与数据安全演进
+    short_name: 重构演进
+    description: 先用特征测试与存量数据快照锁定现有行为，渐进完成模块边界拆分或数据库/持久化格式兼容迁移（含二次重跑幂等校验），再经独立兼容性验收与架构审查闭环。
+    when: 适用于 Monorepo 拆包、解耦循环依赖、重构跨模块接口、数据库字段回填/改名/迁移或并发状态机改造。
+    steps:
+      pin: 边界设计与基线锁定
+      execute: 渐进重构与迁移实现
+      verify: 独立兼容与幂等验收
+      review: 只读架构与边界审查
+    prefixes:
+      pin: 01 基线锁定
+      execute: 02 渐进实施
+      verify: 03 兼容验收
+      review: 04 边界审查
+    branches:
+      pin:
+        Baseline pinned: 基线与契约已锁定
+        Unsafe without decision: 存在不兼容分叉待确认
+      verify:
+        Verified compatible: 兼容性与幂等验收通过
+        Compatibility or invariant gap: 发现兼容或幂等缺陷打回
+      review:
+        Approved: 架构审查通过
+        Changes needed: 边界或兼容问题打回
+steps:
+  - id: pin
+    name: Map consumers and pin baseline behavior
+    prefix: 01 Pin baseline
+    mode: auto
+    prompt: |
+      Map every caller and non-symbol consumer (wire serializers, SQL queries, config/env keys, route tables, templates) before restructuring:
+      - Sketch clean module or expand-contract schema boundaries (`designing-modules`, `evolving-data-schemas`) and write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`, always including `".riff/**"` in `allowed_globs`, setting `forbid_test_skips = true` and `forbid_assertion_reduction = true`, placing any decision log in `.riff/decisions.tsv`, and never creating `.agents/` or `AGENTS.md`). Include `[[criteria]]` mapped to `.riff/verify.toml` probe IDs only when `.riff/verify.toml` exists; otherwise omit `[[criteria]]` and record acceptance commands in your handoff note. Lock syntax via `riff contract task-lock`.
+      - Add characterization tests (or populated legacy data snapshot tests for migrations) that pass on today's code and will catch behavioral or backfill regressions.
+      - Pause with `waiting_for_user` only if breaking an external public contract is unavoidable and unapproved; if truly blocked, choose `Unsafe without decision`.
+    branches:
+      - label: Baseline pinned
+        to: execute
+      - label: Unsafe without decision
+        end: dropped
+    options:
+      role: architect
+      tools:
+        mcp: [riff]
+        skills: [designing-modules, evolving-data-schemas, framing-acceptance-contracts, writing-tests]
+
+  - id: execute
+    name: Execute incremental refactor or migration
+    prefix: 02 Execute
+    mode: auto
+    prompt: |
+      Carry out the refactor or schema evolution in small green steps (and resolve every finding if sent back):
+      - Subtract dead shims and switch all in-repo callers in the same change while preserving external compatibility windows where required; never create untracked `.agents/`, `AGENTS.md`, or root `decisions.tsv` files.
+      - For data/schema changes, verify against copies of populated legacy rows (never empty tables alone) and ensure re-running the migration is idempotent.
+      - For concurrent protocols, leases, or retry state machines, check invariants mechanically (`checking-invariants`).
+      - After your VERY LAST file edit (making zero edits afterward), run build, lint, test suite, `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` exists, and `contract_check` (`riff contract check`) SECOND without weakening any pinned baseline test.
+    next: verify
+    options:
+      role: builder
+      tools:
+        mcp: [riff]
+        skills: [designing-modules, evolving-data-schemas, checking-invariants, writing-typescript]
+
+  - id: verify
+    name: Verify compatibility, persistence, and invariants
+    prefix: 03 Verify compat
+    mode: auto
+    prompt: |
+      Independently verify behavioral preservation and migration safety without modifying product code or creating `.agents/` files:
+      - Run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` is configured, then `contract_check` (`riff contract check`) SECOND, plus real entry-point / headless browser checks on throwaway copies of populated legacy data.
+      - For migrations, run the migration twice on a fresh copy of populated legacy data, read migrated rows back across a real service restart, and confirm checked-in fixtures stayed byte-for-byte untouched.
+      - Stop all temporary processes and clean up scratch copies.
+      Send back `Compatibility or invariant gap` with exact commands and outputs if any caller, migration rerun, or edge case fails.
+    branches:
+      - label: Verified compatible
+        to: review
+      - label: Compatibility or invariant gap
+        to: execute
+        limit: 3
+    options:
+      role: verifier
+      tools:
+        mcp: [riff]
+        skills: [verifying-changes, evolving-data-schemas]
+
+  - id: review
+    name: Read-only module boundary and rollout audit
+    prefix: 04 Architecture audit
+    mode: auto
+    output: document
+    prompt: |
+      Audit the restructured modules or schema migration strictly read-only:
+      - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, lock/contention hazards, or partial-rollout traps.
+      - Confirm every pinned characterization test remained intact and unweakened, and confirm `git status` has no out-of-scope edits, leftover scratch files, or untracked agent meta-files.
+      - Note whether an ADR update (`writing-adrs`) is warranted if an accepted architectural decision was superseded.
+      Return `Changes needed` on any verified boundary, data-safety, or compatibility defect; return `Approved` with a concise migration/refactor verification summary when clean.
+    branches:
+      - label: Approved
+        end: done
+      - label: Changes needed
+        to: execute
+        limit: 2
+    options:
+      role: reviewer
+      permission: read-only
+      review_of: [pin, execute, verify]
+      tools:
+        mcp: [riff]
+        skills: [reviewing-code, designing-modules, evolving-data-schemas]

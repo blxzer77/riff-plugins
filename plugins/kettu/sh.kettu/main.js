@@ -1,0 +1,1654 @@
+// @ts-check
+/// <reference types="@kettuai/plugin-api" />
+
+// Riff Engineering Suite — Kettu sandbox script.
+// Runs with zero Node.js, DOM, import, or eval dependencies.
+// Registers all listeners synchronously at top level so 0.5s hooks answer immediately.
+
+const PROTECTED_BRANCHES = new Set(['main', 'master'])
+const FORCE_PUSH_LONG_FLAGS = new Set([
+  '--force',
+  '--force-with-lease',
+  '--force-if-includes',
+  '--mirror',
+])
+const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--exec-path',
+])
+const PUSH_LONG_OPTS_WITH_VALUE = new Set([
+  '--repo',
+  '--receive-pack',
+  '--exec',
+  '--push-option',
+])
+const COMMIT_LONG_OPTS_WITH_VALUE = new Set([
+  '--message',
+  '--file',
+  '--reuse-message',
+  '--reedit-message',
+  '--fixup',
+  '--squash',
+  '--author',
+  '--date',
+  '--cleanup',
+  '--template',
+  '--pathspec-from-file',
+])
+const SUDO_OPTS_WITH_VALUE = new Set([
+  '-C',
+  '-D',
+  '-g',
+  '-h',
+  '-p',
+  '-R',
+  '-r',
+  '-T',
+  '-t',
+  '-U',
+  '-u',
+  '--user',
+  '--group',
+  '--chdir',
+  '--chroot',
+  '--host',
+  '--prompt',
+  '--role',
+  '--type',
+  '--other-user',
+  '--command-timeout',
+  '--close-from',
+])
+const ENV_OPTS_WITH_VALUE = new Set([
+  '-u',
+  '-C',
+  '-P',
+  '-S',
+  '--unset',
+  '--chdir',
+  '--alt-path',
+  '--split-string',
+])
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'])
+const SHELL_CLAUSE_KEYWORDS = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'while',
+  'until',
+  'do',
+  'done',
+  '{',
+  '}',
+  '!',
+  'coproc',
+])
+const MAX_RECEIPT_BYTES = 2 * 1024 * 1024
+const READ_CHUNK_BYTES = 262144
+
+/**
+ * Pick localized text based on the caller's locale.
+ * @param {string | undefined} locale
+ * @param {string} zh
+ * @param {string} en
+ */
+function t(locale, zh, en) {
+  return typeof locale === 'string' && locale.toLowerCase().startsWith('zh') ? zh : en
+}
+
+/**
+ * Normalize a ref or branch name (`refs/heads/main` -> `main`), returning null for non-branch refs.
+ * @param {string | null | undefined} ref
+ * @returns {string | null}
+ */
+function normalizeRefToBranch(ref) {
+  if (!ref || typeof ref !== 'string') return null
+  const trimmed = ref.trim()
+  if (!trimmed || trimmed === 'HEAD' || trimmed === '@') return null
+  if (trimmed.startsWith('refs/tags/') || trimmed.startsWith('refs/remotes/') || trimmed.startsWith('refs/notes/')) {
+    return null
+  }
+  if (trimmed.startsWith('refs/heads/')) return trimmed.slice('refs/heads/'.length)
+  if (trimmed.startsWith('refs/')) return trimmed
+  return trimmed
+}
+
+/**
+ * Fold backslash-newline line continuations outside single-quoted strings (`'...'` and `$'...'`).
+ *
+ * @param {string} input
+ * @returns {string}
+ */
+function foldLineContinuations(input) {
+  let out = ''
+  let inSingle = false
+  let inAnsiSingle = false
+  let inDouble = false
+  let inComment = false
+  let atWordStart = true
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (inComment) {
+      out += ch
+      if (ch === '\n') {
+        inComment = false
+        atWordStart = true
+      }
+      continue
+    }
+    if (inSingle) {
+      out += ch
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inAnsiSingle) {
+      out += ch
+      if (ch === '\\' && i + 1 < input.length) {
+        out += input[i + 1]
+        i += 1
+        continue
+      }
+      if (ch === "'") inAnsiSingle = false
+      continue
+    }
+    if (!inDouble && atWordStart && ch === '#') {
+      inComment = true
+      out += ch
+      continue
+    }
+    if (!inDouble && ch === '$' && input[i + 1] === "'") {
+      out += "$'"
+      inAnsiSingle = true
+      atWordStart = false
+      i += 1
+      continue
+    }
+    if (!inDouble && ch === "'") {
+      out += ch
+      inSingle = true
+      atWordStart = false
+      continue
+    }
+    if (ch === '"') {
+      out += ch
+      inDouble = !inDouble
+      atWordStart = false
+      continue
+    }
+    if (ch === '\\') {
+      if (input[i + 1] === '\n') {
+        i += 1
+        continue
+      }
+      if (input[i + 1] === '\r' && input[i + 2] === '\n') {
+        i += 2
+        continue
+      }
+      if (i + 1 < input.length) {
+        out += ch + input[i + 1]
+        atWordStart = false
+        i += 1
+        continue
+      }
+    }
+    out += ch
+    if (!inDouble && (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')')) {
+      atWordStart = true
+    } else {
+      atWordStart = false
+    }
+  }
+  return out
+}
+
+/**
+ * Recursively tokenize a shell command segment up to `stopChar` (`null`, `')'`, or `` '`' ``),
+ * stripping comments and IO redirections and extracting nested `$(...)`, `` `...` ``, and `(...)`
+ * subshells in execution order.
+ *
+ * @param {string} src
+ * @param {number} startIdx
+ * @param {null | ')' | '`'} stopChar
+ * @returns {{ commands: string[][], nextIdx: number }}
+ */
+function parseShellSegment(src, startIdx, stopChar) {
+  /** @type {string[][]} */
+  const commands = []
+  /** @type {string[]} */
+  let current = []
+  let token = ''
+  let inToken = false
+  /** @type {null | "'" | "$'" | '"'} */
+  let quote = null
+
+  const flushToken = () => {
+    if (inToken) {
+      current.push(token)
+      token = ''
+      inToken = false
+    }
+  }
+  const flushCommand = () => {
+    flushToken()
+    if (current.length > 0) {
+      commands.push(current)
+      current = []
+    }
+  }
+
+  /**
+   * Consume one redirection target word starting at `idx`, extracting any embedded
+   * command substitutions into `commands` without pushing the target path into `current`.
+   * @param {number} idx
+   * @returns {number}
+   */
+  const consumeRedirectionTarget = (idx) => {
+    let j = idx
+    while (j < src.length && (src[j] === ' ' || src[j] === '\t')) j += 1
+    /** @type {null | "'" | "$'" | '"'} */
+    let rq = null
+    while (j < src.length) {
+      const c = src[j]
+      if (rq === "'") {
+        if (c === "'") rq = null
+        j += 1
+        continue
+      }
+      if (rq === "$'") {
+        if (c === '\\' && j + 1 < src.length) {
+          j += 2
+          continue
+        }
+        if (c === "'") rq = null
+        j += 1
+        continue
+      }
+      if (rq === '"') {
+        if (c === '\\' && j + 1 < src.length) {
+          j += 2
+          continue
+        }
+        if (c === '"') {
+          rq = null
+          j += 1
+          continue
+        }
+        if (c === '$' && src[j + 1] === '(') {
+          const sub = parseShellSegment(src, j + 2, ')')
+          for (const cmd of sub.commands) commands.push(cmd)
+          j = sub.nextIdx
+          continue
+        }
+        if (c === '`') {
+          const sub = parseShellSegment(src, j + 1, '`')
+          for (const cmd of sub.commands) commands.push(cmd)
+          j = sub.nextIdx
+          continue
+        }
+        j += 1
+        continue
+      }
+
+      if (stopChar !== null && c === stopChar) break
+      if (
+        c === ' ' ||
+        c === '\t' ||
+        c === '\r' ||
+        c === '\n' ||
+        c === ';' ||
+        c === '&' ||
+        c === '|' ||
+        c === '(' ||
+        c === ')' ||
+        c === '>' ||
+        c === '<'
+      ) {
+        break
+      }
+      if (c === '\\' && j + 1 < src.length) {
+        j += 2
+        continue
+      }
+      if (c === '$' && src[j + 1] === "'") {
+        rq = "$'"
+        j += 2
+        continue
+      }
+      if (c === '$' && src[j + 1] === '"') {
+        rq = '"'
+        j += 2
+        continue
+      }
+      if (c === "'" || c === '"') {
+        rq = c
+        j += 1
+        continue
+      }
+      if (c === '$' && src[j + 1] === '(') {
+        const sub = parseShellSegment(src, j + 2, ')')
+        for (const cmd of sub.commands) commands.push(cmd)
+        j = sub.nextIdx
+        continue
+      }
+      if (c === '`') {
+        const sub = parseShellSegment(src, j + 1, '`')
+        for (const cmd of sub.commands) commands.push(cmd)
+        j = sub.nextIdx
+        continue
+      }
+      j += 1
+    }
+    return j
+  }
+
+  let i = startIdx
+  while (i < src.length) {
+    const ch = src[i]
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        token += ch
+      }
+      i += 1
+      continue
+    }
+
+    if (quote === "$'") {
+      if (ch === '\\' && i + 1 < src.length) {
+        const esc = src[i + 1]
+        if (esc === 'n') token += '\n'
+        else if (esc === 't') token += '\t'
+        else if (esc === 'r') token += '\r'
+        else token += esc
+        i += 2
+        continue
+      }
+      if (ch === "'") {
+        quote = null
+      } else {
+        token += ch
+      }
+      i += 1
+      continue
+    }
+
+    if (quote === '"') {
+      if (stopChar === '`' && ch === '\\' && src[i + 1] === '`') {
+        token += '`'
+        i += 2
+        continue
+      }
+      if (ch === '\\' && i + 1 < src.length) {
+        const next = src[i + 1]
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          token += next
+        } else {
+          token += ch + next
+        }
+        i += 2
+        continue
+      }
+      if (ch === '"') {
+        quote = null
+        i += 1
+        continue
+      }
+      if (ch === '$' && src[i + 1] === '(') {
+        const sub = parseShellSegment(src, i + 2, ')')
+        for (const cmd of sub.commands) commands.push(cmd)
+        token += '__SUB__'
+        i = sub.nextIdx
+        continue
+      }
+      if (ch === '`') {
+        const sub = parseShellSegment(src, i + 1, '`')
+        for (const cmd of sub.commands) commands.push(cmd)
+        token += '__SUB__'
+        i = sub.nextIdx
+        continue
+      }
+      token += ch
+      i += 1
+      continue
+    }
+
+    // Unquoted context
+    if (stopChar !== null && ch === stopChar) {
+      flushCommand()
+      return { commands, nextIdx: i + 1 }
+    }
+
+    if (!inToken && ch === '#') {
+      while (i < src.length && src[i] !== '\n') i += 1
+      continue
+    }
+
+    if (ch === '\\' && i + 1 < src.length) {
+      if (stopChar === '`' && (src[i + 1] === '`' || src[i + 1] === '$' || src[i + 1] === '\\')) {
+        i += 1
+        continue
+      }
+      inToken = true
+      token += src[i + 1]
+      i += 2
+      continue
+    }
+
+    if (ch === '$' && src[i + 1] === "'") {
+      inToken = true
+      quote = "$'"
+      i += 2
+      continue
+    }
+    if (ch === '$' && src[i + 1] === '"') {
+      inToken = true
+      quote = '"'
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      inToken = true
+      quote = ch
+      i += 1
+      continue
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      flushToken()
+      i += 1
+      continue
+    }
+
+    if (ch === ';' || ch === '\n') {
+      flushCommand()
+      i += 1
+      continue
+    }
+
+    if (ch === '$' && src[i + 1] === '(') {
+      inToken = true
+      const sub = parseShellSegment(src, i + 2, ')')
+      for (const cmd of sub.commands) commands.push(cmd)
+      token += '__SUB__'
+      i = sub.nextIdx
+      continue
+    }
+
+    if (ch === '`') {
+      inToken = true
+      const sub = parseShellSegment(src, i + 1, '`')
+      for (const cmd of sub.commands) commands.push(cmd)
+      token += '__SUB__'
+      i = sub.nextIdx
+      continue
+    }
+
+    if (ch === '(') {
+      flushCommand()
+      const sub = parseShellSegment(src, i + 1, ')')
+      for (const cmd of sub.commands) commands.push(cmd)
+      i = sub.nextIdx
+      continue
+    }
+    if (ch === ')') {
+      flushCommand()
+      i += 1
+      continue
+    }
+    if (!inToken && (ch === '{' || ch === '}')) {
+      const nxt = src[i + 1]
+      if (nxt === undefined || nxt === ' ' || nxt === '\t' || nxt === '\r' || nxt === '\n' || nxt === ';' || nxt === '&' || nxt === '|' || nxt === ')') {
+        flushCommand()
+        i += 1
+        continue
+      }
+    }
+
+    // IO redirections: `&>` / `&>>` (stdout+stderr) and `[fd]>...` / `[fd]<...`
+    if (ch === '&' && src[i + 1] === '>') {
+      flushToken()
+      const opLen = src[i + 2] === '>' ? 3 : 2
+      i = consumeRedirectionTarget(i + opLen)
+      continue
+    }
+    if (ch === '>' || ch === '<') {
+      if (inToken && /^\d+$/.test(token)) {
+        token = ''
+        inToken = false
+      } else {
+        flushToken()
+      }
+      let opLen = 1
+      const next = src[i + 1]
+      if (ch === '>' && (next === '>' || next === '&' || next === '|')) {
+        opLen = 2
+      } else if (ch === '<' && (next === '<' || next === '&' || next === '>')) {
+        opLen = src[i + 2] === '<' || src[i + 2] === '-' ? 3 : 2
+      }
+      i = consumeRedirectionTarget(i + opLen)
+      continue
+    }
+
+    if ((ch === '&' && src[i + 1] === '&') || (ch === '|' && src[i + 1] === '|') || (ch === '|' && src[i + 1] === '&')) {
+      flushCommand()
+      i += 2
+      continue
+    }
+    if (ch === '|' || ch === '&') {
+      flushCommand()
+      i += 1
+      continue
+    }
+
+    inToken = true
+    token += ch
+    i += 1
+  }
+
+  flushCommand()
+  return { commands, nextIdx: i }
+}
+
+/**
+ * Tokenize a raw shell command string into ordered argv arrays.
+ * @param {string} input
+ * @returns {string[][]}
+ */
+function tokenizeShellCommands(input) {
+  const folded = foldLineContinuations(input)
+  return parseShellSegment(folded, 0, null).commands
+}
+
+/**
+ * Resolve a git push refspec (`HEAD:main`, `refs/heads/main`, `main`, `HEAD`, `@`, `HEAD:`)
+ * to its target remote branch name, using `activeBranch` when the target refers to HEAD.
+ *
+ * @param {string} refspec
+ * @param {string | null} activeBranch
+ * @returns {string | null}
+ */
+function extractPushTargetBranch(refspec, activeBranch) {
+  const cleaned = refspec.startsWith('+') ? refspec.slice(1) : refspec
+  if (!cleaned) return null
+  const colonIdx = cleaned.indexOf(':')
+  if (colonIdx < 0) {
+    if (cleaned === 'HEAD' || cleaned === '@') return activeBranch
+    return normalizeRefToBranch(cleaned)
+  }
+  const src = cleaned.slice(0, colonIdx)
+  const dst = cleaned.slice(colonIdx + 1)
+  if (!dst) {
+    if (!src || src === 'HEAD' || src === '@') return activeBranch
+    return normalizeRefToBranch(src)
+  }
+  if (dst === 'HEAD' || dst === '@') return activeBranch
+  return normalizeRefToBranch(dst)
+}
+
+/**
+ * Update tracked `state.branch` when a command runs `git checkout` or `git switch`.
+ *
+ * @param {string} sub
+ * @param {string[]} rest
+ * @param {{ branch: string | null }} state
+ */
+function updateTrackedBranchFromGit(sub, rest, state) {
+  if (sub === 'switch') {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]
+      if (arg === '--') break
+      if (arg === '-d' || arg === '--detach') {
+        state.branch = null
+        return
+      }
+      if (arg === '-c' || arg === '-C' || arg === '--create' || arg === '--force-create') {
+        state.branch = normalizeRefToBranch(rest[i + 1])
+        return
+      }
+      if (arg.startsWith('-')) continue
+      if (arg !== '-') state.branch = normalizeRefToBranch(arg)
+      return
+    }
+    return
+  }
+
+  if (sub === 'checkout') {
+    if (rest.includes('--')) {
+      const dashIdx = rest.indexOf('--')
+      const beforeDash = rest.slice(0, dashIdx)
+      if (beforeDash.length === 0) return
+    }
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]
+      if (arg === '--') return
+      if (arg === '--detach') {
+        state.branch = null
+        return
+      }
+      if (arg === '-b' || arg === '-B' || arg === '--orphan') {
+        state.branch = normalizeRefToBranch(rest[i + 1])
+        return
+      }
+      if (arg.startsWith('-')) continue
+      if (arg !== '-') state.branch = normalizeRefToBranch(arg)
+      return
+    }
+  }
+}
+
+/**
+ * Return the basename of a command binary (`'/usr/bin/git'` -> `'git'`).
+ * @param {string} bin
+ * @returns {string}
+ */
+function baseCommandName(bin) {
+  const slash = bin.lastIndexOf('/')
+  return slash >= 0 ? bin.slice(slash + 1) : bin
+}
+
+/**
+ * Inspect one parsed argv command (unwrapping env/sudo/shell wrappers and tracking active branch).
+ *
+ * @param {string[]} argv
+ * @param {{ branch: string | null }} state
+ * @param {number} depth
+ * @returns {string | null}
+ */
+function checkSingleArgv(argv, state, depth) {
+  if (depth > 6) return null
+  let idx = 0
+
+  // Peel leading `VAR=val` assignments and command wrappers (`env`, `command`, `sudo`, `nohup`, `nice`, `stdbuf`, `timeout`).
+  while (idx < argv.length) {
+    const head = argv[idx]
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+      idx += 1
+      continue
+    }
+    const base = baseCommandName(head)
+    if (SHELL_CLAUSE_KEYWORDS.has(head)) {
+      idx += 1
+      continue
+    }
+    if (base === 'builtin') {
+      idx += 1
+      if (argv[idx] === '--') idx += 1
+      continue
+    }
+    if (base === 'exec') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        if (opt === '-a') {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      continue
+    }
+    if (base === 'command') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        idx += 1
+        if (opt === '--') break
+        // `command -v git` / `command -V git` only queries PATH and never executes git.
+        if (/^-[A-Za-z]*[vV]/.test(opt)) return null
+      }
+      continue
+    }
+    if (base === 'env') {
+      idx += 1
+      while (idx < argv.length) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+          idx += 1
+          continue
+        }
+        if (!opt.startsWith('-')) break
+        const eq = opt.indexOf('=')
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt
+        if (optName === '-S' || optName === '--split-string') {
+          const splitCmd = eq >= 0 ? opt.slice(eq + 1) : argv[idx + 1]
+          if (splitCmd) {
+            const inner = inspectShellWithState(splitCmd, state, depth + 1)
+            if (inner) return inner
+          }
+          idx += eq >= 0 ? 1 : 2
+          continue
+        }
+        if (opt.startsWith('-S') && opt.length > 2) {
+          const inner = inspectShellWithState(opt.slice(2), state, depth + 1)
+          if (inner) return inner
+          idx += 1
+          continue
+        }
+        if (eq < 0 && ENV_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      continue
+    }
+    if (base === 'sudo') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        const eq = opt.indexOf('=')
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt
+        if (eq < 0 && SUDO_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      continue
+    }
+    if (base === 'nohup' || base === 'time') {
+      idx += 1
+      continue
+    }
+    if (base === 'nice') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        if (opt === '-n' || opt === '--adjustment') {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      continue
+    }
+    if (base === 'stdbuf') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        if (opt === '-i' || opt === '-o' || opt === '-e' || opt === '--input' || opt === '--output' || opt === '--error') {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      continue
+    }
+    if (base === 'timeout') {
+      idx += 1
+      while (idx < argv.length && argv[idx].startsWith('-')) {
+        const opt = argv[idx]
+        if (opt === '--') {
+          idx += 1
+          break
+        }
+        if (opt === '-k' || opt === '-s' || opt === '--kill-after' || opt === '--signal') {
+          idx += 2
+          continue
+        }
+        idx += 1
+      }
+      if (idx < argv.length) idx += 1 // skip duration argument
+      continue
+    }
+    break
+  }
+
+  if (idx >= argv.length) return null
+  const bin = argv[idx]
+  const base = baseCommandName(bin)
+
+  // Recurse into `eval ...` and `sh`/`bash`/`zsh` `-c <script>`.
+  if (base === 'eval') {
+    const script = argv.slice(idx + 1).join(' ')
+    return inspectShellWithState(script, state, depth + 1)
+  }
+  if (SHELL_NAMES.has(base)) {
+    let j = idx + 1
+    let hasCommandFlag = false
+    while (j < argv.length) {
+      const opt = argv[j]
+      if (opt === '--') {
+        j += 1
+        break
+      }
+      if (opt === '--command') {
+        hasCommandFlag = true
+        j += 1
+        break
+      }
+      if (opt.startsWith('--command=')) {
+        return inspectShellWithState(opt.slice('--command='.length), state, depth + 1)
+      }
+      if (opt === '-o' || opt === '+o') {
+        j += 2
+        continue
+      }
+      if ((opt.startsWith('-') || opt.startsWith('+')) && !opt.startsWith('--') && opt.length > 1) {
+        if (opt.slice(1).includes('c')) {
+          hasCommandFlag = true
+          j += 1
+          break
+        }
+        j += 1
+        continue
+      }
+      if (opt.startsWith('--')) {
+        j += 1
+        continue
+      }
+      break
+    }
+    if (hasCommandFlag && j < argv.length) {
+      return inspectShellWithState(argv[j], state, depth + 1)
+    }
+    return null
+  }
+
+  if (base !== 'git') return null
+  idx += 1
+
+  /** @type {string[]} */
+  const configuredPushSpecs = []
+  let configuredMirror = false
+
+  // Advance past global `git` flags (`-C dir`, `-c k=v`, `--no-pager`, etc.) to find the subcommand.
+  while (idx < argv.length) {
+    const arg = argv[idx]
+    if (arg === '--') return null
+    if (!arg.startsWith('-')) break
+
+    let cfgPair = null
+    if (arg === '-c' && idx + 1 < argv.length) {
+      cfgPair = argv[idx + 1]
+      idx += 2
+    } else if (arg.startsWith('-c') && arg.length > 2 && !arg.startsWith('--')) {
+      cfgPair = arg.slice(2)
+      idx += 1
+    } else {
+      const eq = arg.indexOf('=')
+      const flagName = eq >= 0 ? arg.slice(0, eq) : arg
+      if (eq < 0 && GIT_GLOBAL_OPTS_WITH_VALUE.has(flagName)) {
+        idx += 2
+      } else {
+        idx += 1
+      }
+    }
+
+    if (cfgPair) {
+      const eqIdx = cfgPair.indexOf('=')
+      if (eqIdx > 0) {
+        const cfgKey = cfgPair.slice(0, eqIdx).trim().toLowerCase()
+        const cfgVal = cfgPair.slice(eqIdx + 1).trim()
+        if (/^remote\.[^=]+\.push$/.test(cfgKey) && cfgVal) {
+          configuredPushSpecs.push(cfgVal)
+        } else if (cfgKey === 'push.default' && cfgVal.toLowerCase() === 'mirror') {
+          configuredMirror = true
+        }
+      }
+    }
+  }
+
+  if (idx >= argv.length) return null
+  const sub = argv[idx]
+  const rest = argv.slice(idx + 1)
+
+  if (sub === 'checkout' || sub === 'switch') {
+    updateTrackedBranchFromGit(sub, rest, state)
+    return null
+  }
+
+  if (sub === 'commit' || sub === 'merge' || sub === 'cherry-pick' || sub === 'am' || sub === 'rebase') {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]
+      if (arg === '--') break
+      if (arg === '--no-verify') {
+        return `Riff safety guard: '${ bin } ${ sub } --no-verify' is blocked (never bypass verification hooks).`
+      }
+      if (sub === 'commit') {
+        if (arg.startsWith('--')) {
+          const eq = arg.indexOf('=')
+          const flagName = eq >= 0 ? arg.slice(0, eq) : arg
+          if (eq < 0 && COMMIT_LONG_OPTS_WITH_VALUE.has(flagName)) i += 1
+          continue
+        }
+        if (arg.startsWith('-') && arg.length >= 2) {
+          for (let k = 1; k < arg.length; k += 1) {
+            const ch = arg[k]
+            if (ch === 'n') {
+              return `Riff safety guard: '${ bin } commit ${ arg }' is blocked (never bypass verification hooks with -n/--no-verify).`
+            }
+            if (ch === 'm' || ch === 'c' || ch === 'C' || ch === 'F' || ch === 't') {
+              if (k === arg.length - 1) i += 1
+              break
+            }
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  if (sub !== 'push') return null
+
+  if (configuredMirror) {
+    return "Riff safety guard: 'git -c push.default=mirror push' is blocked."
+  }
+
+  /** @type {string[]} */
+  const positionals = []
+  let afterDoubleDash = false
+  let hasDeleteFlag = false
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i]
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && arg.startsWith('--')) {
+      const eqPos = arg.indexOf('=')
+      const flagName = eqPos >= 0 ? arg.slice(0, eqPos) : arg
+      if (FORCE_PUSH_LONG_FLAGS.has(flagName)) {
+        return `Riff safety guard: force push ('${ arg }') is blocked.`
+      }
+      if (flagName === '--no-verify') {
+        return "Riff safety guard: 'git push --no-verify' is blocked (never bypass pre-push hooks)."
+      }
+      if (flagName === '--all' || flagName === '--branches') {
+        return `Riff safety guard: 'git push ${ flagName }' is blocked because it may push protected branches main/master; push an explicit feature branch instead.`
+      }
+      if (flagName === '--delete') {
+        hasDeleteFlag = true
+      }
+      if (eqPos < 0 && PUSH_LONG_OPTS_WITH_VALUE.has(flagName)) {
+        i += 1
+      }
+      continue
+    }
+    if (!afterDoubleDash && arg.startsWith('-') && arg.length >= 2) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k]
+        if (ch === 'f') {
+          return `Riff safety guard: force push ('${ arg }') is blocked.`
+        }
+        if (ch === 'd') {
+          hasDeleteFlag = true
+          continue
+        }
+        if (ch === 'o') {
+          if (k === arg.length - 1) i += 1
+          break
+        }
+      }
+      continue
+    }
+    positionals.push(arg)
+  }
+
+  // Positionals of `git push`: `[<repository> [<refspec>...]]`
+  const explicitSpecs = positionals.length >= 2 ? positionals.slice(1) : []
+  const allSpecs = configuredPushSpecs.concat(explicitSpecs)
+
+  if (allSpecs.length === 0) {
+    if (state.branch && PROTECTED_BRANCHES.has(state.branch)) {
+      return `Riff safety guard: direct push while checked out on protected branch '${ state.branch }' is blocked; switch to and push a feature branch instead.`
+    }
+    return null
+  }
+
+  for (const spec of allSpecs) {
+    if (spec.startsWith('+')) {
+      return `Riff safety guard: force-push refspec ('${ spec }') is blocked.`
+    }
+    const colonIdx = spec.indexOf(':')
+    const isColonDelete = colonIdx === 0 && spec.length > 1
+    const branch = extractPushTargetBranch(spec, state.branch)
+    if (branch && PROTECTED_BRANCHES.has(branch)) {
+      return hasDeleteFlag || isColonDelete
+        ? `Riff safety guard: deleting protected branch '${ branch }' is blocked.`
+        : `Riff safety guard: direct push to protected branch '${ branch }' is blocked; push a feature branch instead.`
+    }
+  }
+
+  return null
+}
+
+/**
+ * Inspect a shell command string while mutating `state.branch` across sequential commands.
+ *
+ * @param {string} command
+ * @param {{ branch: string | null }} state
+ * @param {number} depth
+ * @returns {string | null}
+ */
+function inspectShellWithState(command, state, depth) {
+  if (!command || typeof command !== 'string' || depth > 6) return null
+  const commands = tokenizeShellCommands(command)
+  for (const argv of commands) {
+    const denial = checkSingleArgv(argv, state, depth)
+    if (denial) return denial
+  }
+  return null
+}
+
+/**
+ * Check an entire command line for unsafe Git mutations.
+ * Exposed on `exports` for direct unit testing.
+ *
+ * @param {string | null | undefined} command
+ * @param {string | null | undefined} [sessionBranch]
+ * @returns {string | null}
+ */
+function inspectGitCommand(command, sessionBranch) {
+  if (!command || typeof command !== 'string') return null
+  const state = { branch: normalizeRefToBranch(sessionBranch) }
+  return inspectShellWithState(command, state, 0)
+}
+
+exports.inspectGitCommand = inspectGitCommand
+
+// Cache `protectDefaultBranch` synchronously for the 99.9% allow path, while awaiting
+// `protectSettingReady` ONLY when a cold-start invocation hits a denial candidate.
+let protectDefaultBranch = true
+let protectSettingLoaded = false
+const protectSettingReady = kettu
+  .call('settings.get', 'protectDefaultBranch')
+  .then((val) => {
+    if (typeof val === 'boolean') protectDefaultBranch = val
+    protectSettingLoaded = true
+  })
+  .catch(() => {
+    protectSettingLoaded = true
+  })
+
+kettu.on('settings.changed', ({ key, value }) => {
+  if (key === 'protectDefaultBranch' && typeof value === 'boolean') {
+    protectDefaultBranch = value
+    protectSettingLoaded = true
+  }
+})
+
+/**
+ * Evaluate a tool permission / pre-tool hook within the 0.5s budget.
+ * Normal allowed commands return synchronously with zero async IPC.
+ *
+ * @param {{ request?: { command?: string | null }, session?: { branch?: string | null } }} payload
+ */
+function evaluateGitGuardHook(payload) {
+  if (protectSettingLoaded && !protectDefaultBranch) return
+  const reason = inspectGitCommand(payload?.request?.command, payload?.session?.branch)
+  if (!reason) return
+  if (protectSettingLoaded) {
+    return protectDefaultBranch ? { deny: reason } : undefined
+  }
+  return protectSettingReady.then(() => (protectDefaultBranch ? { deny: reason } : undefined))
+}
+
+kettu.on('session.permissionRequested', (payload) => evaluateGitGuardHook(payload))
+kettu.on('session.beforeTool', (payload) => evaluateGitGuardHook(payload))
+
+/**
+ * Resolve the active session worktree or project target for `files.*`, `git.*`, and `process.run`.
+ * Prefers `session` when present so session worktrees show their own `.riff/` state.
+ *
+ * @param {import('@kettuai/plugin-api').ViewContext | undefined} context
+ * @returns {{ place: { session: string } | { project: string }, label: string } | null}
+ */
+function resolveTargetPlace(context) {
+  const sessionId = context?.session?.id
+  const projectName = context?.project?.projectName || context?.session?.projectName || null
+  if (sessionId) {
+    return {
+      place: { session: sessionId },
+      label: projectName || context?.session?.title || sessionId,
+    }
+  }
+  const projectKey = context?.project?.projectKey
+  if (projectKey) {
+    return {
+      place: { project: projectKey },
+      label: projectName || projectKey,
+    }
+  }
+  return null
+}
+
+/**
+ * Paginate `files.read` up to `maxBytes` so large `latest.json` receipts (> 256 KiB)
+ * are read in full instead of failing `JSON.parse` on chunk truncation.
+ *
+ * @param {{ session: string } | { project: string }} place
+ * @param {string} relPath
+ * @param {number} [maxBytes]
+ * @returns {Promise<{ exists: boolean, text: string | null, truncated: boolean, error: string | null }>}
+ */
+async function readFilePaginated(place, relPath, maxBytes = MAX_RECEIPT_BYTES) {
+  const target = Object.assign({}, place, { path: relPath })
+  const stat = await kettu.call('files.stat', target).catch(() => null)
+  if (!stat || stat.kind !== 'file') {
+    return { exists: false, text: null, truncated: false, error: null }
+  }
+  if (typeof stat.size === 'number' && stat.size > maxBytes) {
+    return {
+      exists: true,
+      text: null,
+      truncated: true,
+      error: `file size ${ stat.size } bytes exceeds ${ maxBytes } byte panel limit`,
+    }
+  }
+
+  let offset = 0
+  let out = ''
+  let truncated = false
+  while (offset < maxBytes) {
+    const remaining = maxBytes - offset
+    const chunkLen = remaining < READ_CHUNK_BYTES ? remaining : READ_CHUNK_BYTES
+    const part = await kettu
+      .call('files.read', Object.assign({}, target, { offset, length: chunkLen }))
+      .catch((err) => ({ __err: String(err?.message || err) }))
+    if (!part || typeof part !== 'object') {
+      return { exists: true, text: null, truncated: false, error: 'empty read response' }
+    }
+    if ('__err' in part) {
+      return { exists: true, text: null, truncated: false, error: part.__err }
+    }
+    if (typeof part.text === 'string') {
+      out += part.text
+    }
+    const nextOffset = typeof part.nextOffset === 'number' ? part.nextOffset : null
+    if (nextOffset === null || nextOffset <= offset) {
+      break
+    }
+    offset = nextOffset
+    if (offset >= maxBytes) {
+      truncated = true
+      break
+    }
+  }
+
+  return { exists: true, text: out, truncated, error: null }
+}
+
+/**
+ * Classify a `ProbeReceipt` into `'SKIP' | 'BLOCKED' | 'PASS' | 'FAIL'`.
+ *
+ * @param {Record<string, any> | null | undefined} p
+ * @returns {'SKIP' | 'BLOCKED' | 'PASS' | 'FAIL'}
+ */
+function classifyProbeStatus(p) {
+  if (!p || typeof p !== 'object') return 'FAIL'
+  if (p.skipped === true) return 'SKIP'
+  if (p.blocked === true) return 'BLOCKED'
+  if (typeof p.passed === 'boolean') return p.passed ? 'PASS' : 'FAIL'
+  const raw = String(p.status || p.verdict || '').toUpperCase()
+  if (raw === 'SKIP' || raw === 'SKIPPED') return 'SKIP'
+  if (raw === 'BLOCKED') return 'BLOCKED'
+  if (raw === 'PASS' || raw === 'PASSED') return 'PASS'
+  return 'FAIL'
+}
+
+/**
+ * Strip `ws-sha256:` / `sha256:` prefix from workspace digests before display truncation.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function formatShortDigest(raw) {
+  if (!raw) return ''
+  return String(raw).replace(/^(?:ws-)?sha256:/i, '').slice(0, 16)
+}
+
+/**
+ * Resolve configured `riff` binary name or path.
+ * @returns {Promise<string>}
+ */
+async function resolveRiffBin() {
+  const val = await kettu.call('settings.get', 'riffBin').catch(() => null)
+  return typeof val === 'string' && val.trim() ? val.trim() : 'riff'
+}
+
+/**
+ * Render the `verify` session side-pane detail view.
+ *
+ * @param {import('@kettuai/plugin-api').ViewRequest} req
+ * @returns {Promise<import('@kettuai/plugin-api').DetailViewData>}
+ */
+async function buildVerifyPane(req) {
+  const locale = req.locale
+  const target = resolveTargetPlace(req.context)
+  if (!target) {
+    return {
+      title: t(locale, '未选择项目会话', 'No Project Session Selected'),
+      subtitle: t(
+        locale,
+        '请在某个项目会话中打开此侧边面板以查看 Riff 验证与浏览器巡检状态。',
+        'Open this side panel inside a project session to inspect Riff verification and browser audit status.',
+      ),
+      icon: 'info',
+    }
+  }
+
+  const [gitStatus, verifyFile, contractFile, taskContractFile, latestFile] = await Promise.all([
+    kettu.call('git.status', target.place).catch(() => null),
+    readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES),
+    readFilePaginated(target.place, '.riff/contract.toml', READ_CHUNK_BYTES),
+    readFilePaginated(target.place, '.riff/task-contract.toml', READ_CHUNK_BYTES),
+    readFilePaginated(target.place, '.riff/evidence/latest.json', MAX_RECEIPT_BYTES),
+  ])
+
+  const branch = gitStatus?.branch || (gitStatus?.detached ? 'detached' : 'unknown')
+  const dirtyCount = gitStatus?.changes?.files ?? 0
+  const hasContract = contractFile.exists || taskContractFile.exists
+
+  /** @type {import('@kettuai/plugin-api').ViewBadge[]} */
+  const badges = [{ text: branch, tone: 'neutral' }]
+  if (dirtyCount > 0) {
+    badges.push({
+      text: t(locale, `${ dirtyCount } 个未提交变更`, `${ dirtyCount } changed`),
+      tone: 'warning',
+    })
+  }
+  if (hasContract) {
+    badges.push({
+      text: taskContractFile.exists
+        ? t(locale, '任务契约生效', 'Task contract')
+        : t(locale, '基线契约生效', 'Contract active'),
+      tone: 'info',
+    })
+  }
+
+  if (!verifyFile.exists) {
+    badges.unshift({
+      text: t(locale, '未初始化', 'No verify.toml'),
+      tone: 'neutral',
+    })
+    const contractLabel =
+      contractFile.exists && taskContractFile.exists
+        ? '.riff/contract.toml + .riff/task-contract.toml'
+        : taskContractFile.exists
+          ? '.riff/task-contract.toml'
+          : contractFile.exists
+            ? '.riff/contract.toml'
+            : t(locale, '无', 'None')
+    return {
+      scope: [target.label],
+      title: t(locale, '尚未配置 .riff/verify.toml', 'No .riff/verify.toml Found'),
+      subtitle: t(
+        locale,
+        '当前仓库还未接入确定性验证清单。可在会话中运行“接入与修复端到端验证基建”工作流或执行 riff verify init。',
+        'This repository does not have a .riff/verify.toml manifest yet. Run the Bootstrap Verification Harness workflow or `riff verify init`.',
+      ),
+      icon: 'info',
+      badges,
+      fields: [
+        { label: t(locale, '分支', 'Branch'), value: branch, mono: true },
+        {
+          label: t(locale, '验收契约', 'Contract'),
+          value: contractLabel,
+          mono: hasContract,
+        },
+      ],
+    }
+  }
+
+  /** @type {import('@kettuai/plugin-api').ViewAction[]} */
+  const defaultActions = [
+    {
+      id: 'run-fast',
+      label: t(locale, '运行增量验证', 'Run Verify'),
+      icon: 'play',
+      primary: true,
+    },
+    {
+      id: 'run-full',
+      label: t(locale, '全量浏览器巡检 (--full)', 'Full Audit (--full)'),
+      icon: 'globe',
+    },
+    {
+      id: 'check-status',
+      label: t(locale, '检查门禁状态', 'Check Gate Status'),
+      icon: 'reload',
+    },
+  ]
+
+  if (latestFile.exists && (latestFile.error || latestFile.truncated || !latestFile.text)) {
+    badges.unshift({ text: t(locale, '回执异常', 'Receipt error'), tone: 'danger' })
+    const detail = latestFile.error || (latestFile.truncated ? 'latest.json exceeds 2 MiB limit' : 'empty file')
+    return {
+      scope: [target.label],
+      title: t(locale, '无法读取 .riff/evidence/latest.json', 'Cannot Read .riff/evidence/latest.json'),
+      subtitle: detail,
+      icon: 'alert',
+      badges,
+      fields: [{ label: t(locale, '分支', 'Branch'), value: branch, mono: true }],
+      actions: defaultActions,
+    }
+  }
+
+  /** @type {any} */
+  let receipt = null
+  let parseErr = null
+  if (latestFile.exists && latestFile.text) {
+    try {
+      receipt = JSON.parse(latestFile.text)
+    } catch (err) {
+      parseErr = String(/** @type {any} */ (err)?.message || err)
+    }
+  }
+
+  if (parseErr) {
+    badges.unshift({ text: t(locale, '回执损坏', 'Corrupt JSON'), tone: 'danger' })
+    return {
+      scope: [target.label],
+      title: t(locale, '验证回执 JSON 解析失败', 'Corrupt .riff/evidence/latest.json'),
+      subtitle: parseErr,
+      icon: 'alert',
+      badges,
+      fields: [{ label: t(locale, '分支', 'Branch'), value: branch, mono: true }],
+      actions: defaultActions,
+    }
+  }
+
+  const verdict = typeof receipt?.verdict === 'string' ? receipt.verdict.toUpperCase() : null
+  if (verdict === 'PASS') {
+    badges.unshift({ text: 'PASS', tone: 'success' })
+  } else if (verdict) {
+    badges.unshift({ text: verdict, tone: 'danger' })
+  } else {
+    badges.unshift({ text: t(locale, '暂无回执', 'No receipt'), tone: 'warning' })
+  }
+
+  if (receipt?.externalTarget === true) {
+    badges.push({
+      text: t(locale, '外部 URL 巡检', 'External URL'),
+      tone: 'warning',
+    })
+  }
+
+  /** @type {{ label: string, value: string, mono?: boolean }[]} */
+  const fields = [{ label: t(locale, '分支', 'Branch'), value: branch, mono: true }]
+
+  let bodyMd = ''
+  if (receipt) {
+    /** @type {Record<string, any>[]} */
+    const probes = Array.isArray(receipt.probes) ? receipt.probes : []
+    let passed = 0
+    let failed = 0
+    let blocked = 0
+    let skipped = 0
+    for (const p of probes) {
+      const st = classifyProbeStatus(p)
+      if (st === 'PASS') passed += 1
+      else if (st === 'SKIP') skipped += 1
+      else if (st === 'BLOCKED') blocked += 1
+      else failed += 1
+    }
+
+    const durationMs = receipt.durationMs ?? receipt.duration_ms
+    const shortDigest = formatShortDigest(receipt.workspaceDigest ?? receipt.workspace_digest)
+    const runId = receipt.runId ?? receipt.run_id ?? ''
+    const targetUrlHint = receipt.targetUrlHint ?? receipt.target_url_hint ?? ''
+
+    /** @type {string[]} */
+    const countsExtra = []
+    if (failed > 0) countsExtra.push(`${ failed } failed`)
+    if (blocked > 0) countsExtra.push(`${ blocked } blocked`)
+    if (skipped > 0) countsExtra.push(`${ skipped } skipped`)
+    fields.push({
+      label: t(locale, '探针统计', 'Probes'),
+      value: `${ passed }/${ probes.length } passed${ countsExtra.length ? ` (${ countsExtra.join(', ') })` : '' }`,
+    })
+    if (typeof durationMs === 'number') {
+      fields.push({ label: t(locale, '耗时', 'Duration'), value: `${ durationMs } ms`, mono: true })
+    }
+    if (shortDigest) {
+      fields.push({ label: 'Digest', value: shortDigest, mono: true })
+    }
+    if (targetUrlHint) {
+      fields.push({ label: 'Target URL', value: String(targetUrlHint), mono: true })
+    }
+    if (runId) {
+      fields.push({ label: 'Run ID', value: String(runId), mono: true })
+    }
+
+    /** @type {unknown[]} */
+    const contractViolations = Array.isArray(receipt.contractViolations) ? receipt.contractViolations : []
+    /** @type {unknown[]} */
+    const unmetCriteria = Array.isArray(receipt.unmetCriteria) ? receipt.unmetCriteria : []
+    /** @type {any[]} */
+    const weakeningFindings = Array.isArray(receipt.weakeningFindings) ? receipt.weakeningFindings : []
+
+    if (contractViolations.length > 0) {
+      bodyMd += `### ${ t(locale, '契约违规 (Contract Violations)', 'Contract Violations') }\n\n${ contractViolations
+        .slice(0, 20)
+        .map((v) => `- ${ String(v) }`)
+        .join('\n') }\n\n`
+    }
+    if (unmetCriteria.length > 0) {
+      bodyMd += `### ${ t(locale, '未满足验收条件 (Unmet Criteria)', 'Unmet Criteria') }\n\n${ unmetCriteria
+        .slice(0, 20)
+        .map((c) => `- ${ String(c) }`)
+        .join('\n') }\n\n`
+    }
+    if (weakeningFindings.length > 0) {
+      bodyMd += `### ${ t(locale, '测试反削弱告警 (Test Weakening)', 'Test Weakening Findings') }\n\n${ weakeningFindings
+        .slice(0, 20)
+        .map((w) => {
+          if (w && typeof w === 'object') {
+            return `- \`${ w.file || 'file' }\` (${ w.kind || 'weakening' }): ${ w.detail || '' }`
+          }
+          return `- ${ String(w) }`
+        })
+        .join('\n') }\n\n`
+    }
+
+    if (probes.length > 0) {
+      const lines = probes.slice(0, 40).map((p) => {
+        const id = p?.id || 'probe'
+        const kind = p?.kind ? ` (\`${ p.kind }\`)` : ''
+        const st = classifyProbeStatus(p)
+        const rawNote = st === 'SKIP' && p?.skipReason ? p.skipReason : p?.summary
+        const summary = rawNote ? ` — ${ String(rawNote).replace(/\r?\n/g, ' ').slice(0, 140) }` : ''
+        return `- **${ st }** \`${ id }\`${ kind }${ summary }`
+      })
+      bodyMd += `### ${ t(locale, '最近一次探针结果', 'Latest Probe Results') }\n\n${ lines.join('\n') }\n`
+    }
+
+    if (runId && /^[A-Za-z0-9._-]+$/.test(String(runId))) {
+      const browserReport = await readFilePaginated(
+        target.place,
+        `.riff/evidence/runs/${ runId }/browser-report.md`,
+        READ_CHUNK_BYTES,
+      )
+      if (browserReport.exists && browserReport.text) {
+        bodyMd += `\n---\n\n${ browserReport.text.slice(0, 12000) }`
+      }
+    }
+  } else {
+    bodyMd = t(
+      locale,
+      '检测到 `.riff/verify.toml`，但尚未生成 `.riff/evidence/latest.json` 本地回执。点击下方按钮可直接运行验证。',
+      'Detected `.riff/verify.toml`, but no `.riff/evidence/latest.json` receipt exists yet. Click an action below to run verification.',
+    )
+  }
+
+  return {
+    scope: [target.label],
+    title: verdict
+      ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
+      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run'),
+    icon: verdict === 'PASS' ? 'check' : verdict ? 'alert' : 'play',
+    badges,
+    fields,
+    body: bodyMd.slice(0, 19500),
+    actions: defaultActions,
+  }
+}
+
+/**
+ * Render the `health` view shown on the plugin's page in Settings / Marketplace.
+ *
+ * @param {import('@kettuai/plugin-api').ViewRequest} req
+ * @returns {Promise<import('@kettuai/plugin-api').DetailViewData>}
+ */
+async function buildHealthPage(req) {
+  const locale = req.locale
+  const riffBin = await resolveRiffBin()
+  const verRes = await kettu
+    .call('process.run', { command: riffBin, args: ['--version'], timeoutMs: 10000 })
+    .catch((err) => ({ exitCode: null, stdout: '', stderr: String(err?.message || err), timedOut: false }))
+
+  if (verRes.exitCode !== 0) {
+    return {
+      title: t(locale, '未在本机找到 riff 可执行文件', 'Riff Binary Not Found on This Host'),
+      subtitle: t(
+        locale,
+        `尝试执行 "${ riffBin } --version" 失败。请将单文件静态二进制安装至 PATH（如 /usr/local/bin/riff 或 ~/.local/bin/riff），或在插件设置中填写绝对路径。`,
+        `Could not execute "${ riffBin } --version". Install the riff binary on PATH (e.g. /usr/local/bin/riff or ~/.local/bin/riff) or set its full path in plugin settings.`,
+      ),
+      icon: 'alert',
+      badges: [{ text: t(locale, '缺失 CLI', 'Missing CLI'), tone: 'danger' }],
+      fields: [
+        { label: 'Command', value: riffBin, mono: true },
+        { label: 'Detail', value: (verRes.stderr || verRes.stdout || 'spawn failed').trim().slice(0, 400), mono: true },
+      ],
+      actions: [{ id: 'refresh-health', label: t(locale, '重新检测', 'Re-check'), icon: 'reload', primary: true }],
+    }
+  }
+
+  const versionLine = verRes.stdout.trim() || 'riff'
+  const docRes = await kettu
+    .call('process.run', { command: riffBin, args: ['doctor'], timeoutMs: 15000 })
+    .catch((err) => ({ exitCode: 1, stdout: '', stderr: String(err?.message || err), timedOut: false }))
+
+  const ok = docRes.exitCode === 0
+  const doctorOutput = ((docRes.stdout || '') + (docRes.stderr ? `\n${ docRes.stderr }` : '')).trim()
+
+  return {
+    title: versionLine,
+    icon: ok ? 'check' : 'info',
+    badges: [
+      {
+        text: ok ? t(locale, '本机就绪', 'Ready') : t(locale, '有诊断提示', 'Needs attention'),
+        tone: ok ? 'success' : 'warning',
+      },
+      {
+        text: protectDefaultBranch
+          ? t(locale, '主干保护已开启', 'Branch guard ON')
+          : t(locale, '主干保护已关闭', 'Branch guard OFF'),
+        tone: protectDefaultBranch ? 'info' : 'neutral',
+      },
+    ],
+    fields: [
+      { label: 'Binary', value: riffBin, mono: true },
+      { label: 'Version', value: versionLine, mono: true },
+    ],
+    body: doctorOutput
+      ? `### \`riff doctor\`\n\n\`\`\`text\n${ doctorOutput.slice(0, 16000) }\n\`\`\``
+      : t(locale, '`riff doctor` 检查通过。', '`riff doctor` completed with no warnings.'),
+    actions: [{ id: 'refresh-health', label: t(locale, '重新运行诊断', 'Run Doctor Again'), icon: 'reload', primary: true }],
+  }
+}
+
+kettu.on('view.data', async (req) => {
+  if (req.view === 'verify') return buildVerifyPane(req)
+  if (req.view === 'health') return buildHealthPage(req)
+})
+
+kettu.on('view.action', async (req) => {
+  const locale = req.locale
+  if (req.view === 'health' && req.action === 'refresh-health') {
+    return { notice: t(locale, '已刷新本机诊断状态', 'Refreshed host diagnostics') }
+  }
+  if (req.view !== 'verify') return
+
+  const target = resolveTargetPlace(req.context)
+  if (!target) {
+    return { error: t(locale, '请先打开一个项目会话', 'Open a project session first') }
+  }
+
+  const riffBin = await resolveRiffBin()
+  /** @type {string[] | null} */
+  let args = null
+  if (req.action === 'run-fast') {
+    args = ['verify', 'run']
+  } else if (req.action === 'run-full') {
+    args = ['verify', 'run', '--full']
+  } else if (req.action === 'check-status') {
+    args = ['verify', 'status']
+  }
+  if (!args) {
+    return { error: `Unknown action: ${ req.action }` }
+  }
+
+  const runOpts = Object.assign({}, target.place, {
+    command: riffBin,
+    args,
+    timeoutMs: 110000,
+  })
+
+  const res = await kettu.call('process.run', runOpts).catch((err) => ({
+    exitCode: null,
+    timedOut: false,
+    stdout: '',
+    stderr: String(err?.message || err),
+  }))
+
+  await kettu.call('views.refresh', { view: 'verify' }).catch(() => {})
+
+  if (res.timedOut) {
+    return {
+      error: t(
+        locale,
+        '验证运行超过面板 110s 时限；请在会话中使用 /audit-web 或终端运行长耗时全量巡检。',
+        'Verification exceeded the 110s panel action limit; run `/audit-web` in the session for longer full-site audits.',
+      ),
+    }
+  }
+  if (res.exitCode !== 0) {
+    const tail = ((res.stderr || '') + '\n' + (res.stdout || '')).trim().slice(-240)
+    return {
+      error: tail || t(locale, `riff 退出码 ${ res.exitCode }`, `riff exited with code ${ res.exitCode }`),
+    }
+  }
+
+  const firstLine = (res.stdout || '').trim().split(/\r?\n/)[0] || 'OK'
+  return { notice: firstLine.slice(0, 160) }
+})
+
+kettu.on('action.run', (req) => {
+  if (req.action === 'open-verify') {
+    return { open: { view: 'verify' } }
+  }
+})

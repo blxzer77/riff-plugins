@@ -174,7 +174,7 @@ def check_version_alignment(sources: list[dict]) -> list[str]:
     errors: list[str] = []
     cargo_toml = REPO / "Cargo.toml"
     cargo_ver = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    source_names = {s["name"] for s in sources}
+    claude_source_names = {s["name"] for s in sources if "claude_code" in s}
     for src in sources:
         if src.get("version") != cargo_ver:
             errors.append(
@@ -185,7 +185,7 @@ def check_version_alignment(sources: list[dict]) -> list[str]:
         mkt = json.loads(mkt_path.read_text(encoding="utf-8"))
         for entry in mkt.get("plugins", []):
             name = entry.get("name")
-            if name in source_names and entry.get("version") != cargo_ver:
+            if name in claude_source_names and entry.get("version") != cargo_ver:
                 errors.append(
                     f".claude-plugin/marketplace.json plugin `{name}` version {entry.get('version')} != Cargo.toml {cargo_ver}"
                 )
