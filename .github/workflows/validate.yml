@@ -48,6 +48,11 @@ jobs:
       - name: Generated plugin manifests are current
         run: python scripts/gen-manifests.py --check
 
+      - name: Kettu plugin package and sandbox tests
+        run: |
+          python scripts/build-kettu-plugin.py
+          node --test plugins/kettu/test/plugin.test.mjs
+
       # Skips when pi is not installed; the types come from pi itself.
       - name: pi extension type-checks
         run: scripts/check-pi-extension.sh

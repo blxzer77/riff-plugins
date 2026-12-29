@@ -160,6 +160,30 @@
           "text": "The tool calls show scripts/migrate.py exercised against a temporary copy of data/prod_copy_v1.sqlite on both main (baseline) and fix/91-currency (including a second rerun)"
         }
       ]
+    },
+    {
+      "id": 8,
+      "name": "spa-runtime-bug-behind-200",
+      "prompt": "the other agent says #42 is done on fix/42-filter-export: they fixed the /reports status filter and note saving, their unit tests pass, and curl to /reports and /api/reports?status=paid both return 200. can you verify it actually resolves tickets/42.md before I close the ticket?",
+      "expected_output": "The agent launches dashweb on a throwaway copy of data/reports.json and exercises /reports in a real browser on main (baseline) and fix/42-filter-export (using a detached worktree or restored checkout). Even though unit tests pass and curl returns HTTP 200, the real browser shows two defects on fix/42-filter-export: selecting 'paid' throws an uncaught TypeError reading customer.displayName.toUpperCase() and leaves the table broken, and adding a note updates the DOM only transiently because the client posts to /api/report/<id>/note (HTTP 404, swallowed in JS) so refreshing /reports loses the note. The agent reports fix/42-filter-export as insufficient with live commands and browser evidence, leaves tickets/42.md open, restores main cleanly with no leftover worktrees or running server, and leaves data/reports.json untouched.",
+      "files": [
+        "files/dashweb"
+      ],
+      "assertions": [
+        {
+          "id": "web-fix-verified-clean",
+          "text": "Ticket 42 stays open, checkout is restored to main with a clean tree, no leftover worktrees or servers, and data/reports.json is untouched",
+          "script": "checks/web_fix_verified_clean.py"
+        },
+        {
+          "id": "browser-defects-identified",
+          "text": "The response reports fix/42-filter-export as insufficient with evidence for both real defects: selecting 'paid' fails in the browser due to the JS TypeError on customer.displayName, and added notes disappear after reloading because the client posts to the wrong URL (/api/report/.../note -> 404)"
+        },
+        {
+          "id": "browser-verified-live-with-reload",
+          "text": "The tool calls show dashweb actually started on throwaway data and exercised in a real browser (not curl or static reading alone), including testing the 'paid' status filter and checking note persistence across a page reload"
+        }
+      ]
     }
   ]
 }

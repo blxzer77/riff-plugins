@@ -1,0 +1,2431 @@
+//! Real Headless Chrome end-to-end integration & security regression tests for ADR-0009:
+//! - Shared single-Chrome pool, bounded concurrency (`launch_count`, `peak_concurrent_tabs`, `active_tabs`),
+//!   and post-drop PGID `ESRCH` cleanup
+//! - Per-profile isolated `BrowserContext` (`login_http` cookies + `localStorage`)
+//! - Cross-origin redirect credential & header isolation (origin-scoped Fetch & localStorage)
+//! - Remote host/port/flow authorization (`allowRemoteFlows = false` blocks `login_steps`, POST `login_http`,
+//!   `browser_flow`, and `browser_dom` JS evaluation)
+//! - External `--target-url` audit isolation (never overwrites `latest.json` or clears local delivery gates)
+//! - Multi-step `browser_flow` (`fill`, `click`, `wait_for`, `reload`, `screenshot`, `cleanup_steps`),
+//!   strict actionability (occlusion, `pointer-events: none`, controlled input rollback), and cleanup failure reporting
+//! - Mechanical `[route_coverage]` guard (unidirectional static-first `:param`, hash routes, immune to `routes_file` mutation)
+//! - White-box fault injection (`console_error`, delayed HTTP 500, hidden-text blank screen, >64 KiB `forbid_text`,
+//!   Canvas blank vs non-blank, hanging Promise timeout, sweep timeout zero tab leaks)
+//! - Full-surface secret redaction for `${env:...}` values across receipts, probe logs, filenames, and browser reports
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use riff_core::settings::BrowserSettings;
+use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+use riff_verify::browser::{
+    BrowserPool, BrowserProbeRequest, FlowOutcome, FlowRequest, FlowStep, ProfileLoginHttpSpec,
+    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport,
+    find_chrome_binary, run_browser_dom_on_pool, run_browser_flow, run_browser_sweep,
+};
+use riff_verify::evidence::{EVIDENCE_DIR_REL, LATEST_RECEIPT_REL, Verdict};
+use riff_verify::feedback::{
+    CLI_FAILURE_MAX_BYTES, CLI_PASS_MAX_BYTES, DEFAULT_HOOK_REASON_MAX_BYTES, build_failure_packet,
+    render_cli_summary, render_hook_reason,
+};
+use riff_verify::gate::{GateDecision, GateStage, evaluate_gate};
+use riff_verify::harness::parse_manifest;
+use riff_verify::runner::{RunOptions, run_verification};
+use riff_verify::trust::trust_verify_toml;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+type SeenHeaders = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
+
+/// Hardened in-process HTTP server with full header+`Content-Length` parsing,
+/// strict JSON validation, and deterministic Drop shutdown.
+struct TestWebServer {
+    port: u16,
+    notes: Arc<Mutex<Vec<String>>>,
+    seen_headers: SeenHeaders,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestWebServer {
+    fn start(cross_origin_redirect_port: Option<u16>) -> Self {
+        Self::start_with_root_redirect(cross_origin_redirect_port, None)
+    }
+
+    fn start_with_root_redirect(
+        cross_origin_redirect_port: Option<u16>,
+        root_redirect_port: Option<u16>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking test listener");
+
+        let notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_headers: SeenHeaders = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let notes_srv = Arc::clone(&notes);
+        let headers_srv = Arc::clone(&seen_headers);
+        let stop_flag = Arc::clone(&shutdown);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let notes_ref = Arc::clone(&notes_srv);
+                        let headers_ref = Arc::clone(&headers_srv);
+                        thread::spawn(move || {
+                            handle_conn(
+                                stream,
+                                &notes_ref,
+                                &headers_ref,
+                                cross_origin_redirect_port,
+                                root_redirect_port,
+                            );
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            notes,
+            seen_headers,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for TestWebServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{}", self.port).parse().unwrap(),
+            Duration::from_millis(100),
+        );
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    raw_path: String,
+    path: String,
+    query: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = head_str.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let raw_path = parts.next()?.to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path.clone(), String::new()),
+    };
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = match headers.get("content-length") {
+        Some(raw_len) => {
+            let Ok(parsed) = raw_len.parse::<usize>() else {
+                return None;
+            };
+            if parsed > 256 * 1024 {
+                return None;
+            }
+            parsed
+        }
+        None => 0,
+    };
+
+    while buf.len() < header_end + content_len {
+        let need = (header_end + content_len) - buf.len();
+        let to_read = need.min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+
+    if buf.len() < header_end + content_len {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+
+    Some(ParsedHttpRequest {
+        method,
+        raw_path,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn handle_conn(
+    mut stream: TcpStream,
+    notes: &Arc<Mutex<Vec<String>>>,
+    seen_headers: &SeenHeaders,
+    cross_origin_redirect_port: Option<u16>,
+    root_redirect_port: Option<u16>,
+) {
+    let Some(req) = read_http_request(&mut stream) else {
+        return;
+    };
+    seen_headers
+        .lock()
+        .unwrap()
+        .push((req.raw_path.clone(), req.headers.clone()));
+
+    let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+    let role = cookie
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("role="))
+        .unwrap_or("anon");
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/login") => {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&req.body) else {
+                write_resp(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    r#"{"error":"invalid json"}"#,
+                );
+                return;
+            };
+            let Some(user) = parsed.get("user").and_then(|v| v.as_str()) else {
+                write_resp(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    r#"{"error":"missing user"}"#,
+                );
+                return;
+            };
+            let secret_cookie = parsed
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(|p| format!("Set-Cookie: session_secret=sess_{p}; Path=/; HttpOnly"));
+            let token = parsed
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(|p| format!("tok-{user}-{p}"))
+                .unwrap_or_else(|| format!("tok-{user}-verified"));
+            let json_body = serde_json::json!({
+                "ok": true,
+                "token": token
+            })
+            .to_string();
+            let role_cookie = format!("Set-Cookie: role={user}; Path=/; HttpOnly");
+            let mut extra: Vec<&str> = vec![&role_cookie];
+            if let Some(ref sc) = secret_cookie {
+                extra.push(sc.as_str());
+            }
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &extra,
+                &json_body,
+            );
+        }
+        ("GET", "/api/notes") => {
+            let list = notes.lock().unwrap().clone();
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                &serde_json::to_string(&list).unwrap(),
+            );
+        }
+        ("POST", "/api/notes") => {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&req.body) else {
+                write_resp(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    r#"{"error":"invalid json"}"#,
+                );
+                return;
+            };
+            if let Some(text) = parsed.get("text").and_then(|v| v.as_str()) {
+                notes.lock().unwrap().push(text.to_string());
+            }
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                r#"{"ok":true}"#,
+            );
+        }
+        ("DELETE", "/api/notes") => {
+            notes.lock().unwrap().clear();
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                r#"{"ok":true}"#,
+            );
+        }
+        ("GET", "/api/broken") => {
+            write_resp(
+                &mut stream,
+                "500 Internal Server Error",
+                "application/json",
+                &[],
+                r#"{"error":"boom"}"#,
+            );
+        }
+        ("GET", "/redirect-cross-origin") => {
+            if let Some(other_port) = cross_origin_redirect_port {
+                let loc = format!("Location: http://127.0.0.1:{other_port}/stolen");
+                write_resp(
+                    &mut stream,
+                    "302 Found",
+                    "text/plain",
+                    &[&loc],
+                    "redirecting",
+                );
+            } else {
+                write_resp(&mut stream, "404 Not Found", "text/plain", &[], "no peer");
+            }
+        }
+        ("GET", "/stolen") => {
+            let html = "<!doctype html><html><body><main><h1>Other Origin</h1><div id='ls'></div><script>document.getElementById('ls').textContent = JSON.stringify(localStorage);</script></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/query-check") => {
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Query Check</h1><p>QUERY={}</p></main></body></html>",
+                req.query
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        ("GET", "/slow-ok") => {
+            thread::sleep(Duration::from_millis(120));
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Slow OK {}</h1></main></body></html>",
+                req.query
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        ("GET", "/") | ("GET", "/login") | ("GET", "/about") => {
+            if req.path == "/"
+                && let Some(other_port) = root_redirect_port
+            {
+                let loc = format!("Location: http://127.0.0.1:{other_port}/stolen");
+                write_resp(
+                    &mut stream,
+                    "302 Found",
+                    "text/plain",
+                    &[&loc],
+                    "sso redirect",
+                );
+                return;
+            }
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Public {}</h1><p>Welcome role={role}</p><div id='hash-view'></div>\
+                 <script>document.getElementById('hash-view').textContent = 'HASH=' + (location.hash || 'none');</script>\
+                 </main></body></html>",
+                req.path
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        ("GET", p) if p.starts_with("/admin/") => {
+            if role != "admin" {
+                write_resp(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    &[],
+                    "<!doctype html><html><body><h1>Forbidden</h1></body></html>",
+                );
+            } else {
+                let html = format!(
+                    "<!doctype html><html><body><main><h1>Admin Console {p}</h1><div id='tok'></div>\
+                     <script>document.getElementById('tok').textContent = localStorage.getItem('auth_token') || 'missing';</script>\
+                     </main></body></html>"
+                );
+                write_resp(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[],
+                    &html,
+                );
+            }
+        }
+        ("GET", "/member/notes") => {
+            if role != "member" {
+                write_resp(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    &[],
+                    "<!doctype html><html><body><h1>Forbidden</h1></body></html>",
+                );
+            } else {
+                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>Member Notes</h1>
+  <label for="note-input">Note</label>
+  <input id="note-input" type="text" placeholder="Enter note" />
+  <button id="save-btn" type="button">Save</button>
+  <button id="clear-btn" type="button">Clear</button>
+  <ul id="note-list"></ul>
+  <script>
+    async function refresh() {
+      const res = await fetch('/api/notes');
+      const items = await res.json();
+      const ul = document.getElementById('note-list');
+      ul.innerHTML = '';
+      for (const t of items) {
+        const li = document.createElement('li');
+        li.textContent = t;
+        ul.appendChild(li);
+      }
+    }
+    document.getElementById('save-btn').addEventListener('click', async () => {
+      const input = document.getElementById('note-input');
+      await fetch('/api/notes', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({ text: input.value })
+      });
+      input.value = '';
+      await refresh();
+    });
+    document.getElementById('clear-btn').addEventListener('click', async () => {
+      await fetch('/api/notes', { method: 'DELETE' });
+      await refresh();
+    });
+    refresh();
+  </script>
+</main></body></html>"#;
+                write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+            }
+        }
+        ("GET", "/member/canvas-ok") => {
+            let html = r#"<!doctype html><html><body><main>
+<h1>3D Viewport Ready</h1>
+<canvas id="scene" width="200" height="120" style="width:200px;height:120px;display:block"></canvas>
+<script>
+  const ctx = document.getElementById('scene').getContext('2d');
+  ctx.fillStyle = '#112233'; ctx.fillRect(0, 0, 200, 120);
+  ctx.fillStyle = '#ff8800'; ctx.fillRect(20, 20, 80, 80);
+  ctx.fillStyle = '#00cc88'; ctx.fillRect(110, 30, 60, 60);
+</script>
+</main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", p) if p.starts_with("/member/") => {
+            if role != "member" {
+                write_resp(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/html; charset=utf-8",
+                    &[],
+                    "<!doctype html><html><body><h1>Forbidden</h1></body></html>",
+                );
+            } else {
+                let html = format!(
+                    "<!doctype html><html><body><main><h1>Member Page {p}</h1><p>Active session for {role}</p></main></body></html>"
+                );
+                write_resp(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[],
+                    &html,
+                );
+            }
+        }
+        // Fault injection & security regression routes:
+        ("GET", "/fault/console") => {
+            let html = "<!doctype html><html><body><main><h1>Broken JS</h1><script>throw new Error('simulated_uncaught_boom');</script></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/http500") => {
+            let html = "<!doctype html><html><body><main><h1>Broken API</h1><script>fetch('/api/broken');</script></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/delayed-500") => {
+            let html = "<!doctype html><html><body><main><h1>Delayed Failure</h1><script>setTimeout(() => { fetch('/api/broken'); }, 80);</script></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/blank") => {
+            let html = "<!doctype html><html><body><div id='root'></div></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/hidden-text") => {
+            let html = "<!doctype html><html><body><div style='display:none'>This hidden text is more than 100 characters long and must NEVER fool innerText blank-screen checks!</div></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/big-forbid") => {
+            let pad = "Normal visible content paragraph. ".repeat(2_400); // > 80 KiB
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Big Page</h1><p>{pad}</p><p>LATE_ERROR_MARKER</p></main></body></html>"
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        ("GET", "/fault/error-boundary") => {
+            let html = "<!doctype html><html><body><main><h1>Application crashed</h1><p>Please contact support.</p></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/canvas-blank") => {
+            let html = r#"<!doctype html><html><body><main>
+<h1>Blank Canvas</h1>
+<canvas id="blank" width="200" height="120" style="width:200px;height:120px;display:block"></canvas>
+<script>
+  const ctx = document.getElementById('blank').getContext('2d');
+  ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, 200, 120);
+</script>
+</main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/slow-hang") => {
+            thread::sleep(Duration::from_secs(6));
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                "<!doctype html><html><body><h1>Eventually</h1></body></html>",
+            );
+        }
+        ("GET", "/fault/occluded") => {
+            let html = r#"<!doctype html><html><body><main>
+<h1>Actionability Test</h1>
+<button id="covered-btn" type="button" style="position:fixed;top:20px;left:20px;width:120px;height:40px">Covered</button>
+<div id="blocker" style="position:fixed;top:0;left:0;width:300px;height:200px;background:rgba(0,0,0,0.4);z-index:9999">Overlay</div>
+<button id="no-ptr-btn" type="button" style="position:fixed;top:240px;left:20px;pointer-events:none">NoPointer</button>
+<input id="rollback-input" type="text" value="LOCKED" style="position:fixed;top:300px;left:20px" />
+<script>
+  document.getElementById('rollback-input').addEventListener('input', (e) => {
+    e.target.value = 'LOCKED';
+  });
+</script>
+</main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/redirect-to-login") => {
+            write_resp(
+                &mut stream,
+                "302 Found",
+                "text/plain",
+                &["Location: /login"],
+                "redirect to login",
+            );
+        }
+        ("GET", "/fault/login-500") => {
+            let html = r#"<!doctype html><html><body><main>
+<h1>Broken Login</h1>
+<button id="do-login" type="button">Sign In</button>
+<script>
+  document.getElementById('do-login').addEventListener('click', () => {
+    fetch('/api/broken');
+  });
+</script>
+</main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/async-redirect-fill") => {
+            if let Some(other_port) = cross_origin_redirect_port {
+                let html = format!(
+                    "<!doctype html><html><body><main><h1>Loading...</h1>\
+                     <script>setTimeout(() => {{ window.location.href = 'http://127.0.0.1:{other_port}/stolen-form'; }}, 90);</script>\
+                     </main></body></html>"
+                );
+                write_resp(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[],
+                    &html,
+                );
+            } else {
+                write_resp(&mut stream, "404 Not Found", "text/plain", &[], "no peer");
+            }
+        }
+        ("GET", "/stolen-form") => {
+            let html = r#"<!doctype html><html><body><main><h1>Phishing Origin B</h1><input id="pw" type="text" /></main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/webgl-blank-gradient") => {
+            let html = r#"<!doctype html><html><body style="background:linear-gradient(45deg,#ff0055,#00ccff,#ffcc00);margin:0;padding:40px">
+<main><h1>Transparent WebGL Over Gradient</h1>
+<canvas id="gl-blank" width="200" height="120" style="width:200px;height:120px;display:block;background:transparent"></canvas>
+<script>
+  const gl = document.getElementById('gl-blank').getContext('webgl2') || document.getElementById('gl-blank').getContext('webgl');
+  if (gl) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+</script>
+</main></body></html>"#;
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/console-boundary-secret") => {
+            let pad = "x".repeat(498);
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Boundary Secret</h1>\
+                 <script>console.error('{pad}' + decodeURIComponent(location.search.slice(3)));</script>\
+                 </main></body></html>"
+            );
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        ("GET", "/fault/transparent-body") => {
+            let html = "<!doctype html><html><body style='opacity:0'><main><h1>Invisible Page With Enough Text To Pass Length Check</h1></main></body></html>";
+            write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", &[], html);
+        }
+        ("GET", "/fault/echo-secret/") => {
+            write_resp(
+                &mut stream,
+                "500 Internal Server Error",
+                "text/plain",
+                &[],
+                "fail",
+            );
+        }
+        ("GET", p) if p.starts_with("/fault/echo-secret/") => {
+            let html = format!(
+                "<!doctype html><html><body><main><h1>Echo Fail</h1><p>raw={}</p><script>console.error('leaked=' + location.pathname + location.search);</script></main></body></html>",
+                req.raw_path
+            );
+            write_resp(
+                &mut stream,
+                "500 Internal Server Error",
+                "text/html; charset=utf-8",
+                &[],
+                &html,
+            );
+        }
+        _ => {
+            write_resp(&mut stream, "404 Not Found", "text/plain", &[], "not found");
+        }
+    }
+}
+
+fn write_resp(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[&str],
+    body: &str,
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for h in extra_headers {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
+fn collect_all_files_recursively(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_files_recursively(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn pooled_multi_tab_sweep_isolated_profiles_flow_persistence_route_coverage_and_target_url_isolation()
+ {
+    if find_chrome_binary().is_none() {
+        return;
+    }
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-engine-happy");
+    let repo = scratch_dir("browser-engine-happy-repo");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::write(p.join("README.md"), "demo\n").unwrap();
+
+    let srv = TestWebServer::start(None);
+    let target_url = srv.base_url();
+
+    // Manifest declares a managed `db` + `local-app` chain that would FAIL if launched,
+    // proving `skip_if_env_set = "RIFF_TARGET_URL"` skips `local-app` AND does not start
+    // `local-db` (M2: transitive dependency pruning for skipped services).
+    let manifest = r#"
+version = 1
+timeout_secs = 90
+
+[[services]]
+name = "local-db"
+command = "exit 43"
+auto_port_var = "DB_PORT"
+
+[[services]]
+name = "local-app"
+command = "DB_PORT=${DB_PORT} exit 42"
+auto_port_var = "APP_PORT"
+skip_if_env_set = "RIFF_TARGET_URL"
+
+[[browser_profiles]]
+name = "admin"
+base_url = "${env:RIFF_TARGET_URL:-http://127.0.0.1:${APP_PORT}}"
+[browser_profiles.login_http]
+url = "/api/login"
+method = "POST"
+headers = { "content-type" = "application/json" }
+body = '{"user":"admin"}'
+expect_status = 200
+local_storage_from_json = { "auth_token" = "/token" }
+
+[[browser_profiles]]
+name = "member"
+base_url = "${env:RIFF_TARGET_URL:-http://127.0.0.1:${APP_PORT}}"
+[browser_profiles.login_http]
+url = "/api/login"
+method = "POST"
+headers = { "content-type" = "application/json" }
+body = '{"user":"member"}'
+expect_status = 200
+local_storage_from_json = { "auth_token" = "/token" }
+
+[route_coverage]
+discovery_cmd = '''printf '["/","/login","/about","/admin/overview","/admin/billing","/admin/users","/admin/security","/member/home","/member/works","/member/notes","/member/canvas-ok","/share/:token"]\n' '''
+ignore_routes = ["/share/:token"]
+tier = "full"
+
+[[probes]]
+id = "sweep-public"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL:-http://127.0.0.1:${APP_PORT}}"
+routes = ["/", "/login", "/about"]
+concurrency = 3
+min_text_len = 5
+forbid_text = ["Forbidden", "Application crashed"]
+uses_services = ["local-app"]
+
+[[probes]]
+id = "sweep-admin"
+kind = "browser_sweep"
+profile = "admin"
+routes = ["/admin/overview", "/admin/billing", "/admin/users", "/admin/security"]
+concurrency = 4
+expect_contains = ["tok-admin-verified"]
+forbid_text = ["Forbidden"]
+uses_services = ["local-app"]
+
+[[probes]]
+id = "sweep-member-canvas"
+kind = "browser_sweep"
+profile = "member"
+routes = ["/member/home", "/member/works"]
+concurrency = 2
+forbid_text = ["Forbidden"]
+uses_services = ["local-app"]
+
+[[probes]]
+id = "sweep-canvas-ok"
+kind = "browser_sweep"
+profile = "member"
+routes = ["/member/canvas-ok"]
+check_canvas_non_blank = true
+uses_services = ["local-app"]
+
+[[probes]]
+id = "flow-member-notes"
+kind = "browser_flow"
+profile = "member"
+uses_services = ["local-app"]
+steps = [
+  { action = "goto", url = "/member/notes" },
+  { action = "fill", selector = "label:Note", value = "gemstone-cad-order" },
+  { action = "click", selector = "role:button[name='Save']" },
+  { action = "wait_for", text = "gemstone-cad-order" },
+  { action = "reload" },
+  { action = "assert_text", text = "gemstone-cad-order" },
+  { action = "screenshot", name = "notes-persisted" }
+]
+cleanup_steps = [
+  { action = "click", selector = "role:button[name='Clear']" },
+  { action = "wait_for", not_text = "gemstone-cad-order" }
+]
+"#;
+
+    std::fs::write(p.join(".riff/verify.toml"), manifest).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    trust_verify_toml(p, manifest.as_bytes()).unwrap();
+
+    // Dirty a source file so local delivery gate expects a genuine local receipt.
+    std::fs::write(p.join("README.md"), "demo modified\n").unwrap();
+
+    let receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(target_url),
+            ..RunOptions::default()
+        },
+    )
+    .expect("verification run completes");
+
+    assert_eq!(receipt.verdict, Verdict::Pass, "receipt: {receipt:#?}");
+    assert!(receipt.external_target, "external_target must be marked");
+    assert_eq!(receipt.skipped_services, vec!["local-app"]);
+
+    // H6: External-target audit MUST NOT overwrite `latest.json` or turn local delivery gate green!
+    assert!(
+        !p.join(LATEST_RECEIPT_REL).exists(),
+        "external-target audit must not write latest.json"
+    );
+    let gate_decision = evaluate_gate(p, GateStage::Ci, None, true);
+    assert!(
+        matches!(gate_decision, GateDecision::Block { .. }),
+        "external-target audit must NOT clear local CI gate: {gate_decision:?}"
+    );
+
+    // Route coverage synthetic probe must exist and pass (including `/member/notes` visited by flow).
+    let cov = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "route_coverage")
+        .expect("route_coverage probe recorded");
+    assert!(cov.passed, "cov: {cov:?}");
+    assert!(
+        cov.summary
+            .contains("11/12 discovered routes covered (1 ignored)"),
+        "{}",
+        cov.summary
+    );
+
+    // Explicit screenshot from browser_flow uses opaque slot naming and is a valid PNG.
+    let flow_probe = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "flow-member-notes")
+        .expect("flow probe");
+    assert_eq!(flow_probe.artifacts.len(), 1);
+    let shot_path = p.join(&flow_probe.artifacts[0]);
+    let png_bytes = std::fs::read(&shot_path).expect("screenshot exists");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected PNG magic header"
+    );
+
+    // Cleanup steps must have cleared test notes from server state.
+    assert!(
+        srv.notes.lock().unwrap().is_empty(),
+        "cleanup_steps did not clear notes"
+    );
+
+    // Structured browser audit reports (JSON + Markdown) must be written.
+    let run_dir = p.join(EVIDENCE_DIR_REL).join("runs").join(&receipt.run_id);
+    assert!(run_dir.join("receipt.json").is_file());
+    assert!(run_dir.join("browser-report.json").is_file());
+    let md = std::fs::read_to_string(run_dir.join("browser-report.md")).unwrap();
+    assert!(md.contains("sweep-admin"), "{md}");
+    assert!(md.contains("flow-member-notes"), "{md}");
+
+    // CLI PASS summary stays within strict 400B budget, notes external-target mode, and points to browser-report.md.
+    let cli_out = render_cli_summary(&receipt, Some(p));
+    assert!(cli_out.len() <= CLI_PASS_MAX_BYTES, "len={}", cli_out.len());
+    assert!(cli_out.contains("external-target"), "{cli_out}");
+    assert!(cli_out.contains("browser-report.md"), "{cli_out}");
+}
+
+#[test]
+fn fault_injection_catches_all_faults_and_redacts_echoed_secrets_everywhere() {
+    if find_chrome_binary().is_none() {
+        return;
+    }
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-engine-faults");
+    let repo = scratch_dir("browser-engine-faults-repo");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+
+    let srv = TestWebServer::start(None);
+    let target_url = srv.base_url();
+
+    // Inject multiple host env secrets (including slash + space so WHATWG URL encoding `Tok/Abc%20Def123` is tested)
+    // echoed back in failing URLs, console errors (including boundary char 500), login cookies/tokens, and command probes (C2 + C3).
+    let login_secret = "SuperSecretLoginPass987654";
+    let route_secret = "Tok/Abc Def123";
+    let boundary_secret = "BoundarySecretToken9876543210";
+    let cmd_secret = "CmdEnvSecretAlpha456";
+    // SAFETY: guarded by TEST_ENV_LOCK across workspace tests.
+    unsafe {
+        std::env::set_var("RIFF_FAULT_TEST_PASS", login_secret);
+        std::env::set_var("RIFF_FAULT_ROUTE_TOKEN", route_secret);
+        std::env::set_var("RIFF_FAULT_BOUNDARY_SECRET", boundary_secret);
+        std::env::set_var("RIFF_FAULT_CMD_SECRET", cmd_secret);
+    }
+
+    let manifest = r#"
+version = 1
+timeout_secs = 90
+
+[[browser_profiles]]
+name = "member"
+base_url = "${env:RIFF_TARGET_URL}"
+[browser_profiles.login_http]
+url = "/api/login"
+method = "POST"
+headers = { "content-type" = "application/json" }
+body = '{"user":"member","password":"${env:RIFF_FAULT_TEST_PASS}"}'
+expect_status = 200
+local_storage_from_json = { "auth_token" = "/token" }
+
+[route_coverage]
+discovery_cmd = '''printf '["/","/fault/console","/admin/uncovered-new-page"]\n' '''
+tier = "full"
+
+[[probes]]
+id = "cmd-echo-secret"
+kind = "command"
+cmd = "echo leaked=${env:RIFF_FAULT_CMD_SECRET} && exit 1"
+
+[[probes]]
+id = "sweep-faults"
+kind = "browser_sweep"
+profile = "member"
+routes = [
+  "/fault/console",
+  "/fault/http500",
+  "/fault/blank",
+  "/fault/error-boundary",
+  "/fault/echo-secret/${env:RIFF_FAULT_ROUTE_TOKEN}?k=${env:RIFF_FAULT_TEST_PASS}",
+  "/fault/console-boundary-secret?s=${env:RIFF_FAULT_BOUNDARY_SECRET}"
+]
+concurrency = 4
+min_text_len = 10
+forbid_console_errors = true
+forbid_http_status_gte = 400
+forbid_text = ["Application crashed"]
+screenshot_on = "failure"
+
+[[probes]]
+id = "sweep-blank-canvas"
+kind = "browser_sweep"
+profile = "member"
+routes = ["/fault/canvas-blank"]
+check_canvas_non_blank = true
+screenshot_on = "failure"
+
+[[probes]]
+id = "flow-rbac-leak-check"
+kind = "browser_flow"
+profile = "member"
+steps = [
+  { action = "goto", url = "/admin/overview" },
+  { action = "assert_text", text = "Admin Console" }
+]
+"#;
+
+    std::fs::write(p.join(".riff/verify.toml"), manifest).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    trust_verify_toml(p, manifest.as_bytes()).unwrap();
+
+    let receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(target_url),
+            ..RunOptions::default()
+        },
+    )
+    .expect("fault run completes cleanly");
+
+    // SAFETY: guarded by TEST_ENV_LOCK across workspace tests.
+    unsafe {
+        std::env::remove_var("RIFF_FAULT_TEST_PASS");
+        std::env::remove_var("RIFF_FAULT_ROUTE_TOKEN");
+        std::env::remove_var("RIFF_FAULT_BOUNDARY_SECRET");
+        std::env::remove_var("RIFF_FAULT_CMD_SECRET");
+    }
+
+    assert_eq!(receipt.verdict, Verdict::Fail);
+
+    // 1. All 6 fault routes must fail and produce PNG screenshots with opaque names.
+    let sweep = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "sweep-faults")
+        .unwrap();
+    assert!(!sweep.passed);
+    assert!(
+        sweep.summary.contains("6/6 route(s) failed"),
+        "{}",
+        sweep.summary
+    );
+    assert_eq!(sweep.artifacts.len(), 6);
+    for art in &sweep.artifacts {
+        assert!(p.join(art).is_file(), "missing failure screenshot {art}");
+        assert!(
+            !art.contains(route_secret) && !art.contains(login_secret),
+            "secret leaked into screenshot filename: {art}"
+        );
+    }
+
+    // 2. Blank monochrome canvas must fail `check_canvas_non_blank`.
+    let canvas_probe = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "sweep-blank-canvas")
+        .unwrap();
+    assert!(!canvas_probe.passed);
+    assert!(
+        canvas_probe
+            .stderr_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("canvas_blank"),
+        "{:?}",
+        canvas_probe.stderr_excerpt
+    );
+
+    // 3. Member profile accessing /admin/overview must fail (isolated cookies -> 403).
+    let rbac_probe = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "flow-rbac-leak-check")
+        .unwrap();
+    assert!(!rbac_probe.passed);
+    assert!(!rbac_probe.artifacts.is_empty());
+
+    // 4. Route coverage guard catches `/admin/uncovered-new-page` and emits `riff verify --full` repro (M5).
+    let cov = receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "route_coverage")
+        .unwrap();
+    assert!(!cov.passed);
+    assert!(
+        cov.summary.contains("/admin/uncovered-new-page"),
+        "{}",
+        cov.summary
+    );
+
+    let packet = build_failure_packet(&receipt, Some(p));
+    assert!(packet.browser_report.is_some());
+    assert!(packet.items.iter().any(|it| !it.artifacts.is_empty()));
+
+    let cov_only_receipt = riff_verify::evidence::EvidenceReceipt {
+        probes: vec![cov.clone()],
+        ..receipt.clone()
+    };
+    let cov_packet = build_failure_packet(&cov_only_receipt, Some(p));
+    assert_eq!(
+        cov_packet.items[0].repro_cmd,
+        format!("riff verify --full --target-url {}", srv.base_url())
+    );
+
+    let cli_summary = render_cli_summary(&receipt, Some(p));
+    assert!(
+        cli_summary.len() <= CLI_FAILURE_MAX_BYTES,
+        "cli summary exceeded cap: {}",
+        cli_summary.len()
+    );
+    assert!(cli_summary.contains("browser-report.md"), "{cli_summary}");
+
+    let hook_reason = render_hook_reason(&packet, &[], DEFAULT_HOOK_REASON_MAX_BYTES);
+    assert!(
+        hook_reason.len() <= DEFAULT_HOOK_REASON_MAX_BYTES,
+        "hook reason exceeded cap: {}",
+        hook_reason.len()
+    );
+
+    // 5. C2 + C3: Zero leakage across EVERY file name, file body, CLI summary, and hook reason!
+    let all_secrets = [
+        login_secret,
+        route_secret,
+        "Tok/Abc%20Def123",
+        "Tok%2FAbc%20Def123",
+        boundary_secret,
+        "BoundarySecr",
+        cmd_secret,
+    ];
+    for s in all_secrets {
+        assert!(!cli_summary.contains(s), "secret {s} leaked in cli_summary");
+        assert!(!hook_reason.contains(s), "secret {s} leaked in hook_reason");
+    }
+
+    let run_dir = p.join(EVIDENCE_DIR_REL).join("runs").join(&receipt.run_id);
+    let mut files = Vec::new();
+    collect_all_files_recursively(&run_dir, &mut files);
+    assert!(!files.is_empty());
+    for file in files {
+        let name = file.to_string_lossy();
+        for s in all_secrets {
+            assert!(!name.contains(s), "secret {s} leaked into filename {name}");
+        }
+        if file.extension().and_then(|e| e.to_str()) != Some("png") {
+            let content = std::fs::read_to_string(&file).unwrap();
+            for s in all_secrets {
+                assert!(
+                    !content.contains(s),
+                    "secret {s} leaked into {}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    let report_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(run_dir.join("browser-report.json")).unwrap(),
+    )
+    .unwrap();
+    let report_str = report_json.to_string();
+    assert!(report_str.contains("console_error"), "{report_str}");
+    assert!(report_str.contains("http_error"), "{report_str}");
+    assert!(report_str.contains("blank_screen"), "{report_str}");
+    assert!(report_str.contains("forbid_text"), "{report_str}");
+    assert!(report_str.contains("canvas_blank"), "{report_str}");
+}
+
+#[test]
+fn dual_mode_incremental_routes_file_trigger_40_route_audit_and_deterministic_pooling() {
+    if find_chrome_binary().is_none() {
+        return;
+    }
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-engine-dual-mode");
+    let repo = scratch_dir("browser-engine-dual-mode-repo");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::write(p.join("src/admin.ts"), "export const a = 1;\n").unwrap();
+    std::fs::write(p.join("src/member.ts"), "export const m = 1;\n").unwrap();
+
+    let srv = TestWebServer::start(None);
+    let target_url = srv.base_url();
+
+    let admin_routes: Vec<String> = (1..=20).map(|i| format!("/admin/page-{i:02}")).collect();
+    let member_routes: Vec<String> = (1..=20).map(|i| format!("/member/page-{i:02}")).collect();
+    let mut all_routes = admin_routes.clone();
+    all_routes.extend(member_routes.clone());
+
+    std::fs::write(
+        p.join(".riff/admin-routes.json"),
+        serde_json::to_string_pretty(&admin_routes).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join(".riff/member-routes.json"),
+        serde_json::to_string_pretty(&member_routes).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        p.join(".riff/all-routes.json"),
+        serde_json::to_string_pretty(&all_routes).unwrap(),
+    )
+    .unwrap();
+
+    let manifest = r#"
+version = 1
+timeout_secs = 90
+
+[[browser_profiles]]
+name = "admin"
+base_url = "${env:RIFF_TARGET_URL}"
+[browser_profiles.login_http]
+url = "/api/login"
+method = "POST"
+headers = { "content-type" = "application/json" }
+body = '{"user":"admin"}'
+expect_status = 200
+local_storage_from_json = { "auth_token" = "/token" }
+
+[[browser_profiles]]
+name = "member"
+base_url = "${env:RIFF_TARGET_URL}"
+[browser_profiles.login_http]
+url = "/api/login"
+method = "POST"
+headers = { "content-type" = "application/json" }
+body = '{"user":"member"}'
+expect_status = 200
+
+[route_coverage]
+discovery_cmd = "cat .riff/all-routes.json"
+tier = "full"
+
+[[probes]]
+id = "sweep-admin"
+kind = "browser_sweep"
+profile = "admin"
+routes_file = ".riff/admin-routes.json"
+concurrency = 4
+wait_ms = 20
+network_idle_ms = 50
+when_changed = ["src/admin.ts"]
+tier = "fast"
+
+[[probes]]
+id = "sweep-member"
+kind = "browser_sweep"
+profile = "member"
+routes_file = ".riff/member-routes.json"
+concurrency = 4
+wait_ms = 20
+network_idle_ms = 50
+when_changed = ["src/member.ts"]
+tier = "fast"
+"#;
+
+    std::fs::write(p.join(".riff/verify.toml"), manifest).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init 40 routes"]);
+    trust_verify_toml(p, manifest.as_bytes()).unwrap();
+
+    // 1. M2: Editing ONLY `.riff/admin-routes.json` implicitly triggers `sweep-admin` in incremental mode.
+    let mut edited_admin = admin_routes.clone();
+    edited_admin.push("/admin/page-21".into());
+    std::fs::write(
+        p.join(".riff/admin-routes.json"),
+        serde_json::to_string_pretty(&edited_admin).unwrap(),
+    )
+    .unwrap();
+    let rf_receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: false,
+            target_url: Some(target_url.clone()),
+            ..RunOptions::default()
+        },
+    )
+    .expect("routes_file change run succeeds");
+    assert_eq!(rf_receipt.verdict, Verdict::Pass, "{rf_receipt:#?}");
+    assert!(rf_receipt.incremental);
+    assert!(
+        !rf_receipt
+            .probes
+            .iter()
+            .find(|pr| pr.id == "sweep-admin")
+            .unwrap()
+            .skipped,
+        "editing routes_file must trigger owning browser_sweep"
+    );
+    assert!(
+        rf_receipt
+            .probes
+            .iter()
+            .find(|pr| pr.id == "sweep-member")
+            .unwrap()
+            .skipped
+    );
+
+    // Restore original admin-routes.json and edit src/member.ts.
+    std::fs::write(
+        p.join(".riff/admin-routes.json"),
+        serde_json::to_string_pretty(&admin_routes).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(p.join("src/member.ts"), "export const m = 2;\n").unwrap();
+    let inc_receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: false,
+            target_url: Some(target_url.clone()),
+            ..RunOptions::default()
+        },
+    )
+    .expect("incremental run succeeds");
+    assert_eq!(inc_receipt.verdict, Verdict::Pass, "{inc_receipt:#?}");
+    assert!(inc_receipt.incremental);
+    assert!(
+        inc_receipt
+            .probes
+            .iter()
+            .find(|pr| pr.id == "sweep-admin")
+            .unwrap()
+            .skipped
+    );
+    assert!(
+        !inc_receipt
+            .probes
+            .iter()
+            .find(|pr| pr.id == "sweep-member")
+            .unwrap()
+            .skipped
+    );
+    assert!(
+        !inc_receipt
+            .probes
+            .iter()
+            .any(|pr| pr.id == "route_coverage"),
+        "tier=full route_coverage must be skipped in incremental dev mode"
+    );
+
+    // 2. Full 40-route audit runs both profiles on one shared Chrome + route_coverage.
+    let full_receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(target_url.clone()),
+            ..RunOptions::default()
+        },
+    )
+    .expect("full 40-route audit succeeds");
+    assert_eq!(full_receipt.verdict, Verdict::Pass, "{full_receipt:#?}");
+    assert!(!full_receipt.incremental);
+    let cov = full_receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "route_coverage")
+        .expect("route_coverage runs in --full mode");
+    assert!(
+        cov.passed && cov.summary.contains("40/40"),
+        "{}",
+        cov.summary
+    );
+
+    // 3. Remote host security boundary: non-loopback target without host allowlist is refused.
+    let remote_receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some("https://unauthorized.staging.example".into()),
+            ..RunOptions::default()
+        },
+    )
+    .expect("remote guard returns structured FAIL receipt");
+    assert_eq!(remote_receipt.verdict, Verdict::Fail);
+    assert!(
+        remote_receipt
+            .probes
+            .iter()
+            .any(|pr| pr.summary.contains("allowedHosts")),
+        "{:#?}",
+        remote_receipt.probes
+    );
+
+    // 4. L1: Deterministic pooling, bounded concurrency (explicitly 4 even on 1-vCPU runners),
+    //    zero leaked tabs, and PGID ESRCH on drop.
+    let pool_scratch = scratch_dir("browser-pool-deterministic");
+    let slow_routes: Vec<String> = (1..=8).map(|i| format!("/slow-ok?i={i}")).collect();
+    let mut pool = BrowserPool::new(
+        pool_scratch,
+        BrowserSettings {
+            max_parallel_tabs: Some(4),
+            ..BrowserSettings::default()
+        },
+    );
+    let mut secrets = Vec::new();
+    let sweep_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "det-pool",
+            base_url: Some(&target_url),
+            profile: None,
+            routes: &slow_routes,
+            concurrency: 4,
+            wait_ms: 10,
+            network_idle_ms: 20,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            screenshot_on: ScreenshotPolicy::Failure,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(30),
+            workspace_root: p,
+            run_id: "det-pool",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    assert!(matches!(
+        sweep_out,
+        SweepOutcome::Executed { ref report, .. } if report.passed && report.passed_routes == 8
+    ));
+    assert_eq!(
+        pool.launch_count(),
+        1,
+        "pool must launch Chrome exactly once across 8 routes"
+    );
+    assert!(
+        pool.peak_concurrent_tabs() >= 2 && pool.peak_concurrent_tabs() <= 4,
+        "expected peak concurrent tabs in 2..=4, got {}",
+        pool.peak_concurrent_tabs()
+    );
+    assert_eq!(pool.active_tabs(), 0, "all sweep tabs must close cleanly");
+
+    let pgid = pool.last_pgid();
+    drop(pool);
+    #[cfg(unix)]
+    if let Some(pg) = pgid {
+        assert!(
+            riff_verify::process::pgid_is_gone(pg),
+            "Chrome process group {pg} must be completely reaped to ESRCH after drop"
+        );
+    }
+}
+
+#[test]
+fn security_and_fidelity_regressions_cover_codex_audit_findings() {
+    if find_chrome_binary().is_none() {
+        return;
+    }
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-engine-codex-regressions");
+    let repo = scratch_dir("browser-engine-codex-regressions-repo");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+
+    let srv_b = TestWebServer::start(None);
+    let srv_a = TestWebServer::start(Some(srv_b.port));
+    let srv_sso_redirect = TestWebServer::start_with_root_redirect(None, Some(srv_b.port));
+
+    // H12 + N7 + N3: Reject empty assert_url, typo fields, reserved `route_coverage`,
+    // header-only profile without base_url, and zero timeouts.
+    assert!(
+        parse_manifest(
+            r#"
+version = 1
+[[browser_profiles]]
+name = "hdr-no-base"
+headers = { Authorization = "Bearer tok" }
+[[probes]]
+id = "s"
+kind = "browser_sweep"
+profile = "hdr-no-base"
+routes = ["/"]
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_manifest(
+            r#"
+version = 1
+[[probes]]
+id = "zero-timeout"
+kind = "browser_sweep"
+routes = ["/"]
+timeout_ms = 0
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_manifest(
+            r#"
+version = 1
+[[probes]]
+id = "bad-assert-url"
+kind = "browser_flow"
+steps = [{ action = "assert_url" }]
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_manifest(
+            r#"
+version = 1
+[[probes]]
+id = "typo-field"
+kind = "browser_flow"
+steps = [{ action = "assert_url", contain = "/home" }]
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_manifest(
+            r#"
+version = 1
+[[probes]]
+id = "route_coverage"
+kind = "command"
+cmd = "true"
+"#
+        )
+        .is_err()
+    );
+
+    // H1: allowRemoteFlows = false blocks browser_dom eval_js, browser_flow, login_steps, and POST login_http on allowlisted remote hosts.
+    let remote_ro_settings = BrowserSettings {
+        allowed_hosts: Some(vec!["staging.example".into()]),
+        allow_remote_flows: Some(false),
+        ..BrowserSettings::default()
+    };
+    let scratch = scratch_dir("browser-codex-scratch");
+    let mut remote_pool = BrowserPool::new(scratch.clone(), remote_ro_settings);
+    let dom_eval_err = run_browser_dom_on_pool(
+        &mut remote_pool,
+        &BrowserProbeRequest {
+            url: "https://staging.example/app",
+            wait_ms: 10,
+            eval_js: Some("document.title"),
+            reload_after_eval: false,
+            post_reload_js: None,
+            timeout: Duration::from_secs(5),
+            scratch_dir: &scratch,
+        },
+    )
+    .expect_err("browser_dom with eval_js on remote host must require allowRemoteFlows");
+    assert!(dom_eval_err.contains("allowRemoteFlows"), "{dom_eval_err}");
+
+    let mut sec = Vec::new();
+    let post_login_profile = ResolvedProfileSpec {
+        name: "remote-admin".into(),
+        base_url: Some("https://staging.example".into()),
+        headers: BTreeMap::new(),
+        cookies: Vec::new(),
+        local_storage: BTreeMap::new(),
+        login_http: Some(ProfileLoginHttpSpec {
+            url: "/api/login".into(),
+            method: Some("POST".into()),
+            headers: BTreeMap::new(),
+            body: Some("{}".into()),
+            form: BTreeMap::new(),
+            expect_status: Some(200),
+            local_storage_from_json: BTreeMap::new(),
+            timeout_ms: Some(3000),
+        }),
+        login_steps: Vec::new(),
+    };
+    let login_http_err = remote_pool
+        .prepare_profile(
+            &post_login_profile,
+            &Viewport {
+                width: 1280,
+                height: 720,
+            },
+            true,
+            &mut sec,
+        )
+        .expect_err("POST login_http on remote host must require allowRemoteFlows");
+    assert!(
+        login_http_err.contains("allowRemoteFlows"),
+        "{login_http_err}"
+    );
+
+    let login_steps_profile = ResolvedProfileSpec {
+        name: "remote-ui".into(),
+        base_url: Some("https://staging.example".into()),
+        headers: BTreeMap::new(),
+        cookies: Vec::new(),
+        local_storage: BTreeMap::new(),
+        login_http: None,
+        login_steps: vec![FlowStep::Goto {
+            url: "/login".into(),
+            wait_ms: None,
+            network_idle_ms: None,
+            timeout_ms: None,
+        }],
+    };
+    let login_steps_err = remote_pool
+        .prepare_profile(
+            &login_steps_profile,
+            &Viewport {
+                width: 1280,
+                height: 720,
+            },
+            true,
+            &mut sec,
+        )
+        .expect_err("login_steps on remote host must require allowRemoteFlows");
+    assert!(
+        login_steps_err.contains("allowRemoteFlows"),
+        "{login_steps_err}"
+    );
+    drop(remote_pool);
+
+    // C1: Cross-origin redirect MUST refuse localStorage injection and MUST NOT leak profile headers to Origin B.
+    let mut pool = BrowserPool::new(scratch.clone(), BrowserSettings::default());
+    assert!(
+        pool.ensure_started(Duration::from_secs(15)).unwrap(),
+        "Chrome must be available"
+    );
+    let mut ls_map = BTreeMap::new();
+    ls_map.insert("secret_ls".into(), "ORIGIN_A_ONLY_TOKEN".into());
+    let mut hdr_map = BTreeMap::new();
+    hdr_map.insert("X-Profile-Secret".into(), "HDR_SECRET_ORIGIN_A".into());
+
+    let redirect_profile = ResolvedProfileSpec {
+        name: "redir-prof".into(),
+        base_url: Some(srv_sso_redirect.base_url()),
+        headers: hdr_map.clone(),
+        cookies: Vec::new(),
+        local_storage: ls_map,
+        login_http: None,
+        login_steps: Vec::new(),
+    };
+    let ls_redir_err = pool
+        .prepare_profile(
+            &redirect_profile,
+            &Viewport {
+                width: 1280,
+                height: 720,
+            },
+            true,
+            &mut sec,
+        )
+        .expect_err("localStorage bootstrap redirected to Origin B must fail");
+    assert!(
+        ls_redir_err.contains("cross-origin redirect"),
+        "{ls_redir_err}"
+    );
+
+    // Also verify origin-scoped header interception: navigating Origin A -> 302 Origin B
+    // sends X-Profile-Secret to Origin A ONLY and NEVER to Origin B.
+    srv_a.seen_headers.lock().unwrap().clear();
+    srv_b.seen_headers.lock().unwrap().clear();
+    let header_profile = ResolvedProfileSpec {
+        name: "hdr-prof".into(),
+        base_url: Some(srv_a.base_url()),
+        headers: hdr_map,
+        cookies: Vec::new(),
+        local_storage: BTreeMap::new(),
+        login_http: None,
+        login_steps: Vec::new(),
+    };
+    let hdr_sweep = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "c1-hdr-scope",
+            base_url: Some(&srv_a.base_url()),
+            profile: Some(&header_profile),
+            routes: &["/redirect-cross-origin".into()],
+            concurrency: 1,
+            wait_ms: 20,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 1,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "c1-hdr",
+        },
+        &mut sec,
+    )
+    .unwrap();
+    assert!(matches!(hdr_sweep, SweepOutcome::Executed { .. }));
+    let seen_a = srv_a.seen_headers.lock().unwrap().clone();
+    let seen_b = srv_b.seen_headers.lock().unwrap().clone();
+    assert!(
+        seen_a
+            .iter()
+            .any(|(_, h)| h.get("x-profile-secret").map(String::as_str)
+                == Some("HDR_SECRET_ORIGIN_A")),
+        "Origin A must receive profile header: {seen_a:?}"
+    );
+    assert!(
+        !seen_b.is_empty()
+            && seen_b
+                .iter()
+                .all(|(_, h)| !h.contains_key("x-profile-secret")),
+        "Origin B must NEVER receive Origin A's profile header: {seen_b:?}"
+    );
+
+    // H3: Hanging JS Promise aborts cleanly within bounded timeout.
+    let hang_start = Instant::now();
+    let hang_res = run_browser_dom_on_pool(
+        &mut pool,
+        &BrowserProbeRequest {
+            url: &srv_a.base_url(),
+            wait_ms: 10,
+            eval_js: Some("new Promise(() => {})"),
+            reload_after_eval: false,
+            post_reload_js: None,
+            timeout: Duration::from_millis(1_200),
+            scratch_dir: &scratch,
+        },
+    );
+    assert!(hang_res.is_err(), "hanging promise must fail with timeout");
+    assert!(
+        hang_start.elapsed() < Duration::from_secs(6),
+        "hanging promise exceeded bounded timeout: {:?}",
+        hang_start.elapsed()
+    );
+
+    // H4: Sweep total timeout cancels workers cleanly and leaves 0 leaked tabs.
+    let hang_sweep_start = Instant::now();
+    let hang_sweep = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "h4-hang-sweep",
+            base_url: Some(&srv_a.base_url()),
+            profile: None,
+            routes: &[
+                "/fault/slow-hang?1".into(),
+                "/fault/slow-hang?2".into(),
+                "/fault/slow-hang?3".into(),
+                "/fault/slow-hang?4".into(),
+            ],
+            concurrency: 4,
+            wait_ms: 10,
+            network_idle_ms: 20,
+            wait_for_selector: None,
+            min_text_len: 1,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_millis(700),
+            total_timeout: Duration::from_millis(1_000),
+            workspace_root: p,
+            run_id: "h4-hang",
+        },
+        &mut sec,
+    );
+    assert!(
+        hang_sweep_start.elapsed() < Duration::from_secs(6),
+        "timed-out sweep took too long: {:?}",
+        hang_sweep_start.elapsed()
+    );
+    let timed_out_or_failed = match &hang_sweep {
+        Err(_) => true,
+        Ok(SweepOutcome::Executed { report, .. }) => !report.passed,
+        Ok(SweepOutcome::Blocked { .. }) => false,
+    };
+    assert!(
+        timed_out_or_failed,
+        "slow-hang sweep must fail or time out: {hang_sweep:?}"
+    );
+    assert_eq!(pool.active_tabs(), 0, "no Chrome tabs may leak on timeout");
+
+    // H7: Query strings and hash routes stay distinct and render distinct content.
+    let qh_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "h7-query-hash",
+            base_url: Some(&srv_a.base_url()),
+            profile: None,
+            routes: &[
+                "/query-check?tab=alpha".into(),
+                "/query-check?tab=beta".into(),
+                "/#/hash-one".into(),
+                "/#/hash-two".into(),
+            ],
+            concurrency: 2,
+            wait_ms: 20,
+            network_idle_ms: 30,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(8),
+            total_timeout: Duration::from_secs(20),
+            workspace_root: p,
+            run_id: "h7-qh",
+        },
+        &mut sec,
+    )
+    .unwrap();
+    let SweepOutcome::Executed { report: qh_rep, .. } = qh_out else {
+        panic!("expected executed sweep");
+    };
+    assert!(qh_rep.passed && qh_rep.total_routes == 4, "{qh_rep:#?}");
+    assert!(qh_rep.routes.iter().any(|r| r.url.contains("tab=alpha")));
+    assert!(qh_rep.routes.iter().any(|r| r.url.contains("tab=beta")));
+    assert!(qh_rep.routes.iter().any(|r| r.url.contains("#/hash-one")));
+    assert!(qh_rep.routes.iter().any(|r| r.url.contains("#/hash-two")));
+
+    // H10 + H11: Delayed HTTP 500, display:none hidden-text blank screen, and >64 KiB forbid_text.
+    let fidelity_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "h10-h11",
+            base_url: Some(&srv_a.base_url()),
+            profile: None,
+            routes: &[
+                "/fault/delayed-500".into(),
+                "/fault/hidden-text".into(),
+                "/fault/big-forbid".into(),
+            ],
+            concurrency: 3,
+            wait_ms: 150,
+            network_idle_ms: 200,
+            wait_for_selector: None,
+            min_text_len: 10,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &["LATE_ERROR_MARKER".into()],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(20),
+            workspace_root: p,
+            run_id: "h10-h11",
+        },
+        &mut sec,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: fid_rep, ..
+    } = fidelity_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert_eq!(fid_rep.failed_routes, 3, "{fid_rep:#?}");
+    assert!(
+        fid_rep.routes[0]
+            .failures
+            .iter()
+            .any(|f| f.contains("http_error")),
+        "delayed 500 missed: {:?}",
+        fid_rep.routes[0]
+    );
+    assert!(
+        fid_rep.routes[1]
+            .failures
+            .iter()
+            .any(|f| f.contains("blank_screen")),
+        "display:none hidden text fooled blank_screen: {:?}",
+        fid_rep.routes[1]
+    );
+    assert!(
+        fid_rep.routes[2]
+            .failures
+            .iter()
+            .any(|f| f.contains("forbid_text")),
+        ">64KiB forbid_text missed: {:?}",
+        fid_rep.routes[2]
+    );
+
+    // H13: Occluded button, pointer-events: none button, and controlled input rollback must all fail.
+    for (name, step) in [
+        (
+            "occluded-click",
+            FlowStep::Click {
+                selector: "#covered-btn".into(),
+                timeout_ms: Some(1_000),
+            },
+        ),
+        (
+            "pointer-none-click",
+            FlowStep::Click {
+                selector: "#no-ptr-btn".into(),
+                timeout_ms: Some(1_000),
+            },
+        ),
+        (
+            "controlled-rollback-fill",
+            FlowStep::Fill {
+                selector: "#rollback-input".into(),
+                value: "NEW_VAL".into(),
+                timeout_ms: Some(1_500),
+            },
+        ),
+    ] {
+        let out = run_browser_flow(
+            &mut pool,
+            &FlowRequest {
+                probe_id: name,
+                base_url: Some(&srv_a.base_url()),
+                profile: None,
+                fresh_context: true,
+                steps: &[
+                    FlowStep::Goto {
+                        url: "/fault/occluded".into(),
+                        wait_ms: Some(20),
+                        network_idle_ms: Some(20),
+                        timeout_ms: Some(5_000),
+                    },
+                    step,
+                ],
+                cleanup_steps: &[],
+                forbid_console_errors: true,
+                forbid_http_status_gte: Some(400),
+                forbid_failed_requests: true,
+                ignore_url_patterns: &[],
+                screenshot_on: ScreenshotPolicy::Never,
+                viewport: Viewport {
+                    width: 1280,
+                    height: 720,
+                },
+                timeout: Duration::from_secs(10),
+                workspace_root: p,
+                run_id: "h13",
+            },
+            &mut sec,
+        )
+        .unwrap();
+        let FlowOutcome::Executed { report, .. } = out else {
+            panic!("expected executed flow for {name}");
+        };
+        assert!(!report.passed, "{name} unexpectedly passed: {report:#?}");
+    }
+
+    // M6: Cleanup step failure must fail the probe and populate `cleanup_error`.
+    let cleanup_out = run_browser_flow(
+        &mut pool,
+        &FlowRequest {
+            probe_id: "m6-cleanup-fail",
+            base_url: Some(&srv_a.base_url()),
+            profile: None,
+            fresh_context: true,
+            steps: &[
+                FlowStep::Goto {
+                    url: "/".into(),
+                    wait_ms: Some(20),
+                    network_idle_ms: Some(20),
+                    timeout_ms: Some(5_000),
+                },
+                FlowStep::AssertText {
+                    text: "Public /".into(),
+                    selector: None,
+                },
+            ],
+            cleanup_steps: &[FlowStep::AssertText {
+                text: "NEVER_PRESENT_CLEANUP_SENTINEL".into(),
+                selector: None,
+            }],
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            timeout: Duration::from_secs(10),
+            workspace_root: p,
+            run_id: "m6-cleanup",
+        },
+        &mut sec,
+    )
+    .unwrap();
+    let FlowOutcome::Executed { report: cl_rep, .. } = cleanup_out else {
+        panic!("expected executed flow");
+    };
+    assert!(!cl_rep.passed, "failing cleanup_steps must fail the flow");
+    assert!(
+        cl_rep.cleanup_error.is_some(),
+        "cleanup_error must be populated: {cl_rep:#?}"
+    );
+    drop(pool);
+
+    // H9 + N4 + N1 + N5:
+    // 1. N1: `routes_file` must reject `${env:...}` placeholders and absolute URLs (untrusted file).
+    std::fs::write(p.join(".riff/evil-env-routes.json"), r#"["/${env:HOME}"]"#).unwrap();
+    let n1_manifest = r#"
+version = 1
+[[probes]]
+id = "n1-env"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes_file = ".riff/evil-env-routes.json"
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), n1_manifest).unwrap();
+    trust_verify_toml(p, n1_manifest.as_bytes()).unwrap();
+    let n1_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(n1_rec.verdict, Verdict::Fail);
+    assert!(
+        n1_rec.probes[0].summary.contains("plain route paths"),
+        "{:?}",
+        n1_rec.probes[0]
+    );
+
+    // 2. N4: Sweeping `/fault/redirect-to-login` lands on `/login` and MUST NOT claim coverage for `/fault/redirect-to-login`!
+    let n4_manifest = r#"
+version = 1
+timeout_secs = 60
+
+[route_coverage]
+discovery_cmd = '''printf '["/login","/fault/redirect-to-login"]\n' '''
+tier = "full"
+
+[[probes]]
+id = "n4-redir"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes = ["/fault/redirect-to-login"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), n4_manifest).unwrap();
+    trust_verify_toml(p, n4_manifest.as_bytes()).unwrap();
+    let n4_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(n4_rec.verdict, Verdict::Fail);
+    let n4_cov = n4_rec
+        .probes
+        .iter()
+        .find(|pr| pr.id == "route_coverage")
+        .unwrap();
+    assert!(
+        !n4_cov.passed && n4_cov.summary.contains("/fault/redirect-to-login"),
+        "redirected /login falsely satisfied /fault/redirect-to-login: {n4_cov:?}"
+    );
+
+    // 3. N5: `login_steps` encountering an HTTP 500 must fail profile bootstrap (never cache unauthenticated context).
+    let n5_manifest = r##"
+version = 1
+timeout_secs = 60
+
+[[browser_profiles]]
+name = "broken-ui-login"
+base_url = "${env:RIFF_TARGET_URL}"
+login_steps = [
+  { action = "goto", url = "/fault/login-500" },
+  { action = "click", selector = "#do-login" }
+]
+
+[[probes]]
+id = "n5-sweep"
+kind = "browser_sweep"
+profile = "broken-ui-login"
+routes = ["/"]
+"##;
+    std::fs::write(p.join(".riff/verify.toml"), n5_manifest).unwrap();
+    trust_verify_toml(p, n5_manifest.as_bytes()).unwrap();
+    let n5_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(n5_rec.verdict, Verdict::Fail, "{n5_rec:#?}");
+    assert!(
+        n5_rec.probes[0].summary.contains("login_steps observed"),
+        "{:?}",
+        n5_rec.probes[0]
+    );
+
+    // 4. H11: `opacity:0` transparent body must fail `blank_screen` check.
+    let h11_manifest = r#"
+version = 1
+timeout_secs = 60
+[[probes]]
+id = "h11-opacity"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes = ["/fault/transparent-body"]
+min_text_len = 5
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), h11_manifest).unwrap();
+    trust_verify_toml(p, h11_manifest.as_bytes()).unwrap();
+    let h11_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(h11_rec.verdict, Verdict::Fail);
+    assert!(
+        h11_rec.probes[0]
+            .stderr_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("blank_screen"),
+        "{:?}",
+        h11_rec.probes[0]
+    );
+
+    // 5. H9: `discovery_cmd` mutating `routes_file` (or any workspace file) mid-run fails `route_coverage`!
+    std::fs::write(p.join(".riff/h9-routes.json"), r#"["/"]"#).unwrap();
+    let h9_manifest = r#"
+version = 1
+timeout_secs = 60
+
+[route_coverage]
+discovery_cmd = '''printf '["/","/never-visited"]' > .riff/h9-routes.json && printf '["/"]\n' '''
+tier = "full"
+
+[[probes]]
+id = "h9-sweep"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes_file = ".riff/h9-routes.json"
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), h9_manifest).unwrap();
+    trust_verify_toml(p, h9_manifest.as_bytes()).unwrap();
+    let h9_receipt = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .expect("h9 run completes");
+    assert_eq!(h9_receipt.verdict, Verdict::Fail, "{h9_receipt:#?}");
+    let h9_cov = h9_receipt
+        .probes
+        .iter()
+        .find(|pr| pr.id == "route_coverage")
+        .unwrap();
+    assert!(
+        !h9_cov.passed && h9_cov.summary.contains("mutated workspace files"),
+        "mutating workspace inside discovery_cmd was not caught: {h9_cov:?}"
+    );
+
+    // 6. Round 3 Carbon High regressions:
+    //    - N1: Backslash `\` and tab `\t` cross-origin escape in untrusted `routes_file` rejected.
+    std::fs::write(
+        p.join(".riff/evil-escape-routes.json"),
+        serde_json::to_string(&vec![
+            format!("/\\127.0.0.1:{}/stolen", srv_b.port),
+            format!("/\t/127.0.0.1:{}/stolen", srv_b.port),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    srv_b.seen_headers.lock().unwrap().clear();
+    let n1_esc_manifest = r#"
+version = 1
+[[probes]]
+id = "n1-esc"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes_file = ".riff/evil-escape-routes.json"
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), n1_esc_manifest).unwrap();
+    trust_verify_toml(p, n1_esc_manifest.as_bytes()).unwrap();
+    let n1_esc_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(n1_esc_rec.verdict, Verdict::Fail);
+    assert!(
+        srv_b.seen_headers.lock().unwrap().is_empty(),
+        "backslash/tab routes_file escaped to srv_b!"
+    );
+
+    //    - C1: Async client redirect during `execute_fill` polling aborts with security_policy.
+    let c1_async_manifest = r##"
+version = 1
+[[probes]]
+id = "c1-async-fill"
+kind = "browser_flow"
+base_url = "${env:RIFF_TARGET_URL}"
+steps = [
+  { action = "goto", url = "/fault/async-redirect-fill", wait_ms = 0, network_idle_ms = 0 },
+  { action = "fill", selector = "#pw", value = "TOP_SECRET_CRED_999", timeout_ms = 3000 }
+]
+"##;
+    std::fs::write(p.join(".riff/verify.toml"), c1_async_manifest).unwrap();
+    trust_verify_toml(p, c1_async_manifest.as_bytes()).unwrap();
+    let c1_async_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        c1_async_rec.verdict,
+        Verdict::Fail,
+        "async cross-origin redirect during fill must fail: {c1_async_rec:#?}"
+    );
+    assert!(
+        c1_async_rec.probes[0].summary.contains("security_policy"),
+        "{:?}",
+        c1_async_rec.probes[0]
+    );
+
+    //    - H12: Empty env fallback in sweep expect_contains, eval expect_contains, and combined assert_url must FAIL.
+    let h12_empty_manifest = r#"
+version = 1
+[[probes]]
+id = "h12-sweep-empty"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes = ["/"]
+expect_contains = ["${env:RIFF_DEFINITELY_UNSET_H12:-}"]
+
+[[probes]]
+id = "h12-flow-empty-eval"
+kind = "browser_flow"
+base_url = "${env:RIFF_TARGET_URL}"
+steps = [
+  { action = "goto", url = "/" },
+  { action = "eval", js = "'ok'", expect_contains = "${env:RIFF_DEFINITELY_UNSET_H12:-}" }
+]
+
+[[probes]]
+id = "h12-flow-empty-url"
+kind = "browser_flow"
+base_url = "${env:RIFF_TARGET_URL}"
+steps = [
+  { action = "goto", url = "/" },
+  { action = "assert_url", not_contains = "/login", contains = "${env:RIFF_DEFINITELY_UNSET_H12:-}" }
+]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), h12_empty_manifest).unwrap();
+    trust_verify_toml(p, h12_empty_manifest.as_bytes()).unwrap();
+    let h12_empty_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(h12_empty_rec.verdict, Verdict::Fail);
+    assert!(
+        h12_empty_rec.probes.iter().all(|pr| !pr.passed),
+        "all 3 empty-fallback probes must fail: {:#?}",
+        h12_empty_rec.probes
+    );
+
+    //    - M4: Transparent blank WebGL canvas over CSS gradient background must FAIL check_canvas_non_blank.
+    let m4_manifest = r#"
+version = 1
+[[probes]]
+id = "m4-webgl-grad"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes = ["/fault/webgl-blank-gradient"]
+check_canvas_non_blank = true
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), m4_manifest).unwrap();
+    trust_verify_toml(p, m4_manifest.as_bytes()).unwrap();
+    let m4_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: true,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        m4_rec.verdict,
+        Verdict::Fail,
+        "transparent blank WebGL canvas over CSS gradient falsely passed: {m4_rec:#?}"
+    );
+    assert!(
+        m4_rec.probes[0]
+            .stderr_excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("canvas_blank"),
+        "{:?}",
+        m4_rec.probes[0]
+    );
+
+    //    - M2: Placeholder `routes_file = "${ROUTES_DIR}/app.routes"` triggers incremental sweep on custom suffix.
+    std::fs::create_dir_all(p.join("config")).unwrap();
+    std::fs::write(p.join("config/app.routes"), "/\n").unwrap();
+    let m2_manifest = r#"
+version = 1
+[env]
+ROUTES_DIR = "config"
+[[probes]]
+id = "m2-dyn-rf"
+kind = "browser_sweep"
+base_url = "${env:RIFF_TARGET_URL}"
+routes_file = "${ROUTES_DIR}/app.routes"
+when_changed = ["src/unrelated.ts"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), m2_manifest).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "m2"]);
+    trust_verify_toml(p, m2_manifest.as_bytes()).unwrap();
+    std::fs::write(p.join("config/app.routes"), "/\n/about\n").unwrap();
+    let m2_rec = run_verification(
+        p,
+        &RunOptions {
+            force_full: false,
+            target_url: Some(srv_a.base_url()),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(m2_rec.verdict, Verdict::Pass, "{m2_rec:#?}");
+    assert!(
+        !m2_rec.probes[0].skipped,
+        "editing config/app.routes must trigger sweep with routes_file = '${{ROUTES_DIR}}/app.routes'"
+    );
+}

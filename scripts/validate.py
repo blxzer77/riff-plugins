@@ -310,7 +310,7 @@ def check_evals(skill_dir: Path, where: str, name: str | None, rep: Report) -> N
 
 
 def check_distribution(rep: Report) -> None:
-    ignored = {".git", ".workspace", ".agents", "agent", "node_modules"}
+    ignored = {".git", ".workspace", ".agents", "agent", "node_modules", "target"}
     for skill_md in sorted(REPO.rglob("SKILL.md")):
         relative = skill_md.relative_to(REPO)
         if ignored.intersection(relative.parts):

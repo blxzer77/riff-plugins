@@ -3,6 +3,7 @@
 One directory per plugin. Today:
 - [`riff-web`](riff-web), which wires `riff web` into each agent's web tools.
 - [`riff-verify`](riff-verify), which wires `riff verify`, `riff contract`, `riff mcp`, and completion-time Stop/AfterAgent delivery gates into Claude Code, Codex, Antigravity, pi, and MCP hosts.
+- [`kettu`](kettu), which packages the 21 skills, `riff mcp`, unattended `format: 2` workflows, cross-agent `/` commands, roles, a live `Riff Verify` session side pane, and Git push/hook safety guards into a single Kettu plugin (`python3 scripts/build-kettu-plugin.py` -> `target/kettu-plugin/riff/`).
 
 ## How each agent finds a plugin
 

@@ -12,3 +12,4 @@ Decision records for `riff-plugins`, written in the MADR-based format of `skills
 | [0006](0006-session-attribution-and-incremental-verification.md) | Codify North Star principles with cross-host session mutation attribution, incremental parallel verification, and source-level token hygiene | accepted | 2026-12-20 |
 | [0007](0007-ephemeral-task-contracts-and-risk-gated-review.md) | Enforce byte-capped failure feedback, monotonic ephemeral task contracts, and risk-gated independent review | accepted | 2026-12-20 |
 | [0008](0008-observable-skill-telemetry-and-failure-harvesting.md) | Observable skill telemetry, multi-machine rollups, and real-project failure harvesting | accepted | 2026-12-23 |
+| [0009](0009-autonomous-browser-verification-engine.md) | Autonomous multi-tab browser verification engine, route coverage guard, and dual-mode Web auditing | accepted | 2026-12-28 |

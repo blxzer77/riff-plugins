@@ -561,6 +561,12 @@ pub fn evaluate_gate_with_attribution(
                     non_verdict_reasons.push(msg.clone());
                     reasons.push(msg);
                 }
+                if rec.external_target {
+                    tags.push("external_target_receipt".into());
+                    let msg = "verification receipt targeted an external URL / skipped local services and cannot satisfy local delivery gates; re-run `riff verify` locally without `--target-url` or `RIFF_TARGET_URL`".to_string();
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
+                }
                 if rec.verdict != Verdict::Pass {
                     reported_failed_verdict = true;
                     tags.push(format!(

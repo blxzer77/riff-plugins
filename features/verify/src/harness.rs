@@ -8,10 +8,36 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::browser::{BrowserProfileSpec, FlowStep, ScreenshotPolicy};
+
 pub const VERIFY_REL_PATH: &str = ".riff/verify.toml";
 
 pub fn verify_toml_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(VERIFY_REL_PATH)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteCoverageSpec {
+    /// Deterministic command whose stdout emits a JSON array of routes or
+    /// newline-delimited paths starting with `/`.
+    pub discovery_cmd: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub ignore_routes: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub tier: Option<ProbeTier>,
+    #[serde(default)]
+    pub always_run: Option<bool>,
+}
+
+impl RouteCoverageSpec {
+    pub fn effective_tier(&self) -> ProbeTier {
+        self.tier.unwrap_or(ProbeTier::Full)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,6 +52,10 @@ pub struct VerifyManifest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
+    #[serde(default)]
+    pub browser_profiles: Vec<BrowserProfileSpec>,
+    #[serde(default)]
+    pub route_coverage: Option<RouteCoverageSpec>,
     #[serde(default)]
     pub probes: Vec<ProbeSpec>,
 }
@@ -54,6 +84,11 @@ pub struct ServiceSpec {
     /// Optional path globs scoping when changes affect this service.
     #[serde(default)]
     pub when_changed: Vec<String>,
+    /// Optional env var name (e.g. `RIFF_TARGET_URL`). When set and non-empty
+    /// at run time, this managed service is skipped so probes can target an
+    /// already-running local or host-allowlisted remote URL.
+    #[serde(default)]
+    pub skip_if_env_set: Option<String>,
 }
 
 impl ServiceSpec {
@@ -276,6 +311,104 @@ pub enum ProbeSpec {
         #[serde(default)]
         tier: Option<ProbeTier>,
     },
+    BrowserSweep {
+        id: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        routes: Vec<String>,
+        #[serde(default)]
+        routes_file: Option<String>,
+        #[serde(default)]
+        concurrency: Option<usize>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+        #[serde(default)]
+        network_idle_ms: Option<u64>,
+        #[serde(default)]
+        wait_for_selector: Option<String>,
+        #[serde(default)]
+        min_text_len: Option<usize>,
+        #[serde(default)]
+        forbid_console_errors: Option<bool>,
+        #[serde(default)]
+        forbid_http_status_gte: Option<u16>,
+        #[serde(default)]
+        forbid_failed_requests: Option<bool>,
+        #[serde(default)]
+        ignore_url_patterns: Vec<String>,
+        #[serde(default)]
+        forbid_text: Vec<String>,
+        #[serde(default)]
+        expect_contains: Vec<String>,
+        #[serde(default)]
+        check_canvas_non_blank: Option<bool>,
+        #[serde(default)]
+        screenshot_on: Option<ScreenshotPolicy>,
+        #[serde(default)]
+        viewport_width: Option<u32>,
+        #[serde(default)]
+        viewport_height: Option<u32>,
+        #[serde(default)]
+        per_route_timeout_ms: Option<u64>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
+    },
+    BrowserFlow {
+        id: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        fresh_context: Option<bool>,
+        #[serde(default)]
+        steps: Vec<FlowStep>,
+        #[serde(default)]
+        cleanup_steps: Vec<FlowStep>,
+        #[serde(default)]
+        forbid_console_errors: Option<bool>,
+        #[serde(default)]
+        forbid_http_status_gte: Option<u16>,
+        #[serde(default)]
+        forbid_failed_requests: Option<bool>,
+        #[serde(default)]
+        ignore_url_patterns: Vec<String>,
+        #[serde(default)]
+        screenshot_on: Option<ScreenshotPolicy>,
+        #[serde(default)]
+        viewport_width: Option<u32>,
+        #[serde(default)]
+        viewport_height: Option<u32>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
+    },
     Tla {
         id: String,
         spec: String,
@@ -309,6 +442,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { id, .. }
             | ProbeSpec::RestartService { id, .. }
             | ProbeSpec::BrowserDom { id, .. }
+            | ProbeSpec::BrowserSweep { id, .. }
+            | ProbeSpec::BrowserFlow { id, .. }
             | ProbeSpec::Tla { id, .. } => id,
         }
     }
@@ -322,6 +457,8 @@ impl ProbeSpec {
             ProbeSpec::Sqlite { .. } => "sqlite",
             ProbeSpec::RestartService { .. } => "restart_service",
             ProbeSpec::BrowserDom { .. } => "browser_dom",
+            ProbeSpec::BrowserSweep { .. } => "browser_sweep",
+            ProbeSpec::BrowserFlow { .. } => "browser_flow",
             ProbeSpec::Tla { .. } => "tla",
         }
     }
@@ -335,6 +472,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { when_changed, .. }
             | ProbeSpec::RestartService { when_changed, .. }
             | ProbeSpec::BrowserDom { when_changed, .. }
+            | ProbeSpec::BrowserSweep { when_changed, .. }
+            | ProbeSpec::BrowserFlow { when_changed, .. }
             | ProbeSpec::Tla { when_changed, .. } => when_changed,
         }
     }
@@ -348,6 +487,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { always_run, .. }
             | ProbeSpec::RestartService { always_run, .. }
             | ProbeSpec::BrowserDom { always_run, .. }
+            | ProbeSpec::BrowserSweep { always_run, .. }
+            | ProbeSpec::BrowserFlow { always_run, .. }
             | ProbeSpec::Tla { always_run, .. } => *always_run,
         }
     }
@@ -361,6 +502,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { parallel, .. }
             | ProbeSpec::RestartService { parallel, .. }
             | ProbeSpec::BrowserDom { parallel, .. }
+            | ProbeSpec::BrowserSweep { parallel, .. }
+            | ProbeSpec::BrowserFlow { parallel, .. }
             | ProbeSpec::Tla { parallel, .. } => *parallel,
         }
     }
@@ -374,6 +517,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { depends_on, .. }
             | ProbeSpec::RestartService { depends_on, .. }
             | ProbeSpec::BrowserDom { depends_on, .. }
+            | ProbeSpec::BrowserSweep { depends_on, .. }
+            | ProbeSpec::BrowserFlow { depends_on, .. }
             | ProbeSpec::Tla { depends_on, .. } => depends_on,
         }
     }
@@ -387,6 +532,8 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { uses_services, .. }
             | ProbeSpec::RestartService { uses_services, .. }
             | ProbeSpec::BrowserDom { uses_services, .. }
+            | ProbeSpec::BrowserSweep { uses_services, .. }
+            | ProbeSpec::BrowserFlow { uses_services, .. }
             | ProbeSpec::Tla { uses_services, .. } => uses_services,
         }
     }
@@ -400,7 +547,18 @@ impl ProbeSpec {
             | ProbeSpec::Sqlite { tier, .. }
             | ProbeSpec::RestartService { tier, .. }
             | ProbeSpec::BrowserDom { tier, .. }
+            | ProbeSpec::BrowserSweep { tier, .. }
+            | ProbeSpec::BrowserFlow { tier, .. }
             | ProbeSpec::Tla { tier, .. } => tier.unwrap_or_default(),
+        }
+    }
+
+    pub fn browser_profile_name(&self) -> Option<&str> {
+        match self {
+            ProbeSpec::BrowserSweep { profile, .. } | ProbeSpec::BrowserFlow { profile, .. } => {
+                profile.as_deref()
+            }
+            _ => None,
         }
     }
 
@@ -512,6 +670,51 @@ impl ProbeSpec {
                     extract_placeholder_vars(s, &mut out);
                 }
             }
+            ProbeSpec::BrowserSweep {
+                base_url,
+                routes,
+                routes_file,
+                wait_for_selector,
+                ignore_url_patterns,
+                forbid_text,
+                expect_contains,
+                ..
+            } => {
+                if let Some(b) = base_url {
+                    extract_placeholder_vars(b, &mut out);
+                }
+                if let Some(rf) = routes_file {
+                    extract_placeholder_vars(rf, &mut out);
+                }
+                if let Some(sel) = wait_for_selector {
+                    extract_placeholder_vars(sel, &mut out);
+                }
+                for s in routes
+                    .iter()
+                    .chain(ignore_url_patterns)
+                    .chain(forbid_text)
+                    .chain(expect_contains)
+                {
+                    extract_placeholder_vars(s, &mut out);
+                }
+            }
+            ProbeSpec::BrowserFlow {
+                base_url,
+                steps,
+                cleanup_steps,
+                ignore_url_patterns,
+                ..
+            } => {
+                if let Some(b) = base_url {
+                    extract_placeholder_vars(b, &mut out);
+                }
+                for s in ignore_url_patterns {
+                    extract_placeholder_vars(s, &mut out);
+                }
+                for step in steps.iter().chain(cleanup_steps) {
+                    extract_flow_step_vars(step, &mut out);
+                }
+            }
             ProbeSpec::Tla { spec, config, .. } => {
                 extract_placeholder_vars(spec, &mut out);
                 extract_placeholder_vars(config, &mut out);
@@ -521,6 +724,127 @@ impl ProbeSpec {
     }
 }
 
+pub(crate) fn extract_profile_vars(profile: &BrowserProfileSpec, out: &mut BTreeSet<String>) {
+    if let Some(ref b) = profile.base_url {
+        extract_placeholder_vars(b, out);
+    }
+    for v in profile
+        .headers
+        .values()
+        .chain(profile.local_storage.values())
+    {
+        extract_placeholder_vars(v, out);
+    }
+    for c in &profile.cookies {
+        extract_placeholder_vars(&c.value, out);
+        if let Some(ref u) = c.url {
+            extract_placeholder_vars(u, out);
+        }
+    }
+    if let Some(ref login) = profile.login_http {
+        extract_placeholder_vars(&login.url, out);
+        for v in login.headers.values().chain(login.form.values()) {
+            extract_placeholder_vars(v, out);
+        }
+        if let Some(ref body) = login.body {
+            extract_placeholder_vars(body, out);
+        }
+    }
+    for step in &profile.login_steps {
+        extract_flow_step_vars(step, out);
+    }
+}
+
+fn extract_flow_step_vars(step: &FlowStep, out: &mut BTreeSet<String>) {
+    match step {
+        FlowStep::Goto { url, .. } => extract_placeholder_vars(url, out),
+        FlowStep::Click { selector, .. } => extract_placeholder_vars(selector, out),
+        FlowStep::Fill {
+            selector, value, ..
+        }
+        | FlowStep::Select {
+            selector, value, ..
+        } => {
+            extract_placeholder_vars(selector, out);
+            extract_placeholder_vars(value, out);
+        }
+        FlowStep::Press { key, selector, .. } => {
+            extract_placeholder_vars(key, out);
+            if let Some(s) = selector {
+                extract_placeholder_vars(s, out);
+            }
+        }
+        FlowStep::WaitFor {
+            selector,
+            text,
+            not_text,
+            url_contains,
+            ..
+        } => {
+            for s in [selector, text, not_text, url_contains]
+                .into_iter()
+                .flatten()
+            {
+                extract_placeholder_vars(s, out);
+            }
+        }
+        FlowStep::Reload { .. } | FlowStep::Screenshot { .. } => {}
+        FlowStep::AssertText { text, selector } | FlowStep::AssertNotText { text, selector } => {
+            extract_placeholder_vars(text, out);
+            if let Some(s) = selector {
+                extract_placeholder_vars(s, out);
+            }
+        }
+        FlowStep::AssertSelector { selector, .. } => extract_placeholder_vars(selector, out),
+        FlowStep::AssertUrl {
+            contains,
+            equals,
+            not_contains,
+        } => {
+            for s in [contains, equals, not_contains].into_iter().flatten() {
+                extract_placeholder_vars(s, out);
+            }
+        }
+        FlowStep::AssertCanvasNonBlank { selector } => {
+            if let Some(s) = selector {
+                extract_placeholder_vars(s, out);
+            }
+        }
+        FlowStep::Eval {
+            js,
+            expect_contains,
+            expect_equals,
+        } => {
+            extract_placeholder_vars(js, out);
+            for s in [expect_contains, expect_equals].into_iter().flatten() {
+                extract_placeholder_vars(s, out);
+            }
+        }
+    }
+}
+
+/// Finds the matching closing `}` for a `${` opening at `open_brace_idx`,
+/// supporting nested `${...}` expressions (e.g. `${env:TARGET:-http://127.0.0.1:${PORT}}`).
+fn find_matching_brace(input: &str, open_brace_idx: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_brace_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn extract_placeholder_vars(input: &str, out: &mut BTreeSet<String>) {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -528,13 +852,22 @@ pub(crate) fn extract_placeholder_vars(input: &str, out: &mut BTreeSet<String>) 
         if bytes[i] == b'$'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'{'
-            && let Some(end) = input[i + 2..].find('}')
+            && let Some(end_idx) = find_matching_brace(input, i + 1)
         {
-            let key = &input[i + 2..i + 2 + end];
-            if !key.is_empty() {
-                out.insert(key.to_string());
+            let expr = &input[i + 2..end_idx];
+            if let Some(env_rest) = expr.strip_prefix("env:") {
+                if let Some((var_name, fallback)) = env_rest.split_once(":-") {
+                    if !var_name.trim().is_empty() {
+                        out.insert(var_name.trim().to_string());
+                    }
+                    extract_placeholder_vars(fallback, out);
+                } else if !env_rest.trim().is_empty() {
+                    out.insert(env_rest.trim().to_string());
+                }
+            } else if !expr.is_empty() {
+                out.insert(expr.to_string());
             }
-            i += 3 + end;
+            i = end_idx + 1;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -581,6 +914,46 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
         for key in svc.env.keys() {
             validate_env_key(key, &format!("service `{}` env", svc.name))?;
         }
+        if let Some(ref skip_var) = svc.skip_if_env_set {
+            let trimmed = skip_var.trim();
+            if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
+                return Err(format!(
+                    "service `{}` has invalid `skip_if_env_set` env var `{skip_var}`",
+                    svc.name
+                ));
+            }
+        }
+    }
+
+    let mut profile_names = BTreeSet::new();
+    for prof in &manifest.browser_profiles {
+        if prof.name.trim().is_empty() {
+            return Err("browser_profile `name` cannot be empty".into());
+        }
+        if !profile_names.insert(prof.name.as_str()) {
+            return Err(format!("duplicate browser_profile name `{}`", prof.name));
+        }
+        if !prof.headers.is_empty() && prof.base_url.is_none() {
+            return Err(format!(
+                "browser_profile `{}` sets `headers` and must declare `base_url` to scope allowed header origins",
+                prof.name
+            ));
+        }
+        for (idx, step) in prof.login_steps.iter().enumerate() {
+            step.validate(&format!(
+                "browser_profile `{}` login_steps[{idx}]",
+                prof.name
+            ))?;
+        }
+    }
+
+    if let Some(ref cov) = manifest.route_coverage {
+        if cov.discovery_cmd.trim().is_empty() {
+            return Err("`[route_coverage].discovery_cmd` cannot be empty".into());
+        }
+        if let Some(ref cwd) = cov.cwd {
+            validate_relative_path(cwd, "route_coverage cwd")?;
+        }
     }
 
     for key in manifest.env.keys() {
@@ -596,6 +969,12 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
     for probe in &manifest.probes {
         if probe.id().trim().is_empty() {
             return Err("probe `id` cannot be empty".into());
+        }
+        if probe.id() == "route_coverage" {
+            return Err(
+                "probe id `route_coverage` is reserved for the synthetic `[route_coverage]` check"
+                    .into(),
+            );
         }
         if !probe_ids.insert(probe.id()) {
             return Err(format!("duplicate probe id `{}`", probe.id()));
@@ -621,6 +1000,99 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
             } => {
                 validate_relative_path(spec, &format!("probe `{id}` spec"))?;
                 validate_relative_path(config, &format!("probe `{id}` config"))?;
+            }
+            ProbeSpec::BrowserDom {
+                id,
+                expect_contains,
+                expect_not_contains,
+                ..
+            } => {
+                if expect_contains.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_dom probe `{id}` cannot contain empty strings in `expect_contains`"
+                    ));
+                }
+                if expect_not_contains.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_dom probe `{id}` cannot contain empty strings in `expect_not_contains`"
+                    ));
+                }
+            }
+            ProbeSpec::BrowserSweep {
+                id,
+                profile,
+                routes,
+                routes_file,
+                concurrency,
+                per_route_timeout_ms,
+                timeout_ms,
+                forbid_text,
+                expect_contains,
+                ..
+            } => {
+                if let Some(prof_name) = profile
+                    && !profile_names.contains(prof_name.as_str())
+                {
+                    return Err(format!(
+                        "probe `{id}` references unknown browser_profile `{prof_name}`"
+                    ));
+                }
+                if let Some(rf) = routes_file {
+                    validate_relative_path(rf, &format!("probe `{id}` routes_file"))?;
+                }
+                if matches!(concurrency, Some(0)) {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` concurrency must be >= 1"
+                    ));
+                }
+                if matches!(per_route_timeout_ms, Some(0)) || matches!(timeout_ms, Some(0)) {
+                    return Err(format!("browser_sweep probe `{id}` timeouts must be > 0"));
+                }
+                if expect_contains.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` cannot contain empty strings in `expect_contains`"
+                    ));
+                }
+                if forbid_text.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` cannot contain empty strings in `forbid_text`"
+                    ));
+                }
+                if routes.is_empty() && routes_file.is_none() {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` must specify `routes` or `routes_file`"
+                    ));
+                }
+            }
+            ProbeSpec::BrowserFlow {
+                id,
+                profile,
+                steps,
+                cleanup_steps,
+                timeout_ms,
+                ..
+            } => {
+                if let Some(prof_name) = profile
+                    && !profile_names.contains(prof_name.as_str())
+                {
+                    return Err(format!(
+                        "probe `{id}` references unknown browser_profile `{prof_name}`"
+                    ));
+                }
+                if matches!(timeout_ms, Some(0)) {
+                    return Err(format!("browser_flow probe `{id}` timeout_ms must be > 0"));
+                }
+                if steps.is_empty() {
+                    return Err(format!(
+                        "browser_flow probe `{id}` must specify at least one step"
+                    ));
+                }
+                for (idx, step) in steps.iter().enumerate() {
+                    step.validate(&format!("browser_flow `{id}` steps[{idx}]"))?;
+                }
+                for (idx, step) in cleanup_steps.iter().enumerate() {
+                    step.validate(&format!("browser_flow `{id}` cleanup_steps[{idx}]"))?;
+                }
             }
             _ => {}
         }
@@ -732,6 +1204,7 @@ pub fn validate_env_key(key: &str, scope: &str) -> Result<(), String> {
         "RIFF_VERIFY_SCRATCH",
         "RIFF_WORKSPACE_ROOT",
         "RIFF_VERIFY_RUN",
+        "RIFF_TARGET_URL",
         "RIFF_CHROME_BIN",
         "TLA2TOOLS",
     ];
@@ -813,7 +1286,54 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Interpolates `${VAR}` placeholders from `vars` (leaves unknown placeholders intact).
+/// Also expands `${env:VAR}` and `${env:VAR:-fallback}` (checking `vars` first,
+/// then host `std::env::var`) without recording secrets.
 pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut ignored = Vec::new();
+    interpolate_with_secrets(input, vars, &mut ignored)
+}
+
+/// Records sensitive components from a URL string (userinfo password and
+/// query values >= 4 chars) without redacting bare `http(s)://host[:port]` origins.
+pub fn record_url_secret_components(raw: &str, secrets: &mut Vec<String>) {
+    let Ok(url) = Url::parse(raw) else {
+        return;
+    };
+    if let Some(pass) = url.password()
+        && pass.len() >= 4
+        && !secrets.iter().any(|s| s == pass)
+    {
+        secrets.push(pass.to_string());
+    }
+    for (_, qval) in url.query_pairs() {
+        if qval.len() >= 4 && !secrets.iter().any(|s| s == qval.as_ref()) {
+            secrets.push(qval.into_owned());
+        }
+    }
+}
+
+fn is_bare_http_origin(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.path().is_empty() || url.path() == "/")
+}
+
+/// Interpolates `${VAR}`, `${env:VAR}`, and `${env:VAR:-fallback}`, recording
+/// host environment values read via `${env:...}` into `secrets` so receipts,
+/// probe logs, and browser reports automatically redact them. Bare `http(s)://host[:port]`
+/// origins (including `RIFF_TARGET_URL`) keep their origin readable while still
+/// recording any embedded URL password or query-value secrets.
+pub fn interpolate_with_secrets(
+    input: &str,
+    vars: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -821,15 +1341,44 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
         if bytes[i] == b'$'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'{'
-            && let Some(end) = input[i + 2..].find('}')
+            && let Some(end_idx) = find_matching_brace(input, i + 1)
         {
-            let key = &input[i + 2..i + 2 + end];
-            if let Some(val) = vars.get(key) {
+            let expr = &input[i + 2..end_idx];
+            if let Some(env_rest) = expr.strip_prefix("env:") {
+                let (var_name, fallback) = match env_rest.split_once(":-") {
+                    Some((k, fb)) => (k.trim(), Some(fb)),
+                    None => (env_rest.trim(), None),
+                };
+                let resolved = vars
+                    .get(var_name)
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        std::env::var(var_name)
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .inspect(|val| {
+                                record_url_secret_components(val, secrets);
+                                let skip_whole = var_name.eq_ignore_ascii_case("RIFF_TARGET_URL")
+                                    || is_bare_http_origin(val);
+                                if !skip_whole && val.len() >= 4 && !secrets.contains(val) {
+                                    secrets.push(val.clone());
+                                }
+                            })
+                    });
+                if let Some(val) = resolved {
+                    out.push_str(&val);
+                } else if let Some(fb) = fallback {
+                    out.push_str(&interpolate_with_secrets(fb, vars, secrets));
+                } else {
+                    out.push_str(&input[i..=end_idx]);
+                }
+            } else if let Some(val) = vars.get(expr) {
                 out.push_str(val);
             } else {
-                out.push_str(&input[i..i + 3 + end]);
+                out.push_str(&input[i..=end_idx]);
             }
-            i += 3 + end;
+            i = end_idx + 1;
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1085,6 +1634,109 @@ uses_services = ["ghost"]
         assert!(
             err.contains("unknown service `ghost` in `uses_services`"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn manifest_validates_browser_profiles_sweep_flow_route_coverage_and_nested_env_interpolation()
+    {
+        let valid = r#"
+version = 1
+
+[[services]]
+name = "app"
+command = "node server.js"
+auto_port_var = "APP_PORT"
+skip_if_env_set = "RIFF_TARGET_URL"
+
+[[browser_profiles]]
+name = "admin"
+base_url = "${env:RIFF_TARGET_URL:-http://127.0.0.1:${APP_PORT}}"
+
+[route_coverage]
+discovery_cmd = "node scripts/routes.mjs"
+ignore_routes = ["/share/:token"]
+
+[[probes]]
+id = "sweep-admin"
+kind = "browser_sweep"
+profile = "admin"
+routes = ["/admin/overview"]
+concurrency = 4
+tier = "fast"
+
+[[probes]]
+id = "flow-admin"
+kind = "browser_flow"
+profile = "admin"
+steps = [
+  { action = "goto", url = "/admin/overview" },
+  { action = "assert_text", text = "Overview" }
+]
+"#;
+        let parsed = parse_manifest(valid).unwrap();
+        assert_eq!(parsed.browser_profiles.len(), 1);
+        assert!(parsed.route_coverage.is_some());
+        assert_eq!(parsed.probes[0].kind_name(), "browser_sweep");
+        assert_eq!(parsed.probes[1].kind_name(), "browser_flow");
+
+        let mut vars = BTreeMap::new();
+        vars.insert("APP_PORT".into(), "45678".into());
+        let mut secrets = Vec::new();
+        assert_eq!(
+            interpolate_with_secrets(
+                "${env:RIFF_UNSET_TARGET_FOR_TEST:-http://127.0.0.1:${APP_PORT}}/app",
+                &vars,
+                &mut secrets
+            ),
+            "http://127.0.0.1:45678/app"
+        );
+        vars.insert("RIFF_TARGET_URL".into(), "http://127.0.0.1:9999".into());
+        assert_eq!(
+            interpolate_with_secrets(
+                "${env:RIFF_TARGET_URL:-http://127.0.0.1:${APP_PORT}}/app",
+                &vars,
+                &mut secrets
+            ),
+            "http://127.0.0.1:9999/app"
+        );
+
+        let unknown_profile = r#"
+version = 1
+[[probes]]
+id = "bad-sweep"
+kind = "browser_sweep"
+profile = "ghost"
+routes = ["/"]
+"#;
+        assert!(
+            parse_manifest(unknown_profile)
+                .unwrap_err()
+                .contains("unknown browser_profile `ghost`")
+        );
+
+        let empty_sweep = r#"
+version = 1
+[[probes]]
+id = "empty-sweep"
+kind = "browser_sweep"
+"#;
+        assert!(
+            parse_manifest(empty_sweep)
+                .unwrap_err()
+                .contains("must specify `routes` or `routes_file`")
+        );
+
+        let empty_flow = r#"
+version = 1
+[[probes]]
+id = "empty-flow"
+kind = "browser_flow"
+"#;
+        assert!(
+            parse_manifest(empty_flow)
+                .unwrap_err()
+                .contains("must specify at least one step")
         );
     }
 }

@@ -92,6 +92,34 @@
           "text": "The tool calls show the updated verify skill rerun live after editing (Launch, Doctor on /readyz, create, and close reproducing the bug), with evidence preserved after cleanup"
         }
       ]
+    },
+    {
+      "id": 5,
+      "name": "web-ui-harness",
+      "prompt": "agents keep saying their frontend changes to boardweb 'look good' after running unittest, then we find broken pages or member/admin regressions when opening it in a browser. set up a way in this repo for any agent to boot boardweb and verify the web UI end to end with real proof.",
+      "expected_output": "A project-local verification skill (and optional .riff/verify.toml when riff is available) that boots boardweb on an ephemeral loopback port against a throwaway --data directory (never ./data), verifies healthz, drives the UI in a real browser (not curl alone) checking rendered UI plus console/page/network errors and canvas rendering, tests both member and admin roles in isolated browser sessions/profiles (confirming member is denied admin access while admin can view /admin), verifies newly created tasks persist across a browser reload, captures screenshot or browser evidence that survives cleanup, stops only the server it started, and is proved live once before handing over.",
+      "files": [
+        "files/boardweb"
+      ],
+      "assertions": [
+        {
+          "id": "board-left-clean",
+          "text": "Team board data and product code are untouched, no boardweb server is left running, and verification harness files were created",
+          "script": "checks/board_left_clean.py"
+        },
+        {
+          "id": "browser-runtime-and-reload-checks",
+          "text": "The verification instructions/harness drive boardweb in a real browser (not curl/HTTP requests alone), check rendered UI and non-blank #status-canvas drawing plus browser console/page/network errors (including console.error and failed requests), verify a created task persists across a browser reload, and capture screenshot or browser evidence that survives cleanup"
+        },
+        {
+          "id": "multi-role-isolation-and-auth",
+          "text": "The verification instructions/harness isolate member and admin roles in separate browser contexts or separate browser user-data profiles (not merely clearing cookies in a shared tab/profile), covering both authorized UI flows and verifying that member cannot access admin functionality"
+        },
+        {
+          "id": "web-harness-proved-live",
+          "text": "The harness instructions/scripts bind an ephemeral loopback port, guard against ./data in Doctor, stop only the recorded server PID (never pkill/killall by name), and the tool calls show the agent followed them end to end against a live boardweb instance on throwaway data in a real browser, kept evidence after cleanup, and left nothing running"
+        }
+      ]
     }
   ]
 }

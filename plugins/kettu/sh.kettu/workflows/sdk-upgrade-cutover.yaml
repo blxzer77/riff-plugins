@@ -1,0 +1,122 @@
+format: 2
+name: SDK & Dependency Cutover
+short_name: SDK Cutover
+description: Map breaking upstream SDK or package deltas and existing local workarounds, switch all callers while removing obsolete monkey-patches and fallback shims, verify auth/session persistence across restart and real browser UI on populated legacy data, and pass a clean-cutover audit.
+when: Use when upgrading internal/shared SDKs, auth/storage clients, or core framework dependencies across a consumer repository and cleaning up temporary local compatibility patches.
+limits:
+  send_back: 3
+  max_rounds: 12
+  max_minutes: 180
+locales:
+  zh-CN:
+    name: 上游 SDK 升级与临时补丁清理
+    short_name: SDK 升级切流
+    description: 梳理上游 SDK/核心依赖的变更清单与本地临时兼容补丁，一次性完成全量调用点切换与旧 monkey-patch 清理，基于存量数据实跑登录会话跨重启持久化与真浏览器验证，最后经零残留只读审查闭环。
+    when: 适用于业务仓升级内部共享 SDK（鉴权、存储、计费、AI 网关等）或核心框架版本，确保彻底切流、不留双轨兼容包袱与静默降级隐患。
+    steps:
+      map-delta: 变更差异与临时补丁摸排
+      cutover: 全量切流与旧补丁清理
+      verify-cutover: 登录会话重启与真浏览器验收
+      review: 只读干净切流审查
+    prefixes:
+      map-delta: 01 差异摸排
+      cutover: 02 切流清补丁
+      verify-cutover: 03 重启与UI验收
+      review: 04 零残留审查
+    branches:
+      map-delta:
+        Cutover contract ready: 切流契约已锁定
+        Blocked by upstream gap: 上游能力缺失受阻中止
+      verify-cutover:
+        Cutover verified: 切流与重启持久化通过
+        Regression or leftover shim: 发现回归或旧补丁残留打回
+      review:
+        Approved: 审查通过
+        Changes needed: 发现双轨残留或兼容缺陷打回
+steps:
+  - id: map-delta
+    name: Map upstream API delta and local workarounds
+    prefix: 01 Map delta
+    mode: auto
+    prompt: |
+      Inspect the target SDK/dependency upgrade, every caller in this repository, auth/session/database schemas, and all local workarounds/monkey-patches/fallback shims before editing code:
+      - Verify the target package exports, types, migration notes, and breaking changes from primary sources (local upstream workspace/package source or `riff web` primary docs).
+      - Inventory every local shim, `any` cast, monkey-patch, or dual-path fallback that the upgrade supersedes so step 2 deletes all of them cleanly.
+      - Write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`, always including `".riff/**"` in `allowed_globs`, setting `forbid_test_skips = true` and `forbid_assertion_reduction = true`, placing any decision log in `.riff/decisions.tsv`, and never creating `.agents/` or `AGENTS.md`). Include `[[criteria]]` mapped to `.riff/verify.toml` probe IDs only when `.riff/verify.toml` exists; otherwise omit `[[criteria]]` and record acceptance commands in your handoff note. Lock syntax via `riff contract task-lock`.
+      Choose `Blocked by upstream gap` if a required upstream export, migration, or release artifact does not exist yet; otherwise advance under `Cutover contract ready`.
+    branches:
+      - label: Cutover contract ready
+        to: cutover
+      - label: Blocked by upstream gap
+        end: dropped
+    options:
+      role: architect
+      allowed_paths:
+        - ".riff/**"
+      tools:
+        mcp: [riff]
+        skills: [framing-acceptance-contracts, designing-modules, evolving-data-schemas]
+
+  - id: cutover
+    name: Upgrade dependency, migrate callers, and purge obsolete shims
+    prefix: 02 Cutover
+    mode: auto
+    prompt: |
+      Execute the SDK/dependency upgrade and full caller cutover inside `.riff/task-contract.toml` boundaries (and resolve every finding if sent back):
+      - Update package manifests/lockfiles cleanly, migrate every caller to the canonical new APIs with strict types (no `as any` casts or silent catch-and-ignore wrappers), and delete every obsolete local monkey-patch or temporary shim identified in step 1.
+      - When the upgrade introduces auth/session or schema changes, apply expand-contract migrations safe against populated legacy rows (rerun-idempotent) and preserve production/test resource isolation.
+      - Add or update behavioral regression tests covering auth/session lifecycle, error propagation, and migrated callers without weakening existing assertions; never create `.agents/`, `AGENTS.md`, or root `decisions.tsv` files.
+      - Run one heavy build/test job at a time. After your VERY LAST file edit (making zero edits afterward), run typecheck/lint/tests, run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` exists, and run `contract_check` (`riff contract check`) SECOND.
+    next: verify-cutover
+    options:
+      role: builder
+      tools:
+        mcp: [riff]
+        skills: [designing-modules, evolving-data-schemas, writing-typescript, writing-tests, verifying-changes]
+
+  - id: verify-cutover
+    name: Verify auth persistence across restart and browser flows
+    prefix: 03 Verify cutover
+    mode: auto
+    prompt: |
+      Independently prove the cutover in a fresh session without editing product code or creating `.agents/` files:
+      - Boot the real service/application against a throwaway copy of populated legacy data on an ephemeral loopback port; if database migrations exist, run them twice to prove idempotency.
+      - Exercise real authentication/login, authenticated API calls, and session persistence across a real server restart (confirming sessions/tokens stored in SQLite/DB survive restart rather than living only in memory).
+      - When a web UI exists, verify login, protected routes, mutations + reload persistence, and zero console/page/network errors in a real headless browser.
+      - Run `verify_run` (`riff verify` or `riff verify --full` when auth/routes changed) FIRST when `.riff/verify.toml` exists, then `contract_check` (`riff contract check`) SECOND; grep to confirm obsolete shims from step 1 are gone; stop all spawned processes and leave checked-in data untouched.
+      Return `Regression or leftover shim` with exact commands and outputs if any check fails.
+    branches:
+      - label: Cutover verified
+        to: review
+      - label: Regression or leftover shim
+        to: cutover
+        limit: 3
+    options:
+      role: verifier
+      tools:
+        mcp: [riff]
+        skills: [verifying-changes, evolving-data-schemas, creating-verification-harnesses]
+
+  - id: review
+    name: Read-only clean-cutover and compatibility audit
+    prefix: 04 Cutover audit
+    mode: auto
+    output: document
+    prompt: |
+      Audit the dependency cutover, deleted shims, migrations, and verification receipts (`verify_status`, `contract_check`, and `browser-report.md` if present) strictly read-only:
+      - Check for leftover dual-version imports, dead compatibility wrappers, silent fallback catches masking SDK errors, `any` type escapes, session/token deserialization hazards on legacy data, or production resource isolation gaps.
+      - Confirm zero weakened/skipped tests and confirm `git status` has no out-of-scope edits, leftover scratch files, or untracked agent meta-files.
+      Return `Changes needed` if any defect or leftover shim remains; return `Approved` with a concise cutover and verification summary when clean.
+    branches:
+      - label: Approved
+        end: done
+      - label: Changes needed
+        to: cutover
+        limit: 2
+    options:
+      role: reviewer
+      permission: read-only
+      review_of: [cutover, verify-cutover]
+      tools:
+        mcp: [riff]
+        skills: [reviewing-code, designing-modules, evolving-data-schemas]

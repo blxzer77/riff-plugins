@@ -52,6 +52,7 @@ Subcommands:
 Options:
   --full             Disable incremental skipping and run all probes & services
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
+  --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
   --verbose          Include full probe details & changed paths in `status` output
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
@@ -756,6 +757,7 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
         host_override: flags.host.clone(),
         model_override: flags.model.clone(),
         force_full: flags.full,
+        target_url: flags.target_url.clone(),
     };
     match run_verification(cwd, &opts) {
         Ok(receipt) => {
@@ -1190,6 +1192,7 @@ pub fn mcp_verify_run_with_options(
             host_override: None,
             model_override: None,
             force_full,
+            target_url: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -1242,6 +1245,7 @@ fn parse_days(raw: &str) -> Result<u32, String> {
 #[derive(Default)]
 struct CommonFlags {
     probe: Option<String>,
+    target_url: Option<String>,
     stage: Option<String>,
     cwd: Option<PathBuf>,
     session: Option<String>,
@@ -1287,6 +1291,14 @@ impl CommonFlags {
                     self.probe = Some(
                         args.get(i)
                             .ok_or_else(|| "`--probe` requires a probe id".to_string())?
+                            .clone(),
+                    );
+                }
+                "--target-url" => {
+                    i += 1;
+                    self.target_url = Some(
+                        args.get(i)
+                            .ok_or_else(|| "`--target-url` requires a URL".to_string())?
                             .clone(),
                     );
                 }
@@ -1348,6 +1360,9 @@ impl CommonFlags {
                 }
                 other if other.starts_with("--probe=") => {
                     self.probe = Some(other["--probe=".len()..].to_string());
+                }
+                other if other.starts_with("--target-url=") => {
+                    self.target_url = Some(other["--target-url=".len()..].to_string());
                 }
                 other if other.starts_with("--stage=") => {
                     self.stage = Some(other["--stage=".len()..].to_string());

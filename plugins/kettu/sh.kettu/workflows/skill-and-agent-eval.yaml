@@ -1,0 +1,119 @@
+format: 2
+name: Skill & Agent Evaluation Loop
+short_name: Skill Eval
+description: Validate evaluation oracles and capture a baseline first, author minimal vendor-neutral Skill or agent-tooling improvements grounded in primary sources, run isolated paired A/B benchmarks and routing-contamination checks, and pass an anti-overfitting audit.
+when: Use when creating, refining, trimming, or benchmarking Agent Skills, evaluation suites, or agent platform tooling where behavioral lift and routing precision must be proven empirically.
+limits:
+  send_back: 2
+  max_rounds: 10
+  max_minutes: 240
+locales:
+  zh-CN:
+    name: Skill 与 Agent 能力迭代评测闭环
+    short_name: 技能评测闭环
+    description: 先核验评测判分脚本区分度并记录基线，按跨端中立规范做最小化 Skill/工具编写或精简，在隔离环境中执行配对 A/B 实跑评测与路由防串扰矩阵校验，最后经防过拟合只读审查闭环。
+    when: 适用于新建、改写、瘦身或评测工程 Skill、提示词规则与 Agent 插件能力，用触发矩阵与配对 A/B 净增益说话。
+    steps:
+      baseline: 判分器核验与基线快照
+      author: 最小化编写与静态校验
+      benchmark: 隔离配对 A/B 与路由评测
+      review: 只读防过拟合审查
+    prefixes:
+      baseline: 01 基线核验
+      author: 02 编写精简
+      benchmark: 03 配对评测
+      review: 04 防过拟合审查
+    branches:
+      baseline:
+        Baseline ready: 判分器与基线就绪
+        Blocked by missing oracle: 缺少可信判分依据中止
+      benchmark:
+        Benchmark passed: 评测与路由达标
+        Regression or negative delta: 触发串扰或净增益退化打回
+      review:
+        Approved: 审查通过
+        Changes needed: 发现过拟合或规范问题打回
+steps:
+  - id: baseline
+    name: Validate evaluation checks and record baseline
+    prefix: 01 Baseline
+    mode: auto
+    prompt: |
+      Inspect the target skill(s), sibling close-call skills, repository validation rules, and evaluation fixtures/checks before editing skill prose:
+      - Confirm deterministic eval checks distinguish known-good outputs from realistic bad outputs (and ensure nothing shown to evaluated sessions—paths, git history, or prompt phrasing—leaks that the run is an eval).
+      - Capture the current structural validation, trigger/routing baseline, or failure mode being addressed. When multi-file boundaries apply, write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`, always including `".riff/**"` in `allowed_globs`, placing any decision log in `.riff/decisions.tsv`, and including `[[criteria]]` mapped to probe IDs only when `.riff/verify.toml` exists—omitting `[[criteria]]` in repositories without `.riff/verify.toml` so `contract_check` enforces file boundaries and anti-weakening cleanly) and lock syntax via `riff contract task-lock`.
+      Choose `Blocked by missing oracle` only if no objective behavioral criterion can be defined; otherwise advance under `Baseline ready`.
+    branches:
+      - label: Baseline ready
+        to: author
+      - label: Blocked by missing oracle
+        end: dropped
+    options:
+      role: architect
+      tools:
+        mcp: [riff]
+        skills: [evaluating-skills, authoring-skills, framing-acceptance-contracts]
+
+  - id: author
+    name: Author minimal vendor-neutral skill and eval updates
+    prefix: 02 Author
+    mode: auto
+    prompt: |
+      Create or refine the target skill(s), bundled references/scripts, and evaluation cases with minimal high-leverage prose (and resolve every concrete finding if sent back):
+      - Keep `SKILL.md` strictly vendor-neutral, under 500 lines, with third-person `Use when ... Not for ...` frontmatter description (<= 300 chars) and ISO `metadata.verified-on` date.
+      - Verify every external specification, CLI flag, or age-sensitive claim against primary sources via `web_search` / `web_fetch` (`riff web`); drop unverified claims and convert repeatable rules into mechanical scripts/tests rather than bloating prose.
+      - Add or refine unit tests for check scripts so known-good and known-bad fixtures are tested mechanically.
+      - After your VERY LAST file edit (making zero edits afterward), run repository validators (`scripts/validate.py --strict` when present), manifest checks, the unit test suite (`unittest`), `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` exists, and `contract_check` (`riff contract check`) SECOND when a contract is present.
+    next: benchmark
+    options:
+      role: builder
+      tools:
+        mcp: [riff]
+        skills: [authoring-skills, evaluating-skills, writing-tests, verifying-changes]
+
+  - id: benchmark
+    name: Run static checks, routing matrix, and isolated A/B evals
+    prefix: 03 Benchmark
+    mode: auto
+    prompt: |
+      Independently evaluate the updated skill(s) without modifying skill files:
+      - Run strict static/spec validation and unit tests for every evaluation check script.
+      - Verify trigger precision/recall and cross-skill routing discrimination against close-call sibling skills (zero routing contamination on negative/neighbor queries).
+      - Run isolated paired `with_skill` vs `without_skill` output benchmarks in git-ignored `.workspace/` scratch directories (never trusting the evaluated session's working directory, and keeping contaminated runs separated from valid trials); compute pass-rate delta plus time/token Pareto trade-offs.
+      - Clean up any temporary background processes and confirm `.workspace/` artifacts were not staged in git.
+      Send back `Regression or negative delta` with per-case failure breakdowns if strict checks fail, routing regresses, or paired benchmarks show regressions / zero value at heavy token cost.
+    branches:
+      - label: Benchmark passed
+        to: review
+      - label: Regression or negative delta
+        to: author
+        limit: 2
+    options:
+      role: verifier
+      tools:
+        mcp: [riff]
+        skills: [evaluating-skills, verifying-changes]
+
+  - id: review
+    name: Read-only anti-overfitting and spec compliance audit
+    prefix: 04 Eval audit
+    mode: auto
+    output: document
+    prompt: |
+      Audit the skill prose, evaluation fixtures/checks, and benchmark evidence strictly read-only:
+      - Check for prompt-to-fixture overfitting (teaching the exact eval fixture answer instead of the generalizable engineering method), weakened check scripts, eval-awareness leaks in prompts/fixtures, vendor-specific names/paths, or unverified claims.
+      - Confirm README/catalog tables and generated manifests remain synchronized, and confirm `git status` has no out-of-scope edits or committed `.workspace/` scratch artifacts.
+      Return `Changes needed` if any overfitting, spec violation, or unproved claim remains; return `Approved` with a concise evaluation scorecard separating confirmed benchmark metrics from sample-size caveats when clean.
+    branches:
+      - label: Approved
+        end: done
+      - label: Changes needed
+        to: author
+        limit: 2
+    options:
+      role: reviewer
+      permission: read-only
+      review_of: [author, benchmark]
+      tools:
+        mcp: [riff]
+        skills: [evaluating-skills, reviewing-code]

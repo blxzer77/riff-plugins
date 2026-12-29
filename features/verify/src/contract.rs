@@ -489,6 +489,9 @@ mod tests {
             risk_tier: RiskTier::StandardCode,
             verdict,
             incremental: true,
+            external_target: false,
+            target_url_hint: None,
+            skipped_services: Vec::new(),
             duration_ms: 10,
             probes,
             service_logs_tail: BTreeMap::new(),
@@ -509,6 +512,7 @@ mod tests {
             duration_ms: 1,
             summary: "ok".into(),
             stderr_excerpt: None,
+            artifacts: Vec::new(),
         }
     }
 

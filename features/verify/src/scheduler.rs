@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use riff_core::workspace::glob_matches;
 
-use crate::harness::{ProbeSpec, ProbeTier, VerifyManifest, extract_placeholder_vars};
+use crate::harness::{
+    ProbeSpec, ProbeTier, VerifyManifest, extract_placeholder_vars, extract_profile_vars,
+};
 
 /// Manifest/contract paths whose modification always forces a full suite run.
 const FULL_TRIGGER_PATHS: &[&str] = &[
@@ -63,6 +65,25 @@ pub fn select_plan(
     probe_filter: Option<&str>,
     force_full: bool,
 ) -> ExecutionPlan {
+    select_plan_with_skipped(
+        manifest,
+        changed_paths,
+        probe_filter,
+        force_full,
+        &BTreeSet::new(),
+    )
+}
+
+/// Computes a deterministic execution plan while excluding `skipped_services`
+/// (e.g. local app services bypassed by `skip_if_env_set = "RIFF_TARGET_URL"`)
+/// BEFORE computing transitive `auto_port_var` service dependencies.
+pub fn select_plan_with_skipped(
+    manifest: &VerifyManifest,
+    changed_paths: &[String],
+    probe_filter: Option<&str>,
+    force_full: bool,
+    skipped_services: &BTreeSet<String>,
+) -> ExecutionPlan {
     let normalized_changed: Vec<String> = changed_paths.iter().map(|p| normalize_rel(p)).collect();
 
     let env_direct = build_env_direct_refs(&manifest.env);
@@ -85,11 +106,26 @@ pub fn select_plan(
         })
         .collect();
 
+    let profile_vars_map: BTreeMap<&str, BTreeSet<String>> = manifest
+        .browser_profiles
+        .iter()
+        .map(|prof| {
+            let mut vars = BTreeSet::new();
+            extract_profile_vars(prof, &mut vars);
+            (prof.name.as_str(), vars)
+        })
+        .collect();
+
     let probe_transitive_vars: Vec<BTreeSet<String>> = manifest
         .probes
         .iter()
         .map(|probe| {
-            let direct = probe.referenced_env_vars();
+            let mut direct = probe.referenced_env_vars();
+            if let Some(prof_name) = probe.browser_profile_name()
+                && let Some(pvars) = profile_vars_map.get(prof_name)
+            {
+                direct.extend(pvars.iter().cloned());
+            }
             expand_env_vars(&direct, &env_direct)
         })
         .collect();
@@ -196,10 +232,17 @@ pub fn select_plan(
             }
             if !probe.when_changed().is_empty() {
                 let probe_matched = any_glob_matches(probe.when_changed(), &normalized_changed);
+                let routes_file_matched = match probe {
+                    ProbeSpec::BrowserSweep {
+                        routes_file: Some(rf),
+                        ..
+                    } => routes_file_changed(rf, &manifest.env, &normalized_changed),
+                    _ => false,
+                };
                 let svc_matched = probe_direct_services[i]
                     .iter()
                     .any(|s| service_when_changed_matches.get(s.as_str()) == Some(&Some(true)));
-                if probe_matched || svc_matched {
+                if probe_matched || routes_file_matched || svc_matched {
                     selected_set.insert(i);
                 } else {
                     skip_reasons.insert(i, "unaffected by changed paths".into());
@@ -207,9 +250,18 @@ pub fn select_plan(
             } else {
                 // Backward-compatible default: unannotated probes always run,
                 // unless every explicitly associated service defines `when_changed`
-                // and none of those services matched.
+                // and none of those services matched (still triggered if an attached
+                // `routes_file` itself changed).
+                let routes_file_matched = match probe {
+                    ProbeSpec::BrowserSweep {
+                        routes_file: Some(rf),
+                        ..
+                    } => routes_file_changed(rf, &manifest.env, &normalized_changed),
+                    _ => false,
+                };
                 let associated = &probe_direct_services[i];
-                let all_associated_unaffected = !associated.is_empty()
+                let all_associated_unaffected = !routes_file_matched
+                    && !associated.is_empty()
                     && associated.iter().all(|s| {
                         service_when_changed_matches.get(s.as_str()) == Some(&Some(false))
                     });
@@ -251,13 +303,20 @@ pub fn select_plan(
         (ExecutionMode::Incremental, selected, skipped)
     };
 
-    // 2. Compute on-demand required services for selected probes.
+    // 2. Compute on-demand required services for selected probes, excluding
+    //    `skipped_services` BEFORE expanding service-to-service dependencies so
+    //    helper services (e.g. a local DB only referenced by a skipped app) are
+    //    never started needlessly.
     let mut needed_services: BTreeSet<String> = BTreeSet::new();
     let any_service_scoped = manifest.services.iter().any(|s| !s.when_changed.is_empty());
 
     for &i in &selected_indices {
         let probe = &manifest.probes[i];
-        needed_services.extend(probe_direct_services[i].iter().cloned());
+        for svc_name in &probe_direct_services[i] {
+            if !skipped_services.contains(svc_name) {
+                needed_services.insert(svc_name.clone());
+            }
+        }
 
         // Conservative fallback for legacy network probes without `uses_services`
         // or `auto_port_var` references (e.g. fixed-port localhost servers).
@@ -268,31 +327,41 @@ pub fn select_plan(
         {
             if !any_service_scoped || !matches!(mode, ExecutionMode::Incremental) {
                 for svc in &manifest.services {
-                    needed_services.insert(svc.name.clone());
+                    if !skipped_services.contains(&svc.name) {
+                        needed_services.insert(svc.name.clone());
+                    }
                 }
             } else {
                 let mut matched_any = false;
                 for svc in &manifest.services {
-                    if service_when_changed_matches.get(svc.name.as_str()) != Some(&Some(false)) {
+                    if !skipped_services.contains(&svc.name)
+                        && service_when_changed_matches.get(svc.name.as_str()) != Some(&Some(false))
+                    {
                         needed_services.insert(svc.name.clone());
                         matched_any = true;
                     }
                 }
                 if !matched_any {
                     for svc in &manifest.services {
-                        needed_services.insert(svc.name.clone());
+                        if !skipped_services.contains(&svc.name) {
+                            needed_services.insert(svc.name.clone());
+                        }
                     }
                 }
             }
         }
     }
 
-    // Propagate service-to-service `auto_port_var` dependencies.
+    // Propagate service-to-service `auto_port_var` dependencies strictly from
+    // non-skipped required services.
     let mut svc_queue: VecDeque<String> = needed_services.iter().cloned().collect();
     while let Some(svc_name) = svc_queue.pop_front() {
         if let Some(vars) = service_transitive_vars.get(svc_name.as_str()) {
             for (port_var, dep_svc) in &port_var_to_service {
-                if vars.contains(port_var) && needed_services.insert(dep_svc.clone()) {
+                if !skipped_services.contains(dep_svc)
+                    && vars.contains(port_var)
+                    && needed_services.insert(dep_svc.clone())
+                {
                     svc_queue.push_back(dep_svc.clone());
                 }
             }
@@ -316,6 +385,8 @@ pub fn select_plan(
             ProbeSpec::Http { .. }
                 | ProbeSpec::Tcp { .. }
                 | ProbeSpec::BrowserDom { .. }
+                | ProbeSpec::BrowserSweep { .. }
+                | ProbeSpec::BrowserFlow { .. }
                 | ProbeSpec::RestartService { .. }
         ) || !probe.uses_services().is_empty()
             || !probe_port_services[idx].is_empty()
@@ -599,12 +670,124 @@ fn build_ordered_sequence(
 fn is_network_probe(probe: &ProbeSpec) -> bool {
     matches!(
         probe,
-        ProbeSpec::Http { .. } | ProbeSpec::Tcp { .. } | ProbeSpec::BrowserDom { .. }
+        ProbeSpec::Http { .. }
+            | ProbeSpec::Tcp { .. }
+            | ProbeSpec::BrowserDom { .. }
+            | ProbeSpec::BrowserSweep { .. }
+            | ProbeSpec::BrowserFlow { .. }
     )
 }
 
 fn normalize_rel(path: &str) -> String {
     path.trim_start_matches("./").replace('\\', "/")
+}
+
+/// Checks whether a `browser_sweep` probe's `routes_file` changed.
+/// First expands static manifest `[env]` keys (without touching host env);
+/// if any `${...}` placeholder remains, converts placeholder spans into `**`
+/// globs so custom extensions/directories are matched accurately instead of
+/// falling back to hardcoded filename suffixes.
+fn routes_file_changed(
+    routes_file: &str,
+    manifest_env: &BTreeMap<String, String>,
+    normalized_changed: &[String],
+) -> bool {
+    let mut expanded = routes_file.to_string();
+    for _ in 0..=manifest_env.len() {
+        let next = expand_static_env_only(&expanded, manifest_env);
+        if next == expanded {
+            break;
+        }
+        expanded = next;
+    }
+    let norm_rf = normalize_rel(&expanded);
+    if !norm_rf.contains("${") {
+        return normalized_changed.iter().any(|p| p == &norm_rf);
+    }
+    let glob_pat = replace_placeholders_with_glob(&norm_rf);
+    normalized_changed
+        .iter()
+        .any(|p| glob_matches(&glob_pat, p))
+}
+
+fn expand_static_env_only(input: &str, env: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            let mut end = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = end {
+                let expr = &input[i + 2..end_idx];
+                if !expr.starts_with("env:")
+                    && let Some(val) = env.get(expr)
+                {
+                    out.push_str(val);
+                    i = end_idx + 1;
+                    continue;
+                }
+                out.push_str(&input[i..=end_idx]);
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn replace_placeholders_with_glob(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            let mut end = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = end {
+                out.push_str("**");
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn any_glob_matches(patterns: &[String], paths: &[String]) -> bool {
@@ -1080,6 +1263,7 @@ parallel = true
                 duration_ms: 30,
                 summary: "ok".into(),
                 stderr_excerpt: None,
+                artifacts: Vec::new(),
             }
         });
 

@@ -1,0 +1,365 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import vm from 'node:vm'
+
+const REPO_DIR = path.resolve(import.meta.dirname, '..', '..', '..')
+const SCRIPT_PATH = path.resolve(import.meta.dirname, '..', 'sh.kettu', 'main.js')
+const BUILT_PLUGIN_DIR = process.env.KETTU_TEST_PLUGIN_DIR
+  ? path.resolve(process.env.KETTU_TEST_PLUGIN_DIR)
+  : path.join(REPO_DIR, 'target', 'kettu-plugin', 'riff')
+
+/**
+ * Self-contained `node:vm` fake Kettu sandbox so `node --test plugins/kettu/test/plugin.test.mjs`
+ * runs cleanly in CI and fresh checkouts with zero external `node_modules`.
+ */
+function createSandboxHarness(options = {}) {
+  const listeners = new Map()
+  const commands = []
+  const settings = Object.assign({ protectDefaultBranch: true, riffBin: 'riff' }, options.settings || {})
+  const filesBySession = options.sessionFiles || {}
+  const gitStatus = options.gitStatus || null
+  const settingsDelayMs = options.settingsDelayMs || 0
+
+  const kettu = {
+    on(event, fn) {
+      const list = listeners.get(event) || []
+      list.push(fn)
+      listeners.set(event, list)
+    },
+    async call(method, arg) {
+      if (method === 'settings.get') {
+        if (settingsDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, settingsDelayMs))
+        }
+        return settings[arg]
+      }
+      if (method === 'git.status') {
+        return gitStatus
+      }
+      if (method === 'files.stat') {
+        const table = arg?.session ? filesBySession[arg.session] : null
+        const content = table ? table[arg.path] : undefined
+        if (typeof content !== 'string') return null
+        return { kind: 'file', size: Buffer.byteLength(content, 'utf8') }
+      }
+      if (method === 'files.read') {
+        const table = arg?.session ? filesBySession[arg.session] : null
+        const content = table ? table[arg.path] : undefined
+        if (typeof content !== 'string') throw new Error('ENOENT')
+        const buf = Buffer.from(content, 'utf8')
+        const offset = typeof arg.offset === 'number' ? arg.offset : 0
+        const len = typeof arg.length === 'number' ? arg.length : 262144
+        const slice = buf.subarray(offset, offset + len)
+        const nextOffset = offset + slice.length < buf.length ? offset + slice.length : null
+        return {
+          text: slice.toString('utf8'),
+          nextOffset,
+          truncated: nextOffset !== null,
+        }
+      }
+      if (method === 'process.run') {
+        const normalized = JSON.parse(JSON.stringify(arg))
+        commands.push(normalized)
+        if (options.processRun) return options.processRun(normalized)
+        return { exitCode: 0, stdout: 'OK\n', stderr: '', timedOut: false }
+      }
+      if (method === 'views.refresh') {
+        return {}
+      }
+      throw new Error(`Unexpected kettu.call: ${method}`)
+    },
+  }
+
+  const exportsObj = {}
+  const code = fs.readFileSync(SCRIPT_PATH, 'utf8')
+  const ctx = vm.createContext({
+    kettu,
+    exports: exportsObj,
+    Promise,
+    Set,
+    Map,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    JSON,
+    RegExp,
+    Math,
+  })
+  vm.runInContext(code, ctx, { filename: SCRIPT_PATH })
+
+  return {
+    exports: exportsObj,
+    commands,
+    async hook(event, payload) {
+      const fns = listeners.get(event) || []
+      for (const fn of fns) {
+        const res = await fn(payload)
+        if (res !== undefined) return JSON.parse(JSON.stringify(res))
+      }
+      return undefined
+    },
+  }
+}
+
+test('git safety guard blocks all force pushes, main/master pushes, redirection/quoting/wrapper bypasses, and avoids false positives', async () => {
+  const harness = createSandboxHarness()
+
+  const blockedAnyBranch = [
+    'git push --force',
+    'git push -f origin feat/ui',
+    'git push -uf origin feat/ui',
+    'git push -4f origin feat/ui',
+    'git push -6f origin feat/ui',
+    'git push --force-with-lease origin feat/ui',
+    'git push --force-if-includes origin feat/ui',
+    'git push --mirror origin',
+    'git push --all origin',
+    'git push --branches origin',
+    'git push origin +HEAD:feat/ui',
+    'git push origin main',
+    'git push origin master',
+    'git push origin HEAD:main',
+    'git push origin feat/x:refs/heads/main',
+    'git push -d origin main',
+    'git push origin :main',
+    'git status && git push -u origin main',
+    'cd app; env GIT_TERMINAL_PROMPT=0 git -C /tmp/repo push --force',
+    'sudo -u root git push --force',
+    'env -u GIT_DIR -C /tmp git push --force',
+    'bash -c "git push --force"',
+    "sh -lc 'git push origin main'",
+    'eval "git push -f origin feat/x"',
+    'g\\it push --force',
+    'gi"t" push --force',
+    'git push 2>&1 --force',
+    'git push 2>&1 origin main',
+    '2>&1 git push --force',
+    'git \\\n  push --force',
+    'git push --for\\\nce',
+    'echo "$(git push --force)"',
+    'echo "`git push --force`"',
+    "git push $'--force'",
+    'git -c remote.origin.push=+HEAD:refs/heads/main push origin',
+    'git -c push.default=mirror push origin',
+    'git checkout main && git push',
+    'git switch master && git push -u origin HEAD',
+    'git commit -m "wip" --no-verify',
+    'git commit -n -m "wip"',
+    'git commit -an -m "wip"',
+    'git commit -nm "wip"',
+    'git merge --no-verify feat/x',
+    'git push --no-verify origin feat/x',
+    'if true; then git push --force; fi',
+    'if false; then :; else git push --force; fi',
+    'for x in 1; do git push --force; done',
+    'while true; do git push origin main; break; done',
+    '{ git push --force; }',
+    '! git push --force',
+    'exec git push --force',
+    'exec -a gitwrap git push --force',
+    'coproc git push --force',
+    'case x in *) git push --force ;; esac',
+    '# innocent comment \\\ngit push --force',
+  ]
+
+  for (const cmd of blockedAnyBranch) {
+    const permRes = await harness.hook('session.permissionRequested', {
+      sessionId: 's1',
+      session: { id: 's1', branch: 'feat/work' },
+      request: { tool: 'Bash', kind: 'execute', command: cmd, paths: [] },
+      canApprove: false,
+    })
+    assert.ok(permRes && typeof permRes.deny === 'string', `expected blocked command: ${cmd}`)
+
+    const beforeRes = await harness.hook('session.beforeTool', {
+      sessionId: 's1',
+      session: { id: 's1', branch: 'feat/work' },
+      request: { tool: 'Bash', kind: 'execute', command: cmd, paths: [] },
+    })
+    assert.ok(beforeRes && typeof beforeRes.deny === 'string', `expected beforeTool block: ${cmd}`)
+  }
+
+  // Commands run while checked out on `main` or `master`
+  const blockedOnMainBranch = [
+    'git push',
+    'git push origin',
+    'git push -u origin HEAD',
+    'git push origin @',
+    'git push origin HEAD:',
+    'git push origin >/dev/null 2>&1',
+  ]
+  for (const cmd of blockedOnMainBranch) {
+    const res = await harness.hook('session.permissionRequested', {
+      sessionId: 's-main',
+      session: { id: 's-main', branch: 'main' },
+      request: { tool: 'Bash', kind: 'execute', command: cmd, paths: [] },
+    })
+    assert.ok(res && typeof res.deny === 'string', `expected blocked on main branch: ${cmd}`)
+  }
+
+  const allowed = [
+    'git status',
+    'git branch --show-current',
+    'command -v git',
+    'git push',
+    'git push -u origin HEAD',
+    'git push -u origin feat/browser-verification-engine',
+    'git push origin feat/main-navigation',
+    'git push origin fix/master-detail-layout',
+    'git push origin refs/tags/v0.5.3',
+    'git push origin HEAD@{0}:feat/reflog-branch',
+    'git push -ofoo=bar origin feat/x',
+    'git push -o merge_request.create origin feat/x',
+    'git commit -m "fix main layout and --force parser edge case"',
+    'git commit -mn',
+    '# note; git push --force is forbidden\ngit status',
+    'echo "never run git push --force origin main"',
+    'grep "git push --force" docs/guide.md',
+    'riff verify run --full',
+  ]
+  for (const cmd of allowed) {
+    const permRes = await harness.hook('session.permissionRequested', {
+      sessionId: 's1',
+      session: { id: 's1', branch: 'feat/work' },
+      request: { tool: 'Bash', kind: 'execute', command: cmd, paths: [] },
+      canApprove: false,
+    })
+    assert.equal(permRes, undefined, `expected allowed command: ${cmd} (got ${JSON.stringify(permRes)})`)
+  }
+
+  // Switching off `main` to a new feature branch in the same command allows pushing HEAD
+  const switchAndPush = await harness.hook('session.permissionRequested', {
+    sessionId: 's-main',
+    session: { id: 's-main', branch: 'main' },
+    request: { tool: 'Bash', kind: 'execute', command: 'git checkout -b feat/new && git push -u origin HEAD' },
+  })
+  assert.equal(switchAndPush, undefined)
+})
+
+test('cold-start protectDefaultBranch=false setting resolves without race false-denial', async () => {
+  const coldDisabled = createSandboxHarness({
+    settings: { protectDefaultBranch: false },
+    settingsDelayMs: 25,
+  })
+  const res = await coldDisabled.hook('session.permissionRequested', {
+    sessionId: 's1',
+    session: { id: 's1', branch: 'main' },
+    request: { tool: 'Bash', kind: 'execute', command: 'git push --force origin main' },
+  })
+  assert.equal(res, undefined)
+})
+
+test('verify pane paginates >256 KiB latest.json and renders SKIP, BLOCKED, PASS, FAIL, contract/weakening findings, and stripped digest', async () => {
+  const bigNote = 'x'.repeat(290000)
+  const receipt = {
+    verdict: 'FAIL',
+    runId: '20261229T080000Z-abcd1234',
+    durationMs: 1840,
+    workspaceDigest: 'ws-sha256:45ce4cc61bb899001122334455',
+    externalTarget: true,
+    targetUrlHint: 'http://127.0.0.1:43123',
+    contractViolations: ['modified forbidden file deploy/prod.yaml'],
+    unmetCriteria: ['criterion C2 requires passing probe auth_flow'],
+    weakeningFindings: [{ file: 'tests/auth.spec.ts', kind: 'test_skip', detail: 'added it.skip' }],
+    probes: [
+      { id: 'unit_tests', kind: 'command', passed: true, summary: 'Ran 14 tests OK' },
+      { id: 'cached_lint', kind: 'command', passed: true, skipped: true, skipReason: 'unchanged inputs' },
+      { id: 'tla_model', kind: 'tla', passed: false, blocked: true, summary: 'java not found' },
+      { id: 'auth_flow', kind: 'browser_flow', passed: false, summary: '401 after reload', pad: bigNote },
+    ],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-wt-1': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/task-contract.toml': 'version = 1\ngoal = "demo"\n',
+        '.riff/evidence/latest.json': JSON.stringify(receipt),
+        '.riff/evidence/runs/20261229T080000Z-abcd1234/browser-report.md':
+          '### Browser Audit\nCaptured failure screenshot on /dashboard.',
+      },
+    },
+    gitStatus: {
+      branch: 'feat/web-verify',
+      detached: false,
+      changes: { files: 2 },
+    },
+    processRun: () => ({
+      exitCode: 0,
+      stdout: 'riff verify: PASS (4/4 probes passed)\n',
+      stderr: '',
+      timedOut: false,
+    }),
+  })
+
+  const ctx = {
+    session: { id: 'sess-wt-1', projectName: 'wz-gem', title: 'Verify UI' },
+    project: { projectKey: 'proj-wz', projectName: 'wz-gem' },
+  }
+  const verifyView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'zh-CN',
+    context: ctx,
+  })
+
+  assert.equal(verifyView.badges[0].text, 'FAIL')
+  assert.ok(verifyView.badges.some((b) => b.text.includes('外部 URL')))
+  const digestField = verifyView.fields.find((f) => f.label === 'Digest')
+  assert.equal(digestField?.value, '45ce4cc61bb89900')
+  const probesField = verifyView.fields.find((f) => f.label === '探针统计')
+  assert.equal(probesField?.value, '1/4 passed (1 failed, 1 blocked, 1 skipped)')
+  assert.ok(verifyView.body.includes('**PASS** `unit_tests`'))
+  assert.ok(verifyView.body.includes('**SKIP** `cached_lint`'))
+  assert.ok(verifyView.body.includes('**BLOCKED** `tla_model`'))
+  assert.ok(verifyView.body.includes('**FAIL** `auth_flow`'))
+  assert.ok(verifyView.body.includes('deploy/prod.yaml'))
+  assert.ok(verifyView.body.includes('criterion C2'))
+  assert.ok(verifyView.body.includes('tests/auth.spec.ts'))
+  assert.ok(verifyView.body.includes('Captured failure screenshot on /dashboard.'))
+
+  const actRes = await harness.hook('view.action', {
+    view: 'verify',
+    action: 'run-full',
+    params: {},
+    locale: 'zh-CN',
+    context: ctx,
+  })
+  assert.match(actRes.notice, /riff verify: PASS/)
+  assert.equal(harness.commands.length, 1)
+  assert.equal(harness.commands[0].session, 'sess-wt-1')
+  assert.deepEqual(harness.commands[0].args, ['verify', 'run', '--full'])
+
+  const searchRes = await harness.hook('action.run', { action: 'open-verify', locale: 'en' })
+  assert.deepEqual(searchRes, { open: { view: 'verify' } })
+})
+
+test('official @kettuai/plugin-api/testing loadPlugin passes when built package and SDK are present', async (t) => {
+  let testingMod = null
+  try {
+    testingMod = await import('@kettuai/plugin-api/testing')
+  } catch {
+    t.skip('@kettuai/plugin-api/testing not installed in current NODE_PATH')
+    return
+  }
+  if (!fs.existsSync(path.join(BUILT_PLUGIN_DIR, 'plugin.json'))) {
+    t.skip(`built package not found at ${BUILT_PLUGIN_DIR}`)
+    return
+  }
+
+  const plugin = testingMod.loadPlugin(BUILT_PLUGIN_DIR, {
+    processRun: ({ args }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.5.3\n', stderr: '', durationMs: 5 }
+      }
+      return { exitCode: 0, stdout: 'doctor: all checks ok\n', stderr: '', durationMs: 12 }
+    },
+  })
+  const health = await plugin.hook('view.data', { view: 'health', params: {}, locale: 'en' })
+  assert.equal(health.title, 'riff 0.5.3')
+  assert.equal(health.badges[0].tone, 'success')
+})

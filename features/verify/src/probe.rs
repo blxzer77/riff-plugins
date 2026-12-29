@@ -1,31 +1,101 @@
-//! Deterministic probe executor for all 8 probe kinds: `command`, `http`
+//! Deterministic probe executor for all probe kinds: `command`, `http`
 //! (with hop-by-hop loopback redirect checking & named session cookie jars),
-//! `tcp`, `file`, `sqlite`, `restart_service`, `browser_dom`, and `tla`.
+//! `tcp`, `file`, `sqlite`, `restart_service`, `browser_dom`, `browser_sweep`,
+//! `browser_flow`, and `tla`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use riff_core::workspace::ensure_confined_path;
 
-use crate::browser::{BrowserOutcome, BrowserProbeRequest, run_browser_dom_probe};
+use crate::browser::coverage::{MAX_ROUTES_PER_PROBE, load_routes_file_raw};
+use crate::browser::{
+    BrowserOutcome, BrowserPool, BrowserProbeReport, BrowserProbeRequest, BrowserProfileSpec,
+    FlowOutcome, FlowRequest, FlowStep, ProfileCookieSpec, ProfileLoginHttpSpec,
+    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport,
+    active_browser_settings, run_browser_dom_on_pool, run_browser_dom_probe, run_browser_flow,
+    run_browser_sweep,
+};
 use crate::evidence::ProbeReceipt;
-use crate::harness::{ProbeSpec, interpolate, validate_loopback_url};
+use crate::harness::{
+    ProbeSpec, interpolate_with_secrets, is_loopback_host, validate_loopback_url,
+};
 use crate::process::{
-    ManagedService, build_loopback_http_client, resolve_env_map, run_argv_bounded,
+    ManagedService, build_loopback_http_client, resolve_env_map_with_secrets, run_argv_bounded,
     run_command_bounded, sanitize_filename_token, tcp_connect_loopback,
 };
 
 pub struct ProbeContext<'a> {
     pub workspace_root: &'a Path,
     pub scratch_dir: &'a Path,
+    pub run_id: &'a str,
     pub vars: &'a BTreeMap<String, String>,
     pub services: &'a mut BTreeMap<String, ManagedService>,
+    pub skipped_services: &'a BTreeSet<String>,
     pub cookie_jars: &'a mut BTreeMap<String, BTreeMap<String, String>>,
+    pub browser_profiles: &'a BTreeMap<String, BrowserProfileSpec>,
+    pub browser_pool: Option<&'a mut BrowserPool>,
+    pub browser_reports: Option<&'a mut Vec<BrowserProbeReport>>,
+    pub extra_secrets: Option<&'a Mutex<Vec<String>>>,
+    pub contacted_non_loopback: Option<&'a AtomicBool>,
     pub default_timeout: Duration,
+}
+
+impl ProbeContext<'_> {
+    fn mark_url_origin(&self, raw_url: &str) {
+        if let Some(flag) = self.contacted_non_loopback
+            && let Ok(parsed) = url::Url::parse(raw_url)
+            && let Some(host) = parsed.host_str()
+            && !is_loopback_host(host)
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn record_secrets(&self, secrets: Vec<String>) {
+        if secrets.is_empty() {
+            return;
+        }
+        if let Some(lock) = self.extra_secrets {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for s in secrets {
+                if !guard.contains(&s) {
+                    guard.push(s);
+                }
+            }
+        }
+    }
+
+    fn interpolate(&self, input: &str, vars: &BTreeMap<String, String>) -> String {
+        let mut local = Vec::new();
+        let out = interpolate_with_secrets(input, vars, &mut local);
+        self.record_secrets(local);
+        out
+    }
+
+    fn resolve_env(&self, overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut local = Vec::new();
+        let out = resolve_env_map_with_secrets(self.vars, overrides, &mut local);
+        self.record_secrets(local);
+        out
+    }
+
+    /// Scrubs all known secrets BEFORE truncating excerpts so a secret spanning
+    /// a truncation boundary (e.g. char 1020..1030) never leaks a prefix.
+    fn scrub(&self, text: &str) -> String {
+        if let Some(lock) = self.extra_secrets {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::browser::scrub_text(text, &guard)
+        } else {
+            crate::browser::scrub_text(text, &[])
+        }
+    }
 }
 
 pub fn execute_probe(spec: &ProbeSpec, ctx: &mut ProbeContext<'_>) -> ProbeReceipt {
@@ -169,6 +239,94 @@ pub(crate) fn execute_probe_with_raw_output(
                 .map(Duration::from_millis)
                 .unwrap_or(Duration::from_secs(20)),
         ),
+        ProbeSpec::BrowserSweep {
+            id,
+            base_url,
+            profile,
+            routes,
+            routes_file,
+            concurrency,
+            wait_ms,
+            network_idle_ms,
+            wait_for_selector,
+            min_text_len,
+            forbid_console_errors,
+            forbid_http_status_gte,
+            forbid_failed_requests,
+            ignore_url_patterns,
+            forbid_text,
+            expect_contains,
+            check_canvas_non_blank,
+            screenshot_on,
+            viewport_width,
+            viewport_height,
+            per_route_timeout_ms,
+            timeout_ms,
+            ..
+        } => exec_browser_sweep(
+            ctx,
+            id,
+            base_url.as_deref(),
+            profile.as_deref(),
+            routes,
+            routes_file.as_deref(),
+            *concurrency,
+            wait_ms.unwrap_or(150),
+            network_idle_ms.unwrap_or(250),
+            wait_for_selector.as_deref(),
+            min_text_len.unwrap_or(1),
+            forbid_console_errors.unwrap_or(true),
+            forbid_http_status_gte.or(Some(400)),
+            forbid_failed_requests.unwrap_or(true),
+            ignore_url_patterns,
+            forbid_text,
+            expect_contains,
+            check_canvas_non_blank.unwrap_or(false),
+            screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
+            *viewport_width,
+            *viewport_height,
+            per_route_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(Duration::from_secs(12)),
+            timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(ctx.default_timeout),
+        ),
+        ProbeSpec::BrowserFlow {
+            id,
+            base_url,
+            profile,
+            fresh_context,
+            steps,
+            cleanup_steps,
+            forbid_console_errors,
+            forbid_http_status_gte,
+            forbid_failed_requests,
+            ignore_url_patterns,
+            screenshot_on,
+            viewport_width,
+            viewport_height,
+            timeout_ms,
+            ..
+        } => exec_browser_flow(
+            ctx,
+            id,
+            base_url.as_deref(),
+            profile.as_deref(),
+            fresh_context.unwrap_or(false),
+            steps,
+            cleanup_steps,
+            forbid_console_errors.unwrap_or(true),
+            forbid_http_status_gte.or(Some(400)),
+            forbid_failed_requests.unwrap_or(true),
+            ignore_url_patterns,
+            screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
+            *viewport_width,
+            *viewport_height,
+            timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(Duration::from_secs(45)),
+        ),
         ProbeSpec::Tla {
             id,
             spec,
@@ -201,6 +359,22 @@ pub(crate) fn execute_probe_with_raw_output(
                 duration_ms,
                 summary,
                 stderr_excerpt: None,
+                artifacts: Vec::new(),
+            },
+            None,
+        ),
+        ProbeOutcome::PassWithArtifacts { summary, artifacts } => (
+            ProbeReceipt {
+                id,
+                kind,
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms,
+                summary,
+                stderr_excerpt: None,
+                artifacts,
             },
             None,
         ),
@@ -215,6 +389,7 @@ pub(crate) fn execute_probe_with_raw_output(
                 duration_ms,
                 summary,
                 stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
+                artifacts: Vec::new(),
             },
             None,
         ),
@@ -237,6 +412,32 @@ pub(crate) fn execute_probe_with_raw_output(
                     duration_ms,
                     summary,
                     stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
+                    artifacts: Vec::new(),
+                },
+                raw,
+            )
+        }
+        ProbeOutcome::FailWithArtifacts {
+            summary,
+            stderr,
+            raw_stdout,
+            raw_stderr,
+            artifacts,
+        } => {
+            let raw = (!raw_stdout.trim().is_empty() || !raw_stderr.trim().is_empty())
+                .then_some((raw_stdout, raw_stderr));
+            (
+                ProbeReceipt {
+                    id,
+                    kind,
+                    passed: false,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms,
+                    summary,
+                    stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
+                    artifacts,
                 },
                 raw,
             )
@@ -252,6 +453,7 @@ pub(crate) fn execute_probe_with_raw_output(
                 duration_ms,
                 summary: reason,
                 stderr_excerpt: None,
+                artifacts: Vec::new(),
             },
             None,
         ),
@@ -262,6 +464,10 @@ enum ProbeOutcome {
     Pass {
         summary: String,
     },
+    PassWithArtifacts {
+        summary: String,
+        artifacts: Vec<String>,
+    },
     Fail {
         summary: String,
         stderr: Option<String>,
@@ -271,6 +477,13 @@ enum ProbeOutcome {
         stderr: Option<String>,
         raw_stdout: String,
         raw_stderr: String,
+    },
+    FailWithArtifacts {
+        summary: String,
+        stderr: Option<String>,
+        raw_stdout: String,
+        raw_stderr: String,
+        artifacts: Vec<String>,
     },
     Blocked {
         reason: String,
@@ -290,11 +503,11 @@ fn exec_command(
     timeout: Duration,
     label: &str,
 ) -> ProbeOutcome {
-    let merged_env = resolve_env_map(ctx.vars, env);
-    let expanded_cmd = interpolate(cmd, &merged_env);
+    let merged_env = ctx.resolve_env(env);
+    let expanded_cmd = ctx.interpolate(cmd, &merged_env);
     let run_cwd = match cwd {
         Some(rel) => {
-            let expanded_rel = interpolate(rel, &merged_env);
+            let expanded_rel = ctx.interpolate(rel, &merged_env);
             match ensure_confined_path(ctx.workspace_root, Path::new(&expanded_rel)) {
                 Ok(p) => p,
                 Err(e) => {
@@ -325,13 +538,15 @@ fn exec_command(
         }
     };
 
+    let scrub_excerpt = |err: &str, out: &str| excerpt(&ctx.scrub(err), &ctx.scrub(out));
+
     if outcome.timed_out {
         return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "command timed out after {}ms: `{expanded_cmd}`",
                 timeout.as_millis()
             ),
-            stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+            stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
             raw_stdout: outcome.stdout,
             raw_stderr: outcome.stderr,
         };
@@ -343,40 +558,40 @@ fn exec_command(
             summary: format!(
                 "exit code {actual_exit} != expected {expect_exit} for `{expanded_cmd}`"
             ),
-            stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+            stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
             raw_stdout: outcome.stdout,
             raw_stderr: outcome.stderr,
         };
     }
 
     for needle in stdout_contains {
-        let exp = interpolate(needle, &merged_env);
+        let exp = ctx.interpolate(needle, &merged_env);
         if !outcome.stdout.contains(&exp) {
             return ProbeOutcome::FailWithRaw {
                 summary: format!("stdout missing expected substring `{exp}`"),
-                stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
                 raw_stdout: outcome.stdout,
                 raw_stderr: outcome.stderr,
             };
         }
     }
     for needle in stdout_not_contains {
-        let exp = interpolate(needle, &merged_env);
+        let exp = ctx.interpolate(needle, &merged_env);
         if outcome.stdout.contains(&exp) {
             return ProbeOutcome::FailWithRaw {
                 summary: format!("stdout contained forbidden substring `{exp}`"),
-                stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
                 raw_stdout: outcome.stdout,
                 raw_stderr: outcome.stderr,
             };
         }
     }
     for needle in stderr_not_contains {
-        let exp = interpolate(needle, &merged_env);
+        let exp = ctx.interpolate(needle, &merged_env);
         if outcome.stderr.contains(&exp) {
             return ProbeOutcome::FailWithRaw {
                 summary: format!("stderr contained forbidden substring `{exp}`"),
-                stderr: Some(excerpt(&outcome.stderr, &outcome.stdout)),
+                stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
                 raw_stdout: outcome.stdout,
                 raw_stderr: outcome.stderr,
             };
@@ -404,7 +619,7 @@ fn exec_http(
     json_pointer_equals: &BTreeMap<String, Value>,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let expanded_url = interpolate(raw_url, ctx.vars);
+    let expanded_url = ctx.interpolate(raw_url, ctx.vars);
     let mut current_url = match validate_loopback_url(&expanded_url) {
         Ok(u) => u,
         Err(e) => {
@@ -435,14 +650,14 @@ fn exec_http(
     let initial_body = if !form.is_empty() {
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in form {
-            serializer.append_pair(k, &interpolate(v, ctx.vars));
+            serializer.append_pair(k, &ctx.interpolate(v, ctx.vars));
         }
         Some((
             serializer.finish(),
             Some("application/x-www-form-urlencoded".to_string()),
         ))
     } else {
-        body.map(|b| (interpolate(b, ctx.vars), None))
+        body.map(|b| (ctx.interpolate(b, ctx.vars), None))
     };
 
     let mut include_payload = true;
@@ -467,7 +682,7 @@ fn exec_http(
             {
                 continue;
             }
-            req = req.header(k.as_str(), interpolate(v, ctx.vars));
+            req = req.header(k.as_str(), ctx.interpolate(v, ctx.vars));
         }
         if let Some(jar_name) = cookie_jar
             && let Some(jar) = ctx.cookie_jars.get(jar_name)
@@ -597,35 +812,38 @@ fn exec_http(
     let _ = build_loopback_http_client;
 
     if status_code != expect_status {
+        let clean_body = ctx.scrub(&resp_text);
         return ProbeOutcome::FailWithRaw {
             summary: format!(
                 "HTTP status {status_code} != expected {expect_status} ({method_str} `{expanded_url}`)"
             ),
-            stderr: Some(truncate_str(&resp_text, 1024)),
+            stderr: Some(truncate_str(&clean_body, 1024)),
             raw_stdout: resp_text,
             raw_stderr: String::new(),
         };
     }
 
     for needle in body_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         if !resp_text.contains(&exp) {
+            let clean_body = ctx.scrub(&resp_text);
             return ProbeOutcome::FailWithRaw {
                 summary: format!("HTTP body missing `{exp}` ({method_str} `{expanded_url}`)"),
-                stderr: Some(truncate_str(&resp_text, 1024)),
+                stderr: Some(truncate_str(&clean_body, 1024)),
                 raw_stdout: resp_text,
                 raw_stderr: String::new(),
             };
         }
     }
     for needle in body_not_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         if resp_text.contains(&exp) {
+            let clean_body = ctx.scrub(&resp_text);
             return ProbeOutcome::FailWithRaw {
                 summary: format!(
                     "HTTP body contained forbidden `{exp}` ({method_str} `{expanded_url}`)"
                 ),
-                stderr: Some(truncate_str(&resp_text, 1024)),
+                stderr: Some(truncate_str(&clean_body, 1024)),
                 raw_stdout: resp_text,
                 raw_stderr: String::new(),
             };
@@ -672,7 +890,7 @@ fn exec_tcp(
     expect_contains: Option<&str>,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let expanded_addr = interpolate(addr, ctx.vars);
+    let expanded_addr = ctx.interpolate(addr, ctx.vars);
     let mut stream = match tcp_connect_loopback(&expanded_addr, timeout) {
         Ok(s) => s,
         Err(e) => {
@@ -686,7 +904,7 @@ fn exec_tcp(
     let _ = stream.set_write_timeout(Some(timeout));
 
     if let Some(payload) = send {
-        let data = interpolate(payload, ctx.vars);
+        let data = ctx.interpolate(payload, ctx.vars);
         if let Err(e) = stream.write_all(data.as_bytes()) {
             return ProbeOutcome::Fail {
                 summary: format!("TCP write to `{expanded_addr}` failed: {e}"),
@@ -696,7 +914,7 @@ fn exec_tcp(
     }
 
     if let Some(needle) = expect_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         let deadline = Instant::now() + timeout;
         let mut collected = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -767,7 +985,7 @@ fn exec_file(
     not_contains: &[String],
     json_pointer_equals: &BTreeMap<String, Value>,
 ) -> ProbeOutcome {
-    let expanded = interpolate(rel_path, ctx.vars);
+    let expanded = ctx.interpolate(rel_path, ctx.vars);
     let full = match ensure_confined_path(ctx.workspace_root, Path::new(&expanded)) {
         Ok(p) => p,
         Err(e) => {
@@ -809,7 +1027,7 @@ fn exec_file(
 
     let text = String::from_utf8_lossy(&bytes);
     for needle in contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         if !text.contains(&exp) {
             return ProbeOutcome::Fail {
                 summary: format!("file `{expanded}` missing `{exp}`"),
@@ -818,7 +1036,7 @@ fn exec_file(
         }
     }
     for needle in not_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         if text.contains(&exp) {
             return ProbeOutcome::Fail {
                 summary: format!("file `{expanded}` contains forbidden `{exp}`"),
@@ -863,7 +1081,7 @@ fn exec_sqlite(
     expect_contains: &[String],
     expect_equals: Option<&str>,
 ) -> ProbeOutcome {
-    let expanded_db = interpolate(db_path, ctx.vars);
+    let expanded_db = ctx.interpolate(db_path, ctx.vars);
     let full_db = match ensure_confined_path(ctx.workspace_root, Path::new(&expanded_db)) {
         Ok(p) => p,
         Err(e) => {
@@ -879,7 +1097,7 @@ fn exec_sqlite(
             stderr: None,
         };
     }
-    let expanded_sql = interpolate(sql, ctx.vars);
+    let expanded_sql = ctx.interpolate(sql, ctx.vars);
     if expanded_sql.trim_start().starts_with('.') {
         return ProbeOutcome::Fail {
             summary: format!(
@@ -982,7 +1200,7 @@ for row in rows:
 
     let stdout = out.stdout.trim().to_string();
     if let Some(eq) = expect_equals {
-        let exp = interpolate(eq, ctx.vars);
+        let exp = ctx.interpolate(eq, ctx.vars);
         if stdout != exp {
             return ProbeOutcome::FailWithRaw {
                 summary: format!("SQLite result `{stdout}` != expected `{exp}`"),
@@ -993,7 +1211,7 @@ for row in rows:
         }
     }
     for needle in expect_contains {
-        let exp = interpolate(needle, ctx.vars);
+        let exp = ctx.interpolate(needle, ctx.vars);
         if !stdout.contains(&exp) {
             return ProbeOutcome::FailWithRaw {
                 summary: format!("SQLite result `{stdout}` missing `{exp}`"),
@@ -1010,13 +1228,24 @@ for row in rows:
 }
 
 fn exec_restart_service(ctx: &mut ProbeContext<'_>, service_name: &str) -> ProbeOutcome {
+    if ctx.skipped_services.contains(service_name) {
+        return ProbeOutcome::Fail {
+            summary: format!(
+                "cannot restart service `{service_name}` because it was skipped via `skip_if_env_set`"
+            ),
+            stderr: None,
+        };
+    }
     let Some(svc) = ctx.services.get_mut(service_name) else {
         return ProbeOutcome::Fail {
             summary: format!("unknown service `{service_name}`"),
             stderr: None,
         };
     };
-    match svc.restart() {
+    let mut local_secrets = Vec::new();
+    let res = svc.restart_with_secrets(&mut local_secrets);
+    ctx.record_secrets(local_secrets);
+    match res {
         Ok(()) => ProbeOutcome::Pass {
             summary: format!("service `{service_name}` stopped, respawned, and passed readiness"),
         },
@@ -1029,7 +1258,7 @@ fn exec_restart_service(ctx: &mut ProbeContext<'_>, service_name: &str) -> Probe
 
 #[allow(clippy::too_many_arguments)]
 fn exec_browser_dom(
-    ctx: &ProbeContext<'_>,
+    ctx: &mut ProbeContext<'_>,
     raw_url: &str,
     wait_ms: u64,
     eval_js: Option<&str>,
@@ -1040,11 +1269,32 @@ fn exec_browser_dom(
     forbid_console_errors: bool,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let expanded_url = interpolate(raw_url, ctx.vars);
-    let expanded_eval = eval_js.map(|s| interpolate(s, ctx.vars));
-    let expanded_post = post_reload_js.map(|s| interpolate(s, ctx.vars));
+    let mut local_secrets = Vec::new();
+    let expanded_url = interpolate_with_secrets(raw_url, ctx.vars, &mut local_secrets);
+    let expanded_eval = eval_js.map(|s| interpolate_with_secrets(s, ctx.vars, &mut local_secrets));
+    let expanded_post =
+        post_reload_js.map(|s| interpolate_with_secrets(s, ctx.vars, &mut local_secrets));
+    let expanded_expect: Vec<String> = expect_contains
+        .iter()
+        .map(|s| interpolate_with_secrets(s, ctx.vars, &mut local_secrets))
+        .collect();
+    let expanded_forbid: Vec<String> = expect_not_contains
+        .iter()
+        .map(|s| interpolate_with_secrets(s, ctx.vars, &mut local_secrets))
+        .collect();
+    ctx.record_secrets(local_secrets);
+    ctx.mark_url_origin(&expanded_url);
 
-    let outcome = match run_browser_dom_probe(&BrowserProbeRequest {
+    // H12: Reject empty interpolated assertion needles so empty env fallbacks cannot false-PASS.
+    if expanded_expect.iter().any(String::is_empty) || expanded_forbid.iter().any(String::is_empty)
+    {
+        return ProbeOutcome::Fail {
+            summary: "browser_dom has empty `expect_contains` or `expect_not_contains` after interpolation (check env fallback)".into(),
+            stderr: None,
+        };
+    }
+
+    let req = BrowserProbeRequest {
         url: &expanded_url,
         wait_ms,
         eval_js: expanded_eval.as_deref(),
@@ -1052,7 +1302,12 @@ fn exec_browser_dom(
         post_reload_js: expanded_post.as_deref(),
         timeout,
         scratch_dir: ctx.scratch_dir,
-    }) {
+    };
+    let outcome = match ctx.browser_pool.as_deref_mut() {
+        Some(pool) => run_browser_dom_on_pool(pool, &req),
+        None => run_browser_dom_probe(&req),
+    };
+    let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
             return ProbeOutcome::Fail {
@@ -1097,27 +1352,27 @@ fn exec_browser_dom(
                 )
             };
 
-            for needle in expect_contains {
-                let exp = interpolate(needle, ctx.vars);
-                if !combined_surface.contains(&exp) {
+            for exp in &expanded_expect {
+                if !combined_surface.contains(exp.as_str()) {
+                    let clean_surface = ctx.scrub(&combined_surface);
                     return ProbeOutcome::FailWithRaw {
                         summary: format!(
                             "rendered DOM/JS output on `{expanded_url}` missing `{exp}`"
                         ),
-                        stderr: Some(truncate_str(&combined_surface, 1024)),
+                        stderr: Some(truncate_str(&clean_surface, 1024)),
                         raw_stdout: combined_surface,
                         raw_stderr: String::new(),
                     };
                 }
             }
-            for needle in expect_not_contains {
-                let exp = interpolate(needle, ctx.vars);
-                if combined_surface.contains(&exp) {
+            for exp in &expanded_forbid {
+                if combined_surface.contains(exp.as_str()) {
+                    let clean_surface = ctx.scrub(&combined_surface);
                     return ProbeOutcome::FailWithRaw {
                         summary: format!(
                             "rendered DOM/JS output on `{expanded_url}` contained forbidden `{exp}`"
                         ),
-                        stderr: Some(truncate_str(&combined_surface, 1024)),
+                        stderr: Some(truncate_str(&clean_surface, 1024)),
                         raw_stdout: combined_surface,
                         raw_stderr: String::new(),
                     };
@@ -1138,6 +1393,637 @@ fn exec_browser_dom(
     }
 }
 
+fn interpolate_flow_step(
+    step: &FlowStep,
+    vars: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> FlowStep {
+    let mut exp = |s: &str| interpolate_with_secrets(s, vars, secrets);
+    match step {
+        FlowStep::Goto {
+            url,
+            wait_ms,
+            network_idle_ms,
+            timeout_ms,
+        } => FlowStep::Goto {
+            url: exp(url),
+            wait_ms: *wait_ms,
+            network_idle_ms: *network_idle_ms,
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::Click {
+            selector,
+            timeout_ms,
+        } => FlowStep::Click {
+            selector: exp(selector),
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::Fill {
+            selector,
+            value,
+            timeout_ms,
+        } => FlowStep::Fill {
+            selector: exp(selector),
+            value: exp(value),
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::Select {
+            selector,
+            value,
+            timeout_ms,
+        } => FlowStep::Select {
+            selector: exp(selector),
+            value: exp(value),
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::Press {
+            key,
+            selector,
+            timeout_ms,
+        } => FlowStep::Press {
+            key: exp(key),
+            selector: selector.as_deref().map(&mut exp),
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::WaitFor {
+            selector,
+            text,
+            not_text,
+            url_contains,
+            timeout_ms,
+        } => FlowStep::WaitFor {
+            selector: selector.as_deref().map(&mut exp),
+            text: text.as_deref().map(&mut exp),
+            not_text: not_text.as_deref().map(&mut exp),
+            url_contains: url_contains.as_deref().map(&mut exp),
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::Reload {
+            wait_ms,
+            network_idle_ms,
+            timeout_ms,
+        } => FlowStep::Reload {
+            wait_ms: *wait_ms,
+            network_idle_ms: *network_idle_ms,
+            timeout_ms: *timeout_ms,
+        },
+        FlowStep::AssertText { text, selector } => FlowStep::AssertText {
+            text: exp(text),
+            selector: selector.as_deref().map(&mut exp),
+        },
+        FlowStep::AssertNotText { text, selector } => FlowStep::AssertNotText {
+            text: exp(text),
+            selector: selector.as_deref().map(&mut exp),
+        },
+        FlowStep::AssertSelector { selector, visible } => FlowStep::AssertSelector {
+            selector: exp(selector),
+            visible: *visible,
+        },
+        FlowStep::AssertUrl {
+            contains,
+            equals,
+            not_contains,
+        } => FlowStep::AssertUrl {
+            contains: contains.as_deref().map(&mut exp),
+            equals: equals.as_deref().map(&mut exp),
+            not_contains: not_contains.as_deref().map(&mut exp),
+        },
+        FlowStep::AssertCanvasNonBlank { selector } => FlowStep::AssertCanvasNonBlank {
+            selector: selector.as_deref().map(&mut exp),
+        },
+        FlowStep::Eval {
+            js,
+            expect_contains,
+            expect_equals,
+        } => FlowStep::Eval {
+            js: exp(js),
+            expect_contains: expect_contains.as_deref().map(&mut exp),
+            expect_equals: expect_equals.as_deref().map(&mut exp),
+        },
+        FlowStep::Screenshot { name } => FlowStep::Screenshot { name: exp(name) },
+    }
+}
+
+fn resolve_browser_profile(
+    spec: &BrowserProfileSpec,
+    vars: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> ResolvedProfileSpec {
+    let base_url = spec
+        .base_url
+        .as_deref()
+        .map(|u| interpolate_with_secrets(u, vars, secrets));
+    let headers = spec
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), interpolate_with_secrets(v, vars, secrets)))
+        .collect();
+    let cookies = spec
+        .cookies
+        .iter()
+        .map(|c| ProfileCookieSpec {
+            name: c.name.clone(),
+            value: interpolate_with_secrets(&c.value, vars, secrets),
+            url: c
+                .url
+                .as_deref()
+                .map(|u| interpolate_with_secrets(u, vars, secrets)),
+            domain: c.domain.clone(),
+            path: c.path.clone(),
+            http_only: c.http_only,
+            secure: c.secure,
+        })
+        .collect();
+    let local_storage = spec
+        .local_storage
+        .iter()
+        .map(|(k, v)| (k.clone(), interpolate_with_secrets(v, vars, secrets)))
+        .collect();
+    let login_http = spec.login_http.as_ref().map(|l| ProfileLoginHttpSpec {
+        url: interpolate_with_secrets(&l.url, vars, secrets),
+        method: l.method.clone(),
+        headers: l
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), interpolate_with_secrets(v, vars, secrets)))
+            .collect(),
+        body: l
+            .body
+            .as_deref()
+            .map(|b| interpolate_with_secrets(b, vars, secrets)),
+        form: l
+            .form
+            .iter()
+            .map(|(k, v)| (k.clone(), interpolate_with_secrets(v, vars, secrets)))
+            .collect(),
+        expect_status: l.expect_status,
+        local_storage_from_json: l.local_storage_from_json.clone(),
+        timeout_ms: l.timeout_ms,
+    });
+    let login_steps = spec
+        .login_steps
+        .iter()
+        .map(|s| interpolate_flow_step(s, vars, secrets))
+        .collect();
+
+    ResolvedProfileSpec {
+        name: spec.name.clone(),
+        base_url,
+        headers,
+        cookies,
+        local_storage,
+        login_http,
+        login_steps,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_browser_sweep(
+    ctx: &mut ProbeContext<'_>,
+    id: &str,
+    base_url: Option<&str>,
+    profile_name: Option<&str>,
+    inline_routes: &[String],
+    routes_file: Option<&str>,
+    concurrency: Option<usize>,
+    wait_ms: u64,
+    network_idle_ms: u64,
+    wait_for_selector: Option<&str>,
+    min_text_len: usize,
+    forbid_console_errors: bool,
+    forbid_http_status_gte: Option<u16>,
+    forbid_failed_requests: bool,
+    ignore_url_patterns: &[String],
+    forbid_text: &[String],
+    expect_contains: &[String],
+    check_canvas_non_blank: bool,
+    screenshot_on: ScreenshotPolicy,
+    viewport_width: Option<u32>,
+    viewport_height: Option<u32>,
+    per_route_timeout: Duration,
+    total_timeout: Duration,
+) -> ProbeOutcome {
+    let mut local_secrets = Vec::new();
+    let expanded_base = base_url.map(|b| interpolate_with_secrets(b, ctx.vars, &mut local_secrets));
+    let expanded_selector =
+        wait_for_selector.map(|s| interpolate_with_secrets(s, ctx.vars, &mut local_secrets));
+    let expanded_ignores: Vec<String> = ignore_url_patterns
+        .iter()
+        .map(|p| interpolate_with_secrets(p, ctx.vars, &mut local_secrets))
+        .collect();
+    let expanded_forbid: Vec<String> = forbid_text
+        .iter()
+        .map(|t| interpolate_with_secrets(t, ctx.vars, &mut local_secrets))
+        .collect();
+    let expanded_expect: Vec<String> = expect_contains
+        .iter()
+        .map(|t| interpolate_with_secrets(t, ctx.vars, &mut local_secrets))
+        .collect();
+
+    if expanded_forbid.iter().any(String::is_empty) || expanded_expect.iter().any(String::is_empty)
+    {
+        ctx.record_secrets(local_secrets);
+        return ProbeOutcome::Fail {
+            summary: format!(
+                "browser_sweep `{id}` has empty `expect_contains` or `forbid_text` after interpolation (check env fallback)"
+            ),
+            stderr: None,
+        };
+    }
+
+    let mut routes: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_raw_route = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with('/')
+        {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        if seen.insert(key.clone()) {
+            routes.push(key);
+        }
+    };
+    for r in inline_routes {
+        let exp = interpolate_with_secrets(r, ctx.vars, &mut local_secrets);
+        push_raw_route(&exp);
+    }
+    if let Some(rf) = routes_file {
+        let rf_exp = interpolate_with_secrets(rf, ctx.vars, &mut local_secrets);
+        match load_routes_file_raw(ctx.workspace_root, &rf_exp) {
+            Ok(file_routes) => {
+                // N1: `routes_file` is NOT covered by `.riff/verify.toml`'s trust hash,
+                // so parse entries strictly as plain relative route data — NEVER expand
+                // `${env:...}` placeholders or allow cross-origin absolute URLs from it!
+                for r in file_routes {
+                    let trimmed = r.trim();
+                    if trimmed.contains("${") {
+                        ctx.record_secrets(local_secrets);
+                        return ProbeOutcome::Fail {
+                            summary: format!(
+                                "routes_file `{rf_exp}` must contain plain route paths (placeholders like `${{...}}` are forbidden outside trusted `.riff/verify.toml`)"
+                            ),
+                            stderr: None,
+                        };
+                    }
+                    if trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+                        ctx.record_secrets(local_secrets);
+                        return ProbeOutcome::Fail {
+                            summary: format!(
+                                "routes_file `{rf_exp}` contains forbidden backslash or control character in route `{trimmed}`"
+                            ),
+                            stderr: None,
+                        };
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if !trimmed.starts_with('/')
+                        || trimmed.starts_with("//")
+                        || lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || trimmed.contains("://")
+                    {
+                        ctx.record_secrets(local_secrets);
+                        return ProbeOutcome::Fail {
+                            summary: format!(
+                                "routes_file `{rf_exp}` must contain relative route paths starting with `/` (absolute URLs are forbidden outside trusted `.riff/verify.toml`)"
+                            ),
+                            stderr: None,
+                        };
+                    }
+                    push_raw_route(trimmed);
+                }
+            }
+            Err(e) => {
+                ctx.record_secrets(local_secrets);
+                return ProbeOutcome::Fail {
+                    summary: e,
+                    stderr: None,
+                };
+            }
+        }
+    }
+    if routes.len() > MAX_ROUTES_PER_PROBE {
+        ctx.record_secrets(local_secrets);
+        return ProbeOutcome::Fail {
+            summary: format!(
+                "browser_sweep `{id}` resolved {} routes (limit {MAX_ROUTES_PER_PROBE})",
+                routes.len()
+            ),
+            stderr: None,
+        };
+    }
+
+    let resolved_profile = match profile_name {
+        Some(name) => {
+            let Some(spec) = ctx.browser_profiles.get(name) else {
+                ctx.record_secrets(local_secrets);
+                return ProbeOutcome::Fail {
+                    summary: format!("browser_sweep `{id}` references unknown profile `{name}`"),
+                    stderr: None,
+                };
+            };
+            Some(resolve_browser_profile(spec, ctx.vars, &mut local_secrets))
+        }
+        None => None,
+    };
+    ctx.record_secrets(local_secrets);
+    if let Some(ref b) = expanded_base {
+        ctx.mark_url_origin(b);
+    }
+    if let Some(ref prof) = resolved_profile {
+        if let Some(ref b) = prof.base_url {
+            ctx.mark_url_origin(b);
+        }
+        if let Some(ref lh) = prof.login_http {
+            ctx.mark_url_origin(&lh.url);
+        }
+    }
+    for r in &routes {
+        ctx.mark_url_origin(r);
+    }
+
+    let settings = ctx
+        .browser_pool
+        .as_deref()
+        .map(|p| p.settings().clone())
+        .unwrap_or_else(active_browser_settings);
+    let viewport = Viewport::from_settings(viewport_width, viewport_height, &settings);
+    let effective_concurrency = concurrency
+        .unwrap_or_else(|| settings.max_parallel_tabs())
+        .clamp(1, settings.max_parallel_tabs());
+
+    let req = SweepRequest {
+        probe_id: id,
+        base_url: expanded_base.as_deref(),
+        profile: resolved_profile.as_ref(),
+        routes: &routes,
+        concurrency: effective_concurrency,
+        wait_ms,
+        network_idle_ms,
+        wait_for_selector: expanded_selector.as_deref(),
+        min_text_len,
+        forbid_console_errors,
+        forbid_http_status_gte,
+        forbid_failed_requests,
+        ignore_url_patterns: &expanded_ignores,
+        forbid_text: &expanded_forbid,
+        expect_contains: &expanded_expect,
+        check_canvas_non_blank,
+        screenshot_on,
+        viewport,
+        per_route_timeout,
+        total_timeout,
+        workspace_root: ctx.workspace_root,
+        run_id: ctx.run_id,
+    };
+
+    let mut discovered_secrets = Vec::new();
+    let outcome = match ctx.browser_pool.as_deref_mut() {
+        Some(pool) => run_browser_sweep(pool, &req, &mut discovered_secrets),
+        None => {
+            let mut local_pool = BrowserPool::new(ctx.scratch_dir.to_path_buf(), settings);
+            run_browser_sweep(&mut local_pool, &req, &mut discovered_secrets)
+        }
+    };
+    ctx.record_secrets(discovered_secrets);
+
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
+    };
+
+    match outcome {
+        SweepOutcome::Blocked { reason } => ProbeOutcome::Blocked { reason },
+        SweepOutcome::Executed { report, artifacts } => {
+            let passed = report.passed;
+            let total = report.total_routes;
+            let passed_n = report.passed_routes;
+            let failed_n = report.failed_routes;
+            let profile_label = report.profile.clone();
+
+            let mut detail_lines = Vec::new();
+            for r in &report.routes {
+                if r.passed {
+                    detail_lines.push(format!("[PASS] {} ({}ms)", r.route, r.duration_ms));
+                } else {
+                    detail_lines.push(format!(
+                        "[FAIL] {} ({}ms) {}",
+                        r.route, r.duration_ms, r.url
+                    ));
+                    for f in &r.failures {
+                        detail_lines.push(format!("  - {f}"));
+                    }
+                    if let Some(ref shot) = r.screenshot {
+                        detail_lines.push(format!("  - screenshot: {shot}"));
+                    }
+                }
+            }
+            let full_log = detail_lines.join("\n");
+
+            let failed_excerpt = report
+                .routes
+                .iter()
+                .filter(|r| !r.passed)
+                .take(5)
+                .map(|r| {
+                    let first_err = r.failures.first().map(String::as_str).unwrap_or("failed");
+                    match &r.screenshot {
+                        Some(shot) => format!("{} -> {} (shot: {})", r.route, first_err, shot),
+                        None => format!("{} -> {}", r.route, first_err),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if let Some(reports) = ctx.browser_reports.as_deref_mut() {
+                reports.push(*report);
+            }
+
+            if passed {
+                let summary = format!(
+                    "browser_sweep ({profile_label}) passed {passed_n}/{total} routes ({effective_concurrency} tabs)"
+                );
+                if artifacts.is_empty() {
+                    ProbeOutcome::Pass { summary }
+                } else {
+                    ProbeOutcome::PassWithArtifacts { summary, artifacts }
+                }
+            } else {
+                let scrubbed_excerpt = ctx.scrub(&failed_excerpt);
+                ProbeOutcome::FailWithArtifacts {
+                    summary: format!(
+                        "browser_sweep ({profile_label}): {failed_n}/{total} route(s) failed"
+                    ),
+                    stderr: Some(truncate_str(&scrubbed_excerpt, 1024)),
+                    raw_stdout: full_log,
+                    raw_stderr: failed_excerpt,
+                    artifacts,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_browser_flow(
+    ctx: &mut ProbeContext<'_>,
+    id: &str,
+    base_url: Option<&str>,
+    profile_name: Option<&str>,
+    fresh_context: bool,
+    steps: &[FlowStep],
+    cleanup_steps: &[FlowStep],
+    forbid_console_errors: bool,
+    forbid_http_status_gte: Option<u16>,
+    forbid_failed_requests: bool,
+    ignore_url_patterns: &[String],
+    screenshot_on: ScreenshotPolicy,
+    viewport_width: Option<u32>,
+    viewport_height: Option<u32>,
+    timeout: Duration,
+) -> ProbeOutcome {
+    let mut local_secrets = Vec::new();
+    let expanded_base = base_url.map(|b| interpolate_with_secrets(b, ctx.vars, &mut local_secrets));
+    let expanded_ignores: Vec<String> = ignore_url_patterns
+        .iter()
+        .map(|p| interpolate_with_secrets(p, ctx.vars, &mut local_secrets))
+        .collect();
+    let expanded_steps: Vec<FlowStep> = steps
+        .iter()
+        .map(|s| interpolate_flow_step(s, ctx.vars, &mut local_secrets))
+        .collect();
+    let expanded_cleanup: Vec<FlowStep> = cleanup_steps
+        .iter()
+        .map(|s| interpolate_flow_step(s, ctx.vars, &mut local_secrets))
+        .collect();
+
+    let resolved_profile = match profile_name {
+        Some(name) => {
+            let Some(spec) = ctx.browser_profiles.get(name) else {
+                ctx.record_secrets(local_secrets);
+                return ProbeOutcome::Fail {
+                    summary: format!("browser_flow `{id}` references unknown profile `{name}`"),
+                    stderr: None,
+                };
+            };
+            Some(resolve_browser_profile(spec, ctx.vars, &mut local_secrets))
+        }
+        None => None,
+    };
+    ctx.record_secrets(local_secrets);
+    if let Some(ref b) = expanded_base {
+        ctx.mark_url_origin(b);
+    }
+    if let Some(ref prof) = resolved_profile {
+        if let Some(ref b) = prof.base_url {
+            ctx.mark_url_origin(b);
+        }
+        if let Some(ref lh) = prof.login_http {
+            ctx.mark_url_origin(&lh.url);
+        }
+    }
+    for s in expanded_steps.iter().chain(expanded_cleanup.iter()) {
+        if let FlowStep::Goto { url, .. } = s {
+            ctx.mark_url_origin(url);
+        }
+    }
+
+    let settings = ctx
+        .browser_pool
+        .as_deref()
+        .map(|p| p.settings().clone())
+        .unwrap_or_else(active_browser_settings);
+    let viewport = Viewport::from_settings(viewport_width, viewport_height, &settings);
+
+    let req = FlowRequest {
+        probe_id: id,
+        base_url: expanded_base.as_deref(),
+        profile: resolved_profile.as_ref(),
+        fresh_context,
+        steps: &expanded_steps,
+        cleanup_steps: &expanded_cleanup,
+        forbid_console_errors,
+        forbid_http_status_gte,
+        forbid_failed_requests,
+        ignore_url_patterns: &expanded_ignores,
+        screenshot_on,
+        viewport,
+        timeout,
+        workspace_root: ctx.workspace_root,
+        run_id: ctx.run_id,
+    };
+
+    let mut discovered_secrets = Vec::new();
+    let outcome = match ctx.browser_pool.as_deref_mut() {
+        Some(pool) => run_browser_flow(pool, &req, &mut discovered_secrets),
+        None => {
+            let mut local_pool = BrowserPool::new(ctx.scratch_dir.to_path_buf(), settings);
+            run_browser_flow(&mut local_pool, &req, &mut discovered_secrets)
+        }
+    };
+    ctx.record_secrets(discovered_secrets);
+
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            return ProbeOutcome::Fail {
+                summary: e,
+                stderr: None,
+            };
+        }
+    };
+
+    match outcome {
+        FlowOutcome::Blocked { reason } => ProbeOutcome::Blocked { reason },
+        FlowOutcome::Executed {
+            report,
+            artifacts,
+            detail_log,
+        } => {
+            let passed = report.passed;
+            let completed = report.flow_steps_completed.unwrap_or(0);
+            let total = report.flow_steps_total.unwrap_or(expanded_steps.len());
+            let profile_label = report.profile.clone();
+            let err_msg = report.flow_error.clone().unwrap_or_default();
+
+            if let Some(reports) = ctx.browser_reports.as_deref_mut() {
+                reports.push(*report);
+            }
+
+            if passed {
+                let summary =
+                    format!("browser_flow ({profile_label}) completed {completed}/{total} step(s)");
+                if artifacts.is_empty() {
+                    ProbeOutcome::Pass { summary }
+                } else {
+                    ProbeOutcome::PassWithArtifacts { summary, artifacts }
+                }
+            } else {
+                let scrubbed_err = ctx.scrub(&err_msg);
+                let first_line = scrubbed_err.lines().next().unwrap_or("flow step failed");
+                ProbeOutcome::FailWithArtifacts {
+                    summary: format!("browser_flow ({profile_label}): {first_line}"),
+                    stderr: Some(truncate_str(&scrubbed_err, 1024)),
+                    raw_stdout: detail_log,
+                    raw_stderr: err_msg,
+                    artifacts,
+                }
+            }
+        }
+    }
+}
+
 fn exec_tla(
     ctx: &ProbeContext<'_>,
     id: &str,
@@ -1146,8 +2032,8 @@ fn exec_tla(
     workers: u32,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let spec_rel = interpolate(spec, ctx.vars);
-    let cfg_rel = interpolate(config, ctx.vars);
+    let spec_rel = ctx.interpolate(spec, ctx.vars);
+    let cfg_rel = ctx.interpolate(config, ctx.vars);
     let spec_path = match ensure_confined_path(ctx.workspace_root, Path::new(&spec_rel)) {
         Ok(p) => p,
         Err(e) => {
@@ -1605,13 +2491,22 @@ timeout_ms = 10000
 
         let vars = BTreeMap::new();
         let mut services = BTreeMap::new();
+        let skipped_services = BTreeSet::new();
         let mut cookie_jars = BTreeMap::new();
+        let browser_profiles = BTreeMap::new();
         let mut ctx = ProbeContext {
             workspace_root: &ws,
             scratch_dir: &scratch,
+            run_id: "test-run",
             vars: &vars,
             services: &mut services,
+            skipped_services: &skipped_services,
             cookie_jars: &mut cookie_jars,
+            browser_profiles: &browser_profiles,
+            browser_pool: None,
+            browser_reports: None,
+            extra_secrets: None,
+            contacted_non_loopback: None,
             default_timeout: Duration::from_secs(10),
         };
 

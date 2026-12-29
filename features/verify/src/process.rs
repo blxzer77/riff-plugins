@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use riff_core::workspace::ensure_confined_path;
 
 use crate::harness::{
-    ServiceSpec, interpolate, is_loopback_host, validate_loopback_tcp_addr, validate_loopback_url,
+    ServiceSpec, interpolate_with_secrets, is_loopback_host, validate_loopback_tcp_addr,
+    validate_loopback_url,
 };
 
 pub fn sanitize_filename_token(raw: &str) -> String {
@@ -36,6 +37,15 @@ pub fn resolve_env_map(
     base: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    let mut ignored = Vec::new();
+    resolve_env_map_with_secrets(base, overrides, &mut ignored)
+}
+
+pub fn resolve_env_map_with_secrets(
+    base: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> BTreeMap<String, String> {
     let mut vars = base.clone();
     for (k, v) in overrides {
         vars.insert(k.clone(), v.clone());
@@ -47,7 +57,7 @@ pub fn resolve_env_map(
         let snapshot = vars.clone();
         for key in overrides.keys() {
             if let Some(cur) = snapshot.get(key) {
-                let next = interpolate(cur, &snapshot);
+                let next = interpolate_with_secrets(cur, &snapshot, secrets);
                 if next != *cur {
                     vars.insert(key.clone(), next);
                     changed = true;
@@ -225,13 +235,18 @@ impl ManagedService {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
+        let mut ignored = Vec::new();
+        self.start_with_secrets(&mut ignored)
+    }
+
+    pub fn start_with_secrets(&mut self, secrets: &mut Vec<String>) -> Result<(), String> {
         self.stop();
 
-        let merged_env = resolve_env_map(&self.vars, &self.spec.env);
-        let cmd_str = interpolate(&self.spec.command, &merged_env);
+        let merged_env = resolve_env_map_with_secrets(&self.vars, &self.spec.env, secrets);
+        let cmd_str = interpolate_with_secrets(&self.spec.command, &merged_env, secrets);
         let cwd = match &self.spec.cwd {
             Some(rel) => {
-                let expanded_rel = interpolate(rel, &merged_env);
+                let expanded_rel = interpolate_with_secrets(rel, &merged_env, secrets);
                 ensure_confined_path(&self.workspace_root, Path::new(&expanded_rel))?
             }
             None => self.workspace_root.clone(),
@@ -239,14 +254,14 @@ impl ManagedService {
 
         let ready_url = match &self.spec.ready_url {
             Some(raw) => {
-                let expanded = interpolate(raw, &merged_env);
+                let expanded = interpolate_with_secrets(raw, &merged_env, secrets);
                 Some(validate_loopback_url(&expanded)?.to_string())
             }
             None => None,
         };
         let ready_tcp = match &self.spec.ready_tcp {
             Some(raw) => {
-                let expanded = interpolate(raw, &merged_env);
+                let expanded = interpolate_with_secrets(raw, &merged_env, secrets);
                 Some(validate_loopback_tcp_addr(&expanded)?)
             }
             None => None,
@@ -280,8 +295,13 @@ impl ManagedService {
     }
 
     pub fn restart(&mut self) -> Result<(), String> {
+        let mut ignored = Vec::new();
+        self.restart_with_secrets(&mut ignored)
+    }
+
+    pub fn restart_with_secrets(&mut self, secrets: &mut Vec<String>) -> Result<(), String> {
         self.stop();
-        self.start()
+        self.start_with_secrets(secrets)
     }
 
     pub fn stop(&mut self) {
@@ -587,6 +607,7 @@ mod tests {
             ready_tcp: None,
             ready_timeout_ms: Some(10_000),
             when_changed: Vec::new(),
+            skip_if_env_set: None,
         };
 
         let mut svc = ManagedService::new(spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use riff_core::decision::egress::redact_text;
 use riff_core::state::set_private;
 use riff_core::workspace::{RiskTier, WeakeningFinding, ensure_no_symlink_components};
 
@@ -69,6 +68,8 @@ pub struct ProbeReceipt {
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +92,12 @@ pub struct EvidenceReceipt {
     pub verdict: Verdict,
     #[serde(default, skip_serializing_if = "is_false")]
     pub incremental: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external_target: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_services: Vec<String>,
     pub duration_ms: u64,
     pub probes: Vec<ProbeReceipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -104,29 +111,32 @@ pub struct EvidenceReceipt {
 }
 
 impl EvidenceReceipt {
-    pub fn redacted(mut self) -> Self {
+    pub fn redacted(self) -> Self {
+        self.redacted_with_secrets(&[])
+    }
+
+    pub fn redacted_with_secrets(mut self, extra_secrets: &[String]) -> Self {
+        let scrub = |s: &str| crate::browser::scrub_text(s, extra_secrets);
+        self.target_url_hint = self.target_url_hint.as_deref().map(scrub);
         for p in &mut self.probes {
-            p.summary = redact_text(&p.summary);
-            p.skip_reason = p.skip_reason.as_ref().map(|s| redact_text(s));
-            p.stderr_excerpt = p.stderr_excerpt.as_ref().map(|s| redact_text(s));
+            p.summary = scrub(&p.summary);
+            p.skip_reason = p.skip_reason.as_ref().map(|s| scrub(s));
+            p.stderr_excerpt = p.stderr_excerpt.as_ref().map(|s| scrub(s));
+            p.artifacts = p.artifacts.iter().map(|a| scrub(a)).collect();
         }
         self.service_logs_tail = self
             .service_logs_tail
             .into_iter()
-            .map(|(k, v)| (k, redact_text(&v)))
+            .map(|(k, v)| (k, scrub(&v)))
             .collect();
         self.contract_violations = self
             .contract_violations
             .into_iter()
-            .map(|v| redact_text(&v))
+            .map(|v| scrub(&v))
             .collect();
-        self.unmet_criteria = self
-            .unmet_criteria
-            .into_iter()
-            .map(|c| redact_text(&c))
-            .collect();
+        self.unmet_criteria = self.unmet_criteria.into_iter().map(|c| scrub(&c)).collect();
         for finding in &mut self.weakening_findings {
-            finding.detail = redact_text(&finding.detail);
+            finding.detail = scrub(&finding.detail);
         }
         self
     }
@@ -246,6 +256,9 @@ mod tests {
             risk_tier: RiskTier::StandardCode,
             verdict: Verdict::Pass,
             incremental: false,
+            external_target: false,
+            target_url_hint: None,
+            skipped_services: Vec::new(),
             duration_ms: 42,
             probes: vec![
                 ProbeReceipt {
@@ -258,6 +271,7 @@ mod tests {
                     duration_ms: 40,
                     summary: "ok".into(),
                     stderr_excerpt: None,
+                    artifacts: Vec::new(),
                 },
                 ProbeReceipt {
                     id: "unaffected".into(),
@@ -269,6 +283,7 @@ mod tests {
                     duration_ms: 0,
                     summary: "skipped: unaffected by changed paths".into(),
                     stderr_excerpt: None,
+                    artifacts: Vec::new(),
                 },
                 ProbeReceipt {
                     id: "failed".into(),
@@ -280,6 +295,7 @@ mod tests {
                     duration_ms: 2,
                     summary: "boom".into(),
                     stderr_excerpt: None,
+                    artifacts: Vec::new(),
                 },
                 ProbeReceipt {
                     id: "blocked".into(),
@@ -291,6 +307,7 @@ mod tests {
                     duration_ms: 0,
                     summary: "no tlc".into(),
                     stderr_excerpt: None,
+                    artifacts: Vec::new(),
                 },
             ],
             service_logs_tail: BTreeMap::new(),

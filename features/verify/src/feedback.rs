@@ -46,6 +46,8 @@ pub struct FailureItem {
     pub tail_excerpt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub struct FailurePacket {
     pub service_log_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_report: Option<String>,
     pub truncated_items: usize,
 }
 
@@ -115,6 +119,17 @@ pub fn build_failure_packet(
         let full = ensure_no_symlink_components(root, Path::new(&rel)).ok()?;
         full.is_dir().then_some(rel)
     });
+    let browser_report = workspace_root.and_then(|root| {
+        if !run_id_safe {
+            return None;
+        }
+        let rel = format!(
+            "{EVIDENCE_DIR_REL}/runs/{}/browser-report.md",
+            receipt.run_id
+        );
+        let full = ensure_no_symlink_components(root, Path::new(&rel)).ok()?;
+        full.is_file().then_some(rel)
+    });
 
     let items = selected
         .iter()
@@ -137,7 +152,8 @@ pub fn build_failure_packet(
                 MAX_TAIL_EXCERPT_CHARS,
             );
             let headline = build_headline(probe, &tail_excerpt, MAX_HEADLINE_CHARS);
-            let repro_cmd = build_repro_cmd(probe);
+            let repro_cmd = build_repro_cmd(probe, receipt.target_url_hint.as_deref());
+            let artifacts: Vec<String> = probe.artifacts.iter().take(3).cloned().collect();
 
             FailureItem {
                 id: probe.id.clone(),
@@ -146,6 +162,7 @@ pub fn build_failure_packet(
                 repro_cmd,
                 tail_excerpt,
                 log_path,
+                artifacts,
             }
         })
         .collect();
@@ -167,6 +184,7 @@ pub fn build_failure_packet(
         items,
         service_log_tail,
         log_dir,
+        browser_report,
         truncated_items,
     }
 }
@@ -179,6 +197,16 @@ pub fn save_probe_log(
     stdout: &str,
     stderr: &str,
 ) -> Result<PathBuf, String> {
+    save_probe_log_with_secrets(run_dir, probe_id, stdout, stderr, &[])
+}
+
+pub fn save_probe_log_with_secrets(
+    run_dir: &Path,
+    probe_id: &str,
+    stdout: &str,
+    stderr: &str,
+    extra_secrets: &[String],
+) -> Result<PathBuf, String> {
     let safe_id = sanitize_filename_token(probe_id);
     let rel = Path::new("probes").join(format!("{safe_id}.log"));
     let log_path = ensure_no_symlink_components(run_dir, &rel)?;
@@ -187,10 +215,10 @@ pub fn save_probe_log(
             .map_err(|e| format!("cannot create probe log dir {}: {e}", parent.display()))?;
     }
 
-    // Strip ANSI escapes BEFORE redacting credentials so color codes inside a
-    // secret cannot evade redaction patterns.
-    let clean_out = redact_text(&strip_ansi(stdout));
-    let clean_err = redact_text(&strip_ansi(stderr));
+    // Strip ANSI escapes BEFORE redacting credentials (including URL-encoded forms)
+    // so color codes or URL encoding inside a secret cannot evade redaction.
+    let clean_out = crate::browser::scrub_text(&strip_ansi(stdout), extra_secrets);
+    let clean_err = crate::browser::scrub_text(&strip_ansi(stderr), extra_secrets);
 
     let mut content = String::new();
     if !clean_out.is_empty() {
@@ -273,14 +301,31 @@ pub fn render_hook_reason(
         };
 
         if is_primary {
-            let fixed = prefix.len() + repro_part.len() + log_part.len() + 1; // + "."
+            let shot_part = item
+                .artifacts
+                .first()
+                .map(|a| format!("; shot: `{a}`"))
+                .unwrap_or_default();
+            let fixed = prefix.len() + repro_part.len() + log_part.len() + shot_part.len() + 1;
             let remaining_after_header = max_bytes.saturating_sub(out.len());
+            let include_shot = !shot_part.is_empty() && remaining_after_header > fixed + 48;
+            let effective_shot = if include_shot {
+                shot_part
+            } else {
+                String::new()
+            };
+            let effective_fixed =
+                prefix.len() + repro_part.len() + log_part.len() + effective_shot.len() + 1;
             let headline_cap = if packet.items.len() == 1 && cleaned_extras.is_empty() {
-                remaining_after_header.saturating_sub(fixed)
+                remaining_after_header.saturating_sub(effective_fixed)
             } else {
                 remaining_after_header
-                    .saturating_sub(fixed + reserve_extras + reserve_overflow)
-                    .max(remaining_after_header.saturating_sub(fixed).min(120))
+                    .saturating_sub(effective_fixed + reserve_extras + reserve_overflow)
+                    .max(
+                        remaining_after_header
+                            .saturating_sub(effective_fixed)
+                            .min(120),
+                    )
                     .min(220)
             };
 
@@ -291,6 +336,9 @@ pub fn render_hook_reason(
             if !log_part.is_empty() {
                 out.push_str(&log_part);
                 any_log_path_shown = true;
+            }
+            if !effective_shot.is_empty() {
+                out.push_str(&effective_shot);
             }
             out.push('.');
         } else {
@@ -353,14 +401,25 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
     let receipt_path = deterministic_receipt_path(&receipt.run_id);
 
     if receipt.verdict == Verdict::Pass {
-        let full = format!(
-            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`)\nreceipt: `{receipt_path}`\n",
+        let ext_suffix = if receipt.external_target {
+            " [external-target; local gate unchanged]"
+        } else {
+            ""
+        };
+        let mut full = format!(
+            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`){ext_suffix}\nreceipt: `{receipt_path}`\n",
             packet.passed_count,
             packet.total_count,
             packet.skipped_count,
             receipt.duration_ms,
             packet.digest_short,
         );
+        if let Some(ref br) = packet.browser_report {
+            let line = format!("browser-report: `{br}`\n");
+            if full.len() + line.len() <= CLI_PASS_MAX_BYTES {
+                full.push_str(&line);
+            }
+        }
         return clamp_markdown_bytes(&full, CLI_PASS_MAX_BYTES);
     }
 
@@ -375,8 +434,14 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
         receipt.duration_ms,
         packet.digest_short,
     );
+    if receipt.external_target {
+        header.push_str("mode: external-target audit (local delivery gate unchanged)\n");
+    }
     if let Some(ref log_dir) = packet.log_dir {
         header.push_str(&format!("logs: `{log_dir}`\n"));
+    }
+    if let Some(ref br) = packet.browser_report {
+        header.push_str(&format!("browser-report: `{br}`\n"));
     }
 
     // Pre-build secondary sections so we know their exact byte footprint before
@@ -418,6 +483,15 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
         );
         if let Some(ref lp) = item.log_path {
             meta.push_str(&format!("- log: `{lp}`\n"));
+        }
+        if !item.artifacts.is_empty() {
+            let joined = item
+                .artifacts
+                .iter()
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            meta.push_str(&format!("- screenshots: {joined}\n"));
         }
         item_metas.push(meta);
     }
@@ -491,14 +565,29 @@ fn deterministic_receipt_path(run_id: &str) -> String {
     }
 }
 
-fn build_repro_cmd(probe: &ProbeReceipt) -> String {
-    if probe.kind == "service_startup" && probe.id.starts_with("service:") {
-        return "riff verify".to_string();
-    }
-    if probe.id.chars().any(char::is_whitespace) {
+fn build_repro_cmd(probe: &ProbeReceipt, target_url_hint: Option<&str>) -> String {
+    let base = if probe.kind == "route_coverage" {
+        "riff verify --full".to_string()
+    } else if probe.kind == "service_startup" && probe.id.starts_with("service:") {
+        "riff verify".to_string()
+    } else if probe.id.chars().any(char::is_whitespace) {
         format!("riff verify --probe '{}'", probe.id.replace('\'', "'\\''"))
     } else {
         format!("riff verify --probe {}", probe.id)
+    };
+    match target_url_hint {
+        Some("$RIFF_TARGET_URL") => format!("{base} --target-url \"$RIFF_TARGET_URL\""),
+        Some(url) if !url.trim().is_empty() => {
+            if url
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'))
+            {
+                format!("{base} --target-url {url}")
+            } else {
+                format!("{base} --target-url '{}'", url.replace('\'', "'\\''"))
+            }
+        }
+        _ => base,
     }
 }
 
@@ -523,6 +612,17 @@ fn build_headline(probe: &ProbeReceipt, tail_excerpt: &str, max_chars: usize) ->
                 if probe.blocked { "blocked" } else { "failed" }
             )
         })
+    } else if probe.kind == "browser_sweep" {
+        match tail_excerpt
+            .lines()
+            .map(normalize_single_line)
+            .find(|l| !l.is_empty() && !is_noise_line(l))
+        {
+            Some(first_route) if !clean_summary.contains(&first_route) => {
+                format!("{clean_summary} — {first_route}")
+            }
+            _ => clean_summary,
+        }
     } else if clean_summary.starts_with("exit code ")
         || clean_summary.starts_with("TLC failed")
         || clean_summary.starts_with("SQLite query failed")

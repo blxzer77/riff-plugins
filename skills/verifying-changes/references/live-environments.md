@@ -1,8 +1,9 @@
 # Verifying live services, migrations, builds, and branches
 
-Read this when verifying a long-running service or HTTP server, a schema or data
-migration, a compiled or packaged artifact, or a fix on another git branch. Skip
-it for straightforward local CLI or single-function checks. Verified on 2026-12-04.
+Read this when verifying a long-running service or HTTP server, a browser UI, a
+schema or data migration, a compiled or packaged artifact, or a fix on another git
+branch. Skip it for straightforward local CLI or single-function checks. Verified
+on 2026-12-28.
 
 ## Long-running services and HTTP servers
 
@@ -66,3 +67,15 @@ it for straightforward local CLI or single-function checks. Verified on 2026-12-
   compiled fallbacks). When changing a fallback default, run both with the
   shipped config file present and with it absent so neither layer silently
   reverts to the old value.
+
+## Web UIs and browser-rendered pages
+
+- **Check real browser execution, reload persistence, and role isolation.** HTTP
+  200 from `curl` hides client `TypeError`s, failed fetches, blank Canvas/WebGL
+  renders, and optimistic DOM updates that vanish on reload; verify in a real
+  browser with console/network checks, a full reload after mutations, and separate
+  browser contexts per role.
+- **Inspect failure screenshots and keep external targets distinct.** Read the
+  captured screenshot and `browser-report.md` on failure instead of guessing from
+  status codes. A `--target-url` check proves that deployed instance, not local
+  uncommitted edits—record local gaps under `Not verified`.

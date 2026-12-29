@@ -1,0 +1,120 @@
+{
+  "name": "riff",
+  "version": "0.5.3",
+  "description": "Engineering skills, riff verification MCP, and workflows.",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "blxzer77",
+    "url": "https://github.com/blxzer77/riff-plugins"
+  },
+  "kettu": {
+    "minVersion": ">=0.1.103",
+    "category": "devtools",
+    "title": {
+      "en": "Riff Engineering Suite",
+      "zh-CN": "Riff 工程研发套件"
+    },
+    "locales": {
+      "en": {
+        "name": "Riff Engineering Suite",
+        "description": "Engineering skills, riff verification MCP, and workflows."
+      },
+      "zh-CN": {
+        "name": "Riff 工程研发套件",
+        "description": "集成 21 项工程技能、riff 验证 MCP 与无人值守工作流。"
+      }
+    },
+    "permissions": [
+      "sessions.summary",
+      "files.read",
+      "git.read",
+      "process.run",
+      "requests.check"
+    ],
+    "events": [
+      "session.permissionRequested",
+      "session.beforeTool"
+    ],
+    "settings": [
+      {
+        "key": "riffBin",
+        "type": "string",
+        "default": "riff",
+        "title": {
+          "en": "Riff CLI binary",
+          "zh-CN": "Riff CLI 可执行路径"
+        },
+        "description": {
+          "en": "Command name or path for the riff binary on this host (default: riff on PATH).",
+          "zh-CN": "当前主机上的 riff 命令名或绝对路径（默认读取 PATH 中的 riff）。"
+        }
+      },
+      {
+        "key": "protectDefaultBranch",
+        "type": "boolean",
+        "default": true,
+        "title": {
+          "en": "Block direct pushes to main/master and force pushes",
+          "zh-CN": "拦截直推 main/master、强制推送与 --no-verify"
+        },
+        "description": {
+          "en": "Refuses git push --force, git push to main/master, and --no-verify hook bypasses in interactive Kettu sessions (host-level riff PreToolUse hooks cover background/workflow sessions).",
+          "zh-CN": "在交互式 Kettu 会话中自动拦截 git push --force、直推 main/master 以及 --no-verify 绕过钩子操作（无人值守子会话由宿主机 riff PreToolUse 钩子兜底）。"
+        }
+      }
+    ],
+    "views": [
+      {
+        "id": "verify",
+        "kind": "detail",
+        "title": {
+          "en": "Riff Verify",
+          "zh-CN": "Riff 验证"
+        },
+        "description": {
+          "en": "Live workspace verification status, browser audit report, acceptance contract summary, and one-click verification runners.",
+          "zh-CN": "实时查看当前项目/工作树的验证回执、浏览器巡检报告与验收契约状态，并支持一键触发增量或全量验证。"
+        },
+        "icon": "check",
+        "pane": true
+      },
+      {
+        "id": "health",
+        "kind": "detail",
+        "title": {
+          "en": "Riff Host Health",
+          "zh-CN": "Riff 本机诊断"
+        },
+        "description": {
+          "en": "Check riff binary version, configuration readiness, and duplicate skill/hook diagnostics on this computer.",
+          "zh-CN": "检查当前电脑的 riff 二进制版本、配置就绪度以及是否存在宿主机重复加载的 Skills 或 Hooks。"
+        },
+        "icon": "tool",
+        "page": true
+      }
+    ],
+    "actions": [
+      {
+        "id": "open-verify",
+        "title": {
+          "en": "Open Riff Verify Panel",
+          "zh-CN": "打开 Riff 验证面板"
+        },
+        "description": {
+          "en": "Open the Riff verification status and browser audit panel beside the current session.",
+          "zh-CN": "在当前会话侧边栏打开 Riff 验证与浏览器巡检面板。"
+        },
+        "icon": "check"
+      }
+    ],
+    "mcp": {
+      "riff": {
+        "type": "stdio",
+        "command": "riff",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}
