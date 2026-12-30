@@ -1864,6 +1864,187 @@ pub fn inspect_git_command(command: &str, session_branch: Option<&str>) -> Optio
     inspect_shell_with_state(command, &mut state, 0)
 }
 
+/// Strictly conservative classifier for shell commands that are unambiguously
+/// read-only. Any redirection, command chaining, subshell, or unrecognized
+/// binary returns `false` so callers treat it as potentially mutating.
+pub fn is_read_only_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains(';')
+        || trimmed.contains('&')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return false;
+    }
+
+    let Some(segments) = split_unquoted_pipes(trimmed) else {
+        return false;
+    };
+    if segments.is_empty() {
+        return false;
+    }
+
+    segments
+        .iter()
+        .all(|seg| is_readonly_pipeline_segment(seg.trim()))
+}
+
+fn split_unquoted_pipes(input: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_single && !in_double {
+            let trimmed = current.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            segments.push(trimmed.to_string());
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    segments.push(trimmed.to_string());
+    Some(segments)
+}
+
+fn is_readonly_pipeline_segment(seg: &str) -> bool {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    let mut idx = 0;
+    while idx < tokens.len() && is_env_assignment(tokens[idx]) {
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return false;
+    }
+    let bin = tokens[idx];
+    let args = &tokens[idx + 1..];
+
+    match bin {
+        "git" => is_readonly_git_command(args),
+        "riff" => is_readonly_riff_command(args),
+        "env" => args.is_empty(),
+        "tree" => !args.iter().any(|a| {
+            *a == "-o" || a.starts_with("-o") || *a == "--output" || a.starts_with("--output=")
+        }),
+        "sort" => !args
+            .iter()
+            .any(|a| *a == "-o" || *a == "--output" || a.starts_with("--output=")),
+        "find" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "fd" => !args
+            .iter()
+            .any(|a| *a == "-x" || *a == "-X" || *a == "--exec" || *a == "--exec-batch"),
+        "rg" | "grep" | "egrep" | "fgrep" | "ls" | "ll" | "la" | "cat" | "head" | "tail" | "wc"
+        | "pwd" | "which" | "type" | "file" | "stat" | "readlink" | "realpath" | "basename"
+        | "dirname" | "echo" | "printf" | "true" | "false" | "test" | "[" | "cut" | "tr" | "nl"
+        | "bat" | "du" | "df" | "free" | "uname" | "whoami" | "id" | "date" | "printenv" | "ps"
+        | "pgrep" => true,
+        _ => false,
+    }
+}
+
+fn is_readonly_git_command(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        if args[i] == "-c" || args[i].starts_with("-c") {
+            return false;
+        }
+        if matches!(args[i], "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(&sub) = args.get(i) else {
+        return false;
+    };
+    if !matches!(
+        sub,
+        "status"
+            | "diff"
+            | "log"
+            | "show"
+            | "rev-parse"
+            | "ls-files"
+            | "blame"
+            | "describe"
+            | "shortlog"
+            | "grep"
+            | "cat-file"
+            | "merge-base"
+    ) {
+        return false;
+    }
+    !args[i + 1..]
+        .iter()
+        .any(|a| *a == "-o" || *a == "--output" || a.starts_with("--output="))
+}
+
+fn is_readonly_riff_command(args: &[&str]) -> bool {
+    let Some(&sub) = args.first() else {
+        return true;
+    };
+    match sub {
+        "doctor" | "web" | "insights" | "version" | "--version" | "-V" | "--help" | "-h" => true,
+        "verify" => !matches!(args.get(1).copied(), Some("init" | "trust")),
+        "contract" => matches!(args.get(1).copied(), Some("check" | "--help" | "-h")),
+        "policy" => matches!(args.get(1).copied(), Some("status" | "--help" | "-h")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2183,6 +2364,67 @@ mod tests {
             assert!(
                 reason.is_none(),
                 "expected allow for `{cmd}`, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_cross_host_shell_guard_vectors_pass() {
+        #[derive(serde::Deserialize)]
+        struct VectorSuite {
+            git_guard_cases: Vec<GitGuardVector>,
+            read_only_shell_cases: Vec<ReadOnlyVector>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct GitGuardVector {
+            label: String,
+            cmd: String,
+            current_branch: Option<String>,
+            expect_blocked: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ReadOnlyVector {
+            label: String,
+            cmd: String,
+            expect_read_only: bool,
+        }
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/shell_guard_vectors.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", fixture_path.display()));
+        let suite: VectorSuite = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", fixture_path.display()));
+
+        assert!(
+            suite.git_guard_cases.len() >= 24,
+            "expected >=24 git_guard_cases, got {}",
+            suite.git_guard_cases.len()
+        );
+        assert!(
+            suite.read_only_shell_cases.len() >= 12,
+            "expected >=12 read_only_shell_cases, got {}",
+            suite.read_only_shell_cases.len()
+        );
+
+        for case in &suite.git_guard_cases {
+            let reason = inspect_git_command(&case.cmd, case.current_branch.as_deref());
+            let actual_blocked = reason.is_some();
+            assert_eq!(
+                actual_blocked, case.expect_blocked,
+                "git_guard_case `{}` failed for cmd=`{}` branch={:?}: reason={reason:?}",
+                case.label, case.cmd, case.current_branch
+            );
+        }
+
+        for case in &suite.read_only_shell_cases {
+            let actual = is_read_only_shell_command(&case.cmd);
+            assert_eq!(
+                actual, case.expect_read_only,
+                "read_only_shell_case `{}` failed for cmd=`{}`",
+                case.label, case.cmd
             );
         }
     }

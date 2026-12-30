@@ -20,6 +20,14 @@ interface GateResponse {
   warning?: string;
 }
 
+interface PolicyCheckResponse {
+  decision?: string;
+  policyPresent?: boolean;
+  approvalRequired?: boolean;
+  consumed?: boolean;
+  reason?: string;
+}
+
 interface WorkspaceStatusSnapshot {
   workspaceRoot?: string;
   workspaceDigest?: string;
@@ -284,7 +292,7 @@ const READ_ONLY_GIT_SUBS = new Set([
   "merge-base",
 ]);
 
-function isObviousReadOnlyShellCommand(cmd: string): boolean {
+export function isObviousReadOnlyShellCommand(cmd: string): boolean {
   const trimmed = cmd.trim();
   if (!trimmed) return true;
   if (/[><`;\n\r&]|\$\(/.test(trimmed)) return false;
@@ -367,6 +375,9 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
         continue;
       }
       if (sub === "contract" && (args[1] === "check" || args[1] === "--help" || args[1] === "-h")) {
+        continue;
+      }
+      if (sub === "policy" && (args[1] === "status" || args[1] === "--help" || args[1] === "-h")) {
         continue;
       }
       return false;
@@ -2054,6 +2065,35 @@ export function inspectGitCommand(
   return inspectGitCommandDetailed(command, sessionBranch).denial;
 }
 
+async function checkHostPolicy(
+  pi: ExtensionAPI,
+  cwd: string,
+  cmd: string,
+  consume: boolean,
+): Promise<PolicyCheckResponse | undefined> {
+  const args = ["policy", "check", "--cwd", cwd, "--command", cmd, "--json"];
+  if (consume) args.push("--consume");
+  let result: ExecResult;
+  try {
+    result = await pi.exec("riff", args, { timeout: 5_000, signal: undefined });
+  } catch {
+    return undefined;
+  }
+  if (result.killed) {
+    return {
+      decision: "block",
+      policyPresent: true,
+      reason:
+        "Riff autonomy governor timed out before finishing; blocking shell command fail-closed.",
+    };
+  }
+  try {
+    return JSON.parse(result.stdout) as PolicyCheckResponse;
+  } catch {
+    return undefined;
+  }
+}
+
 async function readCurrentGitBranch(
   pi: ExtensionAPI,
   cwd: string,
@@ -2351,8 +2391,19 @@ export default function (pi: ExtensionAPI) {
       return { block: true, reason: guardDenial };
     }
 
-    // 2. PreCommit delivery gate (only for `git commit` when harness/contract is active).
-    if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
+    const isGitCommit =
+      /(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd);
+
+    // 2. Host-only `$RIFF_HOME/policy.toml` Autonomy Governor (kill switch, deny rules,
+    //    and single-use digest-bound approvals). For `git commit`, dry-run first so
+    //    single-use approvals are not consumed if the PreCommit gate blocks.
+    const policyDecision = await checkHostPolicy(pi, ctx.cwd, cmd, !isGitCommit);
+    if (policyDecision?.decision === "block" && policyDecision.reason) {
+      return { block: true, reason: policyDecision.reason };
+    }
+
+    // 3. PreCommit delivery gate (only for `git commit` when harness/contract is active).
+    if (!isGitCommit) {
       return;
     }
     const session = ctx.sessionManager.getSessionId();
@@ -2392,6 +2443,12 @@ export default function (pi: ExtensionAPI) {
     }
     if (parsed?.decision === "block" && parsed.reason) {
       return { block: true, reason: parsed.reason };
+    }
+    if (policyDecision?.approvalRequired) {
+      const consumed = await checkHostPolicy(pi, ctx.cwd, cmd, true);
+      if (consumed?.decision === "block" && consumed.reason) {
+        return { block: true, reason: consumed.reason };
+      }
     }
   });
 

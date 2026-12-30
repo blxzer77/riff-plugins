@@ -6,6 +6,7 @@ pub mod decision;
 pub mod git_guard;
 pub mod home;
 pub mod net;
+pub mod policy;
 pub mod runtime;
 pub mod service_health;
 pub mod settings;

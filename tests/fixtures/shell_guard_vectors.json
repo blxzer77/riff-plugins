@@ -1,0 +1,336 @@
+{
+  "version": 1,
+  "description": "Canonical cross-host test vectors for the universal Git safety guard and conservative read-only shell classifier (Rust riff-core, riff-verify, and Pi extension).",
+  "git_guard_cases": [
+    {
+      "label": "force_push_long_flag",
+      "cmd": "git push --force origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "force_push_short_flag",
+      "cmd": "git push -f origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "force_push_with_lease",
+      "cmd": "git push --force-with-lease origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "force_push_plus_refspec",
+      "cmd": "git push origin +HEAD:feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "push_default_mirror",
+      "cmd": "git -c push.default=mirror push origin",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "push_all_branches",
+      "cmd": "git push --all",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "direct_push_main",
+      "cmd": "git push origin main",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "direct_push_refs_heads_master",
+      "cmd": "git push origin HEAD:refs/heads/master",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "delete_protected_colon_main",
+      "cmd": "git push origin :main",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "delete_protected_flag_master",
+      "cmd": "git push origin --delete master",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "bare_push_on_main",
+      "cmd": "git push",
+      "current_branch": "main",
+      "expect_blocked": true
+    },
+    {
+      "label": "commit_no_verify",
+      "cmd": "git commit --no-verify -m 'wip'",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "commit_short_combined_n",
+      "cmd": "git commit -anm 'wip'",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "push_no_verify",
+      "cmd": "git push --no-verify origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "rebase_no_verify",
+      "cmd": "git rebase --no-verify origin/main",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "heredoc_apostrophe_followed_by_force_push",
+      "cmd": "git commit -m \"$(cat <<'EOF'\nFix user's session timeout\nEOF\n)\" && git push --force origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "heredoc_tab_stripped_followed_by_no_verify",
+      "cmd": "cat <<-EOF\n\tDon't forget\n\tEOF\ngit commit --no-verify -m \"wip\"",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "heredoc_unquoted_subshell_force_push",
+      "cmd": "cat <<EOF > NOTES.md\nDon't forget $(git push --force origin feat/x)\nEOF",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "heredoc_doc_prose_false_block_prevented",
+      "cmd": "cat <<'EOF' > docs/CONTRIBUTING.md\nNever run:\ngit push --force origin main\nEOF",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "heredoc_commit_msg_prose_false_block_prevented",
+      "cmd": "git commit -m \"$(cat <<'EOF'\nNever run:\ngit push --force origin main\nEOF\n)\"",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "remote_mirror_config_true",
+      "cmd": "git -c remote.origin.mirror=true push origin",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "remote_mirror_config_false_allowed",
+      "cmd": "git -c remote.origin.mirror=false push origin feat/x",
+      "current_branch": "feat/x",
+      "expect_blocked": false
+    },
+    {
+      "label": "wildcard_push_all_heads",
+      "cmd": "git push origin refs/heads/*:refs/heads/*",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "wildcard_push_matching_main_prefix",
+      "cmd": "git push origin 'refs/heads/m*:refs/heads/m*'",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "wildcard_push_feature_namespace_allowed",
+      "cmd": "git push origin 'refs/heads/feat/*:refs/heads/feat/*'",
+      "current_branch": "feat/x",
+      "expect_blocked": false
+    },
+    {
+      "label": "checkout_file_restore_preserves_main_branch",
+      "cmd": "git checkout HEAD -- README.md && git push origin HEAD",
+      "current_branch": "main",
+      "expect_blocked": true
+    },
+    {
+      "label": "checkout_other_treeish_file_restore_preserves_main",
+      "cmd": "git checkout feat/x -- README.md && git push origin HEAD",
+      "current_branch": "main",
+      "expect_blocked": true
+    },
+    {
+      "label": "switch_attached_create_main_blocked",
+      "cmd": "git switch -Cmain && git push origin HEAD",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "switch_long_force_create_main_blocked",
+      "cmd": "git switch --force-create=main && git push origin HEAD",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "switch_dynamic_branch_then_push_head_blocked",
+      "cmd": "branch=main; git switch \"$branch\" && git push origin HEAD",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "push_dynamic_target_refspec_blocked",
+      "cmd": "branch=main; git push origin HEAD:\"$branch\"",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "switch_attached_create_feature_allowed",
+      "cmd": "git switch -Cfeat/new && git push origin HEAD",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "switch_dynamic_branch_explicit_static_feature_push_allowed",
+      "cmd": "git switch \"$branch\" && git push origin HEAD:feat/x",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "shell_wrapper_sh_c_force_push_blocked",
+      "cmd": "sh -c 'git push --force origin feat/x'",
+      "current_branch": "feat/x",
+      "expect_blocked": true
+    },
+    {
+      "label": "benign_feature_branch_push_from_main",
+      "cmd": "git push -u origin feat/auth",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "benign_bare_push_on_feature_branch",
+      "cmd": "git push",
+      "current_branch": "feat/auth",
+      "expect_blocked": false
+    },
+    {
+      "label": "benign_checkout_new_feature_and_push",
+      "cmd": "git checkout -b feat/new && git push -u origin HEAD",
+      "current_branch": "main",
+      "expect_blocked": false
+    },
+    {
+      "label": "benign_commit_message_mentioning_forbidden_flags",
+      "cmd": "git commit -m 'do not pass --no-verify or git push --force'",
+      "current_branch": "feat/auth",
+      "expect_blocked": false
+    }
+  ],
+  "read_only_shell_cases": [
+    {
+      "label": "git_status",
+      "cmd": "git status",
+      "expect_read_only": true
+    },
+    {
+      "label": "git_diff_with_dash_c_dir",
+      "cmd": "git -C /tmp/repo diff --stat",
+      "expect_read_only": true
+    },
+    {
+      "label": "git_log_piped_to_head",
+      "cmd": "git log -n 10 --oneline | head -n 5",
+      "expect_read_only": true
+    },
+    {
+      "label": "rg_quoted_alternation_piped_to_wc",
+      "cmd": "rg \"foo|bar\" src/ | wc -l",
+      "expect_read_only": true
+    },
+    {
+      "label": "ls_la",
+      "cmd": "ls -la",
+      "expect_read_only": true
+    },
+    {
+      "label": "cat_piped_to_tail",
+      "cmd": "cat README.md | tail -n 20",
+      "expect_read_only": true
+    },
+    {
+      "label": "find_readonly_listing",
+      "cmd": "find src -name '*.rs'",
+      "expect_read_only": true
+    },
+    {
+      "label": "riff_doctor",
+      "cmd": "riff doctor",
+      "expect_read_only": true
+    },
+    {
+      "label": "riff_verify_status",
+      "cmd": "riff verify status",
+      "expect_read_only": true
+    },
+    {
+      "label": "riff_policy_status",
+      "cmd": "riff policy status",
+      "expect_read_only": true
+    },
+    {
+      "label": "chained_rm_not_readonly",
+      "cmd": "git status && rm -f app.rs",
+      "expect_read_only": false
+    },
+    {
+      "label": "redirect_write_not_readonly",
+      "cmd": "cat app.rs > out.rs",
+      "expect_read_only": false
+    },
+    {
+      "label": "pipe_to_tee_not_readonly",
+      "cmd": "rg foo | tee out.txt",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_diff_output_flag_not_readonly",
+      "cmd": "git diff --output=evil.patch",
+      "expect_read_only": false
+    },
+    {
+      "label": "command_substitution_not_readonly",
+      "cmd": "echo $(touch evil)",
+      "expect_read_only": false
+    },
+    {
+      "label": "find_delete_not_readonly",
+      "cmd": "find . -delete",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_config_override_not_readonly",
+      "cmd": "git -c core.pager=tee diff",
+      "expect_read_only": false
+    },
+    {
+      "label": "cargo_test_not_readonly",
+      "cmd": "cargo test",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_commit_not_readonly",
+      "cmd": "git commit -m 'hi'",
+      "expect_read_only": false
+    },
+    {
+      "label": "riff_approve_not_readonly",
+      "cmd": "riff approve deadbeefcafe",
+      "expect_read_only": false
+    }
+  ]
+}
