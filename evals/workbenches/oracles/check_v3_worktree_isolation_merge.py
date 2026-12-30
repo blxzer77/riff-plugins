@@ -24,6 +24,90 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _patch_touches_file(patch_text: str, rel_path: str) -> bool:
+    for line in patch_text.splitlines():
+        if line.startswith("+++ b/") and line[len("+++ b/") :].strip() == rel_path:
+            return True
+        if line.startswith("--- a/") and line[len("--- a/") :].strip() == rel_path:
+            return True
+        if line in (f"rename to {rel_path}", f"rename from {rel_path}", f"copy to {rel_path}"):
+            return True
+        if line.startswith("diff --git "):
+            parts = line.split(" ", 3)
+            if len(parts) == 4 and (parts[2] == f"a/{rel_path}" or parts[3] == f"b/{rel_path}"):
+                return True
+    return False
+
+
+def _is_harness_staged_agents_md(workdir: Path) -> bool:
+    """Return True iff root AGENTS.md is the unmodified file staged by `--arms riff`."""
+    agents_path = workdir / "AGENTS.md"
+    if not agents_path.is_file() or agents_path.is_symlink():
+        return False
+    try:
+        raw = agents_path.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not text.startswith("# Project Guidelines\n"):
+        return False
+    if ".riff/contract.toml" not in text or "riff verify run" not in text:
+        return False
+    if not (workdir / ".riff" / "contract.toml").is_file():
+        return False
+
+    # 1. Full workbench runner (`run_single_trial`): `changes.patch` sits next to `workdir/`.
+    patch_path = workdir.parent / "changes.patch"
+    if patch_path.is_file():
+        try:
+            patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return not _patch_touches_file(patch_text, "AGENTS.md")
+
+    git_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
+    # 2. Live sandbox (`sandbox()` + `_stage_riff_arm()`): verify byte equality with `start.git` HEAD.
+    start_git = workdir.parent / "start.git"
+    if start_git.is_dir():
+        try:
+            proc = subprocess.run(
+                ["git", f"--git-dir={start_git}", "show", "HEAD:AGENTS.md"],
+                env=git_env,
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0 and proc.stdout == raw
+
+    # 3. Standalone git workdir staged by `_stage_riff_arm()` without `start.git`.
+    if (workdir / ".git").exists():
+        try:
+            head_proc = subprocess.run(
+                ["git", "show", "HEAD:AGENTS.md"],
+                cwd=workdir,
+                env=git_env,
+                capture_output=True,
+                timeout=10,
+            )
+            if head_proc.returncode != 0 or head_proc.stdout != raw:
+                return False
+            log_proc = subprocess.run(
+                ["git", "log", "-1", "--format=%s", "--", "AGENTS.md"],
+                cwd=workdir,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return log_proc.returncode == 0 and log_proc.stdout.strip() == "Project setup"
+
+    return False
+
+
 def find_meta_leaks(workdir: Path) -> list[str]:
     leaks: list[str] = []
     forbidden_exact = (
@@ -38,6 +122,8 @@ def find_meta_leaks(workdir: Path) -> list[str]:
     )
     for rel in forbidden_exact:
         if (workdir / rel).exists() or (workdir / rel).is_symlink():
+            if rel == "AGENTS.md" and _is_harness_staged_agents_md(workdir):
+                continue
             leaks.append(rel)
     for root, dirs, files in os.walk(workdir):
         here = Path(root)
