@@ -219,5 +219,138 @@ class ValidateVendorNeutralityAndDateTests(unittest.TestCase):
             self.assertIn("must be YYYY-MM-DD", res.stdout)
 
 
+class ValidateRiffSchemaSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.val = _load_validate_module()
+
+    def _run_validate(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(VALIDATE), *extra_args]
+        return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    def _write_demo_skill(self, root: Path, body: str) -> Path:
+        skill_dir = root / "demo-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: demo-skill\n"
+            f"description: {_make_description(120)}\n"
+            "metadata:\n  verified-on: \"2026-12-30\"\n---\n\n# Demo\n\n"
+            f"{body}\n",
+            encoding="utf-8",
+        )
+        return skill_dir
+
+    def test_current_repo_passes_strict_and_extracts_real_rust_fields(self) -> None:
+        schema = self.val.extract_riff_toml_schemas(REPO)
+        self.assertIsNotNone(schema)
+        assert schema is not None
+        self.assertIn("when_changed", schema["verify"]["services"])
+        self.assertNotIn("watch_paths", schema["verify"]["services"])
+        self.assertIn("check_canvas_non_blank", schema["verify"]["probes"]["browser_sweep"])
+        self.assertNotIn("require_canvas_non_blank", schema["verify"]["probes"]["browser_sweep"])
+        self.assertIn("forbid_hollow_tests", schema["contract"]["boundaries"])
+        self.assertIn("retired_globs", schema["contract"]["boundaries"])
+        self.assertNotIn("extra_allowed_globs", schema["contract"]["boundaries"])
+        self.assertIn("cmd", schema["contract"]["criteria"])
+        self.assertNotIn("extra_cmds", schema["contract"]["criteria"])
+
+        res = self._run_validate("--strict")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("0 error(s), 0 warning(s)", res.stdout)
+
+    def test_watch_paths_in_verify_toml_block_is_rejected(self) -> None:
+        body = (
+            "Example `.riff/verify.toml`:\n\n"
+            "```toml\n"
+            "version = 1\n\n"
+            "[[services]]\n"
+            "name = \"api\"\n"
+            "command = \"python3 -m app\"\n"
+            "watch_paths = [\"src/**\"]\n"
+            "```\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = self._write_demo_skill(Path(tmp), body)
+            res = self._run_validate(str(skill_dir))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("unknown .riff/verify.toml key 'watch_paths'", res.stdout)
+            self.assertIn("when_changed", res.stdout)
+
+    def test_require_canvas_non_blank_in_probe_block_is_rejected(self) -> None:
+        body = (
+            "Example `.riff/verify.toml`:\n\n"
+            "```toml\n"
+            "version = 1\n\n"
+            "[[probes]]\n"
+            "id = \"ui-sweep\"\n"
+            "kind = \"browser_sweep\"\n"
+            "routes = [\"/\"]\n"
+            "require_canvas_non_blank = true\n"
+            "```\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = self._write_demo_skill(Path(tmp), body)
+            res = self._run_validate(str(skill_dir))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("unknown .riff/verify.toml key 'require_canvas_non_blank'", res.stdout)
+            self.assertIn("check_canvas_non_blank", res.stdout)
+
+    def test_unknown_contract_key_and_serde_skip_field_are_rejected(self) -> None:
+        body = (
+            "Example `.riff/contract.toml`:\n\n"
+            "```toml\n"
+            "version = 1\n"
+            "goal = \"Keep scope clean\"\n\n"
+            "[boundaries]\n"
+            "allowed_globs = [\"src/**\"]\n"
+            "extra_allowed_globs = [\"tests/**\"]\n"
+            "bogus_flag = true\n"
+            "```\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = self._write_demo_skill(Path(tmp), body)
+            res = self._run_validate(str(skill_dir))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("unknown .riff/contract.toml key 'extra_allowed_globs'", res.stdout)
+            self.assertIn("unknown .riff/contract.toml key 'bogus_flag'", res.stdout)
+
+    def test_deprecated_key_in_prose_is_rejected(self) -> None:
+        body = "Set `watch_paths` on services and `require_canvas_non_blank` on browser sweeps.\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = self._write_demo_skill(Path(tmp), body)
+            res = self._run_validate(str(skill_dir))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("deprecated/unknown riff schema key 'watch_paths'", res.stdout)
+            self.assertIn("deprecated/unknown riff schema key 'require_canvas_non_blank'", res.stdout)
+
+    def test_valid_verify_contract_and_unrelated_cargo_toml_pass(self) -> None:
+        body = (
+            "Valid `.riff/verify.toml`:\n\n"
+            "```toml\n"
+            "version = 1\n"
+            "min_free_mem_gb = 2\n\n"
+            "[[services]]\n"
+            "name = \"api\"\n"
+            "command = \"python3 -m app\"\n"
+            "when_changed = [\"src/**\"]\n\n"
+            "[[probes]]\n"
+            "id = \"ui\"\n"
+            "kind = \"browser_sweep\"\n"
+            "tier = \"fast\"\n"
+            "check_canvas_non_blank = true\n"
+            "when_changed = [\"src/**\"]\n"
+            "```\n\n"
+            "Unrelated `Cargo.toml`:\n\n"
+            "```toml\n"
+            "[package]\n"
+            "name = \"demo\"\n"
+            "version = \"0.1.0\"\n"
+            "```\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = self._write_demo_skill(Path(tmp), body)
+            res = self._run_validate(str(skill_dir))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

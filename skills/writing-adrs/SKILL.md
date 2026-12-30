@@ -1,9 +1,9 @@
 ---
 name: writing-adrs
-description: Writes, updates, and supersedes ADRs. Use when writing, backfilling, or updating ADRs, decision logs, or costly-to-reverse choices. Not for design docs, READMEs, or minor edits.
+description: Writes, updates, and supersedes ADRs. Use when writing, backfilling, or updating ADRs or recording costly-to-reverse architecture choices. Not for design docs, task logs, READMEs, or minor edits.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-03"
+  verified-on: "2026-12-30"
 ---
 
 # Writing ADRs
@@ -72,6 +72,12 @@ skip it for trivial, easily reversible changes or routine minor upgrades.
 - **Making ADRs habitual:** when a project has no ADRs yet and wants ongoing
   implicit capture during architecture work, offer `assets/agents-snippet.md`
   for the project's agent instructions file.
+- **Promoting `.riff/decisions.tsv` and concurrent worktrees:** promote only
+  durable, costly-to-reverse entries from git-ignored `.riff/decisions.tsv`
+  into tracked ADRs (leave ephemeral task choices in the TSV). Across
+  concurrent branches or worktrees, reserve the next ADR number against the
+  target integration branch right before landing (or hold a `NNNN` placeholder
+  until merge) so parallel branches do not collide on the same number.
 
 ## Files
 

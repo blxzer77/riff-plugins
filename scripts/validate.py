@@ -16,6 +16,7 @@ import argparse
 import json
 import re
 import sys
+import tomllib
 import unicodedata
 from pathlib import Path
 
@@ -70,6 +71,14 @@ VENDOR_BODY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 VENDOR_BODY_ALLOWLIST: frozenset[str] = frozenset({
     "evaluating-skills/references/agents.md",
 })
+
+# Known deprecated or typo keys for `.riff/verify.toml` / `.riff/contract.toml`
+# that must never appear in skill prose or TOML snippets.
+DEPRECATED_RIFF_TOML_KEYS: dict[str, str] = {
+    "watch_paths": "when_changed",
+    "require_canvas_non_blank": "check_canvas_non_blank",
+}
+_RIFF_SCHEMA_CACHE: dict[Path, dict[str, dict] | None] = {}
 
 
 def is_external_target(target: str) -> bool:
@@ -180,9 +189,477 @@ def check_skill(skill_dir: Path, rep: Report) -> str | None:
         rep.error(where, f"SKILL.md body is {body_lines} lines; keep it under {MAX_BODY_LINES}")
 
     check_vendor_neutrality(skill_dir, where, rep)
+    check_riff_schema_sync(skill_dir, where, rep)
     check_references(skill_dir, where, rep)
     check_evals(skill_dir, where, name, rep)
     return name
+
+
+def _camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Return index of the `}` matching `text[open_idx] == '{'`, ignoring Rust comments/strings."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _extract_rust_item_body(text: str, item_kind: str, name: str) -> str | None:
+    pattern = re.compile(rf"\bpub\s+{item_kind}\s+{re.escape(name)}\b[^{{;]*\{{")
+    m = pattern.search(text)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    close_idx = _find_matching_brace(text, open_idx)
+    if close_idx == -1:
+        return None
+    return text[open_idx + 1 : close_idx]
+
+
+def _parse_serde_attrs(attrs: list[str]) -> tuple[bool, str | None, list[str]]:
+    """Parse collected `#[serde(...)]` inner contents into `(skipped, rename, aliases)`."""
+    skipped = False
+    renamed: str | None = None
+    aliases: list[str] = []
+    for raw in attrs:
+        # Split top-level comma tokens outside quotes to avoid confusing `skip_serializing_if` with `skip`.
+        tokens: list[str] = []
+        buf: list[str] = []
+        in_str = False
+        esc = False
+        for ch in raw:
+            if esc:
+                buf.append(ch)
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                buf.append(ch)
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                buf.append(ch)
+                continue
+            if ch == "," and not in_str:
+                tokens.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            tokens.append("".join(buf).strip())
+        for tok in tokens:
+            if tok in ("skip", "skip_deserializing"):
+                skipped = True
+            m_ren = re.fullmatch(r'rename\s*=\s*"([^"]+)"', tok)
+            if m_ren:
+                renamed = m_ren.group(1)
+            m_al = re.fullmatch(r'alias\s*=\s*"([^"]+)"', tok)
+            if m_al:
+                aliases.append(m_al.group(1))
+    return skipped, renamed, aliases
+
+
+def _extract_struct_fields(body: str) -> set[str]:
+    """Extract deserializable serde field names (plus aliases, excluding `#[serde(skip)]`)."""
+    fields: set[str] = set()
+    serde_attrs: list[str] = []
+    depth = 0
+    for raw_line in body.splitlines():
+        line = re.sub(r"//.*$", "", raw_line).strip()
+        if not line:
+            continue
+        if depth == 0:
+            if line.startswith("#["):
+                for m in re.finditer(r"#\[serde\((.*?)\)\]", line):
+                    serde_attrs.append(m.group(1))
+                continue
+            m_field = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:", line)
+            if m_field:
+                skipped, renamed, aliases = _parse_serde_attrs(serde_attrs)
+                if not skipped:
+                    fields.add(renamed or m_field.group(1))
+                    fields.update(aliases)
+                serde_attrs = []
+        depth += line.count("{") + line.count("(") + line.count("[")
+        depth -= line.count("}") + line.count(")") + line.count("]")
+        if depth < 0:
+            depth = 0
+    return fields
+
+
+def _extract_tagged_enum_variants(body: str, tag_key: str) -> dict[str, set[str]]:
+    """Extract `{tag_value: field_set}` from a Rust `#[serde(tag = ..., rename_all = \"snake_case\")]` enum."""
+    variants: dict[str, set[str]] = {}
+    serde_attrs: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch.isspace() or ch == ",":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "/":
+            nl = body.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "*":
+            end = body.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if body.startswith("#[", i):
+            close = body.find("]", i + 2)
+            if close == -1:
+                break
+            attr = body[i : close + 1]
+            m = re.match(r"#\[serde\((.*)\)\]", attr, re.S)
+            if m:
+                serde_attrs.append(m.group(1))
+            i = close + 1
+            continue
+        m_var = re.match(r"([A-Z][a-zA-Z0-9_]*)\s*\{", body[i:])
+        if m_var:
+            var_name = m_var.group(1)
+            open_idx = i + m_var.end() - 1
+            close_idx = _find_matching_brace(body, open_idx)
+            if close_idx == -1:
+                break
+            var_body = body[open_idx + 1 : close_idx]
+            skipped, renamed, aliases = _parse_serde_attrs(serde_attrs)
+            serde_attrs = []
+            if not skipped:
+                vfields = _extract_struct_fields(var_body)
+                vfields.add(tag_key)
+                primary = renamed or _camel_to_snake(var_name)
+                variants[primary] = vfields
+                for al in aliases:
+                    variants[al] = vfields
+            i = close_idx + 1
+            continue
+        i += 1
+    return variants
+
+
+def extract_riff_toml_schemas(repo: Path = REPO) -> dict[str, dict] | None:
+    """Extract `.riff/verify.toml` and `.riff/contract.toml` schemas directly from Rust structs."""
+    resolved = repo.resolve()
+    if resolved in _RIFF_SCHEMA_CACHE:
+        return _RIFF_SCHEMA_CACHE[resolved]
+
+    harness_rs = resolved / "features" / "verify" / "src" / "harness.rs"
+    contract_rs = resolved / "features" / "verify" / "src" / "contract.rs"
+    if not (harness_rs.is_file() and contract_rs.is_file()):
+        _RIFF_SCHEMA_CACHE[resolved] = None
+        return None
+
+    harness_text = harness_rs.read_text(encoding="utf-8")
+    contract_text = contract_rs.read_text(encoding="utf-8")
+
+    verify_root = _extract_struct_fields(_extract_rust_item_body(harness_text, "struct", "VerifyManifest") or "")
+    service_fields = _extract_struct_fields(_extract_rust_item_body(harness_text, "struct", "ServiceSpec") or "")
+    route_cov_fields = _extract_struct_fields(_extract_rust_item_body(harness_text, "struct", "RouteCoverageSpec") or "")
+    probe_variants = _extract_tagged_enum_variants(
+        _extract_rust_item_body(harness_text, "enum", "ProbeSpec") or "",
+        "kind",
+    )
+
+    pool_rs = resolved / "features" / "verify" / "src" / "browser" / "pool.rs"
+    actions_rs = resolved / "features" / "verify" / "src" / "browser" / "actions.rs"
+    profile_fields: set[str] = set()
+    cookie_fields: set[str] = set()
+    login_http_fields: set[str] = set()
+    flow_steps: dict[str, set[str]] = {}
+    if pool_rs.is_file():
+        pool_text = pool_rs.read_text(encoding="utf-8")
+        profile_fields = _extract_struct_fields(_extract_rust_item_body(pool_text, "struct", "BrowserProfileSpec") or "")
+        cookie_fields = _extract_struct_fields(_extract_rust_item_body(pool_text, "struct", "ProfileCookieSpec") or "")
+        login_http_fields = _extract_struct_fields(
+            _extract_rust_item_body(pool_text, "struct", "ProfileLoginHttpSpec") or ""
+        )
+    if actions_rs.is_file():
+        actions_text = actions_rs.read_text(encoding="utf-8")
+        flow_steps = _extract_tagged_enum_variants(
+            _extract_rust_item_body(actions_text, "enum", "FlowStep") or "",
+            "action",
+        )
+
+    contract_body = (
+        _extract_rust_item_body(contract_text, "struct", "AcceptanceContract")
+        or _extract_rust_item_body(contract_text, "struct", "ContractSpec")
+        or ""
+    )
+    criterion_body = (
+        _extract_rust_item_body(contract_text, "struct", "Criterion")
+        or _extract_rust_item_body(contract_text, "struct", "CriterionSpec")
+        or ""
+    )
+    contract_root = _extract_struct_fields(contract_body)
+    boundary_fields = _extract_struct_fields(_extract_rust_item_body(contract_text, "struct", "BoundaryRules") or "")
+    criterion_fields = _extract_struct_fields(criterion_body)
+
+    all_known_keys: set[str] = set()
+    all_known_keys.update(
+        verify_root, service_fields, route_cov_fields, profile_fields, cookie_fields, login_http_fields,
+        contract_root, boundary_fields, criterion_fields,
+    )
+    for vset in probe_variants.values():
+        all_known_keys.update(vset)
+    for vset in flow_steps.values():
+        all_known_keys.update(vset)
+
+    schema = {
+        "verify": {
+            "root": verify_root,
+            "services": service_fields,
+            "route_coverage": route_cov_fields,
+            "probes": probe_variants,
+            "browser_profiles": profile_fields,
+            "profile_cookies": cookie_fields,
+            "profile_login_http": login_http_fields,
+            "flow_steps": flow_steps,
+        },
+        "contract": {
+            "root": contract_root,
+            "boundaries": boundary_fields,
+            "criteria": criterion_fields,
+        },
+        "all_keys": all_known_keys,
+    }
+    _RIFF_SCHEMA_CACHE[resolved] = schema
+    return schema
+
+
+def _iter_fenced_blocks(lines: list[str]) -> list[tuple[int, int, str, str, str]]:
+    """Return `(start_line, end_line, lang, content, context_before)` for all fenced blocks (1-based)."""
+    blocks: list[tuple[int, int, str, str, str]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    start_line = 0
+    lang = ""
+    buf: list[str] = []
+    context = ""
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        m = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if fence_char is None:
+            if m:
+                marker = m.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                lang = m.group(2).strip().split()[0].lower() if m.group(2).strip() else ""
+                start_line = idx
+                buf = []
+                ctx_start = max(0, idx - 7)
+                context = "\n".join(lines[ctx_start : idx - 1]).lower()
+        else:
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and stripped.strip() == fence_char * len(stripped.strip())
+            ):
+                blocks.append((start_line, idx, lang, "\n".join(buf), context))
+                fence_char = None
+            else:
+                buf.append(line)
+    return blocks
+
+
+def _classify_riff_toml_block(data: dict | None, raw: str, context: str) -> str | None:
+    if "cargo.toml" in context or "pyproject.toml" in context:
+        return None
+    if isinstance(data, dict):
+        verify_keys = {
+            "probes", "services", "browser_profiles", "route_coverage",
+            "max_parallel_probes", "min_free_mem_gb",
+        }
+        contract_keys = {"boundaries", "criteria"}
+        if verify_keys.intersection(data):
+            return "verify"
+        if contract_keys.intersection(data) or ("goal" in data and "version" in data):
+            return "contract"
+    if "verify.toml" in context:
+        return "verify"
+    if "contract.toml" in context:
+        return "contract"
+    for bad_key in DEPRECATED_RIFF_TOML_KEYS:
+        if re.search(rf"\b{re.escape(bad_key)}\s*=", raw):
+            return "verify"
+    return None
+
+
+def _report_unknown_keys(
+    table: dict,
+    valid_keys: set[str],
+    schema_label: str,
+    section: str,
+    loc: str,
+    rep: Report,
+) -> None:
+    for key in sorted(table):
+        if key not in valid_keys:
+            hint = DEPRECATED_RIFF_TOML_KEYS.get(key)
+            suffix = f" (use '{hint}')" if hint else ""
+            rep.error(
+                loc,
+                f"unknown {schema_label} key '{key}' in {section}{suffix}",
+            )
+
+
+def _as_table_list(val: object) -> list[dict]:
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, list):
+        return [item for item in val if isinstance(item, dict)]
+    return []
+
+
+def _validate_flow_steps(
+    steps: object,
+    flow_steps: dict[str, set[str]],
+    section: str,
+    loc: str,
+    rep: Report,
+) -> None:
+    if not flow_steps:
+        return
+    all_step_keys = set().union(*flow_steps.values())
+    for step in _as_table_list(steps):
+        action = step.get("action")
+        if isinstance(action, str):
+            if action not in flow_steps:
+                rep.error(loc, f"unknown .riff/verify.toml FlowStep action '{action}' in {section}")
+            else:
+                _report_unknown_keys(step, flow_steps[action], ".riff/verify.toml", f"{section} (action='{action}')", loc, rep)
+        else:
+            _report_unknown_keys(step, all_step_keys, ".riff/verify.toml", section, loc, rep)
+
+
+def _validate_verify_toml(data: dict, vschema: dict, loc: str, rep: Report) -> None:
+    _report_unknown_keys(data, vschema["root"], ".riff/verify.toml", "top-level VerifyManifest", loc, rep)
+    for svc in _as_table_list(data.get("services")):
+        _report_unknown_keys(svc, vschema["services"], ".riff/verify.toml", "[[services]]", loc, rep)
+    if isinstance(data.get("route_coverage"), dict):
+        _report_unknown_keys(
+            data["route_coverage"], vschema["route_coverage"], ".riff/verify.toml", "[route_coverage]", loc, rep
+        )
+    probes_map: dict[str, set[str]] = vschema["probes"]
+    all_probe_keys = set().union(*probes_map.values()) if probes_map else set()
+    for probe in _as_table_list(data.get("probes")):
+        kind = probe.get("kind")
+        if isinstance(kind, str):
+            if kind not in probes_map:
+                rep.error(loc, f"unknown .riff/verify.toml ProbeSpec kind '{kind}' in [[probes]]")
+            else:
+                _report_unknown_keys(
+                    probe, probes_map[kind], ".riff/verify.toml", f"[[probes]] (kind='{kind}')", loc, rep
+                )
+        else:
+            _report_unknown_keys(probe, all_probe_keys, ".riff/verify.toml", "[[probes]]", loc, rep)
+        _validate_flow_steps(probe.get("steps"), vschema["flow_steps"], "[[probes]].steps", loc, rep)
+        _validate_flow_steps(probe.get("cleanup_steps"), vschema["flow_steps"], "[[probes]].cleanup_steps", loc, rep)
+    for prof in _as_table_list(data.get("browser_profiles")):
+        if vschema["browser_profiles"]:
+            _report_unknown_keys(
+                prof, vschema["browser_profiles"], ".riff/verify.toml", "[[browser_profiles]]", loc, rep
+            )
+        for ck in _as_table_list(prof.get("cookies")):
+            if vschema["profile_cookies"]:
+                _report_unknown_keys(
+                    ck, vschema["profile_cookies"], ".riff/verify.toml", "[[browser_profiles]].cookies", loc, rep
+                )
+        if isinstance(prof.get("login_http"), dict) and vschema["profile_login_http"]:
+            _report_unknown_keys(
+                prof["login_http"], vschema["profile_login_http"], ".riff/verify.toml", "[[browser_profiles]].login_http", loc, rep
+            )
+        _validate_flow_steps(prof.get("login_steps"), vschema["flow_steps"], "[[browser_profiles]].login_steps", loc, rep)
+
+
+def _validate_contract_toml(data: dict, cschema: dict, loc: str, rep: Report) -> None:
+    _report_unknown_keys(data, cschema["root"], ".riff/contract.toml", "top-level ContractSpec", loc, rep)
+    if isinstance(data.get("boundaries"), dict):
+        _report_unknown_keys(data["boundaries"], cschema["boundaries"], ".riff/contract.toml", "[boundaries]", loc, rep)
+    for crit in _as_table_list(data.get("criteria")):
+        _report_unknown_keys(crit, cschema["criteria"], ".riff/contract.toml", "[[criteria]]", loc, rep)
+
+
+def check_riff_schema_sync(skill_dir: Path, where: str, rep: Report, repo: Path = REPO) -> None:
+    """Validate `.riff/verify.toml` and `.riff/contract.toml` TOML snippets and tokens against Rust structs."""
+    schema = extract_riff_toml_schemas(repo)
+    if schema is None:
+        return
+    all_keys: set[str] = schema["all_keys"]
+    active_deprecated = {k: v for k, v in DEPRECATED_RIFF_TOML_KEYS.items() if k not in all_keys}
+
+    for md in sorted(skill_dir.rglob("*.md")):
+        if md.name == "sources.md":
+            continue
+        rel_in_skill = md.relative_to(skill_dir).as_posix()
+        lines = md.read_text(encoding="utf-8").splitlines()
+        validated_lines: set[int] = set()
+
+        for start_line, end_line, lang, content, context in _iter_fenced_blocks(lines):
+            if lang != "toml":
+                continue
+            parsed: dict | None = None
+            parse_err: Exception | None = None
+            try:
+                loaded = tomllib.loads(content)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except tomllib.TOMLDecodeError as exc:
+                parse_err = exc
+
+            kind = _classify_riff_toml_block(parsed, content, context)
+            if kind is None:
+                continue
+            validated_lines.update(range(start_line, end_line + 1))
+            loc = f"{where}/{rel_in_skill}:{start_line}"
+            if parse_err is not None or parsed is None:
+                rep.error(loc, f"invalid TOML in .riff/{kind}.toml snippet: {parse_err}")
+                continue
+            if kind == "verify":
+                _validate_verify_toml(parsed, schema["verify"], loc, rep)
+            else:
+                _validate_contract_toml(parsed, schema["contract"], loc, rep)
+
+        for lineno, line in enumerate(lines, start=1):
+            if lineno in validated_lines:
+                continue
+            for bad_key, good_key in active_deprecated.items():
+                if re.search(rf"\b{re.escape(bad_key)}\b", line):
+                    rep.error(
+                        f"{where}/{rel_in_skill}:{lineno}",
+                        f"deprecated/unknown riff schema key '{bad_key}' (use '{good_key}')",
+                    )
 
 
 def check_vendor_neutrality(skill_dir: Path, where: str, rep: Report) -> None:

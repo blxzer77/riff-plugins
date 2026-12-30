@@ -1,0 +1,1 @@
+"""Minimal note service package."""

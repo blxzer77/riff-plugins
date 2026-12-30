@@ -3,7 +3,7 @@ name: building-llm-applications
 description: Designs reliable LLM features. Use when building model calls (extraction, RAG, tools, agents) or fixing flaky, slow, costly, or unevaluated AI. Not for non-LLM code or vendor choice.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-30"
 ---
 
 # Building LLM applications
@@ -77,6 +77,11 @@ depend on each other.
   loop iterations, retries, and tool response size.
 - Log enough per request to debug a failure: inputs, stop reason, raw output, tool
   calls and results, and the decision taken. Redact secrets and personal data.
+- Close the production-to-eval regression loop: turn every production bad case
+  (wrong answer, tool misuse, injection bypass, or refusal miss) into a redacted
+  regression case split between a fast Smoke slice (run on every prompt or model
+  edit) and a Full regression suite (run before release), and confirm the new case
+  fails before the fix and passes afterward.
 
 ## Gotchas
 

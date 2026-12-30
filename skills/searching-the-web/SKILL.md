@@ -4,16 +4,17 @@ description: Searches the web and reads pages via riff, citing read sources. Use
 license: Apache-2.0
 compatibility: Requires the riff command on PATH, configured in ~/.riff/config.json.
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-30"
 ---
 
 # Searching the web
 
-`riff web search` asks several search providers at once and merges their results;
-`riff web fetch` returns a page's original text, a segment at a time, from a saved
-snapshot. Use them for anything outside the working directory and your training
-data. If the environment says its built-in web tools are routed to riff, run the
-command it names: it is the same request.
+`riff web search` (or `riff mcp` tool `web_search`) asks several search
+providers at once and merges their results; `riff web fetch` (or `riff mcp`
+tool `web_fetch`) returns a page's original text, a segment at a time, from a
+saved snapshot. Use them for anything outside the working directory and your
+training data. If the environment says its built-in web tools are routed to
+riff, run the command or MCP tool it names: it is the same request.
 
 ## Workflow
 
@@ -62,7 +63,11 @@ The error is one line on stderr; the exit code says what to do.
 | 124 | Timed out | Retry once with `--timeout 30`; then report it |
 
 Never present remembered facts as if they came from a search or fetch that failed.
-Say you could not look it up, and label anything from memory as such.
+Say you could not look it up, and label anything from memory as such. In
+unattended runs, if all providers are offline, misconfigured (exit `3`),
+budget-exhausted (exit `4`), or still failing after one retry (exit `5`/`124`),
+stop cleanly and return an explicit `BLOCKED` status listing the unverified
+external facts rather than guessing.
 
 ## Gotchas
 
