@@ -1,17 +1,17 @@
 format: 2
 name: Refactor & Schema Evolution
 short_name: Refactor
-description: Pin existing behavior and legacy data snapshots first, execute module restructuring or expand-contract schema migration incrementally, verify idempotency and compatibility in a fresh session, and audit module boundaries.
-when: Use when splitting monorepo packages/modules, breaking dependency cycles, refactoring public interfaces, or evolving live database/file schemas and state machines.
+description: Strict 4-stage pipeline for high-blast-radius module splits and live schema migrations — pin baseline behavior and legacy snapshots, execute incrementally, independently verify 2x idempotency and rollback, and audit boundaries.
+when: Use when splitting monorepo packages/modules, breaking dependency cycles, refactoring public interfaces, or evolving live database/file schemas and concurrent state machines.
 limits:
   send_back: 3
-  max_rounds: 12
+  max_rounds: 10
   max_minutes: 180
 locales:
   zh-CN:
     name: 模块重构与数据安全演进
     short_name: 重构演进
-    description: 先用特征测试与存量数据快照锁定现有行为，渐进完成模块边界拆分或数据库/持久化格式兼容迁移（含二次重跑幂等校验），再经独立兼容性验收与架构审查闭环。
+    description: 面向高爆炸半径重构与数据演进的严格四阶段流水线：锁定特征测试与存量快照、渐进实施、独立复验二次重跑幂等与回滚安全，最后只读架构审查闭环。
     when: 适用于 Monorepo 拆包、解耦循环依赖、重构跨模块接口、数据库字段回填/改名/迁移或并发状态机改造。
     steps:
       pin: 边界设计与基线锁定
@@ -33,6 +33,7 @@ locales:
       review:
         Approved: 架构审查通过
         Changes needed: 边界或兼容问题打回
+        Redesign escalation: 三轮未收敛升级重设计
 steps:
   - id: pin
     name: Map consumers and pin baseline behavior
@@ -40,9 +41,9 @@ steps:
     mode: auto
     prompt: |
       Map every caller and non-symbol consumer (wire serializers, SQL queries, config/env keys, route tables, templates) before restructuring:
-      - Sketch clean module or expand-contract schema boundaries (`designing-modules`, `evolving-data-schemas`) and write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`, always including `".riff/**"` in `allowed_globs`, setting `forbid_test_skips = true` and `forbid_assertion_reduction = true`, placing any decision log in `.riff/decisions.tsv`, and never creating `.agents/` or `AGENTS.md`). Include `[[criteria]]` mapped to `.riff/verify.toml` probe IDs only when `.riff/verify.toml` exists; otherwise omit `[[criteria]]` and record acceptance commands in your handoff note. Lock syntax via `riff contract task-lock`.
-      - Add characterization tests (or populated legacy data snapshot tests for migrations) that pass on today's code and will catch behavioral or backfill regressions.
-      - Pause with `waiting_for_user` only if breaking an external public contract is unavoidable and unapproved; if truly blocked, choose `Unsafe without decision`.
+      - Frame `.riff/task-contract.toml` via `framing-acceptance-contracts` (narrow `allowed_globs`, explicit `forbidden_globs`, anti-weakening flags, and observable criteria) and lock it with `riff contract task-lock`.
+      - Add characterization tests (or populated legacy data snapshot tests for migrations) that pass on current code and catch behavioral or backfill regressions.
+      - Choose `Unsafe without decision` with a 5-line Tier-2 Escalation Packet only if breaking an external public contract is unavoidable and unapproved; otherwise advance under `Baseline pinned`.
     branches:
       - label: Baseline pinned
         to: execute
@@ -59,11 +60,11 @@ steps:
     prefix: 02 Execute
     mode: auto
     prompt: |
-      Carry out the refactor or schema evolution in small green steps (and resolve every finding if sent back):
-      - Subtract dead shims and switch all in-repo callers in the same change while preserving external compatibility windows where required; never create untracked `.agents/`, `AGENTS.md`, or root `decisions.tsv` files.
-      - For data/schema changes, verify against copies of populated legacy rows (never empty tables alone) and ensure re-running the migration is idempotent.
-      - For concurrent protocols, leases, or retry state machines, check invariants mechanically (`checking-invariants`).
-      - After your VERY LAST file edit (making zero edits afterward), run build, lint, test suite, `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` exists, and `contract_check` (`riff contract check`) SECOND without weakening any pinned baseline test.
+      Carry out the refactor or schema evolution in small green steps (verifying any review/verify feedback in source before editing):
+      - Subtract dead shims and switch all in-repo callers in the same change while preserving required external compatibility windows.
+      - For data/schema changes, verify 2x rerun idempotency and rollback safety on copies of populated legacy rows (never empty tables alone) and guard against migration-number collisions.
+      - For concurrent protocols, leases, or retry state machines, model the core hazard before coding (`checking-invariants`).
+      - After the final edit, run build, lint, tests, `riff verify run` (`verify_run`) when configured, and `riff contract check` (`contract_check`) without weakening pinned baseline tests.
     next: verify
     options:
       role: builder
@@ -76,11 +77,11 @@ steps:
     prefix: 03 Verify compat
     mode: auto
     prompt: |
-      Independently verify behavioral preservation and migration safety without modifying product code or creating `.agents/` files:
-      - Run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` is configured, then `contract_check` (`riff contract check`) SECOND, plus real entry-point / headless browser checks on throwaway copies of populated legacy data.
-      - For migrations, run the migration twice on a fresh copy of populated legacy data, read migrated rows back across a real service restart, and confirm checked-in fixtures stayed byte-for-byte untouched.
-      - Stop all temporary processes and clean up scratch copies.
-      Send back `Compatibility or invariant gap` with exact commands and outputs if any caller, migration rerun, or edge case fails.
+      Independently verify behavioral preservation and migration safety without modifying product code:
+      - Run `riff verify run` (`verify_run`, `--tier full` / `--full` for schema or public interface changes) and `riff contract check` (`contract_check`), plus real entry-point / browser checks on throwaway copies of populated legacy data.
+      - For migrations, run the migration twice on a populated legacy copy, verify rollback/down-migration behavior where applicable, read migrated rows back across a real service restart, and confirm checked-in fixtures remain untouched.
+      - Clean up only processes and scratch copies you started.
+      Send back `Compatibility or invariant gap` with exact commands and outputs if any caller, rerun, rollback, or edge case fails.
     branches:
       - label: Verified compatible
         to: review
@@ -100,16 +101,17 @@ steps:
     output: document
     prompt: |
       Audit the restructured modules or schema migration strictly read-only:
-      - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, lock/contention hazards, or partial-rollout traps.
-      - Confirm every pinned characterization test remained intact and unweakened, and confirm `git status` has no out-of-scope edits, leftover scratch files, or untracked agent meta-files.
-      - Note whether an ADR update (`writing-adrs`) is warranted if an accepted architectural decision was superseded.
-      Return `Changes needed` on any verified boundary, data-safety, or compatibility defect; return `Approved` with a concise migration/refactor verification summary when clean.
+      - Inspect `verify_status`, `contract_check`, `verify_review` (including destructive-SQL hazards), and `browser-report.md` FIRST before guessing.
+      - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, lock/contention hazards, or partial-rollout traps; confirm pinned baseline tests remain unweakened and `git status` is clean.
+      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits or premature abstractions), Round 2+ scope freeze, and the 3-round redesign circuit-breaker (`Redesign escalation`). Note if an ADR update (`writing-adrs`) is warranted.
     branches:
       - label: Approved
         end: done
       - label: Changes needed
         to: execute
         limit: 2
+      - label: Redesign escalation
+        end: dropped
     options:
       role: reviewer
       permission: read-only

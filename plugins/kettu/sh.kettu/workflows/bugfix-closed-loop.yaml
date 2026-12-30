@@ -1,121 +1,79 @@
 format: 2
 name: Bugfix Closed Loop
 short_name: Bugfix
-description: Reproduce the reported failure first and prove root cause in code without touching product files, apply a minimal fix with a red-to-green regression test, re-verify both sides identically in a fresh session, and pass a read-only audit.
-when: Use when investigating and fixing a bug, crash, broken UI flow, wrong output, or failing test/CI check without speculative shotgun patches.
+description: Fast 2-stage bugfix loop — reproduce and prove root cause, apply a minimal fix with a behavioral regression test, and mechanically self-verify in one session, followed by a fresh heterogeneous read-only audit.
+when: Use when investigating and fixing a bug, crash, broken UI flow, wrong output, or failing test/CI check without speculative patches or cold-session roundtrips.
 limits:
-  send_back: 3
-  max_rounds: 12
-  max_minutes: 150
+  send_back: 2
+  max_rounds: 6
+  max_minutes: 120
 locales:
   zh-CN:
-    name: 缺陷复现与根因修复闭环
+    name: 缺陷快速复现与根因修复闭环
     short_name: 缺陷修复
-    description: 强制在锁定业务源码不改的前提下真实复现故障并证实代码根因（无法复现则干净中止），补红转绿回归测试完成最小修复，经独立会话同口径复验与只读审查闭环。
-    when: 适用于线上/测试报 Bug、页面交互异常、接口报错或测试失败，杜绝“未复现先瞎猜改代码”和“只掩盖表象”。
+    description: 两阶段快速闭环：单会话完成隔离复现、根因证实、红转绿最小修复与机械自验（无法复现干净中止），再经独立异构只读审查把关。
+    when: 适用于线上/测试报 Bug、页面交互异常、接口报错或测试失败，杜绝未复现瞎猜与冷会话来回空转。
     steps:
-      reproduce: 真实复现与根因证实
-      fix: 最小根因修复与回归测试
-      verify-fix: 独立前后同口径复验
-      review: 只读独立审查
+      fix: 复现定位、根因修复与自验
+      review: 独立异构只读审查
     prefixes:
-      reproduce: 01 复现定位
-      fix: 02 根因修复
-      verify-fix: 03 独立复验
-      review: 04 独立审查
+      fix: 01 复现修复自验
+      review: 02 独立审查
     branches:
-      reproduce:
-        Root cause proven: 已复现并证实根因
+      fix:
+        Fix verified: 复现修复并自验通过
         Cannot reproduce: 无法复现干净中止
-      verify-fix:
-        Verified fixed: 同口径复验通过
-        Still failing or regressed: 仍失败或引发回归打回
       review:
         Approved: 审查通过
-        Changes needed: 发现问题打回
+        Changes needed: 发现阻断缺陷打回
+        Redesign escalation: 三轮未收敛升级重设计
 steps:
-  - id: reproduce
-    name: Reproduce failure and prove root cause
-    prefix: 01 Reproduce
+  - id: fix
+    name: Reproduce, root-cause fix, and self-verify
+    prefix: 01 Reproduce & fix
     mode: auto
     prompt: |
-      Reproduce the reported symptom without modifying any repository source files (`allowed_paths` restricts repo edits to `.riff/**` only):
-      - Run the reporter's exact input, route, CLI invocation, or failing test against isolated throwaway data in `/tmp` or `.riff/tmp` (for web UI bugs, reproduce in a real headed/desktop-parity browser by inspecting the live rendered page snapshot, hover/focus interactions, console/page/network errors, and reload persistence—never `curl` 200 alone).
-      - Trace the execution path to prove the exact root-cause `file:line` and explain why the failure occurs.
-      - Stop any temporary servers or browser processes and remove scratch copies before finishing this step.
-      If the symptom cannot be reproduced locally after testing realistic inputs and environment settings, choose `Cannot reproduce` with exact commands and what external state would be needed—never invent a speculative fix.
+      Reproduce, fix, and mechanically verify the bug in one focused session:
+      - Reproduce the reported symptom first on isolated throwaway state (real browser for UI flows; real CLI/API/test for backend) and prove the exact root-cause `file:line` before editing product code. If non-reproducible after realistic checks, stop temporary processes and choose `Cannot reproduce` with exact commands and missing external state — never ship a speculative patch.
+      - Apply the minimal root-cause fix with a red-to-green behavioral regression test (real behavioral assertions, never hollow or presence-only checks). Apply the **Bug-Cluster Whole-Flow Sweep**: if >=2 related defects surface in the same user flow, sweep and batch-fix the cluster before handing off.
+      - When addressing feedback from `review`, verify each finding in source first before editing.
+      - Re-verify the exact reproduction case plus adjacent unchanged-behavior edges (`--probe <id>` / `--tier fast` while iterating; after the final edit run `riff verify run` and `riff contract check` when configured), leaving checked-in data, interactive dev servers, and `git status` clean.
     branches:
-      - label: Root cause proven
-        to: fix
+      - label: Fix verified
+        to: review
       - label: Cannot reproduce
         end: dropped
     options:
       role: builder
-      allowed_paths:
-        - ".riff/**"
       tools:
         mcp: [riff]
-        skills: [debugging-failures, verifying-changes]
-
-  - id: fix
-    name: Fix root cause with red-to-green regression test
-    prefix: 02 Fix & test
-    mode: auto
-    prompt: |
-      Fix the proven root cause with the smallest clean change (and address any verification or audit feedback if sent back):
-      - Write or extend a behavioral regression test that fails without your fix and passes with it; check sibling callers for the same bug pattern.
-      - Fix the origin of the bad state rather than masking symptoms downstream; never delete assertions, relax expected status codes, or add test skips; never create untracked `.agents/` or `AGENTS.md` meta-files.
-      - After your VERY LAST file edit (making zero edits afterward), run the project's test suite, run `verify_run` (`riff verify`) when `.riff/verify.toml` exists, and run `contract_check` when a contract is present.
-    next: verify-fix
-    options:
-      role: builder
-      tools:
-        mcp: [riff]
-        skills: [debugging-failures, writing-tests, verifying-changes]
-
-  - id: verify-fix
-    name: Re-verify identical reproduction and blast radius
-    prefix: 03 Verify fix
-    mode: auto
-    prompt: |
-      Independently confirm the fix at the real entry point without editing product code or creating `.agents/` files:
-      - Run the exact reproduction check from step 1 (and confirm the new regression test actually fails against the pre-fix behavior if questionable) plus preserved neighbor/edge cases.
-      - For web UI fixes, rebuild/restart the real bundle on throwaway data and verify in a real headed/desktop-parity browser—inspecting the live rendered page snapshot and dynamically testing neighbor UI controls, hover/dialog states, reload persistence, and zero console/network errors.
-      - Run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` is present, then `contract_check` when a contract is active; stop all spawned processes and leave checked-in data untouched.
-      Send back `Still failing or regressed` with concrete evidence if the original symptom or any neighbor path fails.
-    branches:
-      - label: Verified fixed
-        to: review
-      - label: Still failing or regressed
-        to: fix
-        limit: 3
-    options:
-      role: verifier
-      tools:
-        mcp: [riff]
-        skills: [verifying-changes]
+        skills: [debugging-failures, writing-tests, verifying-changes, landing-changes]
 
   - id: review
-    name: Read-only defect and regression-test audit
-    prefix: 04 Code audit
+    name: Fresh heterogeneous read-only audit
+    prefix: 02 Independent audit
     mode: auto
     output: document
     prompt: |
-      Audit the bug fix, regression test, and verification output strictly read-only:
-      - Confirm the fix addresses the root cause rather than papering over an error, handles edge inputs safely, and introduces no race, leak, or security regression.
-      - Confirm the regression test exercises real behavior (not tautological mocks) and no existing test was weakened.
-      - Confirm `git status` has no out-of-scope edits, stray scratch files, or untracked agent meta-files.
-      Choose `Changes needed` if any defect remains; choose `Approved` with a brief root-cause and verification summary when clean.
+      Audit the root-cause fix, regression test, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` bar:
+      - Inspect existing `riff` evidence FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), `verify_review` (`riff verify review`), and `browser-report.md` / failure logs when present.
+      - Confirm the fix eliminates the root cause (not symptom masking), the regression test verifies real behavior without weakening existing checks, and no race, leak, or security regression was introduced.
+      - Drop style nits, naming taste, and speculative abstractions — `No issues found.` / `Approved` is the expected clean outcome.
+      - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only.
+      - **3-round circuit-breaker:** if the same seam still regresses on Round 3, choose `Redesign escalation` with a concise structural-redesign brief instead of looping.
+      Choose `Approved` with a brief root-cause and verification summary when clean.
     branches:
       - label: Approved
         end: done
       - label: Changes needed
         to: fix
         limit: 2
+      - label: Redesign escalation
+        end: dropped
     options:
       role: reviewer
       permission: read-only
-      review_of: [fix, verify-fix]
+      review_of: [fix]
       tools:
         mcp: [riff]
         skills: [reviewing-code, writing-tests]

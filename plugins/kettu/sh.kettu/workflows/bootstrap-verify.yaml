@@ -1,18 +1,18 @@
 format: 2
 name: Bootstrap Verification Harness
 short_name: Riff Harness
-description: Survey a repository read-only, build an isolated .riff/verify.toml (including multi-role real-browser profiles, route coverage, and dual-backend support), prove it live on throwaway data, and audit against false-green checks.
-when: Use when onboarding a web app, API, or CLI repository to automated end-to-end/browser verification, or when .riff/verify.toml drifted after route or architecture changes.
+description: Strict 3-stage pipeline when .riff/verify.toml is absent or drifted — survey entry points read-only, author and prove .riff/verify.toml live on throwaway state, and audit against vacuous checks.
+when: Use when onboarding a repository that lacks .riff/verify.toml to deterministic E2E/browser verification, or when an existing harness drifted significantly after architecture changes.
 limits:
   send_back: 2
-  max_rounds: 8
-  max_minutes: 150
+  max_rounds: 7
+  max_minutes: 120
 locales:
   zh-CN:
     name: 接入与修复端到端验证基建
     short_name: 验证基建
-    description: 只读摸排项目构建入口、隔离测试库与路由角色，编写不污染仓库元文件的 .riff/verify.toml 并实跑真浏览器证明，最后独立复核防假绿。
-    when: 适用于给 Web 全栈项目（多角色后台、Canvas/WebGL、同源 API）或服务首次接入 .riff/verify.toml，或修复漂移的验证配置。
+    description: 面向尚未配置 .riff/verify.toml 或发生漂移项目的严格三阶段流水线：只读摸排入口与隔离方案、编写并实跑取证、独立防假绿复核。
+    when: 适用于首次给 Web 全栈、API 或 CLI 项目接入 .riff/verify.toml，或修复大幅漂移的验证配置。
     steps:
       survey: 只读摸排入口与隔离方案
       build-harness: 编写 .riff/verify.toml 与实跑取证
@@ -34,11 +34,10 @@ steps:
     prefix: 01 Survey repo
     mode: auto
     prompt: |
-      Inspect the repository without modifying any files or touching live data:
-      1. Map every user-facing entry point (web routes, roles/auth mechanisms, Canvas/WebGL/3D pages, HTTP APIs, CLI commands) and inspect `.gitignore` so local build caches and `.riff/evidence/` won't dirty the worktree.
-      2. Determine how to boot the real same-origin build locally on an ephemeral loopback port against isolated throwaway databases/storage (respecting production/test resource isolation), plus how to support an optional `RIFF_TARGET_URL` (`--target-url`) override.
-      3. Locate the authoritative route source of truth in source code for deterministic `[route_coverage]` discovery.
-      Choose `Cannot isolate safely` if the app cannot boot without mutating shared production/team data; otherwise hand off the concrete harness blueprint under `Isolatable`.
+      Inspect the repository without modifying files or touching live data:
+      - Map real user-facing entry points (web routes, roles/auth, Canvas/WebGL views, HTTP APIs, CLI commands), authoritative route definitions for `[route_coverage]`, and `.gitignore` coverage for ephemeral `.riff/` artifacts.
+      - Determine how to boot the same-origin build locally on ephemeral loopback ports (`auto_port_var`) against throwaway state (`${RIFF_VERIFY_SCRATCH}`), plus optional `RIFF_TARGET_URL` (`--target-url`) override without disturbing live or interactive dev services.
+      Choose `Cannot isolate safely` if the app cannot boot without mutating shared production/team data; otherwise advance under `Isolatable`.
     branches:
       - label: Isolatable
         to: build-harness
@@ -52,15 +51,15 @@ steps:
         skills: [creating-verification-harnesses, explaining-codebases]
 
   - id: build-harness
-    name: Write .riff/verify.toml and prove live on throwaway state
+    name: Author .riff/verify.toml and prove live on throwaway state
     prefix: 02 Build & prove
     mode: auto
     prompt: |
-      Write or update `.riff/verify.toml` and `.gitignore` ONLY (`allowed_paths` restricts edits strictly to `.riff/**` and `.gitignore`: express the entire harness in `.riff/verify.toml`; do NOT create `.agents/skills/verify-*/SKILL.md`, `AGENTS.md`, or any file outside `.riff/**` and `.gitignore`, and never edit product code):
-      - Add `.riff/evidence/`, `.riff/tmp/`, and any untracked local build/cache output directories to `.gitignore` first, and pass `--locked` / `--frozen-lockfile` to build commands so running verification never modifies tracked lockfiles or generated sources outside `.riff/**`.
-      - Declare ephemeral loopback ports (`auto_port_var`), `${RIFF_VERIFY_SCRATCH}` throwaway state, readiness checks, and `skip_if_env_set = "RIFF_TARGET_URL"` on local services.
-      - For browser UIs, first inspect the live rendered app in an interactive real browser snapshot to map actual rendered controls, hover/popover triggers, auth redirects, and Canvas/WebGL views; then configure separate `[[browser_profiles]]` per role, fast diff-scoped regression checks + `--full` multi-tab `browser_sweep` / `browser_flow` probes (zero console/page/network errors, reload persistence after mutations, non-blank Canvas/WebGL checks where used), and `[route_coverage]` bound to real route definitions.
-      - Run `riff verify trust` and execute `riff verify run --full` live after your final edit; if a probe exposes a genuine product bug, keep the assertion intact and record the bug rather than weakening the probe; confirm zero leftover processes and zero modified files outside `.riff/**` and `.gitignore`.
+      Author or repair `.riff/verify.toml` and `.gitignore` ONLY (`allowed_paths` enforces `.riff/**` and `.gitignore`, keeping product code untouched):
+      - Ensure `.gitignore` ignores ephemeral `.riff/evidence/`, `.riff/task-contract.toml`, and `.riff/decisions.tsv`; pass `--locked` / `--frozen-lockfile` so builds never dirty tracked lockfiles.
+      - Configure ephemeral loopback ports (`auto_port_var`), `${RIFF_VERIFY_SCRATCH}` isolation, `skip_if_env_set = "RIFF_TARGET_URL"`, incremental `when_changed` globs, `tier = "fast"` vs `tier = "full"` splitting when suites exceed ~90s, and `heavy = true` / `min_free_mem_gb` where host memory pressure applies.
+      - For browser UIs, configure separate `[[browser_profiles]]` per role, `browser_sweep` / `browser_flow` probes (console/network/Canvas health and reload persistence), and `[route_coverage]` bound to source routes.
+      - Run `riff verify trust` and prove `riff verify run --full` live on throwaway data (keep genuine product bug assertions intact rather than weakening probes), leaving zero orphan processes.
     next: audit-harness
     options:
       role: verifier
@@ -77,10 +76,10 @@ steps:
     mode: auto
     output: document
     prompt: |
-      Audit `.riff/verify.toml` and `.riff/evidence/` receipts strictly read-only:
-      - Confirm checked-in data and product code were untouched, zero `.agents/` or `AGENTS.md` meta-files were created, and no orphan server/browser processes remain.
-      - Confirm browser probes drive real Chrome (`auto` headed-first or desktop-parity headless) rather than `curl` 200 proxies, isolate roles in separate browser contexts, enforce console/network/blank-screen/canvas health without blanket error suppression, verify reload persistence on mutations, and enforce `[route_coverage]`.
-      Send back `Gaps found` with exact line-level fixes if any check is vacuous or leaky; choose `Approved` and emit the verification readiness summary artifact when solid.
+      Audit `.riff/verify.toml`, `.riff/evidence/`, and `browser-report.md` strictly read-only:
+      - Confirm checked-in data and product code stayed untouched, `git status` contains only `.riff/**` / `.gitignore`, and zero orphan processes remain.
+      - Confirm probes exercise real entry points and real Chrome (not `curl` 200 proxies), isolate roles in separate browser contexts, avoid blanket error suppression, verify reload persistence on mutations, and enforce `[route_coverage]` and `when_changed` validly.
+      Choose `Gaps found` with line-level fixes on any vacuous or leaky check; choose `Approved` with a concise verification readiness summary when solid.
     branches:
       - label: Approved
         end: done

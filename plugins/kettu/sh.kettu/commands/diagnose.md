@@ -10,6 +10,6 @@ Diagnose the following failure using strict root-cause discipline (`debugging-fa
 
 {{symptom}}
 
-1. Reproduce the failure reliably first against isolated throwaway state (real headless browser for UI symptoms, real CLI/API/test runner for backend symptoms) before proposing or writing any fix.
-2. Formulate falsifiable hypotheses, trace the real data/control flow in source, and test premises until the exact origin `file:line` is proven.
-3. Report the reproduction command, observed failure output, proven root cause (separating confirmed facts from any remaining inferences), and the minimal root-cause fix plan—or stop and ask if fixing requires a design decision.
+1. Check existing `.riff/evidence/` probe logs and screenshots when relevant, then reproduce the failure reliably on isolated throwaway state (real browser for UI symptoms, real CLI/API/test for backend) before proposing or writing any fix.
+2. Trace real data and control flow in source until the exact origin `file:line` is proven; note any related bug-cluster defects across the same user flow.
+3. Report the reproduction command, observed failure output, proven root cause (separating confirmed facts from inferences), and minimal root-cause fix plan — or emit a 5-line Escalation Packet if fixing requires a Tier-2 decision.
