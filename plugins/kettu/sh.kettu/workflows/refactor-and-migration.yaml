@@ -101,7 +101,7 @@ steps:
     output: document
     prompt: |
       Audit the restructured modules or schema migration strictly read-only:
-      - Inspect `verify_status`, `contract_check`, `verify_review` (including destructive-SQL hazards), and `browser-report.md` FIRST before guessing.
+      - Inspect `verify_status`, `contract_check`, existing `.riff/evidence/review.json` (including destructive-SQL hazards), and `.riff/evidence/.../browser-report.md` read-only FIRST before guessing.
       - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, lock/contention hazards, or partial-rollout traps; confirm pinned baseline tests remain unweakened and `git status` is clean.
       - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits or premature abstractions), Round 2+ scope freeze, and the 3-round redesign circuit-breaker (`Redesign escalation`). Note if an ADR update (`writing-adrs`) is warranted.
     branches:

@@ -104,7 +104,7 @@ steps:
     output: document
     prompt: |
       Audit the cutover, deleted shims, migrations, and `riff` evidence strictly read-only:
-      - Inspect `verify_status`, `contract_check`, `verify_review`, and `browser-report.md` FIRST before guessing.
+      - Inspect `verify_status`, `contract_check`, existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` read-only FIRST before guessing.
       - Check for leftover dual-version imports, dead compatibility wrappers, silent fallback catches, `any` escapes, legacy session/token deserialization hazards, weakened tests, or dirty `git status`.
       - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits), Round 2+ scope freeze, and the 3-round redesign circuit-breaker (`Redesign escalation`).
     branches:

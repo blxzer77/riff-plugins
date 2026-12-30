@@ -44,6 +44,10 @@ self-waivers. Retirement exemptions apply only to actually deleted test files.
 
 ## Mapping criteria to executable probes
 
+Keep inline `[[criteria]].cmd` checks fast (<5s), as delivery-gate hooks enforce
+a tight shared hook budget and fail closed if exceeded; put slower test and E2E
+suites in receipt-backed `.riff/verify.toml` probes.
+
 - **HTTP & sessions:** drive loopback HTTP (`http` probe with `cookie_jar` /
   `json_pointer_equals`) rather than calling handler internals directly.
 - **Durable storage:** follow mutations with `sqlite`/`file` checks and

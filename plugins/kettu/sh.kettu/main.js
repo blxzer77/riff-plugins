@@ -150,7 +150,7 @@ function skipLineCont(src, idx) {
  * @param {string} src
  * @param {number} startIdx
  * @param {null | ')' | '`'} stopChar
- * @returns {{ commands: string[][], nextIdx: number }}
+ * @returns {{ commands: string[][], nextIdx: number, pendingHeredocs: { delimiter: string, stripTabs: boolean, isQuoted: boolean }[] }}
  */
 function parseShellSegment(src, startIdx, stopChar) {
   /** @type {string[][]} */
@@ -634,7 +634,7 @@ function parseShellSegment(src, startIdx, stopChar) {
     // Unquoted context
     if (stopChar !== null && ch === stopChar) {
       flushCommand()
-      return { commands, nextIdx: i + 1 }
+      return { commands, nextIdx: i + 1, pendingHeredocs }
     }
 
     if (!inToken && ch === '#') {
@@ -725,6 +725,7 @@ function parseShellSegment(src, startIdx, stopChar) {
       flushCommand()
       const sub = parseShellSegment(src, i + 1, ')')
       for (const cmd of sub.commands) commands.push(cmd)
+      for (const hd of sub.pendingHeredocs) pendingHeredocs.push(hd)
       i = sub.nextIdx
       continue
     }
@@ -809,7 +810,7 @@ function parseShellSegment(src, startIdx, stopChar) {
   }
 
   flushCommand()
-  return { commands, nextIdx: i }
+  return { commands, nextIdx: i, pendingHeredocs }
 }
 
 /**

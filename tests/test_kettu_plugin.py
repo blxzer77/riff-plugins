@@ -165,8 +165,44 @@ class KettuPluginPackageTests(unittest.TestCase):
             for sk in fm.get("skills") or []:
                 self.assertIn(sk, known_skills, f"{role_path.name} references unknown skill {sk!r}")
 
-        for needle in ("No issues found.", "Round 2+", "3-round", "verify_status", "contract_check", "verify_review"):
+        for needle in (
+            "No issues found.",
+            "Round 2+",
+            "3-round",
+            "verify_status",
+            "contract_check",
+            ".riff/evidence/review.json",
+            "only when explicitly authorized",
+        ):
             self.assertIn(needle, bodies["reviewer"])
+        audit_diff_text = (REPO / "plugins" / "kettu" / "sh.kettu" / "commands" / "audit-diff.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(".riff/evidence/review.json", audit_diff_text)
+        self.assertIn("only when explicitly authorized", audit_diff_text)
+        for wf_path in sorted(WORKFLOWS_DIR.glob("*.yaml")):
+            data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            for step in data["steps"]:
+                if (step.get("options") or {}).get("permission") == "read-only":
+                    prompt = step.get("prompt") or ""
+                    self.assertNotIn(
+                        "verify_review",
+                        prompt,
+                        f"{wf_path.name}:{step['id']} (read-only) must not instruct mutating verify_review",
+                    )
+                    self.assertNotIn(
+                        "riff verify review",
+                        prompt,
+                        f"{wf_path.name}:{step['id']} (read-only) must not instruct mutating riff verify review",
+                    )
+            if wf_path.name in {
+                "feature-delivery.yaml",
+                "bugfix-closed-loop.yaml",
+                "refactor-and-migration.yaml",
+                "sdk-upgrade-cutover.yaml",
+            }:
+                review_step = next(s for s in data["steps"] if s["id"] == "review")
+                self.assertIn(".riff/evidence/review.json", review_step["prompt"], wf_path.name)
         for needle in (
             "Tier 0",
             "Tier 1",
@@ -236,6 +272,7 @@ const heredocBlocked = [
   ["cat <<< \"$(git push --force)\"", 'feat/work'],
   ["cat <<< \"hello\"\ngit push --force", 'feat/work'],
   ["cat <<'A' <<'B'\nuser's A\nA\nuser's B\nB\ngit push --force", 'feat/work'],
+  ["(cd repo && cat <<'EOF')\nuser's note\nEOF\ngit push --force", 'feat/work'],
 ];
 for (const [cmd, branch] of heredocBlocked) {
   const res = inspect(cmd, branch);
@@ -249,6 +286,7 @@ const heredocAllowed = [
   ["git commit -m \"$(cat <<'EOF'\nFix user's bug\n\nNever run git push --force\nEOF\n)\"", 'feat/work'],
   ["cat <<-'EOF' > note.md\n\tgit push --force\n\tEOF", 'feat/work'],
   ["cat <<EOF\nEscaped: \\$(git push --force) and \\`git push origin main\\`\nEOF", 'feat/work'],
+  ["(cat <<'EOF') > docs/safety.md\ngit push --force\nEOF", 'feat/work'],
 ];
 for (const [cmd, branch] of heredocAllowed) {
   const res = inspect(cmd, branch);

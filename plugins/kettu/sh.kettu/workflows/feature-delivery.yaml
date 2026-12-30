@@ -56,7 +56,7 @@ steps:
     output: document
     prompt: |
       Audit the diff, tests, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` merge-blocker bar:
-      - Inspect existing `riff` evidence FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), `verify_review` (`riff verify review`), and `browser-report.md` / failure screenshots when present.
+      - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure screenshots when present.
       - Trace callers, schemas, removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
       - Drop style nits, naming taste, YAGNI abstractions, and speculative hardening — `No issues found.` / `Approved` is the expected clean outcome.
       - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only; never reopen cleared hunks or expand into new nit matrices.

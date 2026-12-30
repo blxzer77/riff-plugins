@@ -56,7 +56,7 @@ steps:
     output: document
     prompt: |
       Audit the root-cause fix, regression test, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` bar:
-      - Inspect existing `riff` evidence FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), `verify_review` (`riff verify review`), and `browser-report.md` / failure logs when present.
+      - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure logs when present.
       - Confirm the fix eliminates the root cause (not symptom masking), the regression test verifies real behavior without weakening existing checks, and no race, leak, or security regression was introduced.
       - Drop style nits, naming taste, and speculative abstractions — `No issues found.` / `Approved` is the expected clean outcome.
       - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only.
