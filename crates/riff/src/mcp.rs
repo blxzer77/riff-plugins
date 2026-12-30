@@ -393,6 +393,11 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                     None => return tool_error("`findings_json` must be a file path string"),
                 },
             };
+            if findings_json.is_some_and(|s| s.trim() == "-") {
+                return tool_error(
+                    "findings_json must be a file path; stdin is reserved for MCP transport",
+                );
+            }
             match riff_verify::cli::mcp_verify_review(&cwd, findings_json) {
                 Ok(val) => {
                     let is_err = val
@@ -1881,5 +1886,36 @@ stdout_contains = ["http://127.0.0.1:4321"]
 
         // 6. invalid action returns tool error
         assert_eq!(resps[5]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_verify_review_rejects_stdin_dash_without_touching_transport() {
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_review","arguments":{"findings_json":"-"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_review","arguments":{"findings_json":" - "}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+        );
+        let mut reader = Cursor::new(reqs.into_bytes());
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3, "{resps:?}");
+
+        for idx in [0, 1] {
+            assert_eq!(resps[idx]["result"]["isError"], true, "{}", resps[idx]);
+            let text = resps[idx]["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                text,
+                "findings_json must be a file path; stdin is reserved for MCP transport"
+            );
+        }
+        // Subsequent request on the same MCP stream still succeeds cleanly.
+        assert_eq!(resps[2]["id"], 3);
+        assert_eq!(resps[2]["result"], json!({}));
     }
 }

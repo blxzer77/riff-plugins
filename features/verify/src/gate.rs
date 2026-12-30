@@ -21,8 +21,8 @@ use riff_core::workspace::{
 };
 
 use crate::contract::{
-    contract_allows_trivial_docs_fast_path, contract_toml_path,
-    evaluate_contract_with_receipt_error,
+    HOOK_INLINE_CMD_BUDGET, InlineCmdPolicy, contract_allows_trivial_docs_fast_path,
+    contract_toml_path, evaluate_contract_with_policy,
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
@@ -235,6 +235,13 @@ pub fn evaluate_gate_with_options(
     evaluate_gate_with_attribution(cwd, stage, session_override, opts, None, None)
 }
 
+pub fn default_inline_cmd_policy_for_stage(stage: GateStage) -> InlineCmdPolicy {
+    match stage {
+        GateStage::Stop | GateStage::PreCommit => InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
+        GateStage::Ci => InlineCmdPolicy::Full,
+    }
+}
+
 pub fn evaluate_gate_with_attribution(
     cwd: &Path,
     stage: GateStage,
@@ -242,6 +249,27 @@ pub fn evaluate_gate_with_attribution(
     opts: GateOptions,
     host_override: Option<&str>,
     model_override: Option<&str>,
+) -> GateDecision {
+    evaluate_gate_with_policy(
+        cwd,
+        stage,
+        session_override,
+        opts,
+        host_override,
+        model_override,
+        default_inline_cmd_policy_for_stage(stage),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_gate_with_policy(
+    cwd: &Path,
+    stage: GateStage,
+    session_override: Option<&str>,
+    opts: GateOptions,
+    host_override: Option<&str>,
+    model_override: Option<&str>,
+    inline_cmd_policy: InlineCmdPolicy,
 ) -> GateDecision {
     let attr = GateAttribution {
         host: host_override,
@@ -622,8 +650,13 @@ pub fn evaluate_gate_with_attribution(
     }
 
     if contract_locked_or_present {
-        let report =
-            evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
+        let report = evaluate_contract_with_policy(
+            &snapshot,
+            receipt_opt,
+            receipt_tamper_err,
+            true,
+            inline_cmd_policy,
+        );
         if !report.warnings.is_empty() {
             advisory_tags.push("hollow_tests_warn".into());
             advisory_warnings.extend(report.warnings.iter().cloned());
@@ -1324,6 +1357,20 @@ pub fn evaluate_continuity_nudge(
     session_override: Option<&str>,
     assistant_text: Option<&str>,
 ) -> Option<String> {
+    evaluate_continuity_nudge_with_policy(
+        cwd,
+        session_override,
+        assistant_text,
+        InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
+    )
+}
+
+pub fn evaluate_continuity_nudge_with_policy(
+    cwd: &Path,
+    session_override: Option<&str>,
+    assistant_text: Option<&str>,
+    inline_cmd_policy: InlineCmdPolicy,
+) -> Option<String> {
     let workspace_root = resolve_workspace_root(cwd);
     let task_path = crate::overlay::task_contract_path(&workspace_root);
     if !task_path.is_file() {
@@ -1340,7 +1387,8 @@ pub fn evaluate_continuity_nudge(
         VerifiedReceipt::Missing => (None, None),
         VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
     };
-    let report = evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_err, true);
+    let report =
+        evaluate_contract_with_policy(&snapshot, receipt_opt, receipt_err, true, inline_cmd_policy);
     if report.passed {
         return None;
     }
@@ -2941,5 +2989,75 @@ tier = "fast"
                 "expected --tier fast block reason for {stage:?}: {reasons:?}"
             );
         }
+    }
+
+    #[test]
+    fn slow_inline_cmd_exceeding_hook_budget_blocks_delivery_gate_quickly() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-inline-budget");
+        let ws = scratch_dir("gate-inline-budget-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(ws.join("app.rs"), "pub fn a() {}\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let task_toml = r#"
+version = 1
+goal = "Ensure slow inline cmd fails closed inside bounded hooks"
+[[criteria]]
+id = "T1"
+requirement = "slow check"
+cmd = "sleep 5; false"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+        crate::trust::lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+        std::fs::write(ws.join("app.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+
+        let started = std::time::Instant::now();
+        let decision = evaluate_gate_with_policy(
+            &ws,
+            GateStage::Stop,
+            Some("s-inline-budget"),
+            GateOptions::default(),
+            None,
+            None,
+            InlineCmdPolicy::Budget(std::time::Duration::from_millis(200)),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "gate exceeded 1s on 200ms inline cmd budget: {elapsed:?}"
+        );
+        let GateDecision::Block { reason, reasons } = decision else {
+            panic!("expected Block on exhausted hook budget, got: {decision:?}");
+        };
+        assert!(
+            reason.contains("exceeded hook budget")
+                && reasons.iter().any(|r| r.contains("exceeded hook budget")),
+            "reason={reason:?} reasons={reasons:?}"
+        );
     }
 }

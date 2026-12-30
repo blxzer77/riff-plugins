@@ -1180,6 +1180,8 @@ fn extract_push_target_branch(refspec: &str, active_branch: Option<&str>) -> Opt
 }
 
 /// Update tracked `state.branch` when a command runs `git checkout` or `git switch`.
+/// Preserves the tracked branch on file-restore invocations such as
+/// `git checkout HEAD -- <pathspec>`.
 fn update_tracked_branch_from_git(sub: &str, rest: &[String], state: &mut GuardState) {
     if sub == "switch" {
         let mut i = 0;
@@ -1192,15 +1194,38 @@ fn update_tracked_branch_from_git(sub: &str, rest: &[String], state: &mut GuardS
                 state.branch = None;
                 return;
             }
-            if matches!(arg, "-c" | "-C" | "--create" | "--force-create") {
+            if matches!(
+                arg,
+                "-c" | "-C" | "--create" | "--force-create" | "--orphan"
+            ) {
                 state.branch = normalize_ref_to_branch(rest.get(i + 1).map(String::as_str));
                 return;
+            }
+            if let Some(name) = arg
+                .strip_prefix("--create=")
+                .or_else(|| arg.strip_prefix("--force-create="))
+                .or_else(|| arg.strip_prefix("--orphan="))
+            {
+                state.branch = normalize_ref_to_branch(Some(name));
+                return;
+            }
+            if let Some(name) = arg
+                .strip_prefix("-c")
+                .or_else(|| arg.strip_prefix("-C"))
+                .filter(|s| !s.is_empty())
+            {
+                state.branch = normalize_ref_to_branch(Some(name));
+                return;
+            }
+            if arg == "--conflict" {
+                i += 2;
+                continue;
             }
             if arg.starts_with('-') {
                 i += 1;
                 continue;
             }
-            if arg != "-" {
+            if arg != "-" && arg != "HEAD" && arg != "@" {
                 state.branch = normalize_ref_to_branch(Some(arg));
             }
             return;
@@ -1209,12 +1234,17 @@ fn update_tracked_branch_from_git(sub: &str, rest: &[String], state: &mut GuardS
     }
 
     if sub == "checkout" {
-        if let Some(dash_idx) = rest.iter().position(|a| a == "--")
-            && (dash_idx == 0 || dash_idx + 1 < rest.len())
+        let dash_idx = rest.iter().position(|a| a == "--");
+        if let Some(idx) = dash_idx
+            && (idx == 0 || idx + 1 < rest.len())
         {
             return;
         }
-        if rest.iter().any(|a| {
+        let pre_dash = match dash_idx {
+            Some(idx) => &rest[..idx],
+            None => rest,
+        };
+        if pre_dash.iter().any(|a| {
             matches!(a.as_str(), "-p" | "--patch" | "--ours" | "--theirs")
                 || a == "--pathspec-from-file"
                 || a.starts_with("--pathspec-from-file=")
@@ -1222,24 +1252,40 @@ fn update_tracked_branch_from_git(sub: &str, rest: &[String], state: &mut GuardS
             return;
         }
         let mut i = 0;
-        while i < rest.len() {
-            let arg = rest[i].as_str();
-            if arg == "--" {
-                return;
-            }
+        while i < pre_dash.len() {
+            let arg = pre_dash[i].as_str();
             if arg == "--detach" {
                 state.branch = None;
                 return;
             }
             if matches!(arg, "-b" | "-B" | "--orphan") {
-                state.branch = normalize_ref_to_branch(rest.get(i + 1).map(String::as_str));
+                state.branch = normalize_ref_to_branch(pre_dash.get(i + 1).map(String::as_str));
                 return;
+            }
+            if let Some(name) = arg.strip_prefix("--orphan=") {
+                state.branch = normalize_ref_to_branch(Some(name));
+                return;
+            }
+            if let Some(name) = arg
+                .strip_prefix("-b")
+                .or_else(|| arg.strip_prefix("-B"))
+                .filter(|s| !s.is_empty())
+            {
+                state.branch = normalize_ref_to_branch(Some(name));
+                return;
+            }
+            if matches!(
+                arg,
+                "--conflict" | "-U" | "--unified" | "--inter-hunk-context"
+            ) {
+                i += 2;
+                continue;
             }
             if arg.starts_with('-') {
                 i += 1;
                 continue;
             }
-            if arg != "-" {
+            if arg != "-" && arg != "HEAD" && arg != "@" {
                 state.branch = normalize_ref_to_branch(Some(arg));
             }
             return;
@@ -1726,12 +1772,17 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
                     .into(),
             );
         }
-        if let Some(ref branch) = state.branch
-            && is_protected_branch(branch)
-        {
-            return Some(format!(
-                "Riff safety guard: direct push while checked out on protected branch '{branch}' is blocked; switch to and push a feature branch instead."
-            ));
+        if let Some(ref branch) = state.branch {
+            if has_dynamic_shell_expansion(branch) {
+                return Some(format!(
+                    "Riff safety guard: push from dynamic/unresolvable branch ('{branch}') is blocked; push an explicit literal feature branch instead."
+                ));
+            }
+            if is_protected_branch(branch) {
+                return Some(format!(
+                    "Riff safety guard: direct push while checked out on protected branch '{branch}' is blocked; switch to and push a feature branch instead."
+                ));
+            }
         }
         return None;
     }
@@ -1764,16 +1815,21 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
             ));
         }
         let is_colon_delete = spec.starts_with(':') && spec.len() > 1;
-        if let Some(branch) = extract_push_target_branch(spec, state.branch.as_deref())
-            && is_protected_branch(&branch)
-        {
-            return Some(if has_delete_flag || is_colon_delete {
-                format!("Riff safety guard: deleting protected branch '{branch}' is blocked.")
-            } else {
-                format!(
-                    "Riff safety guard: direct push to protected branch '{branch}' is blocked; push a feature branch instead."
-                )
-            });
+        if let Some(branch) = extract_push_target_branch(spec, state.branch.as_deref()) {
+            if has_dynamic_shell_expansion(&branch) {
+                return Some(format!(
+                    "Riff safety guard: dynamic push target ('{spec}' -> '{branch}') is blocked; push an explicit literal feature branch instead."
+                ));
+            }
+            if is_protected_branch(&branch) {
+                return Some(if has_delete_flag || is_colon_delete {
+                    format!("Riff safety guard: deleting protected branch '{branch}' is blocked.")
+                } else {
+                    format!(
+                        "Riff safety guard: direct push to protected branch '{branch}' is blocked; push a feature branch instead."
+                    )
+                });
+            }
         }
     }
 
@@ -2080,6 +2136,48 @@ mod tests {
             "git push origin \"$sha\":feat/x",
             "git push origin \"$(git rev-parse HEAD):feat/x\"",
             "git push origin \"$(git rev-parse HEAD):refs/tags/v1.0.0\"",
+        ] {
+            let reason = inspect_git_command(cmd, Some("main"));
+            assert!(
+                reason.is_none(),
+                "expected allow for `{cmd}`, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_dynamic_tracked_branch_and_attached_switch_checkout_flags() {
+        for cmd in [
+            "branch=main; git switch \"$branch\" && git push origin HEAD",
+            "git switch \"$branch\" && git push",
+            "git switch \"$(echo main)\" && git push",
+            "git switch \"$(echo main)\" && git push origin HEAD",
+            "git switch --force-create=main && git push origin HEAD",
+            "git switch --create=main && git push origin HEAD",
+            "git switch --orphan=main && git push origin HEAD",
+            "git switch -Cmain && git push origin HEAD",
+            "git switch -cmain && git push origin HEAD",
+            "git checkout -bmain && git push origin HEAD",
+            "git checkout -Bmain && git push origin HEAD",
+            "git checkout --orphan=main && git push origin HEAD",
+        ] {
+            let reason = inspect_git_command(cmd, Some("feat/x"));
+            assert!(reason.is_some(), "expected denial for `{cmd}`");
+        }
+
+        // Switching to a dynamic branch then pushing to an explicit static feature branch is allowed.
+        assert!(
+            inspect_git_command(
+                "git switch \"$branch\" && git push origin HEAD:feat/x",
+                Some("main")
+            )
+            .is_none()
+        );
+        // Attached create flags targeting a feature branch are allowed.
+        for cmd in [
+            "git switch --force-create=feat/new && git push origin HEAD",
+            "git switch -Cfeat/new && git push origin HEAD",
+            "git checkout -bfeat/new && git push origin HEAD",
         ] {
             let reason = inspect_git_command(cmd, Some("main"));
             assert!(

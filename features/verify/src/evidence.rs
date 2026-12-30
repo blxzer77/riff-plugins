@@ -16,7 +16,7 @@ use riff_core::workspace::{
     ensure_no_symlink_components, resolve_workspace_root,
 };
 
-use crate::contract::evaluate_contract_with_receipt_error;
+use crate::contract::{InlineCmdPolicy, evaluate_contract_with_policy};
 use crate::harness::ProbeTier;
 use crate::review::{
     REVIEW_RECEIPT_REL, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
@@ -433,8 +433,13 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
         }
     });
 
-    let contract_report =
-        evaluate_contract_with_receipt_error(&snap, latest_opt, receipt_error.as_deref(), true);
+    let contract_report = evaluate_contract_with_policy(
+        &snap,
+        latest_opt,
+        receipt_error.as_deref(),
+        true,
+        InlineCmdPolicy::SkipReadOnly,
+    );
     let actually_locked = crate::overlay::load_effective_contract(&root)
         .map(|s| s.baseline_human_locked || s.task_locked)
         .unwrap_or(false);
@@ -837,6 +842,76 @@ mod tests {
         assert!(
             !fast_rec.probe_passed("unaffected"),
             "skipped probe in a --tier fast receipt must never satisfy probe_passed()"
+        );
+    }
+
+    #[test]
+    fn build_verification_bundle_is_read_only_and_never_executes_inline_cmd() {
+        use std::process::Command;
+
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("bundle-readonly-cmd");
+        let ws = scratch_dir("bundle-readonly-cmd-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(ws.join("app.txt"), "hello\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let task_toml = r#"
+version = 1
+goal = "Read-only bundle must never execute inline cmd"
+[[criteria]]
+id = "T1"
+requirement = "must not run during bundle"
+cmd = "touch side-effect.txt && sleep 5"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+        crate::trust::lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+
+        let started = std::time::Instant::now();
+        let bundle = build_verification_bundle(&ws).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "read-only bundle took too long: {elapsed:?}"
+        );
+        assert!(
+            !ws.join("side-effect.txt").exists(),
+            "build_verification_bundle must never execute inline `cmd`"
+        );
+        assert!(bundle.contract.present);
+        assert!(!bundle.contract.passed);
+        assert!(
+            bundle.contract.unmet_criteria.iter().any(|m| m.contains(
+                "inline cmd not executed in read-only bundle; run 'riff contract check'"
+            )),
+            "{:?}",
+            bundle.contract.unmet_criteria
         );
     }
 }

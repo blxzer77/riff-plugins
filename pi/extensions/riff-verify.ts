@@ -1470,13 +1470,36 @@ function updateTrackedBranchFromGit(
         arg === "-c" ||
         arg === "-C" ||
         arg === "--create" ||
-        arg === "--force-create"
+        arg === "--force-create" ||
+        arg === "--orphan"
       ) {
         state.branch = normalizeRefToBranch(rest[i + 1]);
         return;
       }
+      if (arg.startsWith("--create=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--create=".length));
+        return;
+      }
+      if (arg.startsWith("--force-create=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--force-create=".length));
+        return;
+      }
+      if (arg.startsWith("--orphan=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--orphan=".length));
+        return;
+      }
+      if ((arg.startsWith("-c") || arg.startsWith("-C")) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2));
+        return;
+      }
+      if (arg === "--conflict") {
+        i += 1;
+        continue;
+      }
       if (arg.startsWith("-")) continue;
-      if (arg !== "-") state.branch = normalizeRefToBranch(arg);
+      if (arg !== "-" && arg !== "HEAD" && arg !== "@") {
+        state.branch = normalizeRefToBranch(arg);
+      }
       return;
     }
     return;
@@ -1487,8 +1510,9 @@ function updateTrackedBranchFromGit(
     if (dashIdx >= 0 && (dashIdx === 0 || dashIdx + 1 < rest.length)) {
       return;
     }
+    const preDash = dashIdx >= 0 ? rest.slice(0, dashIdx) : rest;
     if (
-      rest.some(
+      preDash.some(
         (a) =>
           a === "-p" ||
           a === "--patch" ||
@@ -1500,19 +1524,37 @@ function updateTrackedBranchFromGit(
     ) {
       return;
     }
-    for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i];
-      if (arg === "--") return;
+    for (let i = 0; i < preDash.length; i += 1) {
+      const arg = preDash[i];
       if (arg === "--detach") {
         state.branch = null;
         return;
       }
       if (arg === "-b" || arg === "-B" || arg === "--orphan") {
-        state.branch = normalizeRefToBranch(rest[i + 1]);
+        state.branch = normalizeRefToBranch(preDash[i + 1]);
         return;
       }
+      if (arg.startsWith("--orphan=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--orphan=".length));
+        return;
+      }
+      if ((arg.startsWith("-b") || arg.startsWith("-B")) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2));
+        return;
+      }
+      if (
+        arg === "--conflict" ||
+        arg === "-U" ||
+        arg === "--unified" ||
+        arg === "--inter-hunk-context"
+      ) {
+        i += 1;
+        continue;
+      }
       if (arg.startsWith("-")) continue;
-      if (arg !== "-") state.branch = normalizeRefToBranch(arg);
+      if (arg !== "-" && arg !== "HEAD" && arg !== "@") {
+        state.branch = normalizeRefToBranch(arg);
+      }
       return;
     }
   }
@@ -1933,6 +1975,9 @@ function checkSingleArgv(
     if (configuredPushDefaultMatching) {
       return "Riff safety guard: 'git -c push.default=matching push' is blocked because it may push protected branches main/master; push an explicit feature branch instead.";
     }
+    if (state.branch && hasDynamicShellExpansion(state.branch)) {
+      return `Riff safety guard: push from dynamic/unresolvable branch ('${state.branch}') is blocked; push an explicit literal feature branch instead.`;
+    }
     if (state.branch && GIT_PROTECTED_BRANCHES.has(state.branch)) {
       return `Riff safety guard: direct push while checked out on protected branch '${state.branch}' is blocked; switch to and push a feature branch instead.`;
     }
@@ -1956,6 +2001,9 @@ function checkSingleArgv(
     const colonIdx = spec.indexOf(":");
     const isColonDelete = colonIdx === 0 && spec.length > 1;
     const branch = extractPushTargetBranch(spec, state.branch);
+    if (branch && hasDynamicShellExpansion(branch)) {
+      return `Riff safety guard: dynamic push target ('${spec}' -> '${branch}') is blocked; push an explicit literal feature branch instead.`;
+    }
     if (branch && GIT_PROTECTED_BRANCHES.has(branch)) {
       return hasDeleteFlag || isColonDelete
         ? `Riff safety guard: deleting protected branch '${branch}' is blocked.`
@@ -2279,7 +2327,7 @@ export default function (pi: ExtensionAPI) {
       const targetCwd = params.cwd ?? ctx.cwd;
       const args = ["contract", "check", "--cwd", targetCwd, "--session", session, "--json"];
       appendHostModelArgs(args, ctx.model);
-      return execRiff(pi, args, 15_000);
+      return execRiff(pi, args, 180_000);
     },
   });
 
@@ -2323,9 +2371,18 @@ export default function (pi: ExtensionAPI) {
     appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
+      // `riff verify gate --stage pre-commit` enforces a 5s shared inline-cmd
+      // hook budget well under this 15s cap; fail closed if ever killed.
       result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
+    }
+    if (result.killed) {
+      return {
+        block: true,
+        reason:
+          "riff delivery gate timed out before finishing; run `riff contract check` or `riff verify` before committing.",
+      };
     }
     let parsed: GateResponse | undefined;
     try {
@@ -2357,9 +2414,28 @@ export default function (pi: ExtensionAPI) {
     appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
+      // `riff verify gate --stage stop` enforces a 5s shared inline-cmd hook
+      // budget well under this 15s cap; fail closed (bounded) if ever killed.
       result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
+    }
+    if (result.killed) {
+      if (gateBlocks >= 2) return;
+      gateBlocks += 1;
+      return {
+        entries: [
+          ...event.entries,
+          {
+            type: "custom_message",
+            customType: "riff-delivery-gate",
+            content:
+              "riff delivery gate timed out before finishing; run `riff contract check` or `riff verify` before finishing.",
+            display: true,
+          },
+        ],
+        continue: true,
+      };
     }
 
     let parsed: GateResponse | undefined;

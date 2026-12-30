@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +305,26 @@ pub struct ContractCheckReport {
     pub warnings: Vec<String>,
 }
 
+/// Default shared wall-clock budget for inline `[[criteria]].cmd` execution
+/// inside bounded host hooks (`PreToolUse` 10s / `Stop` 15s / Pi 15s).
+pub const HOOK_INLINE_CMD_BUDGET: Duration = Duration::from_millis(5_000);
+
+/// Execution policy for inline `[[criteria]].cmd` checks during contract evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineCmdPolicy {
+    /// Run every inline `cmd` up to its declared `timeout_secs` (default 60s,
+    /// max 600s). Used by explicit `riff contract check` (CLI/MCP), `riff verify run`,
+    /// and `GateStage::Ci`.
+    Full,
+    /// Enforce a shared wall-clock deadline across all inline `cmd` criteria.
+    /// Any criterion that exceeds the remaining budget is reaped cleanly and
+    /// recorded as unmet so delivery gates fail closed instead of timing out open.
+    Budget(Duration),
+    /// Do not execute shell commands (used by read-only `riff verify bundle`).
+    /// Inline `cmd` criteria are recorded as unchecked/deferred.
+    SkipReadOnly,
+}
+
 /// Evaluates `.riff/contract.toml` and any ephemeral `.riff/task-contract.toml`
 /// overlay (when present or locked) against the workspace snapshot, unified
 /// diff, and optional verification receipt.
@@ -317,7 +337,13 @@ pub fn evaluate_contract(
     receipt: Option<&EvidenceReceipt>,
     require_probe_evidence: bool,
 ) -> ContractCheckReport {
-    evaluate_contract_with_receipt_error(snapshot, receipt, None, require_probe_evidence)
+    evaluate_contract_with_policy(
+        snapshot,
+        receipt,
+        None,
+        require_probe_evidence,
+        InlineCmdPolicy::Full,
+    )
 }
 
 pub fn evaluate_contract_with_receipt_error(
@@ -325,6 +351,22 @@ pub fn evaluate_contract_with_receipt_error(
     receipt: Option<&EvidenceReceipt>,
     receipt_error: Option<&str>,
     require_probe_evidence: bool,
+) -> ContractCheckReport {
+    evaluate_contract_with_policy(
+        snapshot,
+        receipt,
+        receipt_error,
+        require_probe_evidence,
+        InlineCmdPolicy::Full,
+    )
+}
+
+pub fn evaluate_contract_with_policy(
+    snapshot: &WorkspaceSnapshot,
+    receipt: Option<&EvidenceReceipt>,
+    receipt_error: Option<&str>,
+    require_probe_evidence: bool,
+    inline_cmd_policy: InlineCmdPolicy,
 ) -> ContractCheckReport {
     let loaded = match load_effective_contract(&snapshot.root) {
         Ok(state) => state,
@@ -520,19 +562,40 @@ pub fn evaluate_contract_with_receipt_error(
         }
 
         if has_cmd_criteria {
-            let locked_for_exec = (!loaded.baseline_present || loaded.baseline_human_locked)
-                && (!task_overlay_present || loaded.task_locked);
-            if !locked_for_exec {
-                violations.push(
-                    "inline `cmd` criteria require locking the contract first (`riff contract task-lock` or `riff contract lock`)"
-                        .into(),
-                );
-            } else {
-                evaluate_inline_cmd_criteria(
-                    &snapshot.root,
-                    &contract.criteria,
-                    &mut unmet_criteria,
-                );
+            match inline_cmd_policy {
+                InlineCmdPolicy::SkipReadOnly => {
+                    for crit in &contract.criteria {
+                        if !crit.all_cmds().is_empty() {
+                            unmet_criteria.push(format!(
+                                "criterion `{}` ({}) inline cmd not executed in read-only bundle; run 'riff contract check'",
+                                crit.id, crit.requirement
+                            ));
+                        }
+                    }
+                }
+                InlineCmdPolicy::Full | InlineCmdPolicy::Budget(_) => {
+                    let locked_for_exec = (!loaded.baseline_present
+                        || loaded.baseline_human_locked)
+                        && (!task_overlay_present || loaded.task_locked);
+                    if !locked_for_exec {
+                        violations.push(
+                            "inline `cmd` criteria require locking the contract first (`riff contract task-lock` or `riff contract lock`)"
+                                .into(),
+                        );
+                    } else {
+                        let budget = match inline_cmd_policy {
+                            InlineCmdPolicy::Full => None,
+                            InlineCmdPolicy::Budget(limit) => Some(limit),
+                            InlineCmdPolicy::SkipReadOnly => unreachable!(),
+                        };
+                        evaluate_inline_cmd_criteria(
+                            &snapshot.root,
+                            &contract.criteria,
+                            budget,
+                            &mut unmet_criteria,
+                        );
+                    }
+                }
             }
         }
     }
@@ -562,8 +625,10 @@ impl Drop for TempScratchGuard {
 fn evaluate_inline_cmd_criteria(
     workspace_root: &Path,
     criteria: &[Criterion],
+    budget: Option<Duration>,
     unmet_criteria: &mut Vec<String>,
 ) {
+    let deadline = budget.map(|limit| Instant::now() + limit);
     let tmp_dir = std::env::temp_dir().join(format!(
         "riff-contract-cmd-{}",
         uuid::Uuid::new_v4().simple()
@@ -580,18 +645,50 @@ fn evaluate_inline_cmd_criteria(
         if cmds.is_empty() {
             continue;
         }
-        let timeout = Duration::from_secs(crit.timeout_secs.unwrap_or(60).clamp(1, 600));
+        let declared_timeout = Duration::from_secs(crit.timeout_secs.unwrap_or(60).clamp(1, 600));
         for (idx, cmd) in cmds.iter().enumerate() {
+            let (effective_timeout, budget_constrained) = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` exceeded hook budget; run 'riff contract check'",
+                            crit.id, crit.requirement
+                        ));
+                        continue;
+                    }
+                    if remaining <= declared_timeout {
+                        (remaining, true)
+                    } else {
+                        (declared_timeout, false)
+                    }
+                }
+                None => (declared_timeout, false),
+            };
             let label = format!("crit-{}-{idx}", crit.id);
-            match run_command_bounded(cmd, workspace_root, &envs, &tmp_dir, &label, timeout) {
+            match run_command_bounded(
+                cmd,
+                workspace_root,
+                &envs,
+                &tmp_dir,
+                &label,
+                effective_timeout,
+            ) {
                 Ok(out) if !out.timed_out && out.exit_code == Some(0) => {}
                 Ok(out) if out.timed_out => {
-                    unmet_criteria.push(format!(
-                        "criterion `{}` ({}) inline cmd `{cmd}` timed out after {}s",
-                        crit.id,
-                        crit.requirement,
-                        timeout.as_secs()
-                    ));
+                    if budget_constrained {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` exceeded hook budget; run 'riff contract check'",
+                            crit.id, crit.requirement
+                        ));
+                    } else {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` timed out after {}s",
+                            crit.id,
+                            crit.requirement,
+                            declared_timeout.as_secs()
+                        ));
+                    }
                 }
                 Ok(out) => {
                     let code = out.exit_code.unwrap_or(-1);
@@ -1817,6 +1914,88 @@ cmd = "echo 'missing artifact' >&2; exit 1"
                 .any(|m| m.contains("T1") && m.contains("missing artifact")),
             "{:?}",
             r_fail.unmet_criteria
+        );
+    }
+
+    #[test]
+    fn inline_cmd_budget_reaps_slow_commands_and_fails_closed_within_subsecond() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-inline-budget");
+        let ws = scratch_dir("contract-inline-budget-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "hello\n").unwrap();
+        git_commit_all(&ws, "init");
+
+        let slow_toml = r#"
+version = 1
+goal = "Slow inline criteria must not time out hook open"
+[[criteria]]
+id = "T1"
+requirement = "slow first command"
+cmd = "sleep 5; false"
+[[criteria]]
+id = "T2"
+requirement = "never spawned after shared budget expires"
+cmd = "touch should-not-run.txt"
+"#;
+        std::fs::write(task_contract_path(&ws), slow_toml).unwrap();
+        lock_task_contract(&ws, slow_toml.as_bytes()).unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        let started = Instant::now();
+        let report = evaluate_contract_with_policy(
+            &snap,
+            None,
+            None,
+            true,
+            InlineCmdPolicy::Budget(Duration::from_millis(200)),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded inline cmd took too long: {elapsed:?}"
+        );
+        assert!(!report.passed);
+        assert!(
+            !ws.join("should-not-run.txt").exists(),
+            "second criterion must not execute after shared hook budget expires"
+        );
+        assert_eq!(
+            report.unmet_criteria.len(),
+            2,
+            "{:?}",
+            report.unmet_criteria
+        );
+        assert!(
+            report
+                .unmet_criteria
+                .iter()
+                .all(|m| m.contains("exceeded hook budget") && m.contains("riff contract check")),
+            "{:?}",
+            report.unmet_criteria
+        );
+
+        // SkipReadOnly never executes inline commands and records deferred status.
+        let skipped =
+            evaluate_contract_with_policy(&snap, None, None, true, InlineCmdPolicy::SkipReadOnly);
+        assert!(!skipped.passed);
+        assert!(!ws.join("should-not-run.txt").exists());
+        assert_eq!(
+            skipped.unmet_criteria.len(),
+            2,
+            "{:?}",
+            skipped.unmet_criteria
+        );
+        assert!(
+            skipped
+                .unmet_criteria
+                .iter()
+                .all(|m| m.contains("inline cmd not executed in read-only bundle")),
+            "{:?}",
+            skipped.unmet_criteria
         );
     }
 }

@@ -22,12 +22,15 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{Value, json};
 
+use riff_verify::contract::{HOOK_INLINE_CMD_BUDGET, InlineCmdPolicy};
 use riff_verify::gate::{
-    GateDecision, GateOptions, GateStage, evaluate_continuity_nudge, evaluate_gate_with_options,
+    GateDecision, GateOptions, GateStage, evaluate_continuity_nudge_with_policy,
+    evaluate_gate_with_policy,
 };
 use riff_verify::session_mutations::{
     ExternalTurnSummaryInput, TurnContext, emit_turn_summary_once, query_session_mutated,
@@ -210,7 +213,7 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
             }
             if is_git_commit(&cmd) {
                 let session = extract_session_id(host, input);
-                let decision = evaluate_gate_with_options(
+                let decision = evaluate_gate_with_policy(
                     &cwd,
                     GateStage::PreCommit,
                     session.as_deref(),
@@ -219,6 +222,9 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
                         check_staging: false,
                         session_mutated: None,
                     },
+                    None,
+                    None,
+                    InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
                 );
                 if let GateDecision::Block { reason, .. } = decision {
                     return Some(format_pretooluse_deny(host, &reason));
@@ -567,8 +573,9 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
     }
 
     let session_mutated = query_session_mutated(&cwd, session.as_deref());
+    let hook_deadline = Instant::now() + HOOK_INLINE_CMD_BUDGET;
 
-    let mut decision = evaluate_gate_with_options(
+    let mut decision = evaluate_gate_with_policy(
         &cwd,
         GateStage::Stop,
         session.as_deref(),
@@ -577,6 +584,9 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
             check_staging: true,
             session_mutated,
         },
+        None,
+        None,
+        InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
     );
 
     // Opt-in unattended continuity nudge (`RIFF_CONTINUITY_NUDGE=1`):
@@ -591,9 +601,13 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
         )
     {
         let assistant_text = extract_assistant_text(input);
-        if let Some(nudge_reason) =
-            evaluate_continuity_nudge(&cwd, session.as_deref(), assistant_text.as_deref())
-        {
+        let remaining_budget = hook_deadline.saturating_duration_since(Instant::now());
+        if let Some(nudge_reason) = evaluate_continuity_nudge_with_policy(
+            &cwd,
+            session.as_deref(),
+            assistant_text.as_deref(),
+            InlineCmdPolicy::Budget(remaining_budget),
+        ) {
             decision = GateDecision::Block {
                 reason: nudge_reason.clone(),
                 reasons: vec![nudge_reason],
