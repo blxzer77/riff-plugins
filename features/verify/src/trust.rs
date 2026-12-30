@@ -17,26 +17,7 @@ use riff_core::workspace::{
     resolve_git_common_dir, resolve_git_worktree_rel_path, resolve_workspace_root, sha256_hex,
 };
 
-pub const AGENT_SESSION_ENV_VARS: &[&str] = &[
-    "RIFF_SESSION",
-    "CODEX_SESSION_ID",
-    "CLAUDE_CODE",
-    "CLAUDECODE",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "PI_SESSION_ID",
-    "KETTU_SESSION_ID",
-    "RIFF_AGENT",
-];
-
-/// Returns the first non-empty active agent session environment variable name,
-/// or `None` when invoked from a plain human shell outside any agent session.
-pub fn active_agent_session_env() -> Option<&'static str> {
-    AGENT_SESSION_ENV_VARS.iter().copied().find(|name| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-    })
-}
+pub use riff_core::policy::{AGENT_SESSION_ENV_VARS, active_agent_session_env};
 
 pub fn trust_ledger_path() -> PathBuf {
     state_dir().join("trusted_harnesses.json")

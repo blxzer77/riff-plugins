@@ -2,6 +2,7 @@ mod doctor;
 mod hook;
 mod init;
 mod mcp;
+mod policy;
 mod prompt;
 mod setup;
 
@@ -16,6 +17,8 @@ Commands:
   doctor    Platform, toolchain, and multi-host readiness diagnostics (riff doctor --help)
   setup     Initialize $RIFF_HOME and global/project multi-agent hooks & MCP (riff setup --help)
   insights  Local verification & delivery-gate telemetry summary (riff insights --help)
+  policy    Host-only Autonomy Governor status, revocation, and checks (riff policy --help)
+  approve   Grant a single-use human approval for a command digest (riff approve --help)
   prompt    One global instructions file for every agent (riff prompt --help)
   init      Write a starting configuration (never overwrites)
   hook      Host-agent PreToolUse / SessionStart / Stop hook adapter (riff hook --help)
@@ -33,6 +36,8 @@ fn dispatch(args: Vec<String>) -> i32 {
         Some("mcp") => mcp::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
+        Some("policy") => policy::run_policy(&args[1..]),
+        Some("approve") => policy::run_approve(&args[1..]),
         Some("prompt") => prompt::run(&args[1..]),
         Some("init") => init::run(&args[1..]),
         Some("hook") => hook::run(&args[1..]),
@@ -74,6 +79,10 @@ mod tests {
         assert_eq!(dispatch(args(&["web", "fetch"])), 2);
         assert_eq!(dispatch(args(&["prompt", "--help"])), 0);
         assert_eq!(dispatch(args(&["prompt"])), 2);
+        assert_eq!(dispatch(args(&["policy", "--help"])), 0);
+        assert_eq!(dispatch(args(&["policy"])), 2);
+        assert_eq!(dispatch(args(&["approve", "--help"])), 0);
+        assert_eq!(dispatch(args(&["approve"])), 2);
         assert_eq!(dispatch(args(&["init", "--help"])), 0);
         assert_eq!(dispatch(args(&["--version"])), 0);
         assert_eq!(dispatch(args(&["--help"])), 0);

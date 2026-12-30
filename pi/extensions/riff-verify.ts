@@ -20,6 +20,14 @@ interface GateResponse {
   warning?: string;
 }
 
+interface PolicyCheckResponse {
+  decision?: string;
+  policyPresent?: boolean;
+  approvalRequired?: boolean;
+  consumed?: boolean;
+  reason?: string;
+}
+
 interface WorkspaceStatusSnapshot {
   workspaceRoot?: string;
   workspaceDigest?: string;
@@ -227,7 +235,6 @@ async function fetchWorkspaceStatus(
 }
 
 const READ_ONLY_BINS = new Set([
-  "rg",
   "grep",
   "egrep",
   "fgrep",
@@ -256,14 +263,12 @@ const READ_ONLY_BINS = new Set([
   "cut",
   "tr",
   "nl",
-  "bat",
   "du",
   "df",
   "free",
   "uname",
   "whoami",
   "id",
-  "date",
   "printenv",
   "ps",
   "pgrep",
@@ -284,7 +289,216 @@ const READ_ONLY_GIT_SUBS = new Set([
   "merge-base",
 ]);
 
-function isObviousReadOnlyShellCommand(cmd: string): boolean {
+const FIND_UNSAFE_FLAGS = new Set([
+  "-delete",
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+
+function hasRiffOutFlag(args: string[]): boolean {
+  return args.some(
+    (a) => a === "--out" || a.startsWith("--out=") || a === "-o" || a.startsWith("-o"),
+  );
+}
+
+function isReadOnlyRiffCommand(args: string[]): boolean {
+  const sub = args[0];
+  if (!sub) return true;
+  const rest = args.slice(1);
+  if (
+    sub === "doctor" ||
+    sub === "version" ||
+    sub === "--version" ||
+    sub === "-V" ||
+    sub === "--help" ||
+    sub === "-h"
+  ) {
+    return true;
+  }
+  if (sub === "policy") {
+    return rest[0] === "status" || rest[0] === "--help" || rest[0] === "-h";
+  }
+  if (sub === "verify") {
+    return (
+      (rest[0] === "status" ||
+        rest[0] === "bundle" ||
+        rest[0] === "--help" ||
+        rest[0] === "-h") &&
+      !hasRiffOutFlag(rest)
+    );
+  }
+  if (sub === "contract") {
+    return rest[0] === "--help" || rest[0] === "-h";
+  }
+  if (sub === "insights") {
+    return !rest.includes("export") && !hasRiffOutFlag(rest);
+  }
+  if (sub === "web") {
+    return (
+      rest[0] !== "reset" &&
+      !rest.some((a) => a === "--save" || a.startsWith("--save=")) &&
+      !hasRiffOutFlag(rest)
+    );
+  }
+  return false;
+}
+
+function hasRgUnsafeFlag(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (
+      a === "--pre" ||
+      a.startsWith("--pre=") ||
+      a === "--pre-glob" ||
+      a.startsWith("--pre-glob=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasTreeUnsafeFlag(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output=")) {
+      return true;
+    }
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      for (let k = 1; k < a.length; k += 1) {
+        const ch = a[k];
+        if (ch === "o") return true;
+        if (ch === "L" || ch === "P" || ch === "I" || ch === "T" || ch === "H") break;
+      }
+    }
+  }
+  return false;
+}
+
+function hasSortUnsafeFlag(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (
+      a === "-o" ||
+      a.startsWith("-o") ||
+      a === "--output" ||
+      a.startsWith("--output=") ||
+      a === "--compress-program" ||
+      a.startsWith("--compress-program=")
+    ) {
+      return true;
+    }
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      for (let k = 1; k < a.length; k += 1) {
+        const ch = a[k];
+        if (ch === "o") return true;
+        if (ch === "k" || ch === "t" || ch === "T" || ch === "S") break;
+      }
+    }
+  }
+  return false;
+}
+
+function hasFdUnsafeFlag(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (
+      a === "-x" ||
+      a === "-X" ||
+      a === "--exec" ||
+      a.startsWith("--exec=") ||
+      a === "--exec-batch" ||
+      a.startsWith("--exec-batch=")
+    ) {
+      return true;
+    }
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      for (let k = 1; k < a.length; k += 1) {
+        const ch = a[k];
+        if (ch === "x" || ch === "X") return true;
+        if (
+          ch === "d" ||
+          ch === "t" ||
+          ch === "e" ||
+          ch === "E" ||
+          ch === "c" ||
+          ch === "j" ||
+          ch === "S" ||
+          ch === "o"
+        ) {
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isReadOnlyGitCommand(args: string[]): boolean {
+  let j = 0;
+  while (j < args.length && args[j].startsWith("-")) {
+    const arg = args[j];
+    if (arg === "--") return false;
+    if (
+      arg === "-c" ||
+      arg.startsWith("-c") ||
+      arg === "--config-env" ||
+      arg.startsWith("--config-env=") ||
+      arg === "--exec-path" ||
+      arg.startsWith("--exec-path=")
+    ) {
+      return false;
+    }
+    if (
+      arg === "-C" ||
+      arg === "--git-dir" ||
+      arg === "--work-tree" ||
+      arg === "--namespace" ||
+      arg === "--super-prefix"
+    ) {
+      j += 2;
+    } else {
+      j += 1;
+    }
+  }
+  const sub = args[j];
+  if (!sub || !READ_ONLY_GIT_SUBS.has(sub)) return false;
+  for (let k = j + 1; k < args.length; k += 1) {
+    const a = args[k];
+    if (a === "--") break;
+    if (a === "-o" || a === "--output" || a.startsWith("--output=") || a === "--ext-diff") {
+      return false;
+    }
+    if (sub === "grep") {
+      if (
+        a === "-O" ||
+        a.startsWith("-O") ||
+        a === "--open-files-in-pager" ||
+        a.startsWith("--open-files-in-pager=")
+      ) {
+        return false;
+      }
+      if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+        for (let m = 1; m < a.length; m += 1) {
+          const ch = a[m];
+          if (ch === "O") return false;
+          if (ch === "e" || ch === "f" || ch === "m" || ch === "A" || ch === "B" || ch === "C") {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+export function isObviousReadOnlyShellCommand(cmd: string): boolean {
   const trimmed = cmd.trim();
   if (!trimmed) return true;
   if (/[><`;\n\r&]|\$\(/.test(trimmed)) return false;
@@ -294,28 +508,50 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
-  for (const ch of trimmed) {
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
     if (escaped) {
       current += ch;
       escaped = false;
       continue;
     }
-    if (ch === "\\" && !inSingle) {
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      current += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        current += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      current += ch;
+      continue;
+    }
+    if (ch === "$" && trimmed[i + 1] === "'") {
+      return false;
+    }
+    if (ch === "\\") {
       current += ch;
       escaped = true;
       continue;
     }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
+    if (ch === "'") {
+      inSingle = true;
       current += ch;
       continue;
     }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
+    if (ch === '"') {
+      inDouble = true;
       current += ch;
       continue;
     }
-    if (ch === "|" && !inSingle && !inDouble) {
+    if (ch === "(" || ch === ")") {
+      return false;
+    }
+    if (ch === "|") {
       const seg = current.trim();
       if (!seg) return false;
       segments.push(seg);
@@ -330,76 +566,59 @@ function isObviousReadOnlyShellCommand(cmd: string): boolean {
   segments.push(tail);
 
   for (const seg of segments) {
-    const tokens = seg.split(/\s+/).filter(Boolean);
-    let idx = 0;
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
-      idx++;
+    const parsed = tokenizeShellCommands(seg);
+    if (parsed.length !== 1 || parsed[0].length === 0) return false;
+    const tokens = parsed[0];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
+      return false;
     }
-    if (idx >= tokens.length) return false;
-    const bin = tokens[idx];
-    const args = tokens.slice(idx + 1);
+    const bin = tokens[0];
+    const args = tokens.slice(1);
     if (bin === "git") {
-      let j = 0;
-      while (j < args.length && args[j].startsWith("-")) {
-        if (args[j] === "-c" || args[j].startsWith("-c")) {
-          return false;
-        }
-        if (args[j] === "-C" || args[j] === "--git-dir" || args[j] === "--work-tree") {
-          j += 2;
-        } else {
-          j += 1;
-        }
-      }
-      const sub = args[j];
-      if (!sub || !READ_ONLY_GIT_SUBS.has(sub)) return false;
-      if (args.slice(j + 1).some((a) => a === "-o" || a === "--output" || a.startsWith("--output="))) {
-        return false;
-      }
+      if (!isReadOnlyGitCommand(args)) return false;
       continue;
     }
     if (bin === "riff") {
-      const sub = args[0];
-      if (!sub) continue;
-      if (["doctor", "web", "insights", "version", "--version", "-V", "--help", "-h"].includes(sub)) {
-        continue;
-      }
-      if (sub === "verify" && args[1] !== "init" && args[1] !== "trust") {
-        continue;
-      }
-      if (sub === "contract" && (args[1] === "check" || args[1] === "--help" || args[1] === "-h")) {
-        continue;
-      }
-      return false;
+      if (!isReadOnlyRiffCommand(args)) return false;
+      continue;
     }
     if (bin === "env") {
       if (args.length > 0) return false;
       continue;
     }
+    if (bin === "rg") {
+      if (hasRgUnsafeFlag(args)) return false;
+      continue;
+    }
     if (bin === "tree") {
-      if (args.some((a) => a === "-o" || a.startsWith("-o") || a === "--output" || a.startsWith("--output="))) {
-        return false;
-      }
+      if (hasTreeUnsafeFlag(args)) return false;
       continue;
     }
     if (bin === "sort") {
-      if (args.some((a) => a === "-o" || a === "--output" || a.startsWith("--output="))) {
-        return false;
-      }
+      if (hasSortUnsafeFlag(args)) return false;
       continue;
     }
     if (bin === "find") {
-      if (
-        args.some((a) =>
-          ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(a),
-        )
-      ) {
-        return false;
-      }
+      if (args.some((a) => FIND_UNSAFE_FLAGS.has(a))) return false;
       continue;
     }
     if (bin === "fd") {
-      if (args.some((a) => a === "-x" || a === "-X" || a === "--exec" || a === "--exec-batch")) {
-        return false;
+      if (hasFdUnsafeFlag(args)) return false;
+      continue;
+    }
+    if (bin === "bat") {
+      for (const a of args) {
+        if (a === "--") break;
+        if (a === "--pager" || a.startsWith("--pager=")) return false;
+      }
+      continue;
+    }
+    if (bin === "date") {
+      for (const a of args) {
+        if (a === "--") break;
+        if (a === "-s" || a.startsWith("-s") || a === "--set" || a.startsWith("--set=")) {
+          return false;
+        }
       }
       continue;
     }
@@ -2054,6 +2273,35 @@ export function inspectGitCommand(
   return inspectGitCommandDetailed(command, sessionBranch).denial;
 }
 
+async function checkHostPolicy(
+  pi: ExtensionAPI,
+  cwd: string,
+  cmd: string,
+  consume: boolean,
+): Promise<PolicyCheckResponse | undefined> {
+  const args = ["policy", "check", "--cwd", cwd, "--command", cmd, "--json"];
+  if (consume) args.push("--consume");
+  let result: ExecResult;
+  try {
+    result = await pi.exec("riff", args, { timeout: 5_000, signal: undefined });
+  } catch {
+    return undefined;
+  }
+  if (result.killed) {
+    return {
+      decision: "block",
+      policyPresent: true,
+      reason:
+        "Riff autonomy governor timed out before finishing; blocking shell command fail-closed.",
+    };
+  }
+  try {
+    return JSON.parse(result.stdout) as PolicyCheckResponse;
+  } catch {
+    return undefined;
+  }
+}
+
 async function readCurrentGitBranch(
   pi: ExtensionAPI,
   cwd: string,
@@ -2351,8 +2599,19 @@ export default function (pi: ExtensionAPI) {
       return { block: true, reason: guardDenial };
     }
 
-    // 2. PreCommit delivery gate (only for `git commit` when harness/contract is active).
-    if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
+    const isGitCommit =
+      /(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd);
+
+    // 2. Host-only `$RIFF_HOME/policy.toml` Autonomy Governor (kill switch, deny rules,
+    //    and single-use digest-bound approvals). For `git commit`, dry-run first so
+    //    single-use approvals are not consumed if the PreCommit gate blocks.
+    const policyDecision = await checkHostPolicy(pi, ctx.cwd, cmd, !isGitCommit);
+    if (policyDecision?.decision === "block" && policyDecision.reason) {
+      return { block: true, reason: policyDecision.reason };
+    }
+
+    // 3. PreCommit delivery gate (only for `git commit` when harness/contract is active).
+    if (!isGitCommit) {
       return;
     }
     const session = ctx.sessionManager.getSessionId();
@@ -2392,6 +2651,12 @@ export default function (pi: ExtensionAPI) {
     }
     if (parsed?.decision === "block" && parsed.reason) {
       return { block: true, reason: parsed.reason };
+    }
+    if (policyDecision?.approvalRequired) {
+      const consumed = await checkHostPolicy(pi, ctx.cwd, cmd, true);
+      if (consumed?.decision === "block" && consumed.reason) {
+        return { block: true, reason: consumed.reason };
+      }
     }
   });
 

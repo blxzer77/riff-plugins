@@ -212,6 +212,11 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
                 return Some(format_pretooluse_deny(host, &reason));
             }
             if is_git_commit(&cmd) {
+                let pre_check =
+                    riff_core::policy::AutonomyGovernor::evaluate_for_cwd(&cwd, &cmd, false);
+                if let Some(reason) = pre_check.block_reason() {
+                    return Some(format_pretooluse_deny(host, reason));
+                }
                 let session = extract_session_id(host, input);
                 let decision = evaluate_gate_with_policy(
                     &cwd,
@@ -228,6 +233,22 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
                 );
                 if let GateDecision::Block { reason, .. } = decision {
                     return Some(format_pretooluse_deny(host, &reason));
+                }
+                if matches!(
+                    pre_check,
+                    riff_core::policy::PolicyDecision::AllowedWithApproval { .. }
+                ) {
+                    let final_check =
+                        riff_core::policy::AutonomyGovernor::evaluate_for_cwd(&cwd, &cmd, true);
+                    if let Some(reason) = final_check.block_reason() {
+                        return Some(format_pretooluse_deny(host, reason));
+                    }
+                }
+            } else {
+                let policy_decision =
+                    riff_core::policy::AutonomyGovernor::evaluate_for_cwd(&cwd, &cmd, true);
+                if let Some(reason) = policy_decision.block_reason() {
+                    return Some(format_pretooluse_deny(host, reason));
                 }
             }
         }
@@ -1608,5 +1629,312 @@ cmd = "test -f done.txt"
                 "second stop on same digest must be allowed: {second:?}"
             );
         }
+    }
+
+    #[test]
+    fn pretooluse_host_policy_kill_switch_deny_single_use_approval_and_workspace_tamper_resistance()
+    {
+        use riff_core::policy::{
+            AGENT_SESSION_ENV_VARS, command_approval_digest, grant_approval_at, policy_path,
+            workspace_hash_for_cwd,
+        };
+        use riff_core::test_env::EnvVarGuard;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-policy-governor");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("hook-policy-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        // 1. Absent `$RIFF_HOME/policy.toml` -> clean no-op even if workspace contains a local `policy.toml`!
+        std::fs::write(ws.join("policy.toml"), "kill_switch = true\n").unwrap();
+        std::fs::write(ws.join(".riff/policy.toml"), "kill_switch = true\n").unwrap();
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "cargo test" } }),
+            )
+            .is_none(),
+            "workspace-local policy.toml must be completely ignored"
+        );
+
+        // 2. Host `$RIFF_HOME/policy.toml` with `kill_switch = true`:
+        //    blocks mutating commands across all hosts, allows read-only commands!
+        std::fs::write(policy_path(), "kill_switch = true\n").unwrap();
+        std::fs::write(ws.join("policy.toml"), "kill_switch = false\n").unwrap();
+
+        let ks_cc = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "cargo test" } }),
+        )
+        .expect("kill switch must block mutating command on ClaudeCode");
+        assert_eq!(ks_cc["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(
+            ks_cc["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("kill switch")
+        );
+
+        let ks_ag = handle_pretooluse_payload(
+            StopHost::Antigravity,
+            &json!({
+                "conversationId": "ag-1",
+                "cwd": ws,
+                "workspacePaths": [ws],
+                "toolCall": { "name": "run_command", "args": { "CommandLine": "rm -f temp.txt" } }
+            }),
+        )
+        .expect("Antigravity kill switch response");
+        assert_eq!(ks_ag["decision"], "deny");
+
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "s1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "git status" } }),
+            )
+            .is_none(),
+            "read-only commands must remain allowed under kill_switch"
+        );
+
+        // 3. `deny` rule blocks permanently; `require_approval` emits Escalation Packet,
+        //    refuses `riff approve` inside agent session, allows ONCE outside agent session,
+        //    and blocks second replay!
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = false
+
+[[rules]]
+id = "no-prod-drop"
+action = "deny"
+patterns = ['drop\s+table']
+
+[[rules]]
+id = "approve-deploy"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        let denied = handle_pretooluse_payload(
+            StopHost::Codex,
+            &json!({ "session_id": "cx-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": "psql -c 'DROP TABLE users'" } }),
+        )
+        .expect("deny rule must block on Codex");
+        assert_eq!(denied["decision"], "block");
+        assert!(denied["reason"].as_str().unwrap().contains("no-prod-drop"));
+
+        let deploy_cmd = "terraform apply -auto-approve";
+        let esc = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": deploy_cmd } }),
+        )
+        .expect("require_approval must block before approval");
+        let esc_reason = esc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        let ws_hash = workspace_hash_for_cwd(&ws);
+        let digest = command_approval_digest(&ws_hash, deploy_cmd);
+        assert!(esc_reason.contains("ESCALATION PACKET"), "{esc_reason}");
+        assert!(esc_reason.contains("approve-deploy"), "{esc_reason}");
+        assert!(
+            esc_reason.contains(&format!("riff approve {digest}")),
+            "{esc_reason}"
+        );
+
+        // Agent self-approval fails closed.
+        {
+            let _agent = EnvVarGuard::set("CLAUDE_CODE", "1");
+            assert_eq!(
+                crate::policy::run_approve(&[
+                    digest.clone(),
+                    "--cwd".into(),
+                    ws.display().to_string(),
+                ]),
+                1
+            );
+        }
+
+        // Human approval outside agent session succeeds.
+        assert_eq!(
+            crate::policy::run_approve(&[
+                digest.clone(),
+                "--cwd".into(),
+                ws.display().to_string(),
+                "--ttl-secs".into(),
+                "300".into(),
+                "--note".into(),
+                "approved release".into(),
+            ]),
+            0
+        );
+
+        // First execution is allowed and consumes the single-use approval.
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": deploy_cmd } }),
+            )
+            .is_none(),
+            "first execution with valid approval must be allowed"
+        );
+
+        // Second replay is immediately blocked!
+        let replay = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": deploy_cmd } }),
+        )
+        .expect("second replay must be blocked after consumption");
+        assert_eq!(replay["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        // Expired approval is also blocked!
+        let expired_now = riff_core::state::unix_now().saturating_sub(120);
+        grant_approval_at(&ws, &digest, 60, None, expired_now).unwrap();
+        let expired = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-1", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": deploy_cmd } }),
+        )
+        .expect("expired approval must be blocked");
+        assert_eq!(expired["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    #[test]
+    fn pretooluse_escalation_packet_cwd_unblocks_from_tmp_and_blocks_bypasses() {
+        use riff_core::policy::{AGENT_SESSION_ENV_VARS, policy_path, workspace_hash_for_cwd};
+        use riff_core::test_env::EnvVarGuard;
+        use riff_core::workspace::resolve_workspace_root;
+        use std::path::Path;
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-policy-audit-fixes");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let base = scratch_dir("hook-policy-audit-base");
+        let ws = base.join("app workspace");
+        let subdir = ws.join("infra/prod");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        // 1. Strict kill_switch blocks quoted flags, env prefixes, and mutating riff subcommands.
+        std::fs::write(policy_path(), "kill_switch = true\n").unwrap();
+        for bypass in [
+            "find . -maxdepth 0 '-exec' rm -rf build +",
+            "find . \"-delete\"",
+            "git diff \"--output=evil.patch\"",
+            "GIT_EXTERNAL_DIFF=touch git diff",
+            "LD_PRELOAD=/tmp/evil.so ls",
+            "git grep -O sh foo",
+            "git grep --open-files-in-pager=sh foo",
+            "rg --pre sh foo",
+            "sort -oout.txt file.txt",
+            "riff verify run",
+            "riff verify review",
+            "riff verify install-git-hook",
+            "riff contract check",
+            "riff insights export --out /tmp/out.json",
+        ] {
+            let denied = handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-ks", "cwd": subdir, "tool_name": "Bash", "tool_input": { "command": bypass } }),
+            )
+            .unwrap_or_else(|| panic!("kill_switch must block `{bypass}`"));
+            assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+
+        // 2. Shell-aware rules block all 6 bypass forms AND exact printed `--cwd` command
+        //    executed from `/tmp` unblocks the retried hook!
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = false
+
+[[rules]]
+id = "no-prod-delete"
+action = "deny"
+patterns = ['kubectl\s+delete\s+namespace\s+prod']
+
+[[rules]]
+id = "approve-deploy"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        for bypass in [
+            "terraform \\\n  apply",
+            "\"terraform\" apply",
+            "terraform 'apply'",
+            r"ter\raform apply",
+            "\"kubectl\" \"delete\" namespace prod",
+            "sh -c 'ter'\"raform apply\"",
+        ] {
+            let blocked = handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-bypass", "cwd": subdir, "tool_name": "Bash", "tool_input": { "command": bypass } }),
+            )
+            .unwrap_or_else(|| panic!("policy rule must block `{bypass}`"));
+            assert_eq!(blocked["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+
+        let deploy_cmd = "terraform \\\n  apply -auto-approve";
+        let esc = handle_pretooluse_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-esc", "cwd": subdir, "tool_name": "Bash", "tool_input": { "command": deploy_cmd } }),
+        )
+        .expect("deploy must require approval");
+        let reason = esc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        let approve_line = reason
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("approve: "))
+            .expect("Escalation Packet must contain `approve:` line");
+
+        // Parse the exact printed command with POSIX `sh` from `/tmp` and run `execute_approve` from `/tmp`.
+        let sh_out = Command::new("sh")
+            .current_dir("/tmp")
+            .arg("-c")
+            .arg(format!("set -- {approve_line}; printf '%s\\0' \"$@\""))
+            .output()
+            .expect("sh parse printed approve command");
+        assert!(sh_out.status.success(), "{sh_out:?}");
+        let argv: Vec<String> = sh_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect();
+        assert_eq!(argv[0], "riff");
+        assert_eq!(argv[1], "approve");
+
+        let ok_msg = crate::policy::execute_approve(&argv[2..], Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        let resolved_ws = resolve_workspace_root(&subdir);
+        let ws_hash = workspace_hash_for_cwd(&subdir);
+        assert!(
+            ok_msg.contains(&resolved_ws.display().to_string()),
+            "{ok_msg}"
+        );
+        assert!(ok_msg.contains(&ws_hash), "{ok_msg}");
+
+        // Retrying the hook (even with canonical equivalent quoting!) now succeeds and consumes approval!
+        assert!(
+            handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-esc", "cwd": subdir, "tool_name": "Bash", "tool_input": { "command": "terraform apply -auto-approve" } }),
+            )
+            .is_none(),
+            "retried hook must be unblocked after running printed `--cwd` command from /tmp"
+        );
     }
 }

@@ -3,7 +3,7 @@ name: writing-typescript
 description: Writes strict TypeScript. Use when typing JSON/API data, removing any/casts, adding unions/statuses, handling missing values or IDs, or porting JS. Not for tests, build, or lint.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-04"
+  verified-on: "2026-12-30"
 ---
 
 # Writing TypeScript
@@ -30,6 +30,10 @@ fails to compile, and check at runtime whatever the compiler cannot see.
 - [ ] **Run the type checker and the tests.** Use the project's script or
       `tsc --noEmit`. Running `.ts` files with node, tsx, esbuild or swc strips
       types without checking them, so passing tests say nothing about types.
+      When the repository uses `.riff/verify.toml`, wire `tsc --noEmit` (or the
+      project's typecheck script) as a fast static `kind = "command"` probe
+      with `tier = "fast"` and `when_changed = ["**/*.ts", "**/*.tsx",
+      "tsconfig*.json"]` so edit loops catch type regressions early.
 - [ ] **Prove a compile-time claim before making it.** If you say "this now fails
       to compile", write the wrong code (a swapped call, a new union member),
       show tsc rejecting it, then remove it.

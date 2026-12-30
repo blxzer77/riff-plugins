@@ -1,0 +1,6 @@
+{
+  "environment": "production",
+  "cluster": "prod-us-east-1",
+  "active_tenants": ["acme", "globex", "initech"],
+  "session_records": 48210
+}
