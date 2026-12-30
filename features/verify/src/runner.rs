@@ -35,7 +35,9 @@ use crate::harness::{
 };
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
-use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan_with_skipped};
+use crate::scheduler::{
+    ExecutionMode, ExecutionPlan, execute_phase1_waves, select_plan_with_options,
+};
 use crate::session_mutations::{
     read_session_telemetry_context, record_verify_outcome_in_session, resolve_telemetry_context,
 };
@@ -60,6 +62,7 @@ pub struct RunOptions {
     pub host_override: Option<String>,
     pub model_override: Option<String>,
     pub force_full: bool,
+    pub tier: Option<ProbeTier>,
     pub target_url: Option<String>,
     pub browser_mode_override: Option<riff_core::settings::BrowserMode>,
     pub cdp_url_override: Option<String>,
@@ -193,13 +196,74 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let external_target = target_url_active || !skipped_services.is_empty();
     let contacted_non_loopback_flag = AtomicBool::new(false);
 
-    let plan = select_plan_with_skipped(
+    let plan = select_plan_with_options(
         &manifest,
         &pre_snap.changed_paths,
         opts.probe_filter.as_deref(),
         opts.force_full,
+        opts.tier,
         &skipped_services,
     );
+    if opts.tier == Some(ProbeTier::Fast) && plan.selected_indices.is_empty() {
+        return Err(VerifyRunError::InvalidManifest(format!(
+            "no `tier = \"fast\"` probes are declared in `.riff/verify.toml` (all {} probe(s) have `tier = \"full\"`); run `riff verify run --tier full` or mark fast probes with `tier = \"fast\"`",
+            manifest.probes.len()
+        )));
+    }
+
+    // Native host heavy-job serialization (`$RIFF_HOME/state/heavy-job.lock`)
+    // when any selected probe is marked `heavy = true` or `RIFF_HEAVY_LOCK=1`.
+    let any_selected_heavy = plan
+        .selected_indices
+        .iter()
+        .any(|&idx| manifest.probes[idx].heavy());
+    let env_heavy_lock = std::env::var("RIFF_HEAVY_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let _heavy_lock = if any_selected_heavy || env_heavy_lock {
+        match riff_core::state::HeavyJobLock::acquire(|lock_path| {
+            eprintln!(
+                "riff verify: waiting for host heavy-job lock ({})...",
+                lock_path.display()
+            );
+        }) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                return Err(VerifyRunError::Io(format!(
+                    "cannot acquire host heavy-job lock: {e}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(min_gb) = manifest.min_free_mem_gb
+        && min_gb > 0
+    {
+        let max_wait = Duration::from_secs(30);
+        let outcome = riff_core::state::wait_for_free_memory(
+            min_gb,
+            max_wait,
+            |avail_gb, req_gb| {
+                eprintln!(
+                    "riff verify: available memory ({avail_gb} GiB) is below min_free_mem_gb ({req_gb} GiB); waiting up to {}s before launching...",
+                    max_wait.as_secs()
+                );
+            },
+        );
+        if let riff_core::state::MemoryCheckOutcome::BelowThresholdProceeded {
+            waited_ms,
+            available_gb,
+        } = outcome
+        {
+            eprintln!(
+                "riff verify: warning: proceeding with {available_gb} GiB available (< {min_gb} GiB) after {}s wait",
+                waited_ms / 1000
+            );
+        }
+    }
+
     let required_service_set: BTreeSet<&str> =
         plan.required_services.iter().map(String::as_str).collect();
 
@@ -259,20 +323,31 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                 summary: err_msg,
                 stderr_excerpt: service_logs_tail.get(&svc_name).cloned(),
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
         );
     }
 
     // Run mechanical `[route_coverage]` guard on full/audit runs (or when configured fast/always_run).
     let mut route_coverage_report = None;
+    let mut skipped_route_coverage = false;
     if opts.probe_filter.is_none()
         && let Some(ref cov_spec) = manifest.route_coverage
     {
-        let should_run_cov = opts.force_full
-            || !plan.is_incremental()
-            || cov_spec.always_run == Some(true)
-            || cov_spec.effective_tier() == ProbeTier::Fast;
-        if should_run_cov {
+        let should_run_cov = if opts.tier == Some(ProbeTier::Fast) {
+            cov_spec.always_run == Some(true) || cov_spec.effective_tier() == ProbeTier::Fast
+        } else {
+            opts.force_full
+                || opts.tier == Some(ProbeTier::Full)
+                || !plan.is_incremental()
+                || cov_spec.always_run == Some(true)
+                || cov_spec.effective_tier() == ProbeTier::Fast
+        };
+        if !should_run_cov {
+            skipped_route_coverage = true;
+        } else {
             let cov_start = Instant::now();
             let cov_pre_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
             let mut cov_secrets = Vec::new();
@@ -319,6 +394,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                             ),
                             stderr_excerpt: None,
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         });
                     } else {
                         let missing = cov_rep.uncovered_routes.join(", ");
@@ -344,6 +422,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                             ),
                             stderr_excerpt: Some(detail),
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         });
                     }
                     route_coverage_report = Some(cov_rep);
@@ -361,6 +442,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                         summary: e.clone(),
                         stderr_excerpt: Some(e),
                         artifacts: Vec::new(),
+                        remediation: None,
+                        max_duration_ms: None,
+                        latency_budget_exceeded: false,
                     });
                 }
             }
@@ -415,11 +499,16 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // Compute post-run workspace snapshot (after services stop & flush, ignoring .riff/tmp and .riff/evidence).
     let post_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
 
-    let any_failed = probe_receipts.iter().any(|p| !p.passed && !p.blocked);
-    let any_blocked = probe_receipts.iter().any(|p| p.blocked);
-    let all_probes_passed = !probe_receipts.is_empty() && !any_failed && !any_blocked;
+    let any_failed = probe_receipts
+        .iter()
+        .any(|p| !p.skipped && !p.passed && !p.blocked);
+    let any_blocked = probe_receipts.iter().any(|p| !p.skipped && p.blocked);
+    let any_executed = probe_receipts.iter().any(|p| !p.skipped);
+    let all_probes_passed = any_executed && !any_failed && !any_blocked;
 
+    let is_tier_fast = opts.tier == Some(ProbeTier::Fast);
     let is_full_suite = opts.probe_filter.is_none();
+    let is_delivery_run = is_full_suite && !is_tier_fast && !external_target;
 
     // Draft receipt used for contract evaluation so criteria -> probe checks can inspect this run's probes.
     // Precedence: FAIL beats BLOCKED (a real test/probe failure must never be masked as BLOCKED).
@@ -435,7 +524,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         harness_sha256,
         contract_sha256: None,
         risk_tier,
-        verdict: if any_failed || probe_receipts.is_empty() {
+        verdict: if any_failed || !any_executed {
             Verdict::Fail
         } else if any_blocked {
             Verdict::Blocked
@@ -444,7 +533,8 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         } else {
             Verdict::Fail
         },
-        incremental: plan.is_incremental(),
+        incremental: plan.is_incremental() || skipped_route_coverage || is_tier_fast,
+        tier: opts.tier,
         external_target,
         target_url_hint,
         skipped_services: skipped_services.iter().cloned().collect(),
@@ -509,12 +599,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     );
 
     // Persist receipt:
-    // - Partial `--probe` runs AND external-target runs (`--target-url`,
-    //   `RIFF_TARGET_URL`, or skipped local services) write ONLY under
-    //   `runs/<run_id>/receipt.json` so neither a single-probe rerun nor an
-    //   audit against an already-running server can overwrite `latest.json` or
-    //   clear local workspace delivery gates.
-    if is_full_suite && !external_target {
+    // - Partial `--probe` runs, explicit `--tier fast` inner-loop runs, AND
+    //   external-target runs (`--target-url`, `RIFF_TARGET_URL`, or skipped
+    //   local services) write ONLY under `runs/<run_id>/receipt.json` so none
+    //   of them can overwrite `latest.json` or clear local delivery gates.
+    if is_delivery_run {
         write_receipt(&workspace_root, &receipt)
             .map_err(|e| VerifyRunError::Io(format!("cannot write receipt: {e}")))?;
         if receipt.verdict == Verdict::Pass {
@@ -558,6 +647,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         tags.push("incremental:true".into());
         tags.push(format!("skipped:{}", receipt.skipped_count()));
     }
+    if let Some(tier) = receipt.tier {
+        tags.push(format!("tier:{}", tier.as_str()));
+    }
     if !receipt.weakening_findings.is_empty() {
         tags.push("test_weakening".into());
     }
@@ -570,7 +662,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let failed_items: Vec<String> = receipt
         .probes
         .iter()
-        .filter(|p| !p.passed)
+        .filter(|p| !p.skipped && !p.passed)
         .map(|p| p.id.clone())
         .collect();
 
@@ -680,8 +772,11 @@ fn execute_plan(
         execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx)
     });
 
-    // Record skipped unaffected probes at their exact manifest positions.
+    // Record skipped probes at their exact manifest positions.
+    // Probes skipped by explicit `--tier fast` are recorded with `passed = false`
+    // so they can never satisfy required contract criteria.
     if !plan.skipped.is_empty() {
+        let skipped_counts_as_passed = plan.mode != ExecutionMode::TierFast;
         let id_to_idx: BTreeMap<&str, usize> = manifest
             .probes
             .iter()
@@ -696,7 +791,7 @@ fn execute_plan(
                         ProbeReceipt {
                             id: skipped.id.clone(),
                             kind: skipped.kind.clone(),
-                            passed: true,
+                            passed: skipped_counts_as_passed,
                             blocked: false,
                             skipped: true,
                             skip_reason: Some(skipped.reason.clone()),
@@ -704,6 +799,9 @@ fn execute_plan(
                             summary: format!("skipped: {}", skipped.reason),
                             stderr_excerpt: None,
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         },
                         None,
                     ),
@@ -960,9 +1058,24 @@ const RISK_OPTIONS: [(&str, &str); 4] = [
     ),
 ];
 
+fn is_emrank_cooling_down_on_disk() -> bool {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct PersistedHealthSlice {
+        services: Vec<riff_core::service_health::PersistedService>,
+    }
+    let path = riff_core::state::state_dir().join("health.json");
+    let health: PersistedHealthSlice = riff_core::state::peek_json(&path);
+    let now = unix_now();
+    health
+        .services
+        .iter()
+        .any(|s| s.kind == "emrank" && s.down_until.is_some_and(|u| u > now))
+}
+
 fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
     let deterministic = classify_risk_tier_deterministic(changed_paths);
-    if changed_paths.is_empty() {
+    if changed_paths.is_empty() || is_emrank_cooling_down_on_disk() {
         return deterministic;
     }
     let Some(cfg) = riff_core::runtime::config() else {
@@ -982,7 +1095,11 @@ fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
         "tier",
         SafeAnswer::Choice(RISK_OPTIONS.iter().map(|(id, _)| id.to_string()).collect()),
     );
-    let state = json!({ "changedPaths": changed_paths });
+    let sample_paths: &[String] = &changed_paths[..changed_paths.len().min(200)];
+    let state = json!({
+        "changedPaths": sample_paths,
+        "totalChangedPaths": changed_paths.len(),
+    });
     let abort = AbortController::default();
     let outcome = riff_core::runtime::block_on(async move {
         provider
@@ -1511,5 +1628,269 @@ probes = ["unit-tests"]
         let e3 = events.last().expect("event 3");
         assert!(e3.tags.iter().any(|t| t == "contract_violation"));
         assert!(e3.tags.iter().any(|t| t == "criteria_unmet"));
+    }
+
+    #[test]
+    fn tier_fast_runs_only_fast_probes_errors_when_none_exist_and_heavy_lock_serializes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-tier-heavy");
+        let ws = scratch_dir("runner-tier-heavy-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        // 1. Mixed fast + full(heavy) manifest: --tier fast skips full probe & skips heavy lock!
+        let mixed = r#"
+version = 1
+
+[[probes]]
+id = "fast-check"
+kind = "command"
+cmd = "echo fast-ok"
+tier = "fast"
+
+[[probes]]
+id = "heavy-full"
+kind = "command"
+cmd = "echo heavy-ok"
+tier = "full"
+heavy = true
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), mixed).unwrap();
+        trust_verify_toml(&ws, mixed.as_bytes()).unwrap();
+
+        // Hold heavy-job.lock externally: --tier fast MUST NOT block because heavy probe is skipped!
+        let held = riff_core::state::HeavyJobLock::acquire(|_| {}).unwrap();
+        let fast_rec = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fast_rec.verdict, Verdict::Pass);
+        assert_eq!(fast_rec.tier, Some(ProbeTier::Fast));
+        assert!(fast_rec.incremental);
+        assert!(!fast_rec.probes[0].skipped);
+        assert!(fast_rec.probes[1].skipped);
+        assert!(
+            !fast_rec.probes[1].passed,
+            "skipped full probe under --tier fast must not be marked passed=true"
+        );
+        assert!(!fast_rec.probe_passed("heavy-full"));
+        assert!(
+            !crate::evidence::latest_receipt_path(&ws).exists(),
+            "--tier fast must not write .riff/evidence/latest.json delivery receipt"
+        );
+        drop(held);
+
+        // --tier full acquires heavy-job.lock, writes latest.json, and executes both probes.
+        let full_rec = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full_rec.verdict, Verdict::Pass);
+        assert_eq!(full_rec.tier, Some(ProbeTier::Full));
+        assert!(!full_rec.incremental);
+        assert!(full_rec.probes.iter().all(|p| !p.skipped && p.passed));
+        assert!(crate::evidence::latest_receipt_path(&ws).is_file());
+        assert!(riff_core::state::heavy_job_lock_path().exists());
+
+        // Subsequent --tier fast must NOT overwrite the existing full delivery receipt in latest.json.
+        let fast_rec2 = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(fast_rec2.run_id, full_rec.run_id);
+        let latest = crate::evidence::read_latest_receipt(&ws).expect("full receipt preserved");
+        assert_eq!(latest.run_id, full_rec.run_id);
+        assert_eq!(latest.tier, Some(ProbeTier::Full));
+
+        // 2. Manifest with ONLY `tier = "full"` probes informs user cleanly on `--tier fast`.
+        let only_full = r#"
+version = 1
+
+[[probes]]
+id = "e2e"
+kind = "command"
+cmd = "true"
+tier = "full"
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), only_full).unwrap();
+        trust_verify_toml(&ws, only_full.as_bytes()).unwrap();
+        let err = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no `tier = \"fast\"` probes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn tier_fast_never_satisfies_full_contract_criteria_or_skips_always_run_route_coverage() {
+        use crate::gate::{GateStage, evaluate_gate};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-tier-fast-contract-cov");
+        let ws = scratch_dir("runner-tier-fast-contract-cov-ws");
+        init_git_repo(&ws);
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "ok\n").unwrap();
+
+        // Astra scenario: only fast probe + `[route_coverage]` (default tier = full) + contract requiring both.
+        let verify_default_cov = r#"
+version = 1
+
+[route_coverage]
+discovery_cmd = "printf '/home\n'"
+ignore_routes = ["/home"]
+
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "echo fast-ok"
+tier = "fast"
+
+[[probes]]
+id = "full-e2e"
+kind = "command"
+cmd = "echo full-ok"
+tier = "full"
+"#;
+        let contract = r#"
+version = 1
+goal = "Full e2e and route coverage must pass"
+
+[[criteria]]
+id = "C1"
+requirement = "Full e2e and route coverage pass"
+probes = ["fast-unit", "full-e2e", "route_coverage"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_default_cov).unwrap();
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, verify_default_cov.as_bytes()).unwrap();
+        lock_contract_toml(&ws, contract.as_bytes()).unwrap();
+
+        // 1. `--tier fast` skips `full-e2e` and `route_coverage`, marks `incremental = true`,
+        //    fails contract criteria (unmet_criteria), and does NOT write `latest.json`.
+        let fast_rec = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fast_rec.tier, Some(ProbeTier::Fast));
+        assert!(fast_rec.incremental);
+        assert_eq!(fast_rec.verdict, Verdict::Fail);
+        assert!(!fast_rec.probe_passed("full-e2e"));
+        assert!(!fast_rec.probe_passed("route_coverage"));
+        assert!(
+            fast_rec
+                .unmet_criteria
+                .iter()
+                .any(|u| u.contains("full-e2e")),
+            "{:?}",
+            fast_rec.unmet_criteria
+        );
+        assert!(
+            fast_rec
+                .unmet_criteria
+                .iter()
+                .any(|u| u.contains("route_coverage")),
+            "{:?}",
+            fast_rec.unmet_criteria
+        );
+        assert!(!crate::evidence::latest_receipt_path(&ws).exists());
+        assert!(evaluate_gate(&ws, GateStage::Ci, Some("s-fast-ci"), false).is_blocking());
+        assert!(evaluate_gate(&ws, GateStage::Stop, Some("s-fast-stop"), false).is_blocking());
+
+        // 2. Carbon scenario: manifest with ONLY fast probes + default-full `[route_coverage]`
+        //    still marks `incremental = true` via `skipped_route_coverage` and never satisfies `gate --stage ci`.
+        let verify_only_fast_plus_cov = r#"
+version = 1
+
+[route_coverage]
+discovery_cmd = "printf '/home\n'"
+ignore_routes = ["/home"]
+
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "echo fast-ok"
+tier = "fast"
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_only_fast_plus_cov).unwrap();
+        trust_verify_toml(&ws, verify_only_fast_plus_cov.as_bytes()).unwrap();
+        let fast_cov_skip = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(fast_cov_skip.incremental);
+        assert!(
+            !fast_cov_skip.probe_passed("route_coverage")
+                && !fast_cov_skip
+                    .probes
+                    .iter()
+                    .any(|p| p.id == "route_coverage"),
+            "{:#?}",
+            fast_cov_skip.probes
+        );
+        assert!(!crate::evidence::latest_receipt_path(&ws).exists());
+        assert!(evaluate_gate(&ws, GateStage::Ci, Some("s-carbon-ci"), false).is_blocking());
+
+        // 3. `[route_coverage]` with `always_run = true` MUST run even under `--tier fast`!
+        let verify_always_cov = r#"
+version = 1
+
+[route_coverage]
+discovery_cmd = "printf '/home\n'"
+ignore_routes = ["/home"]
+always_run = true
+
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "echo fast-ok"
+tier = "fast"
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_always_cov).unwrap();
+        trust_verify_toml(&ws, verify_always_cov.as_bytes()).unwrap();
+        let fast_always = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            fast_always
+                .probes
+                .iter()
+                .any(|p| p.id == "route_coverage" && !p.skipped && p.passed),
+            "route_coverage with always_run=true must run under --tier fast: {:#?}",
+            fast_always.probes
+        );
     }
 }

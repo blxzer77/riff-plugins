@@ -3,6 +3,7 @@
 //! closed-set Decision Provider.
 
 pub mod decision;
+pub mod git_guard;
 pub mod home;
 pub mod net;
 pub mod runtime;

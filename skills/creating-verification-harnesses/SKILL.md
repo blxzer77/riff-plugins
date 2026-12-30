@@ -1,6 +1,6 @@
 ---
 name: creating-verification-harnesses
-description: Builds a project-local skill to launch and verify apps end to end. Use when a repo lacks scripted verification or a verify skill/runbook broke/drifted. Not for unit tests or CI.
+description: Creates and maintains .riff/verify.toml verification harnesses (or scripted fallbacks). Use when a repo lacks runnable E2E verification or a harness drifted. Not for unit tests or CI.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-30"
@@ -8,113 +8,86 @@ metadata:
 
 # Creating verification harnesses
 
-"Verify it in the app" is only a step an agent can take if the project tells it
-how: start the app, know it is ready, use it the way a user does, keep proof, and
-stop what it started. Write that once, as a project-local skill, and every later
-change can be verified the same way. Write it for an agent that has never seen the
-app and reads it mid-task.
+Give the repository one deterministic, repeatable way to boot on throwaway data,
+exercise real user entry points, capture surviving evidence, and clean up only
+what it started. Prefer `.riff/verify.toml` over prose runbooks so verification
+is machine-enforced without cluttering product repositories.
 
-## Build one
+## Core invariants
 
-- [ ] **Interview the repository, not the user.** From the code, find: what users
-      touch (web UI, API, CLI, desktop, library); how it starts locally (the
-      project's own dev command, ports, environment, seed data, auth); how an agent
-      can drive it (existing end-to-end tests first, then HTTP, a browser driver, a
-      terminal session); what evidence it can capture (responses, output and exit
-      codes, screenshots, stored state, logs); and whether two instances can run at
-      once. Ask only what the code cannot answer.
-- [ ] **Never drive real data.** Point every run at a throwaway data directory,
-      database, file or account, and a port nobody else uses. If the app cannot be
-      isolated, say so in the skill and refuse to drive a shared instance.
-- [ ] **Write the skill** where the project's agents load skills (for example
-      `.agents/skills/verify-<app>/SKILL.md`), with frontmatter naming the app and
-      when to use it, and these sections, using real commands from this repository
-      (read `references/harness-patterns.md` when the app runs a background server
-      or uses auth/seeded state; read `references/web-browser-harnesses.md` when
-      the app has a browser UI; skip both for a simple short-lived CLI):
-  - **Launch:** the exact command, and how to tell it is ready to use, not merely
-    running. For a short-lived CLI there is nothing to launch: build or install once
-    and give each check its own isolated state.
-  - **Doctor:** one read-only check that this instance is the right one: up, the
-    expected version, the throwaway data, started by this run. Run it before
-    driving and after anything surprising.
-  - **Drive:** recipes per feature, through the paths users take, with stable
-    handles (routes, command names, accessible labels), each with the observable
-    result that proves it.
-  - **Evidence:** what to capture (the action and the resulting state, side effects
-    such as stored values) and where it goes. When a safe mode such as `--dry-run`
-    is used, record what it actually skipped.
-  - **Cleanup:** stop only what this run started, by recorded PID or container id,
-    never by process name. Cleanup keeps the evidence.
-  - **Helpers:** any script the skill ships is executable and its invocation is in
-    the skill body.
-- [ ] **Pair with a machine-runnable manifest when `riff` is available.** If `riff` is
-      on `PATH`, also write `.riff/verify.toml` declaring ephemeral loopback ports
-      (`auto_port_var`), isolated `${RIFF_VERIFY_SCRATCH}` data paths, service readiness
-      URLs, and deterministic probes (`command`, `http`, `sqlite`, `file`,
-      `restart_service`, `browser_dom`, `browser_sweep`, `browser_flow`, `tla`) plus
-      `[[browser_profiles]]` and `[route_coverage]` for browser UIs so delivery gates
-      can verify changes unattended; when `riff` is absent, keep the skill's shell
-      helpers self-contained.
-- [ ] **Map the features.** One short file per user-facing feature (start with the
-      top three to five): what it does, every way a user reaches it, how to drive
-      it, and the traps. If a precondition is missing, the recipe reports it; it is
-      not weakened to pass.
-- [ ] **Prove the skill before handing it over.** Follow it exactly once: launch,
-      doctor, drive one feature, capture evidence, clean up, then confirm the
-      evidence still exists and nothing is left running. A skill nobody ran is a
-      draft. If you proved it somewhere other than the real target (a container for
-      a VM), list what that stand-in did that the target will not.
+- **`.riff/verify.toml` first when `riff` is available.** Author `.riff/verify.toml`
+  directly (start from `riff verify init` or write the manifest from observed
+  project commands). Do **not** create `.agents/skills/verify-*`, `AGENTS.md`
+  wrapper runbooks, or per-feature Markdown doc files when `riff` is available.
+  Fall back to a minimal scripted verification doc/helper only when `riff` is
+  unavailable.
+- **Inspect the repository before authoring.** Derive real build/start commands,
+  ports, env vars, seed/auth setup, and user-facing entry points (CLI, HTTP, DB,
+  browser UI) directly from the code; ask only what the code cannot answer.
+- **Isolate data and ports non-destructively.** Point every service and probe at
+  throwaway data (`${RIFF_VERIFY_SCRATCH}` or temp dirs) and ephemeral loopback
+  ports (`auto_port_var`). Never drive real data, shared databases, or kill
+  pre-existing interactive dev servers on fixed ports.
+- **Configure incremental scheduling, tiers, and host safety.**
+  - Scope probes and services with `when_changed` globs, `depends_on`,
+    `uses_services`, and `max_parallel_probes`.
+  - For suites exceeding ~90 seconds, split `tier = "fast"` (smoke/targeted
+    checks for edit loops) from `tier = "full"` (complete pre-merge/release
+    coverage).
+  - Mark CPU/RAM-intensive build, compile, or browser probes with `heavy = true`
+    and set top-level `min_free_mem_gb` where host memory pressure matters so
+    concurrent runs serialize safely.
+  - For browser UIs, read `references/web-browser-harnesses.md` and use
+    `browser_dom`, `browser_sweep`, `browser_flow`, `[[browser_profiles]]`,
+    `[route_coverage]`, and `skip_if_env_set = "RIFF_TARGET_URL"`.
+- **Trust and `.gitignore` hygiene.**
+  - Keep `.riff/verify.toml` tracked, and ensure `.gitignore` ignores ephemeral
+    runtime state: `.riff/evidence/`, `.riff/task-contract.toml`, and
+    `.riff/decisions.tsv`.
+  - Run `riff verify trust` after creating or intentionally updating
+    `.riff/verify.toml` so `riff verify run` executes without `ModifiedHarness`
+    errors.
+- **Prove live once before handing over.** Run `riff verify run` (or the fallback
+  script end-to-end) on throwaway data and confirm: real entry points ran,
+  evidence survived cleanup, real data stayed untouched, and zero child processes
+  were left behind. A harness nobody ran is a draft.
 
-## Keep one current
+## Maintaining a broken or drifted harness
 
-When a verify skill fails, or the app changed since it was written:
-
-- [ ] Run it live as written, from Launch to Cleanup, on throwaway data.
-- [ ] For each failure, decide which it is: **drift** (the app changed on purpose;
-      fix the skill or its feature map), **harness gap** (working behavior the
-      recipe cannot drive; fix the recipe), or **product bug** (the app is broken;
-      report it, do not paper over it in the docs). Read
-      `references/harness-patterns.md` when failures mix drift, tooling gaps, and
-      suspected product bugs.
-- [ ] Edit only the skill's own folder. Never change product code to match the
-      skill.
-- [ ] Rerun every corrected step live before calling it fixed, then clean up.
-
-## Report
-
-```text
-Skill: <path>, sections written or changed
-Proved: <launch, doctor, feature driven, evidence path> -> <what each showed>
-Isolation: <throwaway data and port used; real data untouched>
-Drift / gaps / bugs: <each, with the fix or the report>
-Not covered: <features, platforms or real targets not exercised>
-```
+1. Run the existing harness live as written on throwaway data first.
+2. Classify each failure:
+   - **Drift** (app behavior changed intentionally): update the harness manifest
+     or script, re-trust (`riff verify trust`), and rerun live.
+   - **Harness gap** (app works, probe/readiness/isolation is defective): fix the
+     harness, re-trust, and rerun live.
+   - **Product bug** (app violates its contract or regressed): keep the failing
+     assertion and evidence intact—never weaken probes or edit product code to
+     turn a harness audit green.
+3. Read `references/harness-patterns.md` when maintaining background services,
+   auth/seeded state, non-`riff` scripted fallbacks, or mixed drift vs. bugs.
 
 ## Gotchas
 
-- The README's default command is often the one that touches real data (`./data`,
-  the team's database). Read the defaults before the first launch.
-- A health endpoint that answers is not proof the instance is yours: check the
-  version and the data location it reports.
-- Killing by process name stops other people's servers and agents. Record the PID.
-- Recipes that drive internal setters or test-only endpoints prove the internals,
-  not what users get.
-- `export VAR=...` does not survive across fresh shell invocations, and
-  `cmd | tee ...` hides non-zero exit codes unless `pipefail` is set. Persist run
-  state in a file or helper script and capture output without masking failures.
-- For a browser UI, `curl` HTTP 200 on an SPA route only proves the HTML shell
-  served—client-side crashes, blank renders, broken role redirects, and unpersisted
-  mutations only surface when a real browser renders the page and checks
-  console/network errors and state after reload.
+- README default commands often write to `./data` or a shared dev database; verify
+  defaults before the first launch.
+- `when_changed` is the valid `.riff/verify.toml` glob key (`ServiceSpec` rejects
+  unknown fields).
+- A `/health` 200 does not prove the instance is yours; confirm version and
+  throwaway data path or bind an isolated ephemeral port (`auto_port_var`).
+- For SPAs, `curl` HTTP 200 proves only that the HTML shell served—drive a real
+  browser to catch console/page errors, failed fetches, blank canvases, and
+  reload persistence failures.
+- In non-`riff` scripted fallbacks, kill only recorded child PIDs (never by
+  process name), persist run state across shells in a temp env file, and avoid
+  `cmd | tee` masking non-zero exits without `pipefail`.
 
 ## References
 
-- `references/harness-patterns.md` — read when the app runs a background server,
-  uses auth or seeded state, or when maintaining a verify skill with mixed drift
-  and suspected product bugs; skip for a simple short-lived CLI.
-- `references/web-browser-harnesses.md` — read only when the app has a browser UI
-  (SPA, multi-role web app, or canvas/WebGL pages); skip for pure CLIs, libraries,
-  or headless APIs.
+- `references/harness-patterns.md` — read for background services, auth/seeded
+  state, fast/full tier splitting, non-`riff` scripted fallbacks, or mixed
+  drift/bug triage; skip for simple short-lived CLIs.
+- `references/web-browser-harnesses.md` — read only for browser UIs (SPAs,
+  multi-role web apps, or canvas/WebGL pages); skip for CLIs, libraries, or APIs.
 - `references/sources.md` — the guidance this skill follows.
-- `assets/agents-snippet.md` — copy into the project's agent instruction file so agents use the verify skill.
+- `assets/agents-snippet.md` — always-on verification harness snippet for project
+  agent instruction files.

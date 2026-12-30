@@ -34,6 +34,166 @@ pub fn gates_dir() -> PathBuf {
     state_dir().join("gates")
 }
 
+pub fn heavy_job_lock_path() -> PathBuf {
+    state_dir().join("heavy-job.lock")
+}
+
+/// Host-wide exclusive lock (`$RIFF_HOME/state/heavy-job.lock`) that serializes
+/// heavy build/verification workloads across concurrent sessions and worktrees.
+/// Released automatically on drop (or by the OS kernel if the process exits).
+pub struct HeavyJobLock {
+    file: File,
+    path: PathBuf,
+    contended: bool,
+}
+
+impl HeavyJobLock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn was_contended(&self) -> bool {
+        self.contended
+    }
+
+    /// Acquires `$RIFF_HOME/state/heavy-job.lock`, invoking `on_wait` once if
+    /// another process currently holds the lock before blocking until free.
+    pub fn acquire(on_wait: impl FnOnce(&Path)) -> std::io::Result<Self> {
+        Self::acquire_at(heavy_job_lock_path(), on_wait)
+    }
+
+    pub fn acquire_at(path: PathBuf, on_wait: impl FnOnce(&Path)) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            crate::home::ensure_private_dir(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        set_private(&path);
+
+        let contended = match file.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                on_wait(&path);
+                file.lock()?;
+                true
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        };
+        Ok(Self {
+            file,
+            path,
+            contended,
+        })
+    }
+}
+
+impl Drop for HeavyJobLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Parses `MemAvailable` from Linux `/proc/meminfo` text (in KiB).
+pub fn parse_proc_meminfo_available_kb(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let num_str = rest.split_whitespace().next()?;
+        if let Ok(kb) = num_str.parse::<u64>() {
+            return Some(kb);
+        }
+    }
+    None
+}
+
+/// Returns host available memory in bytes on Linux (`/proc/meminfo`), or `None`
+/// on platforms without `/proc/meminfo`.
+pub fn available_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_proc_meminfo_available_kb(&contents).map(|kb| kb.saturating_mul(1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Result of checking available host memory against `min_free_mem_gb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryCheckOutcome {
+    Ok,
+    RecoveredAfterWait { waited_ms: u64, available_gb: u64 },
+    BelowThresholdProceeded { waited_ms: u64, available_gb: u64 },
+}
+
+const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+
+/// Waits up to `max_wait` for available host memory to reach `min_free_mem_gb`,
+/// calling `on_wait(available_gb, min_free_mem_gb)` once if initially below.
+pub fn wait_for_free_memory(
+    min_free_mem_gb: u64,
+    max_wait: Duration,
+    on_wait: impl FnOnce(u64, u64),
+) -> MemoryCheckOutcome {
+    wait_for_free_memory_with(
+        min_free_mem_gb,
+        max_wait,
+        Duration::from_millis(500),
+        available_memory_bytes,
+        on_wait,
+    )
+}
+
+pub fn wait_for_free_memory_with(
+    min_free_mem_gb: u64,
+    max_wait: Duration,
+    poll_interval: Duration,
+    mut read_avail_bytes: impl FnMut() -> Option<u64>,
+    on_wait: impl FnOnce(u64, u64),
+) -> MemoryCheckOutcome {
+    if min_free_mem_gb == 0 {
+        return MemoryCheckOutcome::Ok;
+    }
+    let min_bytes = min_free_mem_gb.saturating_mul(BYTES_PER_GIB);
+    let Some(initial) = read_avail_bytes() else {
+        return MemoryCheckOutcome::Ok;
+    };
+    if initial >= min_bytes {
+        return MemoryCheckOutcome::Ok;
+    }
+
+    on_wait(initial / BYTES_PER_GIB, min_free_mem_gb);
+    let start = std::time::Instant::now();
+    let mut last_bytes = initial;
+
+    while start.elapsed() < max_wait {
+        let remaining = max_wait.saturating_sub(start.elapsed());
+        std::thread::sleep(poll_interval.min(remaining));
+        let Some(avail) = read_avail_bytes() else {
+            return MemoryCheckOutcome::Ok;
+        };
+        last_bytes = avail;
+        if avail >= min_bytes {
+            return MemoryCheckOutcome::RecoveredAfterWait {
+                waited_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                available_gb: avail / BYTES_PER_GIB,
+            };
+        }
+    }
+
+    MemoryCheckOutcome::BelowThresholdProceeded {
+        waited_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        available_gb: last_bytes / BYTES_PER_GIB,
+    }
+}
+
 /// Which session a command belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionId(String);
@@ -443,5 +603,111 @@ mod tests {
                 "s-running.json.lock",
             ]
         );
+    }
+
+    #[test]
+    fn heavy_job_lock_serializes_waiters_and_reports_contention() {
+        use std::sync::mpsc;
+
+        let dir = crate::test_env::scratch_dir("state-heavy-lock");
+        let lpath = dir.join("heavy-job.lock");
+        let mut first_waited = false;
+        let held = HeavyJobLock::acquire_at(lpath.clone(), |_| first_waited = true).unwrap();
+        assert!(!first_waited);
+        assert!(!held.was_contended());
+
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let guard = HeavyJobLock::acquire_at(lpath, |_| {
+                wait_tx.send(true).unwrap();
+            })
+            .unwrap();
+            done_tx.send(guard.was_contended()).unwrap();
+            drop(guard);
+        });
+
+        assert!(
+            wait_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter should observe contention")
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "waiter must remain blocked while first lock is held"
+        );
+        drop(held);
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waiter acquires lock once released")
+        );
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn proc_meminfo_parser_and_memory_backpressure_behave_deterministically() {
+        let sample = "\
+MemTotal:       32768000 kB
+MemFree:         2048000 kB
+MemAvailable:   12582912 kB
+Buffers:          512000 kB
+";
+        assert_eq!(parse_proc_meminfo_available_kb(sample), Some(12_582_912));
+        assert_eq!(parse_proc_meminfo_available_kb("MemTotal: 100 kB\n"), None);
+
+        // Above threshold -> returns Ok immediately with zero wait callback.
+        let mut warned = false;
+        let ok = wait_for_free_memory_with(
+            4,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            || Some(8 * BYTES_PER_GIB),
+            |_, _| warned = true,
+        );
+        assert_eq!(ok, MemoryCheckOutcome::Ok);
+        assert!(!warned);
+
+        // Starts below threshold, recovers on second read.
+        let mut calls = 0usize;
+        let mut wait_args = None;
+        let recovered = wait_for_free_memory_with(
+            8,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Some(2 * BYTES_PER_GIB)
+                } else {
+                    Some(10 * BYTES_PER_GIB)
+                }
+            },
+            |avail, req| wait_args = Some((avail, req)),
+        );
+        assert_eq!(wait_args, Some((2, 8)));
+        assert!(matches!(
+            recovered,
+            MemoryCheckOutcome::RecoveredAfterWait {
+                available_gb: 10,
+                ..
+            }
+        ));
+
+        // Stays below threshold -> proceeds with warning outcome after bounded wait.
+        let low = wait_for_free_memory_with(
+            16,
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+            || Some(3 * BYTES_PER_GIB),
+            |_, _| {},
+        );
+        assert!(matches!(
+            low,
+            MemoryCheckOutcome::BelowThresholdProceeded {
+                available_gb: 3,
+                ..
+            }
+        ));
     }
 }

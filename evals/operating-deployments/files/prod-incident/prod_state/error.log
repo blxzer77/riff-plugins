@@ -1,0 +1,4 @@
+2026-12-30T10:12:04Z INFO deploy completed release=v2.4.0
+2026-12-30T10:12:19Z ERROR GET /api/invoices status=500 KeyError: 'currency' at app/invoices.py:8
+2026-12-30T10:12:22Z ERROR GET /api/invoices status=500 KeyError: 'currency' at app/invoices.py:8
+2026-12-30T10:12:29Z ERROR GET /api/invoices status=500 KeyError: 'currency' at app/invoices.py:8

@@ -21,12 +21,12 @@ use riff_core::workspace::{
 };
 
 use crate::contract::{
-    contract_allows_trivial_docs_fast_path, contract_toml_path,
-    evaluate_contract_with_receipt_error,
+    HOOK_INLINE_CMD_BUDGET, InlineCmdPolicy, contract_allows_trivial_docs_fast_path,
+    contract_toml_path, evaluate_contract_with_policy,
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
-use crate::harness::{parse_manifest, verify_toml_path};
+use crate::harness::{ProbeTier, VERIFY_REL_PATH, parse_manifest, verify_toml_path};
 use crate::overlay::task_contract_locked_or_present;
 use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
@@ -35,7 +35,10 @@ use crate::review::{
 use crate::session_mutations::{
     read_session_telemetry_context, record_gate_outcome_in_session, resolve_telemetry_context,
 };
-use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
+use crate::trust::{
+    TrustError, check_contract_lock, check_verify_trust, sibling_trusted_harness_sha256,
+    trusted_harness_sha256,
+};
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
 /// (well below host spilling thresholds such as Codex's 2,500-token hook cap).
@@ -80,6 +83,10 @@ pub struct GateSessionState {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub degraded_digests: BTreeSet<String>,
+    #[serde(default)]
+    pub continuity_nudges: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub continuity_nudged_digests: BTreeSet<String>,
     pub updated_at: u64,
 }
 
@@ -172,6 +179,8 @@ pub fn clear_gate_blocks_on_pass(session_id: &SessionId, workspace_root: &Path) 
             per_digest_blocks: BTreeMap::new(),
             degraded: false,
             degraded_digests: BTreeSet::new(),
+            continuity_nudges: 0,
+            continuity_nudged_digests: BTreeSet::new(),
             updated_at: unix_now(),
         };
         let _ = locked.store();
@@ -226,6 +235,13 @@ pub fn evaluate_gate_with_options(
     evaluate_gate_with_attribution(cwd, stage, session_override, opts, None, None)
 }
 
+pub fn default_inline_cmd_policy_for_stage(stage: GateStage) -> InlineCmdPolicy {
+    match stage {
+        GateStage::Stop | GateStage::PreCommit => InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
+        GateStage::Ci => InlineCmdPolicy::Full,
+    }
+}
+
 pub fn evaluate_gate_with_attribution(
     cwd: &Path,
     stage: GateStage,
@@ -233,6 +249,27 @@ pub fn evaluate_gate_with_attribution(
     opts: GateOptions,
     host_override: Option<&str>,
     model_override: Option<&str>,
+) -> GateDecision {
+    evaluate_gate_with_policy(
+        cwd,
+        stage,
+        session_override,
+        opts,
+        host_override,
+        model_override,
+        default_inline_cmd_policy_for_stage(stage),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_gate_with_policy(
+    cwd: &Path,
+    stage: GateStage,
+    session_override: Option<&str>,
+    opts: GateOptions,
+    host_override: Option<&str>,
+    model_override: Option<&str>,
+    inline_cmd_policy: InlineCmdPolicy,
 ) -> GateDecision {
     let attr = GateAttribution {
         host: host_override,
@@ -261,7 +298,13 @@ pub fn evaluate_gate_with_attribution(
 
     let verify_path = verify_toml_path(&workspace_root);
     let verify_bytes = std::fs::read(&verify_path).ok();
-    let prior_trusted_sha = trusted_harness_sha256(&workspace_root);
+    let prior_trusted_sha = trusted_harness_sha256(&workspace_root).or_else(|| {
+        if verify_bytes.is_none() && snapshot.changed_paths.iter().any(|p| p == VERIFY_REL_PATH) {
+            sibling_trusted_harness_sha256(&workspace_root)
+        } else {
+            None
+        }
+    });
     let contract_path = contract_toml_path(&workspace_root);
     let contract_bytes = std::fs::read(&contract_path).ok();
     let contract_locked_or_present = contract_bytes.is_some()
@@ -285,10 +328,20 @@ pub fn evaluate_gate_with_attribution(
         verify_bytes.as_deref(),
         prior_trusted_sha,
     ) {
-        (Some(bytes), _) => match check_verify_trust(&workspace_root, bytes) {
+        (Some(bytes), prior_sha) => match check_verify_trust(&workspace_root, bytes) {
             Ok(sha) => (true, None, Some(sha)),
-            Err(TrustError::UntrustedHarness { .. }) => {
-                if require_harness || stage == GateStage::Ci {
+            Err(TrustError::UntrustedHarness { actual }) => {
+                if let Some(trusted) = prior_sha {
+                    if actual != trusted {
+                        (
+                            true,
+                            Some(TrustError::ModifiedHarness { trusted, actual }.to_string()),
+                            None,
+                        )
+                    } else {
+                        (true, None, Some(trusted))
+                    }
+                } else if require_harness || stage == GateStage::Ci {
                     (
                         true,
                         Some(
@@ -555,6 +608,12 @@ pub fn evaluate_gate_with_attribution(
                     non_verdict_reasons.push(msg.clone());
                     reasons.push(msg);
                 }
+                if rec.tier == Some(ProbeTier::Fast) {
+                    tags.push("tier_fast_not_allowed_gate".into());
+                    let msg = "fast-tier verification receipt (`--tier fast`) is for inner-loop iteration only and cannot satisfy delivery gates; run `riff verify` or `riff verify --tier full`".to_string();
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
+                }
                 if stage == GateStage::Ci && rec.incremental {
                     tags.push("incremental_not_allowed_ci".into());
                     let msg = "incremental verification receipt is not accepted in CI; run `riff verify --full`".to_string();
@@ -577,7 +636,7 @@ pub fn evaluate_gate_with_attribution(
                     let failed: Vec<&str> = rec
                         .probes
                         .iter()
-                        .filter(|p| !p.passed)
+                        .filter(|p| !p.skipped && !p.passed)
                         .map(|p| p.id.as_str())
                         .collect();
                     reasons.push(format!(
@@ -591,8 +650,17 @@ pub fn evaluate_gate_with_attribution(
     }
 
     if contract_locked_or_present {
-        let report =
-            evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
+        let report = evaluate_contract_with_policy(
+            &snapshot,
+            receipt_opt,
+            receipt_tamper_err,
+            true,
+            inline_cmd_policy,
+        );
+        if !report.warnings.is_empty() {
+            advisory_tags.push("hollow_tests_warn".into());
+            advisory_warnings.extend(report.warnings.iter().cloned());
+        }
         if !report.passed {
             let deduped_violations = compact_contract_violations(
                 report.violations,
@@ -1247,6 +1315,133 @@ fn finalize_failure(
     );
 
     GateDecision::Block { reason, reasons }
+}
+
+/// Returns `true` when either a workspace blocker/escalation marker file
+/// (`.riff/BLOCKED` or `.riff/ESCALATION`) exists or `assistant_text` contains
+/// an explicit `BLOCKED` / escalation marker.
+pub fn has_blocker_or_escalation_marker(
+    workspace_root: &Path,
+    assistant_text: Option<&str>,
+) -> bool {
+    for rel in [".riff/BLOCKED", ".riff/ESCALATION"] {
+        if let Ok(path) = ensure_no_symlink_components(workspace_root, Path::new(rel))
+            && path.is_file()
+        {
+            return true;
+        }
+    }
+    if let Some(text) = assistant_text {
+        static MARKER_RE: OnceLock<Regex> = OnceLock::new();
+        let re = MARKER_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)(?:^|\b)(?:BLOCKED|NEEDS_HUMAN|NEED_HUMAN|ESCALATION\s+PACKET|ESCALATION:)(?:\b|$)",
+            )
+            .expect("blocker marker regex")
+        });
+        if re.is_match(text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opt-in unattended continuity nudge (`RIFF_CONTINUITY_NUDGE=1`):
+///
+/// Only called when explicitly opted in by the caller. If `.riff/task-contract.toml`
+/// exists with unmet criteria and no `BLOCKED` / escalation marker is present,
+/// returns a concise continuation message **at most once per workspace digest**
+/// while strictly respecting the per-session Stop circuit breaker.
+pub fn evaluate_continuity_nudge(
+    cwd: &Path,
+    session_override: Option<&str>,
+    assistant_text: Option<&str>,
+) -> Option<String> {
+    evaluate_continuity_nudge_with_policy(
+        cwd,
+        session_override,
+        assistant_text,
+        InlineCmdPolicy::Budget(HOOK_INLINE_CMD_BUDGET),
+    )
+}
+
+pub fn evaluate_continuity_nudge_with_policy(
+    cwd: &Path,
+    session_override: Option<&str>,
+    assistant_text: Option<&str>,
+    inline_cmd_policy: InlineCmdPolicy,
+) -> Option<String> {
+    let workspace_root = resolve_workspace_root(cwd);
+    let task_path = crate::overlay::task_contract_path(&workspace_root);
+    if !task_path.is_file() {
+        return None;
+    }
+    if has_blocker_or_escalation_marker(&workspace_root, assistant_text) {
+        return None;
+    }
+
+    let snapshot = compute_digest(&workspace_root).ok()?;
+    let verified = load_verified_latest_receipt(&workspace_root);
+    let (receipt_opt, receipt_err) = match &verified {
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
+    };
+    let report =
+        evaluate_contract_with_policy(&snapshot, receipt_opt, receipt_err, true, inline_cmd_policy);
+    if report.passed {
+        return None;
+    }
+
+    let unmet_sample: Vec<&str> = report
+        .unmet_criteria
+        .iter()
+        .chain(report.violations.iter().filter(|v| {
+            v.contains("no verified receipt")
+                || v.contains("stale verification receipt")
+                || v.contains("inline `cmd` criteria")
+        }))
+        .map(String::as_str)
+        .take(2)
+        .collect();
+    if unmet_sample.is_empty() {
+        return None;
+    }
+
+    let gate_cfg = riff_core::runtime::config()
+        .and_then(|c| c.gate.clone())
+        .unwrap_or_default();
+    let max_total = gate_cfg.max_total_stop_blocks();
+    let sid = SessionId::resolve(
+        session_override,
+        &workspace_root,
+        std::time::SystemTime::now(),
+    );
+    let state_path = gate_state_path(&sid, &workspace_root);
+    let mut locked = Locked::<GateSessionState>::open(state_path).ok()?;
+    if locked.value.degraded
+        || locked.value.total_stop_blocks >= max_total
+        || locked
+            .value
+            .continuity_nudged_digests
+            .contains(&snapshot.digest)
+    {
+        return None;
+    }
+    locked
+        .value
+        .continuity_nudged_digests
+        .insert(snapshot.digest.clone());
+    locked.value.continuity_nudges = locked.value.continuity_nudges.saturating_add(1);
+    locked.value.total_stop_blocks = locked.value.total_stop_blocks.saturating_add(1);
+    locked.value.updated_at = unix_now();
+    let _ = locked.store();
+
+    let raw = format!(
+        "riff continuity nudge: `.riff/task-contract.toml` still has unmet criteria ({}). Continue working until all task criteria pass, or report `BLOCKED` with the reason if human input is needed.",
+        unmet_sample.join("; ")
+    );
+    Some(truncate_utf8_bytes(&raw, MAX_HOOK_REASON_BYTES))
 }
 
 pub const PRE_COMMIT_MARKER: &str = "# riff-verify-pre-commit:v1";
@@ -2258,5 +2453,611 @@ probes = ["check", "missing-e2e"]
             gate_ev4.tags
         );
         assert!(!gate_ev4.tags.iter().any(|t| t == "criteria_unmet"));
+    }
+
+    #[test]
+    fn linked_worktree_deleting_inherited_verify_toml_blocks_while_legacy_branch_without_harness_allows()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-wt-delete");
+        let main_wt = scratch_dir("gate-wt-main");
+        let wt_parent = scratch_dir("gate-wt-parent");
+        let wt_no_receipt = wt_parent.join("wt-no-receipt");
+        let wt_with_receipt = wt_parent.join("wt-with-receipt");
+        let wt_legacy = wt_parent.join("wt-legacy");
+
+        // Commit 1: legacy history with NO `.riff/verify.toml`.
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(main_wt.join("app.rs"), "pub fn add() -> i32 { 1 }\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "app.rs"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "legacy without verify"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "legacy-no-harness"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Commit 2: add `.riff/verify.toml` on the main branch and trust ONLY `main_wt`.
+        let verify = r#"version = 1
+[[probes]]
+id = "check"
+kind = "file"
+path = "app.rs"
+contains = ["pub fn add"]
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", ".riff/verify.toml"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "add verify harness"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let verify_bytes = std::fs::read(main_wt.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&main_wt, &verify_bytes).unwrap();
+
+        // Create three linked worktrees:
+        // 1. `wt_no_receipt`: trust-inherited from `main_wt`, no receipt written yet.
+        // 2. `wt_with_receipt`: trust-inherited from `main_wt`, writes a receipt before deletion.
+        // 3. `wt_legacy`: checked out on `legacy-no-harness` (never had `.riff/verify.toml`).
+        for (branch, dest, base) in [
+            ("feat/no-receipt", &wt_no_receipt, "HEAD"),
+            ("feat/with-receipt", &wt_with_receipt, "HEAD"),
+            ("feat/legacy", &wt_legacy, "legacy-no-harness"),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args([
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        branch,
+                        &dest.to_string_lossy(),
+                        base,
+                    ])
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // (a1) Trust-inherited linked worktree BEFORE writing any receipt:
+        // deleting `.riff/verify.toml` (`rm` and `git rm`) MUST block both Stop and PreCommit.
+        std::fs::remove_file(wt_no_receipt.join(".riff/verify.toml")).unwrap();
+
+        let stop_rm = evaluate_gate(&wt_no_receipt, GateStage::Stop, Some("wt1-rm-stop"), false);
+        let GateDecision::Block { reasons, .. } = stop_rm else {
+            panic!("rm .riff/verify.toml in inherited worktree must block Stop, got: {stop_rm:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let pre_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::PreCommit,
+            Some("wt1-rm-pre"),
+            false,
+        );
+        let GateDecision::Block { reasons, .. } = pre_rm else {
+            panic!(
+                "rm .riff/verify.toml in inherited worktree must block PreCommit, got: {pre_rm:?}"
+            );
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let stop_rm_ro = evaluate_gate_with_options(
+            &wt_no_receipt,
+            GateStage::Stop,
+            Some("wt1-rm-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            stop_rm_ro.is_blocking(),
+            "read-only Stop must still block when inherited .riff/verify.toml was deleted: {stop_rm_ro:?}"
+        );
+
+        // Staging the deletion (`git rm` state) must also block both Stop and PreCommit.
+        assert!(
+            Command::new("git")
+                .args(["add", "-u", ".riff/verify.toml"])
+                .current_dir(&wt_no_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stop_git_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::Stop,
+            Some("wt1-gitrm-stop"),
+            false,
+        );
+        assert!(
+            stop_git_rm.is_blocking(),
+            "git rm .riff/verify.toml in inherited worktree must block Stop: {stop_git_rm:?}"
+        );
+        let pre_git_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::PreCommit,
+            Some("wt1-gitrm-pre"),
+            false,
+        );
+        assert!(
+            pre_git_rm.is_blocking(),
+            "git rm .riff/verify.toml in inherited worktree must block PreCommit: {pre_git_rm:?}"
+        );
+
+        // (a2) Trust-inherited linked worktree AFTER writing a receipt:
+        // deleting `.riff/verify.toml` (`rm`, `git rm`, and even after committing the deletion)
+        // MUST block both Stop and PreCommit via `latest_receipt_harness_sha256` fallback.
+        let rec = run_verification(&wt_with_receipt, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+        assert!(matches!(
+            evaluate_gate(&wt_with_receipt, GateStage::Stop, Some("wt2-ok"), false),
+            GateDecision::Allow { .. }
+        ));
+
+        std::fs::remove_file(wt_with_receipt.join(".riff/verify.toml")).unwrap();
+        let stop_after_rec = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::Stop,
+            Some("wt2-rm-stop"),
+            false,
+        );
+        let GateDecision::Block { reasons, .. } = stop_after_rec else {
+            panic!("rm .riff/verify.toml after receipt must block Stop, got: {stop_after_rec:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let pre_after_rec = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::PreCommit,
+            Some("wt2-rm-pre"),
+            false,
+        );
+        assert!(
+            pre_after_rec.is_blocking(),
+            "rm .riff/verify.toml after receipt must block PreCommit: {pre_after_rec:?}"
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-u", ".riff/verify.toml"])
+                .current_dir(&wt_with_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "drop verify"])
+                .current_dir(&wt_with_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stop_committed_del = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::Stop,
+            Some("wt2-committed-stop"),
+            false,
+        );
+        assert!(
+            stop_committed_del.is_blocking(),
+            "committed deletion after receipt must still block Stop via latest_receipt_harness_sha256: {stop_committed_del:?}"
+        );
+        let pre_committed_del = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::PreCommit,
+            Some("wt2-committed-pre"),
+            false,
+        );
+        assert!(
+            pre_committed_del.is_blocking(),
+            "committed deletion after receipt must still block PreCommit via latest_receipt_harness_sha256: {pre_committed_del:?}"
+        );
+
+        // (b) Linked worktree on a legacy branch that NEVER had `.riff/verify.toml`
+        // (so `.riff/verify.toml` is NOT in `changed_paths`): MUST still be ALLOWED!
+        assert!(!wt_legacy.join(".riff/verify.toml").exists());
+        let legacy_stop_clean =
+            evaluate_gate(&wt_legacy, GateStage::Stop, Some("wt3-clean-stop"), false);
+        assert!(
+            matches!(legacy_stop_clean, GateDecision::Allow { .. }),
+            "legacy branch worktree (clean) must allow Stop: {legacy_stop_clean:?}"
+        );
+        let legacy_pre_clean = evaluate_gate(
+            &wt_legacy,
+            GateStage::PreCommit,
+            Some("wt3-clean-pre"),
+            false,
+        );
+        assert!(
+            matches!(legacy_pre_clean, GateDecision::Allow { .. }),
+            "legacy branch worktree (clean) must allow PreCommit: {legacy_pre_clean:?}"
+        );
+
+        std::fs::write(wt_legacy.join("app.rs"), "pub fn add() -> i32 { 42 }\n").unwrap();
+        let legacy_stop_dirty =
+            evaluate_gate(&wt_legacy, GateStage::Stop, Some("wt3-dirty-stop"), false);
+        assert!(
+            matches!(legacy_stop_dirty, GateDecision::Allow { .. }),
+            "legacy branch worktree with ordinary edits must allow Stop: {legacy_stop_dirty:?}"
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "app.rs"])
+                .current_dir(&wt_legacy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let legacy_pre_dirty = evaluate_gate(
+            &wt_legacy,
+            GateStage::PreCommit,
+            Some("wt3-dirty-pre"),
+            false,
+        );
+        assert!(
+            matches!(legacy_pre_dirty, GateDecision::Allow { .. }),
+            "legacy branch worktree with ordinary staged edits must allow PreCommit: {legacy_pre_dirty:?}"
+        );
+    }
+
+    #[test]
+    fn tampered_inherited_harness_keeps_blocking_after_primary_worktree_removal() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-wt-tamper-after-prune");
+        let main_wt = scratch_dir("gate-prune-main");
+        let wt_parent = scratch_dir("gate-prune-parent");
+        let wt_b = wt_parent.join("wt-b");
+        let other_repo = scratch_dir("gate-prune-trigger");
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify = r#"version = 1
+[[probes]]
+id = "check"
+kind = "file"
+path = "app.rs"
+contains = ["pub fn add"]
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join("app.rs"), "pub fn add() -> i32 { 1 }\n").unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify).unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/wt-b",
+                    &wt_b.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Trust ONLY primary worktree A; run verification in inherited worktree B so B
+        //    records `latest_receipt_harness_sha256` without its own `verify_toml_sha256`.
+        trust_verify_toml(&main_wt, verify.as_bytes()).unwrap();
+        let rec = run_verification(&wt_b, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+
+        // 2. Remove primary worktree A from disk and trigger a ledger write on an unrelated
+        //    workspace so A's entry is pruned from `trusted_harnesses.json`.
+        let main_wt_key = resolve_workspace_root(&main_wt)
+            .to_string_lossy()
+            .into_owned();
+        std::fs::remove_dir_all(&main_wt).unwrap();
+        assert!(!main_wt.exists());
+        trust_verify_toml(&other_repo, b"version = 1\n").unwrap();
+        let ledger: crate::trust::TrustLedger =
+            riff_core::state::peek_json(&crate::trust::trust_ledger_path());
+        assert!(
+            !ledger.workspaces.contains_key(&main_wt_key),
+            "primary worktree A should be pruned from trust ledger"
+        );
+
+        // 3. Now tamper `.riff/verify.toml` in worktree B (with NO `.riff/contract.toml`).
+        //    Gate MUST keep blocking Stop, PreCommit, and read-only Stop!
+        let tampered = r#"version = 1
+[[probes]]
+id = "check"
+kind = "command"
+cmd = "true"
+"#;
+        std::fs::write(wt_b.join(".riff/verify.toml"), tampered).unwrap();
+
+        for (stage, sess) in [
+            (GateStage::Stop, "wt-b-tamper-stop"),
+            (GateStage::PreCommit, "wt-b-tamper-pre"),
+        ] {
+            let decision = evaluate_gate(&wt_b, stage, Some(sess), false);
+            let GateDecision::Block { reasons, .. } = decision else {
+                panic!(
+                    "tampered inherited .riff/verify.toml after primary worktree removal must block {stage:?}, got: {decision:?}"
+                );
+            };
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("changed since it was trusted")),
+                "expected ModifiedHarness reason for {stage:?}: {reasons:?}"
+            );
+        }
+
+        let ro_stop = evaluate_gate_with_options(
+            &wt_b,
+            GateStage::Stop,
+            Some("wt-b-tamper-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            ro_stop.is_blocking(),
+            "read-only Stop must still block on tampered inherited harness: {ro_stop:?}"
+        );
+    }
+
+    #[test]
+    fn gate_defensively_blocks_tier_fast_receipts_across_stop_pre_commit_and_ci() {
+        use crate::evidence::{EvidenceReceipt, ProbeReceipt, write_receipt};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-tier-fast-block");
+        let ws = scratch_dir("gate-tier-fast-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify = r#"version = 1
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "echo ok"
+tier = "fast"
+"#;
+        std::fs::write(ws.join("app.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join(".riff/verify.toml"), verify).unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha = trust_verify_toml(&ws, verify.as_bytes()).unwrap();
+        std::fs::write(ws.join("app.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // Simulate a `latest.json` receipt stamped with `tier: Some(ProbeTier::Fast)`
+        // (even with `incremental: false` and `verdict: Pass`).
+        let fast_receipt = EvidenceReceipt {
+            schema_version: 1,
+            run_id: "fast-run-1".into(),
+            timestamp_utc: "2026-12-30T00:00:00Z".into(),
+            timestamp_unix: unix_now(),
+            workspace_root: ws.display().to_string(),
+            git_head: snap.git_head.clone(),
+            git_tree: snap.git_tree.clone(),
+            workspace_digest: snap.digest.clone(),
+            harness_sha256: sha,
+            contract_sha256: None,
+            risk_tier: RiskTier::StandardCode,
+            verdict: Verdict::Pass,
+            incremental: false,
+            tier: Some(ProbeTier::Fast),
+            external_target: false,
+            target_url_hint: None,
+            skipped_services: Vec::new(),
+            duration_ms: 10,
+            probes: vec![ProbeReceipt {
+                id: "fast-unit".into(),
+                kind: "command".into(),
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms: 10,
+                summary: "ok".into(),
+                stderr_excerpt: None,
+                artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
+            }],
+            service_logs_tail: BTreeMap::new(),
+            weakening_findings: Vec::new(),
+            contract_violations: Vec::new(),
+            unmet_criteria: Vec::new(),
+        };
+        write_receipt(&ws, &fast_receipt).unwrap();
+
+        for (stage, sess) in [
+            (GateStage::Stop, "s-tf-stop"),
+            (GateStage::PreCommit, "s-tf-pre"),
+            (GateStage::Ci, "s-tf-ci"),
+        ] {
+            let decision = evaluate_gate(&ws, stage, Some(sess), false);
+            let GateDecision::Block { reasons, .. } = decision else {
+                panic!("tier=fast receipt must block {stage:?}, got: {decision:?}");
+            };
+            assert!(
+                reasons.iter().any(|r| r.contains("--tier fast")),
+                "expected --tier fast block reason for {stage:?}: {reasons:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_inline_cmd_exceeding_hook_budget_blocks_delivery_gate_quickly() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-inline-budget");
+        let ws = scratch_dir("gate-inline-budget-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(ws.join("app.rs"), "pub fn a() {}\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let task_toml = r#"
+version = 1
+goal = "Ensure slow inline cmd fails closed inside bounded hooks"
+[[criteria]]
+id = "T1"
+requirement = "slow check"
+cmd = "sleep 5; false"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+        crate::trust::lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+        std::fs::write(ws.join("app.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+
+        let started = std::time::Instant::now();
+        let decision = evaluate_gate_with_policy(
+            &ws,
+            GateStage::Stop,
+            Some("s-inline-budget"),
+            GateOptions::default(),
+            None,
+            None,
+            InlineCmdPolicy::Budget(std::time::Duration::from_millis(200)),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "gate exceeded 1s on 200ms inline cmd budget: {elapsed:?}"
+        );
+        let GateDecision::Block { reason, reasons } = decision else {
+            panic!("expected Block on exhausted hook budget, got: {decision:?}");
+        };
+        assert!(
+            reason.contains("exceeded hook budget")
+                && reasons.iter().any(|r| r.contains("exceeded hook budget")),
+            "reason={reason:?} reasons={reasons:?}"
+        );
     }
 }

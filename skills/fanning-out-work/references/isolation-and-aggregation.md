@@ -1,61 +1,63 @@
-# Isolation, pairwise checks, and aggregation for fan-out work
+# Isolation, multi-writer integration, and aggregation
 
-Read this when checking git branches, patches, or migrations for conflicts,
-running parallel builds or services that can collide on resources, or handling
-worker timeouts and dropouts. Skip it for simple read-only sweeps over
-independent folders or small scripts. Verified on 2026-12-04.
+Read this when running multi-writer parallel worktrees, checking git branches or
+patches for pairwise conflicts, bounding parallel builds/RAM, or handling worker
+timeouts and dropouts. Skip for simple read-only folder sweeps. Verified on
+2026-12-30.
 
-## Isolating branches, patches, and pairwise interactions
+## Multi-writer worktrees and Brownian-ratchet integration
 
-- **Give every writable slice its own copy or worktree.** For git branches,
-  prefer detached throwaway worktrees (`git worktree add --detach <tmp>
-  <branch>`, removed afterward with `git worktree remove <tmp>`) rather than
-  switching branches in the shared checkout. For patches or candidate
-  implementations, copy the clean base tree into a separate directory per slice.
-- **Check passing slices together, not only one by one.** Per-slice `PASS` on a
-  clean base proves only that each change works alone. After per-slice verdicts,
-  check whether passing changes conflict when combined:
-  - For git branches, run `git merge-tree --write-tree <branchA> <branchB>`
-    (Git 2.38+; performs a three-way merge without touching the index or
-    working tree and exits `1` on conflict with conflicting filenames). On Git
-    older than 2.38, check out `<branchA>` in a temporary detached worktree,
-    run `git merge --no-commit --no-ff <branchB>`, inspect conflicts, and
-    remove the temporary worktree with `git worktree remove --force <tmp>`
-    (or `git merge --abort` first).
-  - For patches or migrations, check overlapping files/lines or test combined
-    application on a throwaway copy.
-  Report every pairwise conflict explicitly alongside the per-slice table.
-- **Verify the shared tree stayed clean.** Before reporting, confirm the
-  original branch is active, no temporary worktrees or copies remain, and no
-  slice edits leaked into the shared working tree.
+- **Freeze shared interfaces first.** Before spawning concurrent writers, commit
+  or lock shared types, schemas, API signatures, and file-ownership boundaries so
+  parallel slices build against one stable contract.
+- **One worktree and disjoint contract per writer.** Give every writer its own
+  branch/worktree (`git worktree add`) and non-overlapping
+  `.riff/task-contract.toml` `allowed_globs`. For read-only branch checks, prefer
+  detached throwaway worktrees (`git worktree add --detach <tmp> <branch>`) and
+  remove them afterward (`git worktree remove <tmp>`).
+- **Check passing slices together before landing.** Per-slice `PASS` on base
+  proves only single-slice health:
+  - Run `git merge-tree --write-tree <branchA> <branchB>` (Git 2.38+; exits `1`
+    with conflicting paths without touching the working tree). On older Git,
+    test-merge in a throwaway detached worktree and delete it afterward.
+  - Watch for non-textual collisions too: duplicate migration sequence numbers,
+    ADR numbers, or port allocations across sibling worktrees.
+- **Brownian-ratchet sequential rebase + post-merge verify.** Land passing
+  worktrees one at a time onto the integration branch: merge/fast-forward slice 1,
+  verify, rebase slice 2 onto the new head, resolve any conflict cleanly, and
+  re-run full verification (`riff verify run --tier full` and
+  `riff contract check`, or the full suite) on the combined tree before marking
+  the integration done.
+- **Verifier-fix anti-silent-park handshake.** When a verifier returns `ISSUES`
+  for a slice, route the concrete failing evidence back to the owning writer;
+  require explicit acknowledgement, a committed fix, and a fresh re-verify until
+  `PASS` or explicit `BLOCKED` escalation.
+- **Leave the main checkout clean.** Remove temporary worktrees and verify
+  `git status --porcelain` shows zero leaked scratch edits.
 
-## Parallel builds, ports, and fair races
+## Host heavy-build caps, isolated resources, and fair races
 
-- **Bound concurrency to host resources.** Cap simultaneous heavy workers
-  (compilers, test suites, containers) to the host's CPU and memory budget so
-  parallel runs do not exhaust RAM or distort timings.
-- **Isolate shared runtime resources.** Give concurrent workers separate
-  temporary directories (`TMPDIR`), build/cache directories, throwaway data
-  paths, and free ephemeral loopback ports so slices never race on the same
-  socket or file.
-- **Keep races method-identical across every candidate.** Run all candidates on
-  clean copies under the same input, repetition count, and environment, and run
-  timed benchmarks sequentially rather than concurrently so candidates do not
-  contend for CPU or cache. Do not skip measuring a candidate just because it
-  looks slower or faster; report both correctness and timing (or why a
-  candidate could not be timed) for every listed entry before applying the
-  pre-declared selection rule.
+- **Serialize heavy builds and honor host RAM.** Cap simultaneous compilers,
+  heavy test suites, containers, and browser instances. In `.riff/verify.toml`,
+  tag resource-heavy probes `heavy = true` and set `min_free_mem_gb` so
+  concurrent worktrees serialize via `$RIFF_HOME/state/heavy-job.lock` instead of
+  thrashing or OOMing the host.
+- **Isolate runtime state per worker.** Give concurrent workers separate `TMPDIR`,
+  scratch data dirs, build caches (where unsafe to share), and ephemeral loopback
+  ports.
+- **Keep races method-identical.** Run every competing candidate on a clean copy
+  with identical inputs/repetitions; run timed benchmarks sequentially so
+  candidates do not contend for CPU/cache. Report every candidate's correctness
+  and timing before applying the pre-declared selection rule.
 
-## Timeouts, dropouts, and keeping BLOCKED separate
+## Chunked resumable slices, timeouts, and BLOCKED hygiene
 
-- **Put a timeout on every worker.** One hung check should time out and report
-  as `BLOCKED` / `TIMEOUT` rather than stalling the entire sweep.
-- **Retry once on incomplete output, then proceed with N-1.** If a worker drops
-  out or returns a verdict missing required evidence, retry that slice once with
-  exact inputs. On a second miss, keep the remaining results and list the slice
-  under `Gaps:` — never drop it silently or infer a pass.
-- **Never fold `BLOCKED` into `ISSUES` or `PASS`.** Keep three separate buckets
-  in both the summary counts and the per-slice table: `PASS` (checked and
-  green), `ISSUES` (checked and found concrete defects, listing every provable
-  defect, not just the first), and `BLOCKED` (could not check due to a missing
-  tool, credential, or timeout — goes in `Gaps:` with what it needs).
+- **Chunk large sweeps with resumable outputs.** Split broad audits (many repos,
+  packages, or files) into bounded chunks that persist per-slice verdict files so
+  transport drops or context limits resume from unfinished slices rather than
+  restarting from zero.
+- **Bound every worker with a timeout.** A hung worker times out as `BLOCKED` /
+  `TIMEOUT` rather than stalling the fleet.
+- **Retry once, then record a gap.** Retry a dropped or evidence-missing slice
+  once with exact inputs; on a second miss, proceed with N-1 and list it under
+  `Gaps:`. Keep `PASS`, `ISSUES`, and `BLOCKED` strictly separate.

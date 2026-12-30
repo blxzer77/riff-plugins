@@ -1,66 +1,66 @@
-# Harness patterns: services, state, auth, and failure triage
+# Harness patterns: services, scheduling, fallbacks, and failure triage
 
-Read this when building a verification skill for a background service or app
-with auth or seeded state, or when maintaining a failing verify skill that mixes
-drift with suspected product bugs. Skip it for a simple short-lived CLI.
-Verified on 2026-12-04.
+Read this when configuring background services, auth/seeded state, fast/full
+tiers, non-`riff` scripted fallbacks, or maintaining a failing harness with mixed
+drift and product bugs. Skip it for simple short-lived CLIs. Verified on 2026-12-30.
 
-## Cross-shell state and reliable commands
+## `.riff/verify.toml` scheduling, tiers, and host safety
 
-- **Persist run state in a predictable file, not shell exports.** Many agents
-  execute each command in a fresh shell session, so `export VERIFY_DIR=...` or
-  `export APP_URL=...` disappears between steps. Write the run directory, base
-  URL, PID, and throwaway credentials to a predictable gitignored state or
-  pointer file (for example `.verify-evidence/current.env` to `source` per step)
-  or wrap the lifecycle in an executable helper script under `scripts/`.
-- **Do not let pipelines hide failures.** `cmd | tee "$VERIFY_DIR/evidence/out"`
-  returns `0` even when `cmd` fails unless `pipefail` is enabled. Prefer
-  redirecting directly to a file (`cmd > "$file"`) and printing it afterward, or
-  setting `set -euo pipefail` inside a helper script.
-- **Create directories before writing.** Have Launch create both the throwaway
-  data directory and the evidence directory (`mkdir -p "$VERIFY_DIR/data"
-  "$VERIFY_DIR/evidence"`), and create any persistent evidence target folder
-  before copying files out of `$VERIFY_DIR`.
-
-## Ports, readiness, and teardown
-
-- **Allocate a free loopback port per run.** Hardcoded ports collide when two
-  runs overlap or an earlier run crashed. Pick an ephemeral free port at launch
-  and record the bound URL in the run state file.
-- **Poll readiness while checking liveness.** Poll the Doctor endpoint with a
-  bounded timeout instead of a fixed `sleep`, and check `kill -0 "$pid"` on each
-  iteration so a crashed process fails fast and prints its captured log.
-- **Stop only recorded PIDs and keep evidence.** Record every child PID or
-  container ID started by the run. In a helper script, attach cleanup to
-  `trap ... EXIT INT TERM`; in step-by-step instructions, verify the process
-  exited, copy evidence out of `$VERIFY_DIR` first, and remove `$VERIFY_DIR`
-  afterward. Keep generated evidence folders out of commits (for example via
-  `.gitignore`) unless the repository tracks them.
+- **Non-destructive ephemeral ports and scratch paths.** Declare
+  `auto_port_var = "PORT"` on managed services and point state at
+  `${RIFF_VERIFY_SCRATCH}` so `riff verify run` never collides with or kills an
+  already-running interactive dev server.
+- **Incremental triggers and dependency wiring.** Attach `when_changed` path globs
+  to services and probes, wire probe ordering with `depends_on`, and declare
+  `uses_services` so `riff verify` skips unaffected services during tight edit
+  loops. Bound concurrency with top-level `max_parallel_probes`.
+- **Split fast vs. full tiers for slow repos (>90s).** Mark fast unit/build/smoke
+  probes `tier = "fast"` (invoked via `riff verify run --tier fast`) and expensive
+  integration/browser sweeps `tier = "full"` (invoked via `riff verify run --tier full`
+  or `--full` before landing).
+- **Serialize heavy builds and check memory.** Set `heavy = true` on heavy
+  compile/test/browser probes and optional top-level `min_free_mem_gb` so parallel
+  worktrees queue cleanly through `riff`'s host heavy-job lock instead of
+  exhausting host RAM.
+- **Trust and `.gitignore`.** Track `.riff/verify.toml`; ignore `.riff/evidence/`,
+  `.riff/task-contract.toml`, and `.riff/decisions.tsv`. Run `riff verify trust`
+  after authoring or intentionally updating `.riff/verify.toml`.
 
 ## Auth, seeded data, and multi-component apps
 
-- **Use ephemeral non-default credentials.** When the app supports a token or
-  password flag, generate a per-run throwaway token instead of hardcoding a
-  shared dev/staging secret or leaving auth disabled.
+- **Use ephemeral non-default credentials.** Generate per-run throwaway tokens or
+  seeded test accounts instead of hardcoding shared dev/staging secrets or
+  disabling auth.
 - **Seed a throwaway copy, never `./data`.** Copy sample fixtures or run schema
-  setup into `$VERIFY_DIR/data`, and have Doctor check both the running version
-  and the resolved data path so the run proves it is not talking to `./data` or
-  a shared instance.
+  setup into `${RIFF_VERIFY_SCRATCH}` (or `$VERIFY_DIR/data`), and confirm the
+  running instance reports the expected version and throwaway data path.
 
-## Triaging mixed failures when maintaining a verify skill
+## Scripted fallback hygiene (only when `riff` is unavailable)
 
-Run every mapped feature live before editing anything so all failures are
-classified together:
+When `riff` is not installed, keep one minimal executable script/doc in the repo
+rather than scattering per-feature Markdown files:
 
-- **Doc drift** (endpoint, command, or version changed intentionally in product
-  code/README/tests): update the verify skill and feature map, then rerun live.
-- **Harness gap** (the app works, but the recipe has a tooling defect such as a
-  missing directory, hardcoded port, startup race, or cross-shell env loss): fix
-  the recipe or helper script, then rerun live.
-- **Product bug** (the app violates its own documented contract or regressed):
-  - **Keep the feature recipe's assertion intact** — never delete the step or
-    weaken the expected output so the verify skill appears green.
-  - **Do not edit product code** while maintaining the verify skill.
-  - **Preserve the failing evidence** (command output, HTTP response, server
-    log) after cleanup and report the product bug separately from the drift and
-    harness fixes.
+- **Persist run state in a temp file, not shell exports.** Fresh shell steps drop
+  `export VAR=...`; store run dir, base URL, PID, and temp creds in a gitignored
+  pointer file or inside one self-contained helper script.
+- **Never let pipelines hide failures.** Use `set -euo pipefail` or redirect
+  output to a file directly instead of `cmd | tee ...` without `pipefail`.
+- **Allocate free loopback ports and poll readiness with liveness checks.** Poll
+  readiness with a bounded timeout while verifying `kill -0 "$pid"` so crashes
+  fail fast and surface logs.
+- **Stop only recorded child PIDs and keep evidence.** Attach `trap ... EXIT INT TERM`
+  to terminate only spawned child PIDs/PGIDs, preserving captured evidence after
+  cleanup.
+
+## Triaging mixed failures when maintaining a harness
+
+Run every probe/recipe live before editing anything so failures are classified
+together:
+
+- **Doc/app drift** (endpoint, CLI flag, or version changed intentionally): update
+  the manifest/script, re-trust if `.riff/verify.toml` changed, and rerun live.
+- **Harness gap** (app works, probe has a startup race, port collision, or missing
+  dir): fix the harness, re-trust, and rerun live.
+- **Product bug** (app violates its contract or regressed): keep the failing
+  assertion intact, do not edit product code, preserve failing evidence/logs, and
+  report the bug separately from harness fixes.

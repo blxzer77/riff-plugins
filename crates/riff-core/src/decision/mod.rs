@@ -780,10 +780,9 @@ impl DecisionProvider {
         };
 
         // Retrieval / web / compaction points run beside the deterministic
-        // path under the 800 ms budget; everything else is background (§5.2).
-        let deadline = self
-            .settings
-            .deadline(DecisionSettings::is_critical_point(point.as_str()));
+        // path under the 800 ms budget; background points use their own
+        // decoupled deadline (`verify.risk_tier` defaults to 5,000 ms for cold CLI calls).
+        let deadline = self.settings.deadline_for_point(point.as_str());
         let outcome = backend.decide(&request, deadline, abort).await;
 
         if let Some(usage) = outcome.receipt().usage {
@@ -930,6 +929,7 @@ mod tests {
                         min_confidence: Some(min_confidence),
                         max_prob: None,
                         keep_at_least: None,
+                        timeout_ms: None,
                     },
                 )]
                 .into_iter()

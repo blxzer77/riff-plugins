@@ -1,11 +1,11 @@
 ## Verification
 
-- Before saying a change works, run it the way it really runs (the command, the
-  endpoint, the caller) and read the output. Tests and type checks are not enough.
-- Look for every place that decides the behavior (config files, env vars, duplicated
-  constants, middleware) before trusting one definition.
-- Exercise the edges the request implies, including the old behavior that must
-  remain and the failures that must not be swallowed.
-- When verifying another branch, server, or migration, check base first, run on
-  a copy of real data, and restore the branch, files, and processes you touched.
-- Report the commands and outputs that show it works, and list what was not verified.
+- Before saying a change works, run the real entry point (command, endpoint,
+  browser UI) after the final edit and read its output; tests alone are not proof.
+- When `.riff/verify.toml` exists, use `--probe <id>` / `--tier fast` for fast
+  iteration, re-trust via `riff verify trust` after authorized harness edits, and
+  run `riff verify run` FIRST then `riff contract check` SECOND after the last edit.
+- Before handing a live local/staging app to a human, verify real login, seeded
+  accounts/credits, CORS/Origin match, live calls on every external/LLM key, and
+  that dev servers remain alive after verification.
+- Report exact commands/outputs and explicitly list `Not verified` items.

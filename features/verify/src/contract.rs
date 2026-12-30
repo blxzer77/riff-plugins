@@ -2,18 +2,23 @@
 //! convergence, file-scope enforcement, anti-test-weakening, and criteria
 //! mapping to live probe receipts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use riff_core::workspace::{
     RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
-    diff_against_base, glob_matches, is_test_path, scan_diff_for_test_weakening, validate_git_ref,
+    diff_against_base, ensure_no_symlink_components, glob_matches, is_test_path,
+    scan_diff_for_hollow_tests, scan_diff_for_test_weakening_with_retired, validate_git_ref,
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
+use crate::harness::{parse_manifest, verify_toml_path};
 use crate::overlay::{TASK_CONTRACT_REL_PATH, load_effective_contract};
+use crate::probe::strip_ansi;
+use crate::process::run_command_bounded;
 
 pub use crate::overlay::clear_task_contract;
 
@@ -49,12 +54,24 @@ pub struct BoundaryRules {
     pub extra_allowed_globs: Vec<Vec<String>>,
     #[serde(default)]
     pub forbidden_globs: Vec<String>,
+    /// Human-locked waiver globs exempting deleted/retired tests from
+    /// `forbid_assertion_reduction`. Honored ONLY from a verified human-locked
+    /// baseline `.riff/contract.toml` (`riff contract lock`) and hard-rejected
+    /// in `.riff/task-contract.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_globs: Vec<String>,
     #[serde(default = "default_true")]
     pub allow_test_modifications: bool,
     #[serde(default = "default_true")]
     pub forbid_test_skips: bool,
     #[serde(default = "default_true")]
     pub forbid_assertion_reduction: bool,
+    /// When `true`, newly added hollow tests (zero assertions, presence-only
+    /// assertions alone, or tautologies) hard-block contract checks instead of
+    /// emitting non-blocking warnings. Allowed in `.riff/contract.toml` and
+    /// monotonically tightened in `.riff/task-contract.toml`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_hollow_tests: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs_fast_path: Option<bool>,
 }
@@ -93,9 +110,11 @@ impl Default for BoundaryRules {
             allowed_globs: Vec::new(),
             extra_allowed_globs: Vec::new(),
             forbidden_globs: Vec::new(),
+            retired_globs: Vec::new(),
             allow_test_modifications: true,
             forbid_test_skips: true,
             forbid_assertion_reduction: true,
+            forbid_hollow_tests: false,
             docs_fast_path: None,
         }
     }
@@ -111,8 +130,60 @@ pub struct Criterion {
     pub id: String,
     #[serde(alias = "must")]
     pub requirement: String,
-    #[serde(alias = "verified_by")]
+    #[serde(default, alias = "verified_by", skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<String>,
+    /// Optional single probe id shorthand (`probe = "unit"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    /// Optional inline shell verification command (`cmd = "..."`) allowing
+    /// standalone task/acceptance contracts in repos without `.riff/verify.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    /// Additional inline commands preserved during monotonic overlay merges.
+    #[serde(skip)]
+    pub extra_cmds: Vec<String>,
+    /// Optional timeout in seconds for inline `cmd` criteria (default 60s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Criterion {
+    /// Returns all unique probe IDs referenced by `probes` and singular `probe`.
+    pub fn all_probes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.probes {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref single) = self.probe {
+            let trimmed = single.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Returns all unique inline commands declared on this criterion (including
+    /// any merged overlay commands).
+    pub fn all_cmds(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if let Some(ref c) = self.cmd {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+        for extra in &self.extra_cmds {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
 }
 
 pub fn parse_contract(text: &str) -> Result<AcceptanceContract, String> {
@@ -134,14 +205,80 @@ pub fn parse_contract(text: &str) -> Result<AcceptanceContract, String> {
         if c.id.trim().is_empty() {
             return Err("criterion `id` cannot be empty".into());
         }
-        if c.probes.is_empty() {
+        if let Some(ref p) = c.probe
+            && p.trim().is_empty()
+        {
+            return Err(format!("criterion `{}` `probe` cannot be empty", c.id));
+        }
+        if let Some(ref cmd) = c.cmd
+            && cmd.trim().is_empty()
+        {
+            return Err(format!("criterion `{}` `cmd` cannot be empty", c.id));
+        }
+        if matches!(c.timeout_secs, Some(0)) {
+            return Err(format!("criterion `{}` `timeout_secs` must be >= 1", c.id));
+        }
+        if c.all_probes().is_empty() && c.cmd.is_none() {
             return Err(format!(
-                "criterion `{}` must reference at least one probe id in `probes`",
+                "criterion `{}` must reference at least one probe id in `probes`/`probe` or declare an inline `cmd`",
                 c.id
             ));
         }
     }
     Ok(contract)
+}
+
+/// Validates that every `probe` / `probes` ID referenced in `spec.criteria`
+/// exists in `.riff/verify.toml`. Criteria that declare only inline `cmd`
+/// require no `.riff/verify.toml`.
+pub fn validate_contract_probe_refs(
+    workspace_root: &Path,
+    spec: &ContractSpec,
+) -> Result<(), String> {
+    let mut referenced: Vec<(&str, String)> = Vec::new();
+    for c in &spec.criteria {
+        for p in c.all_probes() {
+            referenced.push((c.id.as_str(), p));
+        }
+    }
+    if referenced.is_empty() {
+        return Ok(());
+    }
+
+    let verify_path = verify_toml_path(workspace_root);
+    let raw = match std::fs::read_to_string(&verify_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (first_cid, first_probe) = &referenced[0];
+            return Err(format!(
+                "criterion `{first_cid}` references probe `{first_probe}`, but `.riff/verify.toml` does not exist; create `.riff/verify.toml` (`riff verify init`) or replace `probe`/`probes` with an inline `cmd = \"...\"` in `[[criteria]]`"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot read `.riff/verify.toml` to validate criterion probes: {e}"
+            ));
+        }
+    };
+    let manifest = parse_manifest(&raw)?;
+    let mut declared: BTreeSet<&str> = manifest.probes.iter().map(|p| p.id()).collect();
+    if manifest.route_coverage.is_some() {
+        declared.insert("route_coverage");
+    }
+    for (cid, probe_id) in referenced {
+        if !declared.contains(probe_id.as_str()) {
+            let available: Vec<&str> = declared.iter().copied().collect();
+            return Err(format!(
+                "criterion `{cid}` references unknown probe `{probe_id}` not declared in `.riff/verify.toml` (available probes: {})",
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_false(v: &bool) -> bool {
@@ -162,6 +299,30 @@ pub struct ContractCheckReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmet_criteria: Vec<String>,
     pub weakening_findings: Vec<WeakeningFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hollow_test_findings: Vec<WeakeningFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Default shared wall-clock budget for inline `[[criteria]].cmd` execution
+/// inside bounded host hooks (`PreToolUse` 10s / `Stop` 15s / Pi 15s).
+pub const HOOK_INLINE_CMD_BUDGET: Duration = Duration::from_millis(5_000);
+
+/// Execution policy for inline `[[criteria]].cmd` checks during contract evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineCmdPolicy {
+    /// Run every inline `cmd` up to its declared `timeout_secs` (default 60s,
+    /// max 600s). Used by explicit `riff contract check` (CLI/MCP), `riff verify run`,
+    /// and `GateStage::Ci`.
+    Full,
+    /// Enforce a shared wall-clock deadline across all inline `cmd` criteria.
+    /// Any criterion that exceeds the remaining budget is reaped cleanly and
+    /// recorded as unmet so delivery gates fail closed instead of timing out open.
+    Budget(Duration),
+    /// Do not execute shell commands (used by read-only `riff verify bundle`).
+    /// Inline `cmd` criteria are recorded as unchecked/deferred.
+    SkipReadOnly,
 }
 
 /// Evaluates `.riff/contract.toml` and any ephemeral `.riff/task-contract.toml`
@@ -176,7 +337,13 @@ pub fn evaluate_contract(
     receipt: Option<&EvidenceReceipt>,
     require_probe_evidence: bool,
 ) -> ContractCheckReport {
-    evaluate_contract_with_receipt_error(snapshot, receipt, None, require_probe_evidence)
+    evaluate_contract_with_policy(
+        snapshot,
+        receipt,
+        None,
+        require_probe_evidence,
+        InlineCmdPolicy::Full,
+    )
 }
 
 pub fn evaluate_contract_with_receipt_error(
@@ -184,6 +351,22 @@ pub fn evaluate_contract_with_receipt_error(
     receipt: Option<&EvidenceReceipt>,
     receipt_error: Option<&str>,
     require_probe_evidence: bool,
+) -> ContractCheckReport {
+    evaluate_contract_with_policy(
+        snapshot,
+        receipt,
+        receipt_error,
+        require_probe_evidence,
+        InlineCmdPolicy::Full,
+    )
+}
+
+pub fn evaluate_contract_with_policy(
+    snapshot: &WorkspaceSnapshot,
+    receipt: Option<&EvidenceReceipt>,
+    receipt_error: Option<&str>,
+    require_probe_evidence: bool,
+    inline_cmd_policy: InlineCmdPolicy,
 ) -> ContractCheckReport {
     let loaded = match load_effective_contract(&snapshot.root) {
         Ok(state) => state,
@@ -197,6 +380,8 @@ pub fn evaluate_contract_with_receipt_error(
                 violations: err.violations,
                 unmet_criteria: Vec::new(),
                 weakening_findings: Vec::new(),
+                hollow_test_findings: Vec::new(),
+                warnings: Vec::new(),
             };
         }
     };
@@ -211,6 +396,8 @@ pub fn evaluate_contract_with_receipt_error(
             violations: Vec::new(),
             unmet_criteria: Vec::new(),
             weakening_findings: Vec::new(),
+            hollow_test_findings: Vec::new(),
+            warnings: Vec::new(),
         };
     };
 
@@ -236,12 +423,32 @@ pub fn evaluate_contract_with_receipt_error(
                 violations: vec![format!("failed to compute diff against `{base_ref}`: {e}")],
                 unmet_criteria: Vec::new(),
                 weakening_findings: Vec::new(),
+                hollow_test_findings: Vec::new(),
+                warnings: Vec::new(),
             };
         }
     };
 
     let mut violations = Vec::new();
     let mut unmet_criteria = Vec::new();
+    let mut warnings = Vec::new();
+
+    // `retired_globs` MUST come from a human-locked baseline `.riff/contract.toml`
+    // with explicit `--approve-retirement` authorization outside an agent session.
+    // Never honor `retired_globs` from an unlocked or ordinarily-locked contract file.
+    let authorized_retired_globs: &[String] = if !contract.boundaries.retired_globs.is_empty() {
+        if loaded.baseline_human_locked && loaded.baseline_retired_globs_approved {
+            contract.boundaries.retired_globs.as_slice()
+        } else {
+            violations.push(
+                "`retired_globs` in `.riff/contract.toml` requires explicit human authorization via `riff contract lock --approve-retirement` outside an agent session"
+                    .into(),
+            );
+            &[]
+        }
+    } else {
+        &[]
+    };
 
     for rel in &changed_paths {
         // `.riff/contract.toml` itself may reside in the working tree on initial creation;
@@ -273,7 +480,7 @@ pub fn evaluate_contract_with_receipt_error(
         }
     }
 
-    let weakening = scan_diff_for_test_weakening(&diff_text);
+    let weakening = scan_diff_for_test_weakening_with_retired(&diff_text, authorized_retired_globs);
     for finding in &weakening {
         if finding.kind == "added_test_skip" && contract.boundaries.forbid_test_skips {
             violations.push(format!(
@@ -289,46 +496,104 @@ pub fn evaluate_contract_with_receipt_error(
         }
     }
 
-    if require_probe_evidence && !contract.criteria.is_empty() {
-        if let Some(err) = receipt_error {
-            violations.push(err.to_string());
+    let mut hollow_diff = diff_text;
+    append_untracked_test_diffs(&snapshot.root, &snapshot.untracked_paths, &mut hollow_diff);
+    let hollow_tests = scan_diff_for_hollow_tests(&hollow_diff);
+    for finding in &hollow_tests {
+        let msg = format!("hollow test in `{}`: {}", finding.file, finding.detail);
+        if contract.boundaries.forbid_hollow_tests {
+            violations.push(msg);
         } else {
-            match receipt {
-                None => {
-                    violations.push(
-                        "no verified receipt `.riff/evidence/latest.json` found for contract criteria; run `riff verify`"
-                            .into(),
-                    );
-                }
-                Some(rec) => {
-                    if rec.workspace_digest != snapshot.digest {
-                        violations.push(format!(
-                            "stale verification receipt: receipt digest `{}` != current workspace digest `{}`",
-                            rec.workspace_digest, snapshot.digest
-                        ));
+            warnings.push(format!("WARN: {msg}"));
+        }
+    }
+
+    if require_probe_evidence && !contract.criteria.is_empty() {
+        let has_probe_criteria = contract.criteria.iter().any(|c| !c.all_probes().is_empty());
+        let has_cmd_criteria = contract.criteria.iter().any(|c| !c.all_cmds().is_empty());
+
+        if has_probe_criteria {
+            if let Some(err) = receipt_error {
+                violations.push(err.to_string());
+            } else {
+                match receipt {
+                    None => {
+                        violations.push(
+                            "no verified receipt `.riff/evidence/latest.json` found for contract criteria; run `riff verify`"
+                                .into(),
+                        );
                     }
-                    for crit in &contract.criteria {
-                        for probe_id in &crit.probes {
-                            if !rec.probe_passed(probe_id) {
-                                unmet_criteria.push(format!(
-                                    "criterion `{}` ({}) requires passing probe `{probe_id}`",
-                                    crit.id, crit.requirement
-                                ));
+                    Some(rec) => {
+                        if rec.workspace_digest != snapshot.digest {
+                            violations.push(format!(
+                                "stale verification receipt: receipt digest `{}` != current workspace digest `{}`",
+                                rec.workspace_digest, snapshot.digest
+                            ));
+                        }
+                        for crit in &contract.criteria {
+                            for probe_id in crit.all_probes() {
+                                if !rec.probe_passed(&probe_id) {
+                                    unmet_criteria.push(format!(
+                                        "criterion `{}` ({}) requires passing probe `{probe_id}`",
+                                        crit.id, crit.requirement
+                                    ));
+                                }
+                            }
+                        }
+                        if rec.verdict != Verdict::Pass && unmet_criteria.is_empty() {
+                            let has_probe_failure = rec.probes.is_empty()
+                                || rec
+                                    .probes
+                                    .iter()
+                                    .any(|p| !p.skipped && (!p.passed || p.blocked));
+                            let msg = format!(
+                                "latest verification verdict is `{}` (must be `PASS`)",
+                                rec.verdict.as_str()
+                            );
+                            if has_probe_failure {
+                                unmet_criteria.push(msg);
+                            } else if violations.is_empty() {
+                                violations.push(msg);
                             }
                         }
                     }
-                    if rec.verdict != Verdict::Pass && unmet_criteria.is_empty() {
-                        let has_probe_failure = rec.probes.is_empty()
-                            || rec.probes.iter().any(|p| !p.passed || p.blocked);
-                        let msg = format!(
-                            "latest verification verdict is `{}` (must be `PASS`)",
-                            rec.verdict.as_str()
-                        );
-                        if has_probe_failure {
-                            unmet_criteria.push(msg);
-                        } else if violations.is_empty() {
-                            violations.push(msg);
+                }
+            }
+        }
+
+        if has_cmd_criteria {
+            match inline_cmd_policy {
+                InlineCmdPolicy::SkipReadOnly => {
+                    for crit in &contract.criteria {
+                        if !crit.all_cmds().is_empty() {
+                            unmet_criteria.push(format!(
+                                "criterion `{}` ({}) inline cmd not executed in read-only bundle; run 'riff contract check'",
+                                crit.id, crit.requirement
+                            ));
                         }
+                    }
+                }
+                InlineCmdPolicy::Full | InlineCmdPolicy::Budget(_) => {
+                    let locked_for_exec = (!loaded.baseline_present
+                        || loaded.baseline_human_locked)
+                        && (!task_overlay_present || loaded.task_locked);
+                    if !locked_for_exec {
+                        violations.push(
+                            "inline `cmd` criteria require locking the contract first (`riff contract task-lock` or `riff contract lock`)"
+                                .into(),
+                        );
+                    } else {
+                        let budget = match inline_cmd_policy {
+                            InlineCmdPolicy::Full => None,
+                            InlineCmdPolicy::Budget(limit) => Some(limit),
+                            InlineCmdPolicy::SkipReadOnly => unreachable!(),
+                        };
+                        evaluate_inline_cmd_criteria(
+                            &snapshot.root,
+                            &contract.criteria,
+                            budget,
+                            &mut unmet_criteria,
+                        );
                     }
                 }
             }
@@ -344,6 +609,162 @@ pub fn evaluate_contract_with_receipt_error(
         violations,
         unmet_criteria,
         weakening_findings: weakening,
+        hollow_test_findings: hollow_tests,
+        warnings,
+    }
+}
+
+struct TempScratchGuard(PathBuf);
+
+impl Drop for TempScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn evaluate_inline_cmd_criteria(
+    workspace_root: &Path,
+    criteria: &[Criterion],
+    budget: Option<Duration>,
+    unmet_criteria: &mut Vec<String>,
+) {
+    let deadline = budget.map(|limit| Instant::now() + limit);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "riff-contract-cmd-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if riff_core::home::ensure_private_dir(&tmp_dir).is_err() {
+        unmet_criteria.push("failed to allocate temp scratch dir for inline criterion cmd".into());
+        return;
+    }
+    let _guard = TempScratchGuard(tmp_dir.clone());
+    let envs = BTreeMap::new();
+
+    for crit in criteria {
+        let cmds = crit.all_cmds();
+        if cmds.is_empty() {
+            continue;
+        }
+        let declared_timeout = Duration::from_secs(crit.timeout_secs.unwrap_or(60).clamp(1, 600));
+        for (idx, cmd) in cmds.iter().enumerate() {
+            let (effective_timeout, budget_constrained) = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` exceeded hook budget; run 'riff contract check'",
+                            crit.id, crit.requirement
+                        ));
+                        continue;
+                    }
+                    if remaining <= declared_timeout {
+                        (remaining, true)
+                    } else {
+                        (declared_timeout, false)
+                    }
+                }
+                None => (declared_timeout, false),
+            };
+            let label = format!("crit-{}-{idx}", crit.id);
+            match run_command_bounded(
+                cmd,
+                workspace_root,
+                &envs,
+                &tmp_dir,
+                &label,
+                effective_timeout,
+            ) {
+                Ok(out) if !out.timed_out && out.exit_code == Some(0) => {}
+                Ok(out) if out.timed_out => {
+                    if budget_constrained {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` exceeded hook budget; run 'riff contract check'",
+                            crit.id, crit.requirement
+                        ));
+                    } else {
+                        unmet_criteria.push(format!(
+                            "criterion `{}` ({}) inline cmd `{cmd}` timed out after {}s",
+                            crit.id,
+                            crit.requirement,
+                            declared_timeout.as_secs()
+                        ));
+                    }
+                }
+                Ok(out) => {
+                    let code = out.exit_code.unwrap_or(-1);
+                    let raw = if !out.stderr.trim().is_empty() {
+                        &out.stderr
+                    } else {
+                        &out.stdout
+                    };
+                    let snippet: String = strip_ansi(raw)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(140)
+                        .collect();
+                    let detail = if snippet.is_empty() {
+                        format!("exit {code}")
+                    } else {
+                        format!("exit {code}: {snippet}")
+                    };
+                    unmet_criteria.push(format!(
+                        "criterion `{}` ({}) inline cmd `{cmd}` failed ({detail})",
+                        crit.id, crit.requirement
+                    ));
+                }
+                Err(e) => {
+                    unmet_criteria.push(format!(
+                        "criterion `{}` ({}) inline cmd `{cmd}` could not run: {e}",
+                        crit.id, crit.requirement
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn append_untracked_test_diffs(root: &Path, untracked_paths: &[String], diff_text: &mut String) {
+    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    let mut budget: usize = 512 * 1024;
+    for rel in untracked_paths {
+        if budget == 0 || !is_test_path(rel) {
+            continue;
+        }
+        let Ok(full) = ensure_no_symlink_components(root, Path::new(rel)) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        budget = budget.saturating_sub(text.len());
+        let line_count = text.lines().count();
+        if !diff_text.is_empty() && !diff_text.ends_with('\n') {
+            diff_text.push('\n');
+        }
+        diff_text.push_str(&format!(
+            "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+        ));
+        for line in text.lines() {
+            diff_text.push('+');
+            diff_text.push_str(line);
+            diff_text.push('\n');
+        }
     }
 }
 
@@ -489,6 +910,7 @@ mod tests {
             risk_tier: RiskTier::StandardCode,
             verdict,
             incremental: true,
+            tier: None,
             external_target: false,
             target_url_hint: None,
             skipped_services: Vec::new(),
@@ -513,6 +935,9 @@ mod tests {
             summary: "ok".into(),
             stderr_excerpt: None,
             artifacts: Vec::new(),
+            remediation: None,
+            max_duration_ms: None,
+            latency_budget_exceeded: false,
         }
     }
 
@@ -1132,6 +1557,445 @@ probes = ["unit-tests"]
                 .any(|v| v.contains("modified") || v.contains("tamper") || v.contains("locked")),
             "{:?}",
             r_tamper.violations
+        );
+    }
+
+    #[test]
+    fn retired_globs_waiver_requires_human_locked_baseline_and_hard_rejects_task_overlay() {
+        use crate::trust::{AGENT_SESSION_ENV_VARS, lock_contract_toml_with_retirement_approval};
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-retired-globs");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
+        let ws = scratch_dir("contract-retired-globs-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("tests/legacy")).unwrap();
+        std::fs::create_dir_all(ws.join("tests/core")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(
+            ws.join("tests/legacy/test_old.py"),
+            "def test_old():\n    assert 1 == 1\n    assert 2 == 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    assert 10 == 10\n    assert 20 == 20\n",
+        )
+        .unwrap();
+        let baseline_with_retired = r#"
+version = 1
+goal = "Retire legacy module"
+
+[boundaries]
+forbid_test_skips = true
+forbid_assertion_reduction = true
+retired_globs = ["tests/legacy/**"]
+"#;
+        std::fs::write(contract_toml_path(&ws), baseline_with_retired).unwrap();
+        git_commit_all(&ws, "init");
+
+        // Delete the retired legacy test file.
+        std::fs::remove_file(ws.join("tests/legacy/test_old.py")).unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // 1. Unlocked baseline `.riff/contract.toml` with `retired_globs` MUST NOT waive!
+        let r_unlocked = evaluate_contract(&snap, None, false);
+        assert!(!r_unlocked.passed);
+        assert!(
+            r_unlocked
+                .violations
+                .iter()
+                .any(|v| v.contains("--approve-retirement")),
+            "{:?}",
+            r_unlocked.violations
+        );
+        assert!(
+            r_unlocked
+                .violations
+                .iter()
+                .any(|v| v.contains("assertion reduction")),
+            "{:?}",
+            r_unlocked.violations
+        );
+
+        // 2. Ordinary `riff contract lock` (callable by agents) MUST NOT grant `retired_globs` waiver!
+        lock_contract_toml(&ws, baseline_with_retired.as_bytes()).unwrap();
+        let r_ordinary_lock = evaluate_contract(&snap, None, false);
+        assert!(!r_ordinary_lock.passed);
+        assert!(
+            r_ordinary_lock
+                .violations
+                .iter()
+                .any(|v| v.contains("--approve-retirement")),
+            "{:?}",
+            r_ordinary_lock.violations
+        );
+        assert!(
+            r_ordinary_lock
+                .violations
+                .iter()
+                .any(|v| v.contains("assertion reduction")),
+            "{:?}",
+            r_ordinary_lock.violations
+        );
+
+        // 2b. `--approve-retirement` fails closed inside an agent session.
+        {
+            let _agent = EnvVarGuard::set("CODEX_SESSION_ID", "sess-agent-1");
+            assert!(
+                lock_contract_toml_with_retirement_approval(&ws, baseline_with_retired.as_bytes())
+                    .is_err()
+            );
+        }
+
+        // 2c. Explicit human-only `--approve-retirement` outside any agent session DOES exempt deleted `tests/legacy/**`!
+        lock_contract_toml_with_retirement_approval(&ws, baseline_with_retired.as_bytes()).unwrap();
+        let r_locked = evaluate_contract(&snap, None, false);
+        assert!(r_locked.passed, "{:?}", r_locked.violations);
+        assert!(r_locked.weakening_findings.is_empty());
+
+        // 2d. Editing a still-existing retired file to remove assertions (NOT deleting it) MUST remain flagged!
+        std::fs::write(
+            ws.join("tests/legacy/test_old.py"),
+            "def test_old():\n    pass\n",
+        )
+        .unwrap();
+        let snap_existing_retired = compute_digest(&ws).unwrap();
+        let r_existing_retired = evaluate_contract(&snap_existing_retired, None, false);
+        assert!(!r_existing_retired.passed);
+        assert!(
+            r_existing_retired.violations.iter().any(
+                |v| v.contains("tests/legacy/test_old.py") && v.contains("assertion reduction")
+            ),
+            "{:?}",
+            r_existing_retired.violations
+        );
+        std::fs::remove_file(ws.join("tests/legacy/test_old.py")).unwrap();
+
+        // 3. Non-retired test file (`tests/core/test_keep.py`) STILL enforces `forbid_assertion_reduction`!
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    pass\n",
+        )
+        .unwrap();
+        let snap_core_drop = compute_digest(&ws).unwrap();
+        let r_core_drop = evaluate_contract(&snap_core_drop, None, false);
+        assert!(!r_core_drop.passed);
+        assert!(
+            r_core_drop
+                .violations
+                .iter()
+                .any(|v| v.contains("tests/core/test_keep.py") && v.contains("assertion reduction")),
+            "{:?}",
+            r_core_drop.violations
+        );
+
+        // Restore `tests/core/test_keep.py`.
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    assert 10 == 10\n    assert 20 == 20\n",
+        )
+        .unwrap();
+
+        // 4. Agent attempting to self-waive via `.riff/task-contract.toml` is HARD-REJECTED!
+        let bad_task = r#"
+version = 1
+goal = "Agent tries to self-waive tests"
+
+[boundaries]
+retired_globs = ["tests/core/**"]
+"#;
+        std::fs::write(task_contract_path(&ws), bad_task).unwrap();
+        let snap_task = compute_digest(&ws).unwrap();
+        let r_task = evaluate_contract(&snap_task, None, false);
+        assert!(!r_task.passed);
+        assert!(
+            r_task
+                .violations
+                .iter()
+                .any(|v| v.contains("retired_globs") && v.contains("task-contract.toml")),
+            "{:?}",
+            r_task.violations
+        );
+    }
+
+    #[test]
+    fn tier_fast_skipped_full_probe_never_satisfies_contract_criteria() {
+        use crate::harness::ProbeTier;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-tier-fast-skip");
+        let ws = scratch_dir("contract-tier-fast-skip-ws");
+        init_git_repo(&ws);
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "v1\n").unwrap();
+        let contract = r#"
+version = 1
+goal = "Require full e2e and route coverage"
+
+[[criteria]]
+id = "C1"
+requirement = "Full e2e and route coverage must pass"
+probes = ["fast-unit", "full-e2e", "route_coverage"]
+"#;
+        std::fs::write(contract_toml_path(&ws), contract).unwrap();
+        git_commit_all(&ws, "init");
+        lock_contract_toml(&ws, contract.as_bytes()).unwrap();
+
+        let snap = compute_digest(&ws).unwrap();
+        let mut fast_rec = make_receipt(
+            &snap.digest,
+            Verdict::Pass,
+            vec![
+                probe("fast-unit", true, false, false),
+                probe("full-e2e", false, false, true),
+                probe("route_coverage", false, false, true),
+            ],
+        );
+        fast_rec.tier = Some(ProbeTier::Fast);
+        fast_rec.incremental = true;
+
+        let report = evaluate_contract(&snap, Some(&fast_rec), true);
+        assert!(!report.passed);
+        assert!(
+            report.unmet_criteria.iter().any(|m| m.contains("full-e2e")),
+            "{:?}",
+            report.unmet_criteria
+        );
+        assert!(
+            report
+                .unmet_criteria
+                .iter()
+                .any(|m| m.contains("route_coverage")),
+            "{:?}",
+            report.unmet_criteria
+        );
+    }
+
+    #[test]
+    fn hollow_tests_warn_by_default_and_block_when_forbid_hollow_tests_enabled_including_overlay() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-hollow-tests");
+        let ws = scratch_dir("contract-hollow-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(
+            contract_toml_path(&ws),
+            "version = 1\ngoal = \"Default warn on hollow tests\"\n",
+        )
+        .unwrap();
+        git_commit_all(&ws, "init");
+
+        // Add a brand-new untracked test file containing a tautology & presence-only test.
+        std::fs::write(
+            ws.join("tests/test_hollow.py"),
+            "def test_taut():\n    assert True\n\ndef test_presence():\n    x = 1\n    assert x is not None\n",
+        )
+        .unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // 1. Default (`forbid_hollow_tests = false`): PASS with non-blocking warnings.
+        let r_warn = evaluate_contract(&snap, None, false);
+        assert!(r_warn.passed, "{:?}", r_warn.violations);
+        assert_eq!(
+            r_warn.hollow_test_findings.len(),
+            2,
+            "{:?}",
+            r_warn.hollow_test_findings
+        );
+        assert_eq!(r_warn.warnings.len(), 2, "{:?}", r_warn.warnings);
+        assert!(r_warn.warnings[0].starts_with("WARN: hollow test"));
+
+        // 2. Monotonic tightening via `.riff/task-contract.toml` (`forbid_hollow_tests = true`): BLOCKS!
+        let strict_task = r#"
+version = 1
+goal = "Block hollow tests for this task"
+[boundaries]
+forbid_hollow_tests = true
+"#;
+        std::fs::write(task_contract_path(&ws), strict_task).unwrap();
+        lock_task_contract(&ws, strict_task.as_bytes()).unwrap();
+        let r_block = evaluate_contract(&snap, None, false);
+        assert!(!r_block.passed);
+        assert!(r_block.warnings.is_empty());
+        assert_eq!(r_block.violations.len(), 2, "{:?}", r_block.violations);
+    }
+
+    #[test]
+    fn standalone_task_contract_inline_cmd_and_probe_ref_validation_work_without_verify_toml() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-inline-cmd");
+        let ws = scratch_dir("contract-inline-cmd-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("ok.txt"), "hello\n").unwrap();
+        git_commit_all(&ws, "init");
+
+        // 1. Probe reference without `.riff/verify.toml` fails validation clearly.
+        let probe_only = parse_contract(
+            r#"
+version = 1
+goal = "Needs probe"
+[[criteria]]
+id = "T1"
+requirement = "Unit probe"
+probe = "unit"
+"#,
+        )
+        .unwrap();
+        let err = validate_contract_probe_refs(&ws, &probe_only).unwrap_err();
+        assert!(
+            err.contains(".riff/verify.toml") && err.contains("cmd"),
+            "{err}"
+        );
+
+        // 2. Inline `cmd` criterion passes probe-ref validation without `.riff/verify.toml`!
+        let inline_toml = r#"
+version = 1
+goal = "Verify standalone without verify.toml"
+[[criteria]]
+id = "T1"
+requirement = "ok.txt exists"
+cmd = "test -f ok.txt"
+"#;
+        let inline_spec = parse_contract(inline_toml).unwrap();
+        assert!(validate_contract_probe_refs(&ws, &inline_spec).is_ok());
+
+        std::fs::write(task_contract_path(&ws), inline_toml).unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // Unlocked inline `cmd` must not execute automatically.
+        let r_unlocked = evaluate_contract(&snap, None, true);
+        assert!(!r_unlocked.passed);
+        assert!(
+            r_unlocked
+                .violations
+                .iter()
+                .any(|v| v.contains("task-lock") || v.contains("contract lock")),
+            "{:?}",
+            r_unlocked.violations
+        );
+
+        // Once locked, inline `cmd` executes and passes without any `.riff/verify.toml` receipt!
+        lock_task_contract(&ws, inline_toml.as_bytes()).unwrap();
+        let r_pass = evaluate_contract(&snap, None, true);
+        assert!(
+            r_pass.passed,
+            "violations={:?} unmet={:?}",
+            r_pass.violations, r_pass.unmet_criteria
+        );
+
+        // Failing inline `cmd` surfaces cleanly in `unmet_criteria`.
+        let failing_toml = r#"
+version = 1
+goal = "Verify failing cmd"
+[[criteria]]
+id = "T1"
+requirement = "missing file check"
+cmd = "echo 'missing artifact' >&2; exit 1"
+"#;
+        std::fs::write(task_contract_path(&ws), failing_toml).unwrap();
+        lock_task_contract(&ws, failing_toml.as_bytes()).unwrap();
+        let r_fail = evaluate_contract(&snap, None, true);
+        assert!(!r_fail.passed);
+        assert!(r_fail.violations.is_empty(), "{:?}", r_fail.violations);
+        assert!(
+            r_fail
+                .unmet_criteria
+                .iter()
+                .any(|m| m.contains("T1") && m.contains("missing artifact")),
+            "{:?}",
+            r_fail.unmet_criteria
+        );
+    }
+
+    #[test]
+    fn inline_cmd_budget_reaps_slow_commands_and_fails_closed_within_subsecond() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-inline-budget");
+        let ws = scratch_dir("contract-inline-budget-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "hello\n").unwrap();
+        git_commit_all(&ws, "init");
+
+        let slow_toml = r#"
+version = 1
+goal = "Slow inline criteria must not time out hook open"
+[[criteria]]
+id = "T1"
+requirement = "slow first command"
+cmd = "sleep 5; false"
+[[criteria]]
+id = "T2"
+requirement = "never spawned after shared budget expires"
+cmd = "touch should-not-run.txt"
+"#;
+        std::fs::write(task_contract_path(&ws), slow_toml).unwrap();
+        lock_task_contract(&ws, slow_toml.as_bytes()).unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        let started = Instant::now();
+        let report = evaluate_contract_with_policy(
+            &snap,
+            None,
+            None,
+            true,
+            InlineCmdPolicy::Budget(Duration::from_millis(200)),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded inline cmd took too long: {elapsed:?}"
+        );
+        assert!(!report.passed);
+        assert!(
+            !ws.join("should-not-run.txt").exists(),
+            "second criterion must not execute after shared hook budget expires"
+        );
+        assert_eq!(
+            report.unmet_criteria.len(),
+            2,
+            "{:?}",
+            report.unmet_criteria
+        );
+        assert!(
+            report
+                .unmet_criteria
+                .iter()
+                .all(|m| m.contains("exceeded hook budget") && m.contains("riff contract check")),
+            "{:?}",
+            report.unmet_criteria
+        );
+
+        // SkipReadOnly never executes inline commands and records deferred status.
+        let skipped =
+            evaluate_contract_with_policy(&snap, None, None, true, InlineCmdPolicy::SkipReadOnly);
+        assert!(!skipped.passed);
+        assert!(!ws.join("should-not-run.txt").exists());
+        assert_eq!(
+            skipped.unmet_criteria.len(),
+            2,
+            "{:?}",
+            skipped.unmet_criteria
+        );
+        assert!(
+            skipped
+                .unmet_criteria
+                .iter()
+                .all(|m| m.contains("inline cmd not executed in read-only bundle")),
+            "{:?}",
+            skipped.unmet_criteria
         );
     }
 }

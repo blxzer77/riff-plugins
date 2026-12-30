@@ -33,8 +33,9 @@ pub const KNOWN_RIFF_SKILLS: &[&str] = &[
     "explaining-codebases",
     "fanning-out-work",
     "framing-acceptance-contracts",
+    "landing-changes",
     "measuring-performance",
-    "reframing-problems",
+    "operating-deployments",
     "reviewing-code",
     "reviewing-designs",
     "searching-the-web",
@@ -132,6 +133,35 @@ pub struct HostModelInsights {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReviewInsights {
+    pub review_runs: usize,
+    pub review_passed: usize,
+    pub review_warned: usize,
+    pub review_failed: usize,
+    pub findings_open: usize,
+    pub findings_resolved: usize,
+    pub findings_dismissed: usize,
+    pub findings_wontfix: usize,
+    /// `resolved / (resolved + open + dismissed)` when findings ledger data exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_rate: Option<f64>,
+    /// `review_passed / review_runs` when review runs exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_rate: Option<f64>,
+}
+
+impl ReviewInsights {
+    pub fn is_empty(&self) -> bool {
+        self.review_runs == 0
+            && self.findings_open == 0
+            && self.findings_resolved == 0
+            && self.findings_dismissed == 0
+            && self.findings_wontfix == 0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsightsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +188,8 @@ pub struct InsightsReport {
     pub contract_passed: usize,
     #[serde(default)]
     pub contract_failed: usize,
+    #[serde(default, skip_serializing_if = "ReviewInsights::is_empty")]
+    pub review: ReviewInsights,
     #[serde(default)]
     pub skill_read_events: usize,
     #[serde(default)]
@@ -313,6 +345,7 @@ impl ProjectAccumulator {
                 }
             }
             EventKind::ContractCheck
+            | EventKind::ReviewRun
             | EventKind::DoctorRun
             | EventKind::SkillRead
             | EventKind::Unknown => {}
@@ -553,7 +586,87 @@ fn aggregate_events(
     let mut turn_verify_attempts_sum = 0usize;
     let mut saw_turn_summary = false;
 
-    for ev in events {
+    // Pre-index `VerifyRun` events sharing `(machine_id, workspace_hash, turn_id)`
+    // with `TurnSummary` events so historical / Antigravity turns where
+    // `TurnSummary.metrics.verify_runs == 0` backfill `first_pass_verify` from the
+    // earliest linked `VerifyRun` outcome (without double-counting across turns).
+    #[derive(Clone, Debug)]
+    struct LinkedVerifyInfo {
+        run_count: usize,
+        fail_count: usize,
+        earliest_ts: u64,
+        earliest_idx: usize,
+        earliest_passed: bool,
+    }
+    type TurnLinkKey = (Option<String>, String, String);
+    let mut turn_summary_indices_by_key: BTreeMap<TurnLinkKey, Vec<usize>> = BTreeMap::new();
+    let mut verify_indices_by_key: BTreeMap<TurnLinkKey, Vec<usize>> = BTreeMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        let Some(turn_id) = ev
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let key = (
+            ev.machine_id.clone(),
+            ev.workspace_hash.clone(),
+            turn_id.to_string(),
+        );
+        match ev.kind {
+            EventKind::TurnSummary => turn_summary_indices_by_key
+                .entry(key)
+                .or_default()
+                .push(idx),
+            EventKind::VerifyRun => verify_indices_by_key.entry(key).or_default().push(idx),
+            _ => {}
+        }
+    }
+    let mut linked_verify_for_turn_idx: BTreeMap<usize, LinkedVerifyInfo> = BTreeMap::new();
+    for (key, verify_indices) in verify_indices_by_key {
+        let Some(ts_indices) = turn_summary_indices_by_key.get(&key) else {
+            continue;
+        };
+        let mut sorted_ts = ts_indices.clone();
+        if sorted_ts.len() > 1 {
+            sorted_ts.sort_by_key(|&i| (events[i].timestamp_unix, i));
+        }
+        for vi in verify_indices {
+            let v_ev = &events[vi];
+            let target_ti = sorted_ts
+                .iter()
+                .copied()
+                .find(|&ti| (events[ti].timestamp_unix, ti) >= (v_ev.timestamp_unix, vi));
+            let Some(ti) = target_ti else {
+                continue;
+            };
+            let passed = v_ev.verdict == "PASS";
+            linked_verify_for_turn_idx
+                .entry(ti)
+                .and_modify(|info| {
+                    info.run_count += 1;
+                    if !passed {
+                        info.fail_count += 1;
+                    }
+                    if (v_ev.timestamp_unix, vi) < (info.earliest_ts, info.earliest_idx) {
+                        info.earliest_ts = v_ev.timestamp_unix;
+                        info.earliest_idx = vi;
+                        info.earliest_passed = passed;
+                    }
+                })
+                .or_insert(LinkedVerifyInfo {
+                    run_count: 1,
+                    fail_count: usize::from(!passed),
+                    earliest_ts: v_ev.timestamp_unix,
+                    earliest_idx: vi,
+                    earliest_passed: passed,
+                });
+        }
+    }
+
+    for (ev_idx, ev) in events.iter().enumerate() {
         let is_cb_repeat = ev.tags.iter().any(|t| t == "circuit_breaker_repeat");
         per_project
             .entry(ev.workspace_hash.clone())
@@ -669,6 +782,20 @@ fn aggregate_events(
                     report.contract_failed += 1;
                 }
             }
+            EventKind::ReviewRun => {
+                report.review.review_runs += 1;
+                match ev.verdict.as_str() {
+                    "PASS" => report.review.review_passed += 1,
+                    "WARN" => report.review.review_warned += 1,
+                    _ => report.review.review_failed += 1,
+                }
+                if let Some(ref rm) = ev.review_metrics {
+                    report.review.findings_open += rm.open_findings as usize;
+                    report.review.findings_resolved += rm.resolved_findings as usize;
+                    report.review.findings_dismissed += rm.dismissed_findings as usize;
+                    report.review.findings_wontfix += rm.wontfix_findings as usize;
+                }
+            }
             EventKind::SkillRead => {
                 report.skill_read_events += 1;
                 let is_ref = ev.tags.iter().any(|t| t.starts_with("ref:"));
@@ -690,10 +817,19 @@ fn aggregate_events(
                 if mutated {
                     report.turn_health.mutated_turns += 1;
                 }
-                let verify_runs = metrics.map_or(0, |m| m.verify_runs as usize);
-                let verify_fails = metrics.map_or(0, |m| m.verify_fails as usize);
+                let mut verify_runs = metrics.map_or(0, |m| m.verify_runs as usize);
+                let mut verify_fails = metrics.map_or(0, |m| m.verify_fails as usize);
                 let gate_blocks = metrics.map_or(0, |m| m.gate_blocks as usize);
-                let first_pass = metrics.and_then(|m| m.first_pass_verify);
+                let mut first_pass = metrics.and_then(|m| m.first_pass_verify);
+                if verify_runs == 0
+                    && let Some(linked) = linked_verify_for_turn_idx.get(&ev_idx)
+                {
+                    verify_runs = linked.run_count;
+                    verify_fails = verify_fails.max(linked.fail_count);
+                    if first_pass.is_none() {
+                        first_pass = Some(linked.earliest_passed);
+                    }
+                }
                 let ref_reads = metrics.map_or(0, |m| m.ref_reads as usize);
                 report.turn_health.total_ref_reads += ref_reads;
 
@@ -808,6 +944,20 @@ fn aggregate_events(
         ));
         report.turn_health.avg_verify_attempts_per_turn = Some(round2(
             turn_verify_attempts_sum as f64 / report.turn_health.turns_with_verify as f64,
+        ));
+    }
+
+    if report.review.review_runs > 0 {
+        report.review.pass_rate = Some(round2(
+            report.review.review_passed as f64 / report.review.review_runs as f64,
+        ));
+    }
+    let review_denom = report.review.findings_resolved
+        + report.review.findings_open
+        + report.review.findings_dismissed;
+    if review_denom > 0 {
+        report.review.resolution_rate = Some(round2(
+            report.review.findings_resolved as f64 / review_denom as f64,
         ));
     }
 
@@ -1048,6 +1198,33 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
             "- Contract checks: **{}** (PASS: {}, FAIL: {})\n",
             report.contract_checks, report.contract_passed, report.contract_failed
         ));
+    }
+    if !report.review.is_empty() {
+        let rev = &report.review;
+        let pass_pct = rev
+            .pass_rate
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "-".into());
+        if let Some(res_rate) = rev.resolution_rate {
+            out.push_str(&format!(
+                "- Independent reviews: **{}** (PASS: {}, WARN: {}, FAIL: {}, pass rate: {}; review resolution rate: **{:.0}%** — {} resolved, {} open, {} dismissed, {} wontfix)\n",
+                rev.review_runs,
+                rev.review_passed,
+                rev.review_warned,
+                rev.review_failed,
+                pass_pct,
+                res_rate * 100.0,
+                rev.findings_resolved,
+                rev.findings_open,
+                rev.findings_dismissed,
+                rev.findings_wontfix
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Independent reviews: **{}** (PASS: {}, WARN: {}, FAIL: {}, approval/pass rate: **{}**)\n",
+                rev.review_runs, rev.review_passed, rev.review_warned, rev.review_failed, pass_pct
+            ));
+        }
     }
 
     if report.turn_health.tracked_turns > 0 {
@@ -1922,5 +2099,296 @@ mod tests {
         let md = render_insights_markdown(&r_mixed);
         assert!(md.contains("- `criteria_unmet`: 4"), "{md}");
         assert!(md.contains("- `contract_violation`: 2"), "{md}");
+    }
+
+    #[test]
+    fn turn_summary_with_zero_verify_runs_backfills_first_pass_from_linked_verify_run_events() {
+        use riff_core::telemetry::TurnMetrics;
+
+        // Turn 1 (Antigravity historical): TurnSummary recorded verify_runs=0, first_pass=None,
+        // while a linked VerifyRun sharing turn_id="ag-t1" PASSED on the first attempt.
+        let mut vr1 = sample_event(
+            1_800_000_010,
+            EventKind::VerifyRun,
+            "ws-ag",
+            Some("demo"),
+            "PASS",
+            Some(120),
+        );
+        vr1.host = Some("antigravity".into());
+        vr1.model = Some("gemini-4-neon".into());
+        vr1.turn_id = Some("ag-t1".into());
+
+        let mut ts1 = sample_event(
+            1_800_000_020,
+            EventKind::TurnSummary,
+            "ws-ag",
+            Some("demo"),
+            "NO_VERIFY",
+            Some(5_000),
+        );
+        ts1.host = Some("antigravity".into());
+        ts1.model = Some("gemini-4-neon".into());
+        ts1.turn_id = Some("ag-t1".into());
+        ts1.skills = vec!["verifying-changes".into()];
+        ts1.metrics = Some(TurnMetrics {
+            mutated_workspace: true,
+            verify_runs: 0,
+            verify_fails: 0,
+            first_pass_verify: None,
+            ..Default::default()
+        });
+
+        // Turn 2: earliest linked VerifyRun FAILED, second PASSED -> first_pass_verify must be false!
+        let mut vr2_fail = sample_event(
+            1_800_000_100,
+            EventKind::VerifyRun,
+            "ws-ag",
+            Some("demo"),
+            "FAIL",
+            Some(80),
+        );
+        vr2_fail.host = Some("antigravity".into());
+        vr2_fail.model = Some("gemini-4-neon".into());
+        vr2_fail.turn_id = Some("ag-t2".into());
+
+        let mut vr2_pass = sample_event(
+            1_800_000_110,
+            EventKind::VerifyRun,
+            "ws-ag",
+            Some("demo"),
+            "PASS",
+            Some(90),
+        );
+        vr2_pass.host = Some("antigravity".into());
+        vr2_pass.model = Some("gemini-4-neon".into());
+        vr2_pass.turn_id = Some("ag-t2".into());
+
+        let mut ts2 = sample_event(
+            1_800_000_120,
+            EventKind::TurnSummary,
+            "ws-ag",
+            Some("demo"),
+            "NO_VERIFY",
+            Some(7_000),
+        );
+        ts2.host = Some("antigravity".into());
+        ts2.model = Some("gemini-4-neon".into());
+        ts2.turn_id = Some("ag-t2".into());
+        ts2.skills = vec!["verifying-changes".into()];
+        ts2.metrics = Some(TurnMetrics {
+            mutated_workspace: true,
+            verify_runs: 0,
+            verify_fails: 0,
+            first_pass_verify: None,
+            ..Default::default()
+        });
+
+        // Turn 3: already recorded verify_runs=1, first_pass=Some(true) -> must NOT be double-counted.
+        let mut vr3 = sample_event(
+            1_800_000_200,
+            EventKind::VerifyRun,
+            "ws-ag",
+            Some("demo"),
+            "PASS",
+            Some(50),
+        );
+        vr3.host = Some("antigravity".into());
+        vr3.model = Some("gemini-4-neon".into());
+        vr3.turn_id = Some("ag-t3".into());
+
+        let mut ts3 = sample_event(
+            1_800_000_210,
+            EventKind::TurnSummary,
+            "ws-ag",
+            Some("demo"),
+            "PASS",
+            Some(3_000),
+        );
+        ts3.host = Some("antigravity".into());
+        ts3.model = Some("gemini-4-neon".into());
+        ts3.turn_id = Some("ag-t3".into());
+        ts3.metrics = Some(TurnMetrics {
+            mutated_workspace: true,
+            verify_runs: 1,
+            verify_fails: 0,
+            first_pass_verify: Some(true),
+            ..Default::default()
+        });
+
+        let events = vec![vr1, ts1, vr2_pass, vr2_fail, ts2, vr3, ts3];
+        let report = aggregate_events(&events, None, None, &BTreeMap::new(), None);
+
+        assert_eq!(report.turn_health.tracked_turns, 3);
+        assert_eq!(report.turn_health.turns_with_verify, 3);
+        assert_eq!(report.turn_health.first_pass_verify_turns, 2);
+        assert_eq!(report.turn_health.first_pass_verify_rate, Some(0.67));
+
+        let sk = report
+            .skill_usage
+            .iter()
+            .find(|s| s.skill == "verifying-changes")
+            .expect("skill row");
+        assert_eq!(sk.verify_turns, 2);
+        assert_eq!(sk.first_pass_verify_turns, 1);
+
+        let hm = report
+            .by_host_model
+            .iter()
+            .find(|h| h.host == "antigravity" && h.model == "gemini-4-neon")
+            .expect("host/model row");
+        assert_eq!(hm.tracked_turns, 3);
+        assert_eq!(hm.verify_runs, 4);
+        assert_eq!(hm.first_pass_verify_turns, 2);
+    }
+
+    #[test]
+    fn shared_turn_id_partitions_by_timestamp_and_same_second_sequence_without_grace_bleed() {
+        use riff_core::telemetry::TurnMetrics;
+
+        // Antigravity reuses `conversationId` as `turn_id` across consecutive turns.
+        // Turn 1 settles at t=1000 (no verify); Turn 2 runs VerifyRun FAIL at t=1002
+        // (within the old 5s grace window!) and settles at t=1004;
+        // Turn 3 and Turn 4 occur in the EXACT same second t=1010:
+        //   vr3 (PASS, idx=4) -> ts3 (idx=5) -> vr4 (FAIL, idx=6) -> ts4 (idx=7).
+        let mk_vr = |ts: u64, verdict: &str| {
+            let mut ev = sample_event(
+                ts,
+                EventKind::VerifyRun,
+                "ws-conv",
+                Some("demo"),
+                verdict,
+                Some(50),
+            );
+            ev.host = Some("antigravity".into());
+            ev.model = Some("gemini-4-neon".into());
+            ev.turn_id = Some("shared-conv-id".into());
+            ev
+        };
+        let mk_ts = |ts: u64, skill: &str, verify_runs: u32, first_pass: Option<bool>| {
+            let mut ev = sample_event(
+                ts,
+                EventKind::TurnSummary,
+                "ws-conv",
+                Some("demo"),
+                "NO_VERIFY",
+                Some(1000),
+            );
+            ev.host = Some("antigravity".into());
+            ev.model = Some("gemini-4-neon".into());
+            ev.turn_id = Some("shared-conv-id".into());
+            ev.skills = vec![skill.into()];
+            ev.metrics = Some(TurnMetrics {
+                mutated_workspace: true,
+                verify_runs,
+                verify_fails: 0,
+                first_pass_verify: first_pass,
+                ..Default::default()
+            });
+            ev
+        };
+
+        let events = vec![
+            mk_ts(1_800_001_000, "turn-one-skill", 0, None), // idx 0: Turn 1 (no verify!)
+            mk_vr(1_800_001_002, "FAIL"),                    // idx 1: Turn 2 (2s after Turn 1)
+            mk_ts(1_800_001_004, "turn-two-skill", 0, None), // idx 2: Turn 2
+            mk_vr(1_800_001_010, "PASS"),                    // idx 3: Turn 3 (same-second)
+            mk_ts(1_800_001_010, "turn-three-skill", 0, None), // idx 4: Turn 3
+            mk_vr(1_800_001_010, "FAIL"),                    // idx 5: Turn 4 (same-second)
+            mk_ts(1_800_001_010, "turn-four-skill", 0, None), // idx 6: Turn 4
+            mk_vr(1_800_001_012, "PASS"), // idx 7: post-turn orphan (no TurnSummary)
+        ];
+
+        let report = aggregate_events(&events, None, None, &BTreeMap::new(), None);
+        assert_eq!(report.turn_health.tracked_turns, 4);
+        assert_eq!(report.turn_health.turns_with_verify, 3);
+        assert_eq!(report.turn_health.first_pass_verify_turns, 1);
+
+        let skill = |name: &str| {
+            report
+                .skill_usage
+                .iter()
+                .find(|s| s.skill == name)
+                .unwrap_or_else(|| panic!("missing skill {name}"))
+        };
+        assert_eq!(
+            skill("turn-one-skill").verify_turns,
+            0,
+            "Turn 2's VerifyRun 2s later must NEVER bleed back into finished Turn 1"
+        );
+        assert_eq!(skill("turn-two-skill").verify_turns, 1);
+        assert_eq!(skill("turn-two-skill").first_pass_verify_turns, 0);
+        assert_eq!(skill("turn-three-skill").verify_turns, 1);
+        assert_eq!(skill("turn-three-skill").first_pass_verify_turns, 1);
+        assert_eq!(skill("turn-four-skill").verify_turns, 1);
+        assert_eq!(skill("turn-four-skill").first_pass_verify_turns, 0);
+    }
+
+    #[test]
+    fn insights_computes_review_resolution_rate_and_includes_operating_deployments_sorted() {
+        use riff_core::telemetry::ReviewMetrics;
+
+        // KNOWN_RIFF_SKILLS must remain strictly sorted and contain `operating-deployments`.
+        assert!(KNOWN_RIFF_SKILLS.contains(&"operating-deployments"));
+        for pair in KNOWN_RIFF_SKILLS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "KNOWN_RIFF_SKILLS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut r1 = sample_event(
+            1_800_000_001,
+            EventKind::ReviewRun,
+            "ws-rev",
+            Some("rev-app"),
+            "WARN",
+            Some(120),
+        );
+        r1.review_metrics = Some(ReviewMetrics {
+            open_findings: 1,
+            resolved_findings: 2,
+            dismissed_findings: 1,
+            wontfix_findings: 1,
+            deterministic_findings: 1,
+            external_findings: 0,
+        });
+        let mut r2 = sample_event(
+            1_800_000_002,
+            EventKind::ReviewRun,
+            "ws-rev",
+            Some("rev-app"),
+            "PASS",
+            Some(80),
+        );
+        r2.review_metrics = Some(ReviewMetrics {
+            open_findings: 0,
+            resolved_findings: 1,
+            dismissed_findings: 0,
+            wontfix_findings: 0,
+            deterministic_findings: 0,
+            external_findings: 0,
+        });
+
+        // resolved = 3, open = 1, dismissed = 1 -> 3 / 5 = 0.60; pass_rate = 1 / 2 = 0.50.
+        let report = aggregate_events(&[r1, r2], None, None, &BTreeMap::new(), None);
+        assert_eq!(report.review.review_runs, 2);
+        assert_eq!(report.review.review_passed, 1);
+        assert_eq!(report.review.review_warned, 1);
+        assert_eq!(report.review.findings_resolved, 3);
+        assert_eq!(report.review.findings_open, 1);
+        assert_eq!(report.review.findings_dismissed, 1);
+        assert_eq!(report.review.findings_wontfix, 1);
+        assert_eq!(report.review.resolution_rate, Some(0.6));
+        assert_eq!(report.review.pass_rate, Some(0.5));
+
+        let md = render_insights_markdown(&report);
+        assert!(md.contains("review resolution rate: **60%**"), "{md}");
+        assert!(
+            md.contains("3 resolved, 1 open, 1 dismissed, 1 wontfix"),
+            "{md}"
+        );
     }
 }

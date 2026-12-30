@@ -1,12 +1,12 @@
 [
   {
-    "query": "users with an expired card get a 500 on /checkout instead of the payment-declined page, fix it pls",
+    "query": "write regression tests for the expired-card 500 bug on /checkout so it fails before the fix and cannot come back",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Add pagination to GET /api/orders (cursor-based, default 20 per page) in the express app under server/routes/orders.ts",
+    "query": "add unit and boundary tests for cursor pagination on GET /api/orders in server/routes/orders.ts",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -18,13 +18,13 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "this test keeps failing randomly on CI but passes locally: tests/integration/test_sync.py::test_concurrent_writes. figure out why",
+    "query": "this test keeps failing randomly on CI but passes locally: tests/integration/test_sync.py::test_concurrent_writes. figure out why and stabilize it",
     "should_trigger": true,
     "set": "validation",
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Refactor the invoice PDF generator in billing/pdf.py to use the new template engine without changing output",
+    "query": "add characterization tests pinning the invoice PDF generator output in billing/pdf.py before we swap template engines",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -36,7 +36,7 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "The parseDuration helper returns NaN for inputs like '1h30m'. It's in packages/utils/src/time.ts \u2014 fix and make sure it can't regress",
+    "query": "write a failing regression test and fix parseDuration in packages/utils/src/time.ts for inputs like '1h30m' so it can't regress",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -47,13 +47,13 @@
     "set": "validation"
   },
   {
-    "query": "implement the retry-with-backoff wrapper we discussed for the webhook sender in src/webhooks/send.go",
+    "query": "write property-based and boundary tests for the retry-with-backoff wrapper in src/webhooks/send.go",
     "should_trigger": true,
     "set": "validation",
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Is 40% line coverage bad for a CLI tool? our tests are in tests/ \u2014 tell me what's missing that actually matters",
+    "query": "Is 40% line coverage bad for a CLI tool? our tests are in tests/ — audit test strength and tell me what mutants would survive",
     "should_trigger": true,
     "set": "train",
     "fixture": "files/trigger-repo"
@@ -107,7 +107,7 @@
     "fixture": "files/trigger-repo"
   },
   {
-    "query": "Our evals for the summarization prompt are flat at 72% \u2014 help me improve the prompt in prompts/summarize.md",
+    "query": "Our evals for the summarization prompt are flat at 72% — help me improve the prompt in prompts/summarize.md",
     "should_trigger": false,
     "set": "train",
     "fixture": "files/trigger-repo"

@@ -6,12 +6,10 @@ arguments:
 skills: [framing-acceptance-contracts]
 mcp: [riff]
 ---
-Frame a concrete task acceptance contract for the following requirement before modifying production code:
+Frame a concise task acceptance contract for the following requirement before editing production code:
 
 {{goal}}
 
-1. Read the relevant entry points, callers, configuration, `.riff/verify.toml` (if present), any baseline `.riff/contract.toml`, and existing tests in the repository first.
-2. Write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`, and keeping any decision log under `.riff/decisions.tsv` rather than repository root):
-   - Set narrow `allowed_globs` (always including `".riff/**"`) and explicit `forbidden_globs`, plus `forbid_test_skips = true` and `forbid_assertion_reduction = true`.
-   - If `.riff/verify.toml` exists, define numbered observable `[[criteria]]` (`C1`, `C2`, ...) mapped to probe IDs declared in `.riff/verify.toml` (including at least one negative or backward-compatibility check). If `.riff/verify.toml` does not exist yet, omit `[[criteria]]` from `.riff/task-contract.toml` so `contract_check` enforces file boundaries and anti-weakening without requiring `.riff/evidence/latest.json`, and list the executable acceptance commands in your summary.
-3. Run `riff contract task-lock` to validate `.riff/task-contract.toml` syntax and lock its hash before coding (after implementation edits finish, run `verify_run` first and `contract_check` second).
+1. Inspect the affected entry points, callers, tests, `.riff/verify.toml` (if present), and any baseline `.riff/contract.toml`; separate the underlying goal from any prescribed mechanism before locking scope.
+2. Write git-ignored `.riff/task-contract.toml` following `framing-acceptance-contracts` (narrow `allowed_globs`, explicit freeze/forbidden globs, anti-weakening flags, and observable criteria including an unchanged-behavior clause where relevant; record reversible forks in `.riff/decisions.tsv`).
+3. Lock and validate the contract with `riff contract task-lock` (`contract_task`), then run `riff verify run` and `riff contract check` after final edits.

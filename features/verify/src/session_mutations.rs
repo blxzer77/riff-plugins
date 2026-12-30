@@ -33,6 +33,7 @@ const MAX_SKILLS_PER_TURN: usize = 32;
 const MAX_REFS_PER_TURN: usize = 64;
 const MAX_FAILED_PROBES_PER_TURN: usize = 16;
 const TELEMETRY_FALLBACK_MAX_AGE_SECS: u64 = 5 * 60;
+const CONCURRENT_COLLISION_MAX_AGE_SECS: u64 = 15 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -64,13 +65,30 @@ pub struct SessionActivity {
     pub verify_fails: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_pass_verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_failed_probes: Vec<String>,
     pub gate_blocks: u32,
     pub circuit_breakers: u32,
     pub weakening_detected: bool,
     pub turn_summary_emitted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collision_warned: bool,
     pub updated_at: u64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Diagnostic details when another active session has unverified mutations in
+/// the same workspace (`workspace_hash`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConcurrentSessionCollision {
+    pub other_session_id: String,
+    pub other_host: Option<String>,
+    pub other_updated_at: u64,
 }
 
 /// Optional host/model/turn metadata supplied by host hooks (`hook.rs`).
@@ -433,11 +451,13 @@ pub fn record_turn_baseline_with_context(
     locked.value.verify_runs = 0;
     locked.value.verify_fails = 0;
     locked.value.first_pass_verify = None;
+    locked.value.last_verify_passed = None;
     locked.value.last_failed_probes.clear();
     locked.value.gate_blocks = 0;
     locked.value.circuit_breakers = 0;
     locked.value.weakening_detected = false;
     locked.value.turn_summary_emitted = false;
+    locked.value.collision_warned = false;
     locked.value.updated_at = unix_now();
     let saved = locked.value.clone();
     locked
@@ -567,6 +587,7 @@ pub fn record_post_tool_use_with_context(
         let mut locked = Locked::<SessionActivity>::open(path)
             .map_err(|e| format!("cannot lock session activity: {e}"))?;
         locked.value.mutated_workspace = true;
+        locked.value.last_verify_passed = None;
         locked.value.write_ops = locked.value.write_ops.saturating_add(1);
         if let Some(tk) = clean_opt(ctx.turn_key) {
             locked.value.turn_key = Some(tk);
@@ -585,11 +606,22 @@ pub fn record_post_tool_use_with_context(
         {
             locked.value.touched_paths.insert(rel);
         }
+        let warn_msg = if !locked.value.collision_warned {
+            detect_concurrent_session_collision(&workspace_root, &sid).map(|collision| {
+                locked.value.collision_warned = true;
+                format_collision_warning(&workspace_root, &collision)
+            })
+        } else {
+            None
+        };
         locked.value.updated_at = unix_now();
         locked
             .store()
             .map_err(|e| format!("cannot save session activity: {e}"))?;
         drop(locked);
+        if let Some(msg) = warn_msg {
+            eprintln!("{msg}");
+        }
         prune_state_dir(&session_activity_dir(), &stem, SESSION_RETENTION);
         return Ok(PostToolAction::MarkedWriteTool);
     }
@@ -671,12 +703,24 @@ pub fn record_post_tool_use_with_context(
 
         if mutated {
             locked.value.mutated_workspace = true;
+            locked.value.last_verify_passed = None;
             locked.value.last_mutated_digest = Some(snap.digest);
+            let warn_msg = if !locked.value.collision_warned {
+                detect_concurrent_session_collision(&workspace_root, &sid).map(|collision| {
+                    locked.value.collision_warned = true;
+                    format_collision_warning(&workspace_root, &collision)
+                })
+            } else {
+                None
+            };
             locked.value.updated_at = unix_now();
             locked
                 .store()
                 .map_err(|e| format!("cannot save session activity: {e}"))?;
             drop(locked);
+            if let Some(msg) = warn_msg {
+                eprintln!("{msg}");
+            }
             prune_state_dir(&session_activity_dir(), &stem, SESSION_RETENTION);
             return Ok(PostToolAction::MarkedShellMutation);
         }
@@ -702,9 +746,11 @@ pub fn record_post_tool_use_with_context(
 ///
 /// When `session_override` is `None`, the resolved session fell back to a `cwd-...`
 /// slot, and the direct lookup has no `host`, falls back **only for telemetry
-/// attribution** (never for [`query_session_mutated`] gate safety) to the most
-/// recently updated fresh (<= 5 min) session activity file for the same
-/// `workspace_hash`, provided all fresh candidates agree on `(host, model)`.
+/// attribution** (never for [`query_session_mutated`] gate safety) to the unique
+/// fresh (<= 5 min) active (unsettled) named-session activity file in the same
+/// `workspace_hash`. Mirrors [`resolve_writable_activity_path_at`]: when zero or
+/// `>= 2` fresh active sessions exist in the workspace (ambiguous), returns `None`
+/// so no `turn_id` or skill attribution is guessed across concurrent sessions.
 pub fn read_session_telemetry_context(
     cwd: &Path,
     session_override: Option<&str>,
@@ -735,9 +781,16 @@ fn read_session_telemetry_context_at(
 
     if clean_opt(session_override).is_none()
         && sid.as_str().starts_with("cwd-")
-        && let Some(fallback) = find_recent_workspace_telemetry_context(&workspace_root, now_unix)
+        && let Some(path) = find_unique_active_named_session_path_at(&workspace_root, now_unix)
+        && let Some(act) = read_activity_file(&path)
+        && clean_opt(act.host.as_deref()).is_some()
     {
-        return Some(fallback);
+        return Some(SessionTelemetryContext {
+            host: clean_opt(act.host.as_deref()),
+            model: clean_opt(act.model.as_deref()),
+            turn_id: act.turn_key,
+            skills: act.skills_loaded,
+        });
     }
 
     direct.map(|act| SessionTelemetryContext {
@@ -748,53 +801,143 @@ fn read_session_telemetry_context_at(
     })
 }
 
-fn find_recent_workspace_telemetry_context(
+/// Returns the unique fresh (`<= 5 min`), unsettled named-session activity path
+/// for `workspace_root`, or `None` when zero or `>= 2` fresh active sessions
+/// exist in the same workspace (preventing cross-session misattribution).
+fn find_unique_active_named_session_path_at(
     workspace_root: &Path,
     now_unix: u64,
-) -> Option<SessionTelemetryContext> {
+) -> Option<PathBuf> {
     let entries = std::fs::read_dir(session_activity_dir()).ok()?;
     let suffix = format!("-{}.json", workspace_id(workspace_root));
     let cutoff = now_unix.saturating_sub(TELEMETRY_FALLBACK_MAX_AGE_SECS);
-
-    let mut best: Option<(u64, String, SessionActivity)> = None;
-    let mut seen_identities: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut candidate: Option<PathBuf> = None;
 
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !name_str.ends_with(&suffix) {
+        if !name_str.ends_with(&suffix) || name_str.starts_with("cwd-") {
+            continue;
+        }
+        let path = entry.path();
+        let Some(act) = read_activity_file(&path) else {
+            continue;
+        };
+        if act.updated_at < cutoff || act.turn_summary_emitted {
+            continue;
+        }
+        if candidate.is_some() {
+            return None;
+        }
+        candidate = Some(path);
+    }
+
+    candidate
+}
+
+fn has_unverified_mutations(act: &SessionActivity) -> bool {
+    act.mutated_workspace && !act.turn_summary_emitted && act.last_verify_passed != Some(true)
+}
+
+/// Detects whether another fresh, non-expired `SessionActivity` file for a
+/// *different* `session_id` currently has unverified mutations in the same
+/// `workspace_hash`. Purely diagnostic (non-blocking).
+pub fn detect_concurrent_session_collision(
+    workspace_root: &Path,
+    current_session: &SessionId,
+) -> Option<ConcurrentSessionCollision> {
+    detect_concurrent_session_collision_at(workspace_root, current_session, unix_now())
+}
+
+pub fn detect_concurrent_session_collision_at(
+    workspace_root: &Path,
+    current_session: &SessionId,
+    now_unix: u64,
+) -> Option<ConcurrentSessionCollision> {
+    let entries = std::fs::read_dir(session_activity_dir()).ok()?;
+    let ws_hash = workspace_id(workspace_root);
+    let suffix = format!("-{ws_hash}.json");
+    let current_file = format!("{}-{ws_hash}.json", current_session.as_str());
+    let cutoff = now_unix.saturating_sub(CONCURRENT_COLLISION_MAX_AGE_SECS);
+
+    let mut newest: Option<ConcurrentSessionCollision> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(&suffix) || name_str == current_file {
             continue;
         }
         let Some(act) = read_activity_file(&entry.path()) else {
             continue;
         };
-        if act.updated_at < cutoff {
+        if act.updated_at < cutoff || !has_unverified_mutations(&act) {
             continue;
         }
-        let Some(host) = clean_opt(act.host.as_deref()) else {
-            continue;
-        };
-        let model = clean_opt(act.model.as_deref());
-        seen_identities.insert((host, model));
-        if seen_identities.len() > 1 {
-            return None;
-        }
-        let replace = best.as_ref().is_none_or(|(best_ts, best_name, _)| {
-            (act.updated_at, name_str) > (*best_ts, best_name.as_str())
+        let other_sid = name_str
+            .strip_suffix(&suffix)
+            .unwrap_or(name_str)
+            .to_string();
+        let replace = newest.as_ref().is_none_or(|prev| {
+            (act.updated_at, other_sid.as_str())
+                > (prev.other_updated_at, prev.other_session_id.as_str())
         });
         if replace {
-            best = Some((act.updated_at, name_str.to_string(), act));
+            newest = Some(ConcurrentSessionCollision {
+                other_session_id: other_sid,
+                other_host: clean_opt(act.host.as_deref()),
+                other_updated_at: act.updated_at,
+            });
         }
     }
+    newest
+}
 
-    best.map(|(_, _, act)| SessionTelemetryContext {
-        host: clean_opt(act.host.as_deref()),
-        model: clean_opt(act.model.as_deref()),
-        turn_id: act.turn_key,
-        skills: act.skills_loaded,
-    })
+pub fn format_collision_warning(
+    workspace_root: &Path,
+    collision: &ConcurrentSessionCollision,
+) -> String {
+    let project = workspace_name(workspace_root).unwrap_or_else(|| workspace_id(workspace_root));
+    match collision.other_host.as_deref() {
+        Some(host) => format!(
+            "riff: warning: concurrent shared-worktree mutation in `{project}` (active unverified session `{}` on `{host}`); isolate parallel writers in separate git worktrees.",
+            collision.other_session_id
+        ),
+        None => format!(
+            "riff: warning: concurrent shared-worktree mutation in `{project}` (active unverified session `{}`); isolate parallel writers in separate git worktrees.",
+            collision.other_session_id
+        ),
+    }
+}
+
+/// Resolves an existing writable `SessionActivity` path for outcome recording.
+///
+/// Mirrors [`read_session_telemetry_context_at`]: when `session_override` is
+/// `None` and `SessionId::resolve` yields a `cwd-*` fallback (e.g. Antigravity
+/// shell/MCP subprocesses where `ANTIGRAVITY_CONVERSATION_ID` is not exported),
+/// falls back to the unique fresh unsettled named-session file in the same
+/// workspace (`<= 5 min`). If zero or >=2 concurrent active sessions exist,
+/// returns `None` to avoid cross-session misattribution.
+fn resolve_writable_activity_path_at(
+    workspace_root: &Path,
+    session_override: Option<&str>,
+    now_unix: u64,
+) -> Option<PathBuf> {
+    let now_time = UNIX_EPOCH + Duration::from_secs(now_unix);
+    let sid = SessionId::resolve(session_override, workspace_root, now_time);
+    let direct = activity_path(&sid, workspace_root);
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    if clean_opt(session_override).is_some() || !sid.as_str().starts_with("cwd-") {
+        return None;
+    }
+
+    find_unique_active_named_session_path_at(workspace_root, now_unix)
 }
 
 /// Updates an existing `SessionActivity` after a `riff verify run` completes.
@@ -807,16 +950,34 @@ pub fn record_verify_outcome_in_session(
     failed_probes: &[String],
     weakening_detected: bool,
 ) {
-    let sid = SessionId::resolve(session_override, workspace_root, SystemTime::now());
-    let path = activity_path(&sid, workspace_root);
-    if !path.is_file() {
+    record_verify_outcome_in_session_at(
+        workspace_root,
+        session_override,
+        passed,
+        failed_probes,
+        weakening_detected,
+        unix_now(),
+    );
+}
+
+fn record_verify_outcome_in_session_at(
+    workspace_root: &Path,
+    session_override: Option<&str>,
+    passed: bool,
+    failed_probes: &[String],
+    weakening_detected: bool,
+    now_unix: u64,
+) {
+    let Some(path) = resolve_writable_activity_path_at(workspace_root, session_override, now_unix)
+    else {
         return;
-    }
+    };
     if let Ok(mut locked) = Locked::<SessionActivity>::open(path) {
         locked.value.verify_runs = locked.value.verify_runs.saturating_add(1);
         if locked.value.first_pass_verify.is_none() {
             locked.value.first_pass_verify = Some(passed);
         }
+        locked.value.last_verify_passed = Some(passed);
         if !passed {
             locked.value.verify_fails = locked.value.verify_fails.saturating_add(1);
             locked.value.last_failed_probes = failed_probes
@@ -828,7 +989,7 @@ pub fn record_verify_outcome_in_session(
         if weakening_detected {
             locked.value.weakening_detected = true;
         }
-        locked.value.updated_at = unix_now();
+        locked.value.updated_at = now_unix;
         let _ = locked.store();
     }
 }
@@ -842,14 +1003,31 @@ pub fn record_gate_outcome_in_session(
     circuit_breaker: bool,
     weakening_detected: bool,
 ) {
+    record_gate_outcome_in_session_at(
+        workspace_root,
+        session_override,
+        blocked,
+        circuit_breaker,
+        weakening_detected,
+        unix_now(),
+    );
+}
+
+fn record_gate_outcome_in_session_at(
+    workspace_root: &Path,
+    session_override: Option<&str>,
+    blocked: bool,
+    circuit_breaker: bool,
+    weakening_detected: bool,
+    now_unix: u64,
+) {
     if !blocked && !circuit_breaker && !weakening_detected {
         return;
     }
-    let sid = SessionId::resolve(session_override, workspace_root, SystemTime::now());
-    let path = activity_path(&sid, workspace_root);
-    if !path.is_file() {
+    let Some(path) = resolve_writable_activity_path_at(workspace_root, session_override, now_unix)
+    else {
         return;
-    }
+    };
     if let Ok(mut locked) = Locked::<SessionActivity>::open(path) {
         if blocked {
             locked.value.gate_blocks = locked.value.gate_blocks.saturating_add(1);
@@ -860,7 +1038,7 @@ pub fn record_gate_outcome_in_session(
         if weakening_detected {
             locked.value.weakening_detected = true;
         }
-        locked.value.updated_at = unix_now();
+        locked.value.updated_at = now_unix;
         let _ = locked.store();
     }
 }
@@ -1824,7 +2002,8 @@ mod tests {
             .is_none()
         );
 
-        // A second fresh session with the SAME (host, model) remains unambiguous.
+        // A second concurrent active session in the SAME workspace — even with the SAME
+        // `(host, model)` — makes fallback ambiguous -> returns None (no turn_id or skill bleed)!
         let ag2_act = record_turn_baseline_with_context(
             &ws,
             Some("ag-conv-2"),
@@ -1835,13 +2014,44 @@ mod tests {
             },
         )
         .unwrap();
-        let fb_same = read_session_telemetry_context_at(&ws, None, ag2_act.updated_at)
-            .expect("same (host, model) across fresh sessions stays unambiguous");
-        assert_eq!(fb_same.host.as_deref(), Some("antigravity"));
-        assert_eq!(fb_same.model.as_deref(), Some("gemini-4-neon-medium"));
+        record_post_tool_use_with_context(
+            &ws,
+            Some("ag-conv-2"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("t-ag-2"),
+            },
+            "Read",
+            Some("skills/debugging-failures/SKILL.md"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            read_session_telemetry_context_at(&ws, None, ag2_act.updated_at).is_none(),
+            "two concurrent active sessions in the same workspace (even same host/model) must return None"
+        );
 
-        // A second concurrent session with a DIFFERENT (host, model) in the same workspace
-        // within 5 minutes makes attribution ambiguous -> fallback returns None.
+        // Once the first session settles (`turn_summary_emitted = true`), the second
+        // active session becomes unique again and returns its own turn_id and skills cleanly.
+        assert!(emit_turn_summary_once(
+            &ws,
+            Some("ag-conv-1"),
+            Some("antigravity"),
+            Some("gemini-4-neon-medium"),
+            "PASS",
+        ));
+        let fb_unique =
+            read_session_telemetry_context_at(&ws, None, ag2_act.updated_at.max(unix_now()))
+                .expect("unique remaining active session should resolve");
+        assert_eq!(fb_unique.host.as_deref(), Some("antigravity"));
+        assert_eq!(fb_unique.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(fb_unique.turn_id.as_deref(), Some("t-ag-2"));
+        assert_eq!(fb_unique.skills, vec!["debugging-failures"]);
+
+        // A second concurrent active session with a DIFFERENT (host, model) in the same workspace
+        // within 5 minutes also makes attribution ambiguous -> fallback returns None.
         let cx_act = record_turn_baseline_with_context(
             &ws,
             Some("cx-conv-2"),
@@ -1901,5 +2111,171 @@ mod tests {
             assert_eq!(from_cli.host.as_deref(), Some("codex"));
             assert_eq!(from_cli.model.as_deref(), Some("gpt-6.3-astra"));
         }
+    }
+
+    #[test]
+    fn antigravity_cwd_fallback_records_verify_and_gate_outcomes_into_unique_active_session() {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("sess-ag-fallback");
+        let _riff = EnvVarGuard::unset("RIFF_SESSION");
+        let _codex = EnvVarGuard::unset("CODEX_SESSION_ID");
+        let _agy = EnvVarGuard::unset("ANTIGRAVITY_CONVERSATION_ID");
+
+        let ws = scratch_dir("sess-ag-fallback-ws");
+        init_git_repo(&ws);
+
+        // Antigravity PreInvocation creates a named session file keyed by `conversationId`.
+        let act = record_turn_baseline_with_context(
+            &ws,
+            Some("ag-conv-42"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("ag-turn-1"),
+            },
+        )
+        .unwrap();
+
+        // Inside the shell/MCP subprocess, no session env var is set -> `session_override = None`.
+        record_verify_outcome_in_session_at(&ws, None, true, &[], false, act.updated_at + 10);
+        record_gate_outcome_in_session_at(&ws, None, true, false, false, act.updated_at + 12);
+
+        let updated = read_session_activity(&ws, Some("ag-conv-42")).unwrap();
+        assert_eq!(updated.verify_runs, 1);
+        assert_eq!(updated.verify_fails, 0);
+        assert_eq!(updated.first_pass_verify, Some(true));
+        assert_eq!(updated.last_verify_passed, Some(true));
+        assert_eq!(updated.gate_blocks, 1);
+
+        // A second verify run (failure) must preserve `first_pass_verify = Some(true)`.
+        record_verify_outcome_in_session_at(
+            &ws,
+            None,
+            false,
+            &["unit".into()],
+            false,
+            act.updated_at + 20,
+        );
+        let updated2 = read_session_activity(&ws, Some("ag-conv-42")).unwrap();
+        assert_eq!(updated2.verify_runs, 2);
+        assert_eq!(updated2.verify_fails, 1);
+        assert_eq!(updated2.first_pass_verify, Some(true));
+        assert_eq!(updated2.last_verify_passed, Some(false));
+
+        // Ambiguity safety: a second concurrent active session in the same workspace
+        // prevents fallback writes so outcomes are never misattributed across sessions.
+        let act2 = record_turn_baseline_with_context(
+            &ws,
+            Some("ag-conv-99"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("ag-turn-2"),
+            },
+        )
+        .unwrap();
+        record_verify_outcome_in_session_at(&ws, None, true, &[], false, act2.updated_at + 5);
+        assert_eq!(
+            read_session_activity(&ws, Some("ag-conv-42"))
+                .unwrap()
+                .verify_runs,
+            2
+        );
+        assert_eq!(
+            read_session_activity(&ws, Some("ag-conv-99"))
+                .unwrap()
+                .verify_runs,
+            0
+        );
+
+        // Once the first session settles (`turn_summary_emitted = true`), the second
+        // active session becomes unique again and receives fallback outcomes cleanly.
+        assert!(emit_turn_summary_once(
+            &ws,
+            Some("ag-conv-42"),
+            Some("antigravity"),
+            Some("gemini-4-neon-medium"),
+            "PASS",
+        ));
+        record_verify_outcome_in_session_at(&ws, None, true, &[], false, act2.updated_at + 15);
+        let second_after = read_session_activity(&ws, Some("ag-conv-99")).unwrap();
+        assert_eq!(second_after.verify_runs, 1);
+        assert_eq!(second_after.first_pass_verify, Some(true));
+    }
+
+    #[test]
+    fn concurrent_session_collision_detects_other_unverified_session_and_clears_after_verify_or_expiry()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("sess-collision");
+        let ws = scratch_dir("sess-collision-ws");
+        let other_ws = scratch_dir("sess-collision-other-ws");
+        init_git_repo(&ws);
+        init_git_repo(&other_ws);
+
+        // Session A mutates `ws` without verifying yet.
+        record_turn_baseline_with_context(
+            &ws,
+            Some("sess-a"),
+            TurnContext {
+                host: Some("codex"),
+                model: None,
+                turn_key: Some("t-a"),
+            },
+        )
+        .unwrap();
+        record_post_tool_use_with_context(
+            &ws,
+            Some("sess-a"),
+            TurnContext {
+                host: Some("codex"),
+                model: None,
+                turn_key: Some("t-a"),
+            },
+            "Edit",
+            Some("app.rs"),
+            None,
+            None,
+        )
+        .unwrap();
+        let a_act = read_session_activity(&ws, Some("sess-a")).unwrap();
+        let sid_a = SessionId::resolve(Some("sess-a"), &ws, SystemTime::now());
+        let sid_b = SessionId::resolve(Some("sess-b"), &ws, SystemTime::now());
+
+        // Same session does not collide with itself; another workspace does not collide.
+        assert!(detect_concurrent_session_collision_at(&ws, &sid_a, a_act.updated_at).is_none());
+        assert!(
+            detect_concurrent_session_collision_at(&other_ws, &sid_b, a_act.updated_at).is_none()
+        );
+
+        // Session B in the same workspace DOES detect Session A's unverified mutation!
+        let collision = detect_concurrent_session_collision_at(&ws, &sid_b, a_act.updated_at + 10)
+            .expect("expected collision diagnostic");
+        assert_eq!(collision.other_session_id, sid_a.as_str());
+        assert_eq!(collision.other_host.as_deref(), Some("codex"));
+        let msg = format_collision_warning(&ws, &collision);
+        assert!(msg.contains("concurrent shared-worktree mutation"), "{msg}");
+        assert!(msg.contains("codex"), "{msg}");
+
+        // Expired session A (> 15 min old) does not collide.
+        assert!(
+            detect_concurrent_session_collision_at(
+                &ws,
+                &sid_b,
+                a_act.updated_at + CONCURRENT_COLLISION_MAX_AGE_SECS + 1,
+            )
+            .is_none()
+        );
+
+        // Once Session A passes verification, it is no longer unverified.
+        record_verify_outcome_in_session(&ws, Some("sess-a"), true, &[], false);
+        let a_verified = read_session_activity(&ws, Some("sess-a")).unwrap();
+        assert!(
+            detect_concurrent_session_collision_at(&ws, &sid_b, a_verified.updated_at + 1)
+                .is_none(),
+            "cleanly verified sibling session should clear collision"
+        );
     }
 }

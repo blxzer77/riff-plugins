@@ -1,8 +1,9 @@
 ## Invariant checks
 
-- Models and invariant checks in this repository are findings machines: when one
-  fails, fix the code or show the model wrong. Never weaken the invariant, drop an
-  action or add a constraint to get green.
-- After changing code a model covers, update the model from the code, rerun it, and
-  confirm the check still fails on a deliberately broken variant.
-- Replay every counterexample on the real code as a test before calling it a bug.
+- Model core concurrency, retry, lease, or state-machine hazards *before*
+  writing code—never write a trivial post-hoc spec just to rubber-stamp a diff.
+- Wire `.tla` specs into `.riff/verify.toml` as `kind = "tla"` probes; if TLC is
+  unavailable in an unattended run, fall back immediately to bounded state-space
+  enumeration instead of stalling on downloads.
+- Never weaken an invariant, drop an action, or constrain the environment to get
+  green; replay every counterexample on real code as a test before calling it a bug.

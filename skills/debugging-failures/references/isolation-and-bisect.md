@@ -2,17 +2,21 @@
 
 Contents: [Automated `git bisect run`](#automated-git-bisect-run) · [Shrinking large inputs and isolating state](#shrinking-large-inputs-and-isolating-state) · [Runtime and trace forensics](#runtime-and-trace-forensics) · [Concurrency, timing, and Heisenbugs](#concurrency-timing-and-heisenbugs) · [Production-only or unreproducible failures](#production-only-or-unreproducible-failures)
 
-Verified on 2026-12-21.
+Verified on 2026-12-30.
 
 Use these techniques when reading the traceback and local code does not immediately
 expose the faulty decision.
 
-## Automated `git bisect run`
+## Automated `git bisect run` (detached worktree)
 
 When a known good commit exists and many commits sit between good and bad, let Git
 binary-search the history instead of skimming diffs by hand (commands checked against
 Git 2.43 and the `git-bisect` documentation on 2026-12-04):
 
+- **Bisect in a temporary detached worktree** (`git worktree add --detach
+  /tmp/bisect-wt HEAD`) instead of checking out historical commits in the main
+  checkout, so uncommitted edits and concurrent agent sessions are never
+  corrupted; remove it afterward with `git worktree remove /tmp/bisect-wt`.
 - **Put the predicate script outside the repository** (for example in a temporary
   directory) so checkouts never overwrite, revert, or conflict with it.
 - **Follow the `git bisect run` exit-code contract:**
@@ -29,13 +33,12 @@ Git 2.43 and the `git-bisect` documentation on 2026-12-04):
   isolates the merge commit without false skips inside side branches.
 - **Always inspect the blamed commit and clean up.** Run `git show <culprit>` to
   confirm the diff explains the mechanism (a commit can merely *expose* an older
-  latent bug), then run `git bisect reset` to return the worktree to its original
-  branch and commit.
+  latent bug), then run `git bisect reset` and remove the temporary worktree.
 
 ```bash
-git bisect start HEAD v1.0.0 --
-git bisect run /tmp/bisect_check.sh
-git bisect reset
+git worktree add --detach /tmp/bisect-wt HEAD
+(cd /tmp/bisect-wt && git bisect start HEAD v1.0.0 -- && git bisect run /tmp/bisect_check.sh && git bisect reset)
+git worktree remove /tmp/bisect-wt
 ```
 
 ## Shrinking large inputs and isolating state

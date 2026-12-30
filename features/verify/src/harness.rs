@@ -48,6 +48,10 @@ pub struct VerifyManifest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_parallel_probes: Option<usize>,
+    /// Optional minimum available host memory in GiB (checked via Linux
+    /// `/proc/meminfo` `MemAvailable`) before launching probes.
+    #[serde(default)]
+    pub min_free_mem_gb: Option<u64>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -73,6 +77,11 @@ pub struct ServiceSpec {
     /// (e.g. `"PORT"`), making `${PORT}` available in service and probe fields.
     #[serde(default)]
     pub auto_port_var: Option<String>,
+    /// Optional fixed loopback port declared for this service. If already
+    /// occupied before launch, `riff verify` fails fast non-destructively
+    /// rather than killing an external process.
+    #[serde(default)]
+    pub port: Option<u16>,
     /// Loopback HTTP URL polled for 2xx/3xx readiness.
     #[serde(default)]
     pub ready_url: Option<String>,
@@ -119,6 +128,25 @@ pub enum ProbeTier {
     Full,
 }
 
+impl ProbeTier {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(ProbeTier::Fast),
+            "full" => Ok(ProbeTier::Full),
+            other => Err(format!(
+                "unknown tier `{other}` (expected `fast` or `full`)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeTier::Fast => "fast",
+            ProbeTier::Full => "full",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProbeSpec {
@@ -151,6 +179,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     Http {
         id: String,
@@ -189,6 +223,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     Tcp {
         id: String,
@@ -211,6 +251,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     File {
         id: String,
@@ -237,6 +283,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     Sqlite {
         id: String,
@@ -258,6 +310,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     RestartService {
         id: String,
@@ -274,6 +332,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     BrowserDom {
         id: String,
@@ -310,6 +374,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     BrowserSweep {
         id: String,
@@ -367,6 +437,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     BrowserFlow {
         id: String,
@@ -408,6 +484,12 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
     Tla {
         id: String,
@@ -429,6 +511,47 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
+    },
+    #[serde(rename = "mutation")]
+    Mutation {
+        id: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Optional minimum mutation kill rate in `0.0..=1.0` (e.g. `0.8` = 80%).
+        /// When omitted, pass/fail relies on the command exit code.
+        #[serde(default)]
+        min_kill_rate: Option<f64>,
+        #[serde(default)]
+        when_changed: Vec<String>,
+        #[serde(default)]
+        always_run: Option<bool>,
+        #[serde(default)]
+        parallel: Option<bool>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        uses_services: Vec<String>,
+        #[serde(default)]
+        tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
+        #[serde(default)]
+        remediation: Option<String>,
+        #[serde(default)]
+        max_duration_ms: Option<u64>,
     },
 }
 
@@ -444,7 +567,8 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { id, .. }
             | ProbeSpec::BrowserSweep { id, .. }
             | ProbeSpec::BrowserFlow { id, .. }
-            | ProbeSpec::Tla { id, .. } => id,
+            | ProbeSpec::Tla { id, .. }
+            | ProbeSpec::Mutation { id, .. } => id,
         }
     }
 
@@ -460,6 +584,7 @@ impl ProbeSpec {
             ProbeSpec::BrowserSweep { .. } => "browser_sweep",
             ProbeSpec::BrowserFlow { .. } => "browser_flow",
             ProbeSpec::Tla { .. } => "tla",
+            ProbeSpec::Mutation { .. } => "mutation",
         }
     }
 
@@ -474,7 +599,8 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { when_changed, .. }
             | ProbeSpec::BrowserSweep { when_changed, .. }
             | ProbeSpec::BrowserFlow { when_changed, .. }
-            | ProbeSpec::Tla { when_changed, .. } => when_changed,
+            | ProbeSpec::Tla { when_changed, .. }
+            | ProbeSpec::Mutation { when_changed, .. } => when_changed,
         }
     }
 
@@ -489,7 +615,8 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { always_run, .. }
             | ProbeSpec::BrowserSweep { always_run, .. }
             | ProbeSpec::BrowserFlow { always_run, .. }
-            | ProbeSpec::Tla { always_run, .. } => *always_run,
+            | ProbeSpec::Tla { always_run, .. }
+            | ProbeSpec::Mutation { always_run, .. } => *always_run,
         }
     }
 
@@ -504,7 +631,8 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { parallel, .. }
             | ProbeSpec::BrowserSweep { parallel, .. }
             | ProbeSpec::BrowserFlow { parallel, .. }
-            | ProbeSpec::Tla { parallel, .. } => *parallel,
+            | ProbeSpec::Tla { parallel, .. }
+            | ProbeSpec::Mutation { parallel, .. } => *parallel,
         }
     }
 
@@ -519,7 +647,8 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { depends_on, .. }
             | ProbeSpec::BrowserSweep { depends_on, .. }
             | ProbeSpec::BrowserFlow { depends_on, .. }
-            | ProbeSpec::Tla { depends_on, .. } => depends_on,
+            | ProbeSpec::Tla { depends_on, .. }
+            | ProbeSpec::Mutation { depends_on, .. } => depends_on,
         }
     }
 
@@ -534,11 +663,16 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { uses_services, .. }
             | ProbeSpec::BrowserSweep { uses_services, .. }
             | ProbeSpec::BrowserFlow { uses_services, .. }
-            | ProbeSpec::Tla { uses_services, .. } => uses_services,
+            | ProbeSpec::Tla { uses_services, .. }
+            | ProbeSpec::Mutation { uses_services, .. } => uses_services,
         }
     }
 
     pub fn tier(&self) -> ProbeTier {
+        self.explicit_tier().unwrap_or_default()
+    }
+
+    pub fn explicit_tier(&self) -> Option<ProbeTier> {
         match self {
             ProbeSpec::Command { tier, .. }
             | ProbeSpec::Http { tier, .. }
@@ -549,7 +683,79 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { tier, .. }
             | ProbeSpec::BrowserSweep { tier, .. }
             | ProbeSpec::BrowserFlow { tier, .. }
-            | ProbeSpec::Tla { tier, .. } => tier.unwrap_or_default(),
+            | ProbeSpec::Tla { tier, .. }
+            | ProbeSpec::Mutation { tier, .. } => *tier,
+        }
+    }
+
+    pub fn heavy(&self) -> bool {
+        match self {
+            ProbeSpec::Command { heavy, .. }
+            | ProbeSpec::Http { heavy, .. }
+            | ProbeSpec::Tcp { heavy, .. }
+            | ProbeSpec::File { heavy, .. }
+            | ProbeSpec::Sqlite { heavy, .. }
+            | ProbeSpec::RestartService { heavy, .. }
+            | ProbeSpec::BrowserDom { heavy, .. }
+            | ProbeSpec::BrowserSweep { heavy, .. }
+            | ProbeSpec::BrowserFlow { heavy, .. }
+            | ProbeSpec::Tla { heavy, .. }
+            | ProbeSpec::Mutation { heavy, .. } => *heavy,
+        }
+    }
+
+    pub fn remediation(&self) -> Option<&str> {
+        let raw = match self {
+            ProbeSpec::Command { remediation, .. }
+            | ProbeSpec::Http { remediation, .. }
+            | ProbeSpec::Tcp { remediation, .. }
+            | ProbeSpec::File { remediation, .. }
+            | ProbeSpec::Sqlite { remediation, .. }
+            | ProbeSpec::RestartService { remediation, .. }
+            | ProbeSpec::BrowserDom { remediation, .. }
+            | ProbeSpec::BrowserSweep { remediation, .. }
+            | ProbeSpec::BrowserFlow { remediation, .. }
+            | ProbeSpec::Tla { remediation, .. }
+            | ProbeSpec::Mutation { remediation, .. } => remediation.as_deref(),
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn max_duration_ms(&self) -> Option<u64> {
+        match self {
+            ProbeSpec::Command {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::Http {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::Tcp {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::File {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::Sqlite {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::RestartService {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::BrowserDom {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::BrowserSweep {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::BrowserFlow {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::Tla {
+                max_duration_ms, ..
+            }
+            | ProbeSpec::Mutation {
+                max_duration_ms, ..
+            } => *max_duration_ms,
         }
     }
 
@@ -718,6 +924,15 @@ impl ProbeSpec {
             ProbeSpec::Tla { spec, config, .. } => {
                 extract_placeholder_vars(spec, &mut out);
                 extract_placeholder_vars(config, &mut out);
+            }
+            ProbeSpec::Mutation { cmd, cwd, env, .. } => {
+                extract_placeholder_vars(cmd, &mut out);
+                if let Some(cwd) = cwd {
+                    extract_placeholder_vars(cwd, &mut out);
+                }
+                for val in env.values() {
+                    extract_placeholder_vars(val, &mut out);
+                }
             }
         }
         out
@@ -911,6 +1126,9 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 return Err(format!("duplicate auto_port_var `{port_var}`"));
             }
         }
+        if svc.port == Some(0) {
+            return Err(format!("service `{}` `port` must be >= 1", svc.name));
+        }
         for key in svc.env.keys() {
             validate_env_key(key, &format!("service `{}` env", svc.name))?;
         }
@@ -979,6 +1197,12 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
         if !probe_ids.insert(probe.id()) {
             return Err(format!("duplicate probe id `{}`", probe.id()));
         }
+        if matches!(probe.max_duration_ms(), Some(0)) {
+            return Err(format!(
+                "probe `{}` `max_duration_ms` must be > 0",
+                probe.id()
+            ));
+        }
         match probe {
             ProbeSpec::Command { cwd, env, id, .. } => {
                 if let Some(cwd) = cwd {
@@ -986,6 +1210,36 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 }
                 for key in env.keys() {
                     validate_env_key(key, &format!("probe `{id}` env"))?;
+                }
+            }
+            ProbeSpec::Mutation {
+                id,
+                cmd,
+                cwd,
+                env,
+                timeout_secs,
+                timeout_ms,
+                min_kill_rate,
+                ..
+            } => {
+                if cmd.trim().is_empty() {
+                    return Err(format!("mutation probe `{id}` `cmd` cannot be empty"));
+                }
+                if let Some(cwd) = cwd {
+                    validate_relative_path(cwd, &format!("probe `{id}` cwd"))?;
+                }
+                for key in env.keys() {
+                    validate_env_key(key, &format!("probe `{id}` env"))?;
+                }
+                if matches!(timeout_secs, Some(0)) || matches!(timeout_ms, Some(0)) {
+                    return Err(format!("mutation probe `{id}` timeouts must be > 0"));
+                }
+                if let Some(rate) = *min_kill_rate
+                    && (!rate.is_finite() || !(0.0..=1.0).contains(&rate))
+                {
+                    return Err(format!(
+                        "mutation probe `{id}` `min_kill_rate` must be between 0.0 and 1.0 (got {rate})"
+                    ));
                 }
             }
             ProbeSpec::RestartService { id, service, .. } => {
@@ -1539,6 +1793,7 @@ service = "api"
         let toml_src = r#"
 version = 1
 max_parallel_probes = 3
+min_free_mem_gb = 4
 
 [[services]]
 name = "api"
@@ -1562,18 +1817,22 @@ url = "http://127.0.0.1:${PORT}/health"
 depends_on = ["lint"]
 uses_services = ["api"]
 tier = "full"
+heavy = true
 always_run = true
 "#;
         let parsed = parse_manifest(toml_src).unwrap();
         assert_eq!(parsed.max_parallel_probes, Some(3));
+        assert_eq!(parsed.min_free_mem_gb, Some(4));
         assert_eq!(parsed.services[0].when_changed, vec!["backend/**"]);
         assert_eq!(parsed.probes[0].when_changed(), &["backend/**/*.py"]);
         assert_eq!(parsed.probes[0].always_run(), Some(false));
         assert_eq!(parsed.probes[0].parallel(), Some(true));
         assert_eq!(parsed.probes[0].tier(), ProbeTier::Fast);
+        assert!(!parsed.probes[0].heavy());
         assert_eq!(parsed.probes[1].depends_on(), &["lint"]);
         assert_eq!(parsed.probes[1].uses_services(), &["api"]);
         assert_eq!(parsed.probes[1].tier(), ProbeTier::Full);
+        assert!(parsed.probes[1].heavy());
         assert_eq!(parsed.probes[1].always_run(), Some(true));
     }
 
@@ -1739,6 +1998,72 @@ kind = "browser_flow"
             parse_manifest(empty_flow)
                 .unwrap_err()
                 .contains("must specify at least one step")
+        );
+    }
+
+    #[test]
+    fn mutation_probe_remediation_and_max_duration_ms_parse_and_validate() {
+        let valid = r#"
+version = 1
+
+[[probes]]
+id = "unit-fast"
+kind = "command"
+cmd = "cargo test --lib"
+remediation = "Run `cargo test --lib -- --nocapture` and inspect the failing unit assertion."
+max_duration_ms = 5000
+
+[[probes]]
+id = "diff-mutants"
+kind = "mutation"
+cmd = "cargo mutants --in-diff git-diff.patch"
+cwd = "crates/core"
+timeout_secs = 180
+min_kill_rate = 0.8
+when_changed = ["crates/core/src/**"]
+tier = "full"
+heavy = true
+remediation = "Add targeted assertions covering surviving mutants reported in `mutants.out/missed.txt`."
+max_duration_ms = 120000
+"#;
+        let m = parse_manifest(valid).expect("valid mutation + remediation manifest");
+        assert_eq!(m.probes.len(), 2);
+        assert_eq!(m.probes[0].max_duration_ms(), Some(5000));
+        assert!(m.probes[0].remediation().unwrap().contains("nocapture"));
+        assert_eq!(m.probes[1].kind_name(), "mutation");
+        assert_eq!(m.probes[1].tier(), ProbeTier::Full);
+        assert!(m.probes[1].heavy());
+        assert_eq!(m.probes[1].max_duration_ms(), Some(120000));
+        assert!(m.probes[1].remediation().unwrap().contains("missed.txt"));
+
+        // Invalid min_kill_rate > 1.0 or max_duration_ms = 0 must fail validation.
+        assert!(
+            parse_manifest(
+                r#"
+version = 1
+[[probes]]
+id = "bad-rate"
+kind = "mutation"
+cmd = "echo ok"
+min_kill_rate = 1.5
+"#
+            )
+            .unwrap_err()
+            .contains("min_kill_rate")
+        );
+        assert!(
+            parse_manifest(
+                r#"
+version = 1
+[[probes]]
+id = "zero-budget"
+kind = "command"
+cmd = "echo ok"
+max_duration_ms = 0
+"#
+            )
+            .unwrap_err()
+            .contains("max_duration_ms")
         );
     }
 }

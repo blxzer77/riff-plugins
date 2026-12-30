@@ -1,6 +1,6 @@
 # riff-plugins
 
-Extensions for coding agents, written once and adapted to each agent: 21 Agent Skills
+Extensions for coding agents, written once and adapted to each agent: 22 Agent Skills
 for software engineering work, `riff web` (multi-provider web search and verbatim page
 reads), `riff verify` & `riff contract` (deterministic end-to-end verification harnesses,
 acceptance contracts, and completion-time delivery gates), and `riff mcp` — packaged so
@@ -40,19 +40,20 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | [debugging-failures](skills/debugging-failures) | Find and fix the root cause of a crash, wrong output, or bug report |
 | [writing-typescript](skills/writing-typescript) | Write TypeScript the type checker can hold to account |
 | [verifying-changes](skills/verifying-changes) | Prove a change works by running it the way it really runs |
-| [creating-verification-harnesses](skills/creating-verification-harnesses) | Give a project a verify skill any agent can follow, and keep it current |
+| [creating-verification-harnesses](skills/creating-verification-harnesses) | Create and maintain `.riff/verify.toml` verification harnesses (or scripted fallbacks) |
 | [checking-invariants](skills/checking-invariants) | Check races, orderings and state machines across every case in a bound (TLA+, enumeration) |
 | [measuring-performance](skills/measuring-performance) | Measure before and after any speed or resource claim |
-| [fanning-out-work](skills/fanning-out-work) | Split checks across slices or race alternatives, and merge one report you can trust |
+| [fanning-out-work](skills/fanning-out-work) | Fan out parallel worktree slices, checks, or competing attempts into one verified outcome |
 | [writing-adrs](skills/writing-adrs) | Record significant decisions and their tradeoffs |
 | [reviewing-code](skills/reviewing-code) | Review diffs with evidence and false-positive control |
 | [reviewing-designs](skills/reviewing-designs) | Review architecture proposals against the actual project |
 | [building-llm-applications](skills/building-llm-applications) | Build reliable, evaluated, cost-bounded LLM features |
 | [searching-the-web](skills/searching-the-web) | Search and read pages with `riff web`, citing only what was read |
-| [framing-acceptance-contracts](skills/framing-acceptance-contracts) | Frame explicit scope boundaries, anti-weakening rules, and observable acceptance criteria before coding |
+| [framing-acceptance-contracts](skills/framing-acceptance-contracts) | Frame task acceptance contracts, file boundaries, and anti-weakening rules before coding |
 | [evolving-data-schemas](skills/evolving-data-schemas) | Evolve SQL, key-value, and versioned file schemas safely with expand-migrate-contract phases and legacy-data checks |
-| [reframing-problems](skills/reframing-problems) | Reframe vague ideas with expert vocabulary, neighboring analogies, deepened prompts, and throwaway prototypes |
-| [explaining-codebases](skills/explaining-codebases) | Explain how code works and why it is built that way with cited source, git history, and staged diagrams |
+| [explaining-codebases](skills/explaining-codebases) | Explain how code works, module ownership, and git rationale from source and history |
+| [landing-changes](skills/landing-changes) | Triage incoming PR review comments, heal CI safely, rebase, retire features, and land clean branches |
+| [operating-deployments](skills/operating-deployments) | Operate releases, cutovers, rollbacks, anti-fake-green ops audits, and mitigate-first live incidents |
 
 ### Close calls
 
@@ -73,8 +74,9 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | "What changed in the latest tokio release?" or "read this URL" | searching-the-web | debugging-failures, which is for a failure in this repository |
 | "Lock scope boundaries and acceptance criteria before building this multi-file feature" | framing-acceptance-contracts | verifying-changes, which verifies a change once implemented; both pair together |
 | "Split `full_name` or upgrade `state.json` v1 -> v2 without losing existing user data" | evolving-data-schemas | designing-modules, which restructures code boundaries rather than persistent stored state |
-| "My idea is still vague — teach me the expert terms or prototype two options" | reframing-problems | reviewing-designs, which critiques an existing RFC, ADR, or proposal against the repo |
 | "How does this subsystem work and why was this threshold chosen?" | explaining-codebases | reviewing-code, which checks a diff for defects, or debugging-failures, which fixes a broken path |
+| "Address PR review comments, fix failing CI, rebase, and clean up the branch to merge" | landing-changes | reviewing-code, which reviews a diff without editing, or verifying-changes, which checks local behavior |
+| "Cut over production to v2.4.0, audit our `/health` & backup cron, or roll back a live 500 spike" | operating-deployments | verifying-changes, which checks local/branch behavior, or debugging-failures, which debugs offline code bugs |
 
 ## riff web
 

@@ -20,7 +20,7 @@
     "set": "train"
   },
   {
-    "query": "set up `.riff/contract.toml` for the webhook retry feature so we don't accidentally edit migrations/ or skip failing tests",
+    "query": "set up `.riff/task-contract.toml` for the webhook retry feature so we don't accidentally edit migrations/ or skip failing tests",
     "should_trigger": true,
     "set": "train"
   },

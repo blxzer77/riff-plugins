@@ -425,6 +425,1699 @@ function appendHostModelArgs(args: string[], model: unknown): void {
   }
 }
 
+const GIT_PROTECTED_BRANCHES = new Set(["main", "master"]);
+const GIT_FORCE_PUSH_LONG_FLAGS = new Set([
+  "--force",
+  "--force-with-lease",
+  "--force-if-includes",
+  "--mirror",
+]);
+const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--exec-path",
+]);
+const GIT_PUSH_LONG_OPTS_WITH_VALUE = new Set([
+  "--repo",
+  "--receive-pack",
+  "--exec",
+  "--push-option",
+]);
+const GIT_COMMIT_LONG_OPTS_WITH_VALUE = new Set([
+  "--message",
+  "--file",
+  "--reuse-message",
+  "--reedit-message",
+  "--fixup",
+  "--squash",
+  "--author",
+  "--date",
+  "--cleanup",
+  "--template",
+  "--pathspec-from-file",
+]);
+const GIT_SUDO_OPTS_WITH_VALUE = new Set([
+  "-C",
+  "-D",
+  "-g",
+  "-h",
+  "-p",
+  "-R",
+  "-r",
+  "-T",
+  "-t",
+  "-U",
+  "-u",
+  "--user",
+  "--group",
+  "--chdir",
+  "--chroot",
+  "--host",
+  "--prompt",
+  "--role",
+  "--type",
+  "--other-user",
+  "--command-timeout",
+  "--close-from",
+]);
+const GIT_ENV_OPTS_WITH_VALUE = new Set([
+  "-u",
+  "-C",
+  "-P",
+  "-S",
+  "--unset",
+  "--chdir",
+  "--alt-path",
+  "--split-string",
+]);
+const GIT_SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+const GIT_SHELL_CLAUSE_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "while",
+  "until",
+  "do",
+  "done",
+  "{",
+  "}",
+  "!",
+  "coproc",
+]);
+
+function normalizeRefToBranch(ref: string | null | undefined): string | null {
+  if (!ref || typeof ref !== "string") return null;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed === "HEAD" || trimmed === "@") return null;
+  if (
+    trimmed.startsWith("refs/tags/") ||
+    trimmed.startsWith("refs/remotes/") ||
+    trimmed.startsWith("refs/notes/")
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("refs/heads/")) {
+    const rest = trimmed.slice("refs/heads/".length);
+    return rest || null;
+  }
+  return trimmed;
+}
+
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  isQuoted: boolean;
+}
+
+function isRemoteMirrorConfigKey(cfgKey: string): boolean {
+  return /^remote\.[^=]+\.mirror$/.test(cfgKey);
+}
+
+function isGitConfigTruthy(val: string): boolean {
+  const lower = val.trim().toLowerCase();
+  if (
+    lower === "" ||
+    lower === "false" ||
+    lower === "no" ||
+    lower === "off" ||
+    lower === "0"
+  ) {
+    return false;
+  }
+  if (lower === "true" || lower === "yes" || lower === "on") {
+    return true;
+  }
+  if (/^[+-]?\d+$/.test(lower)) {
+    return Number.parseInt(lower, 10) !== 0;
+  }
+  return true;
+}
+
+function extractPushDestination(refspec: string): string {
+  const cleaned = refspec.startsWith("+") ? refspec.slice(1) : refspec;
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx < 0) return cleaned;
+  const src = cleaned.slice(0, colonIdx);
+  const dst = cleaned.slice(colonIdx + 1);
+  return dst || src;
+}
+
+function hasDynamicShellExpansion(s: string): boolean {
+  if (
+    s.includes("__SUB__") ||
+    s.includes("${") ||
+    s.includes("$(") ||
+    s.includes("`")
+  ) {
+    return true;
+  }
+  return /\$[A-Za-z0-9_*@#?\-$!]/.test(s);
+}
+
+function wildcardPatternMatches(pattern: string, text: string): boolean {
+  const parts = pattern.split("*");
+  if (parts.length === 1) return pattern === text;
+  let rest = text;
+  const first = parts[0];
+  if (!rest.startsWith(first)) return false;
+  rest = rest.slice(first.length);
+  const last = parts[parts.length - 1];
+  if (!rest.endsWith(last)) return false;
+  rest = rest.slice(0, rest.length - last.length);
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const mid = parts[i];
+    const pos = rest.indexOf(mid);
+    if (pos < 0) return false;
+    rest = rest.slice(pos + mid.length);
+  }
+  return true;
+}
+
+function wildcardMatchesProtectedBranch(dst: string): boolean {
+  return [
+    "main",
+    "master",
+    "refs/heads/main",
+    "refs/heads/master",
+  ].some((candidate) => wildcardPatternMatches(dst, candidate));
+}
+
+function parseHeredocDelimiter(
+  src: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+  stripTabs: boolean,
+): { pending: PendingHeredoc | null; nextIdx: number } {
+  let j = startIdx;
+  while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
+  let delimiter = "";
+  let isQuoted = false;
+  let hasWord = false;
+
+  while (j < src.length) {
+    const c = src[j];
+    if (stopChar !== null && c === stopChar) break;
+    if (
+      c === " " ||
+      c === "\t" ||
+      c === "\r" ||
+      c === "\n" ||
+      c === ";" ||
+      c === "&" ||
+      c === "|" ||
+      c === "(" ||
+      c === ")" ||
+      c === ">" ||
+      c === "<"
+    ) {
+      break;
+    }
+    hasWord = true;
+    if (c === "\\" && j + 1 < src.length) {
+      isQuoted = true;
+      delimiter += src[j + 1];
+      j += 2;
+      continue;
+    }
+    if (c === "$" && src[j + 1] === "'") {
+      isQuoted = true;
+      j += 2;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const esc = src[j + 1];
+          if (esc === "n") delimiter += "\n";
+          else if (esc === "t") delimiter += "\t";
+          else if (esc === "r") delimiter += "\r";
+          else delimiter += esc;
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === "'") break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === "$" && src[j + 1] === '"') {
+      isQuoted = true;
+      j += 2;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const next = src[j + 1];
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            delimiter += next;
+          } else {
+            delimiter += qch + next;
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === '"') break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === "'") {
+      isQuoted = true;
+      j += 1;
+      while (j < src.length) {
+        const qch = src[j];
+        j += 1;
+        if (qch === "'") break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === '"') {
+      isQuoted = true;
+      j += 1;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const next = src[j + 1];
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            delimiter += next;
+          } else {
+            delimiter += qch + next;
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === '"') break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    delimiter += c;
+    j += 1;
+  }
+
+  return {
+    pending: hasWord ? { delimiter, stripTabs, isQuoted } : null,
+    nextIdx: j,
+  };
+}
+
+function lineMatchesHeredocDelimiter(line: string, hd: PendingHeredoc): boolean {
+  let trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (hd.stripTabs) {
+    let k = 0;
+    while (k < trimmed.length && trimmed[k] === "\t") k += 1;
+    trimmed = trimmed.slice(k);
+  }
+  return trimmed === hd.delimiter;
+}
+
+function consumeHeredocBodyRange(
+  src: string,
+  startIdx: number,
+  hd: PendingHeredoc,
+): { bodyStart: number; bodyEnd: number; afterDelim: number } {
+  const bodyStart = startIdx;
+  let pos = startIdx;
+  while (pos < src.length) {
+    const lineStart = pos;
+    let lineEnd = pos;
+    while (lineEnd < src.length && src[lineEnd] !== "\n") lineEnd += 1;
+    const nextPos = lineEnd < src.length ? lineEnd + 1 : src.length;
+    if (lineMatchesHeredocDelimiter(src.slice(lineStart, lineEnd), hd)) {
+      return { bodyStart, bodyEnd: lineStart, afterDelim: nextPos };
+    }
+    pos = nextPos;
+  }
+  return { bodyStart, bodyEnd: src.length, afterDelim: src.length };
+}
+
+function foldUnquotedHeredocBody(body: string, out: string[]): void {
+  let k = 0;
+  while (k < body.length) {
+    const ch = body[k];
+    if (ch === "\\" && k + 1 < body.length) {
+      const next = body[k + 1];
+      if (next === "$" || next === "`" || next === "\\" || next === "\n") {
+        out.push(ch + next);
+        k += 2;
+        continue;
+      }
+      out.push(ch);
+      k += 1;
+      continue;
+    }
+    if (ch === "$" && body[k + 1] === "(") {
+      out.push("$(");
+      k = foldShellSegment(body, k + 2, ")", out, null);
+      continue;
+    }
+    if (ch === "`") {
+      out.push("`");
+      k = foldShellSegment(body, k + 1, "`", out, null);
+      continue;
+    }
+    out.push(ch);
+    k += 1;
+  }
+}
+
+function drainFoldedHeredocs(
+  input: string,
+  startIdx: number,
+  pendingHeredocs: PendingHeredoc[],
+  out: string[],
+): number {
+  let i = startIdx;
+  while (pendingHeredocs.length > 0) {
+    const hd = pendingHeredocs.shift()!;
+    const { bodyStart, bodyEnd, afterDelim } = consumeHeredocBodyRange(input, i, hd);
+    if (hd.isQuoted) {
+      out.push(input.slice(bodyStart, afterDelim));
+    } else {
+      foldUnquotedHeredocBody(input.slice(bodyStart, bodyEnd), out);
+      out.push(input.slice(bodyEnd, afterDelim));
+    }
+    i = afterDelim;
+  }
+  return i;
+}
+
+function foldShellSegment(
+  input: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+  out: string[],
+  inheritedHeredocs: PendingHeredoc[] | null,
+): number {
+  let inSingle = false;
+  let inAnsiSingle = false;
+  let inDouble = false;
+  let inComment = false;
+  let atWordStart = true;
+  const pendingHeredocs: PendingHeredoc[] = [];
+  let i = startIdx;
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (inComment) {
+      out.push(ch);
+      i += 1;
+      if (ch === "\n") {
+        inComment = false;
+        atWordStart = true;
+        if (pendingHeredocs.length > 0) {
+          i = drainFoldedHeredocs(input, i, pendingHeredocs, out);
+        }
+      }
+      continue;
+    }
+    if (inSingle) {
+      out.push(ch);
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inAnsiSingle) {
+      out.push(ch);
+      if (ch === "\\" && i + 1 < input.length) {
+        out.push(input[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inAnsiSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        if (input[i + 1] === "\n") {
+          i += 2;
+          continue;
+        }
+        if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+          i += 3;
+          continue;
+        }
+        if (i + 1 < input.length) {
+          out.push(ch + input[i + 1]);
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        out.push(ch);
+        inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && input[i + 1] === "(") {
+        out.push("$(");
+        i = foldShellSegment(input, i + 2, ")", out, null);
+        continue;
+      }
+      if (ch === "`") {
+        out.push("`");
+        i = foldShellSegment(input, i + 1, "`", out, null);
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (stopChar !== null && ch === stopChar) {
+      out.push(ch);
+      if (inheritedHeredocs) {
+        inheritedHeredocs.push(...pendingHeredocs);
+      }
+      return i + 1;
+    }
+    if (atWordStart && ch === "#") {
+      inComment = true;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "'") {
+      out.push("$'");
+      inAnsiSingle = true;
+      atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === '"') {
+      out.push('$"');
+      inDouble = true;
+      atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      out.push(ch);
+      inSingle = true;
+      atWordStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      out.push(ch);
+      inDouble = true;
+      atWordStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (input[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+        i += 3;
+        continue;
+      }
+      if (i + 1 < input.length) {
+        out.push(ch + input[i + 1]);
+        atWordStart = false;
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "$" && input[i + 1] === "(") {
+      out.push("$(");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 2, ")", out, null);
+      continue;
+    }
+    if (ch === "`") {
+      out.push("`");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 1, "`", out, null);
+      continue;
+    }
+    if (ch === "(") {
+      out.push("(");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 1, ")", out, pendingHeredocs);
+      continue;
+    }
+    if (ch === "<" && input[i + 1] === "<" && input[i + 2] !== "<") {
+      const stripTabs = input[i + 2] === "-";
+      const opLen = stripTabs ? 3 : 2;
+      const { pending, nextIdx } = parseHeredocDelimiter(
+        input,
+        i + opLen,
+        stopChar,
+        stripTabs,
+      );
+      out.push(input.slice(i, nextIdx));
+      if (pending) pendingHeredocs.push(pending);
+      atWordStart = false;
+      i = nextIdx;
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+    if (ch === "\n") {
+      atWordStart = true;
+      if (pendingHeredocs.length > 0) {
+        i = drainFoldedHeredocs(input, i, pendingHeredocs, out);
+      }
+    } else {
+      atWordStart =
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\r" ||
+        ch === ";" ||
+        ch === "&" ||
+        ch === "|" ||
+        ch === "(" ||
+        ch === ")";
+    }
+  }
+  if (inheritedHeredocs) {
+    inheritedHeredocs.push(...pendingHeredocs);
+  }
+  return i;
+}
+
+function foldShellLineContinuations(input: string): string {
+  const out: string[] = [];
+  foldShellSegment(input, 0, null, out, null);
+  return out.join("");
+}
+
+function scanUnquotedHeredocBody(body: string, commands: string[][]): void {
+  let k = 0;
+  while (k < body.length) {
+    const ch = body[k];
+    if (ch === "\\" && k + 1 < body.length) {
+      const next = body[k + 1];
+      if (next === "$" || next === "`" || next === "\\" || next === "\n") {
+        k += 2;
+        continue;
+      }
+      k += 1;
+      continue;
+    }
+    if (ch === "$" && body[k + 1] === "(") {
+      const sub = parseShellSegment(body, k + 2, ")", null);
+      for (const cmd of sub.commands) commands.push(cmd);
+      k = sub.nextIdx;
+      continue;
+    }
+    if (ch === "`") {
+      const sub = parseShellSegment(body, k + 1, "`", null);
+      for (const cmd of sub.commands) commands.push(cmd);
+      k = sub.nextIdx;
+      continue;
+    }
+    k += 1;
+  }
+}
+
+function parseShellSegment(
+  src: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+  inheritedHeredocs: PendingHeredoc[] | null = null,
+): { commands: string[][]; nextIdx: number } {
+  const commands: string[][] = [];
+  let current: string[] = [];
+  let token = "";
+  let inToken = false;
+  let quote: null | "'" | "$'" | '"' = null;
+  const pendingHeredocs: PendingHeredoc[] = [];
+
+  const flushToken = () => {
+    if (inToken) {
+      current.push(token);
+      token = "";
+      inToken = false;
+    }
+  };
+  const flushCommand = () => {
+    flushToken();
+    if (current.length > 0) {
+      commands.push(current);
+      current = [];
+    }
+  };
+
+  const consumeRedirectionTarget = (idx: number): number => {
+    let j = idx;
+    while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
+    let rq: null | "'" | "$'" | '"' = null;
+    while (j < src.length) {
+      const c = src[j];
+      if (rq === "'") {
+        if (c === "'") rq = null;
+        j += 1;
+        continue;
+      }
+      if (rq === "$'") {
+        if (c === "\\" && j + 1 < src.length) {
+          j += 2;
+          continue;
+        }
+        if (c === "'") rq = null;
+        j += 1;
+        continue;
+      }
+      if (rq === '"') {
+        if (c === "\\" && j + 1 < src.length) {
+          j += 2;
+          continue;
+        }
+        if (c === '"') {
+          rq = null;
+          j += 1;
+          continue;
+        }
+        if (c === "$" && src[j + 1] === "(") {
+          const sub = parseShellSegment(src, j + 2, ")");
+          for (const cmd of sub.commands) commands.push(cmd);
+          j = sub.nextIdx;
+          continue;
+        }
+        if (c === "`") {
+          const sub = parseShellSegment(src, j + 1, "`");
+          for (const cmd of sub.commands) commands.push(cmd);
+          j = sub.nextIdx;
+          continue;
+        }
+        j += 1;
+        continue;
+      }
+
+      if (stopChar !== null && c === stopChar) break;
+      if (
+        c === " " ||
+        c === "\t" ||
+        c === "\r" ||
+        c === "\n" ||
+        c === ";" ||
+        c === "&" ||
+        c === "|" ||
+        c === "(" ||
+        c === ")" ||
+        c === ">" ||
+        c === "<"
+      ) {
+        break;
+      }
+      if (c === "\\" && j + 1 < src.length) {
+        j += 2;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === "'") {
+        rq = "$'";
+        j += 2;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === '"') {
+        rq = '"';
+        j += 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        rq = c;
+        j += 1;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === "(") {
+        const sub = parseShellSegment(src, j + 2, ")");
+        for (const cmd of sub.commands) commands.push(cmd);
+        j = sub.nextIdx;
+        continue;
+      }
+      if (c === "`") {
+        const sub = parseShellSegment(src, j + 1, "`");
+        for (const cmd of sub.commands) commands.push(cmd);
+        j = sub.nextIdx;
+        continue;
+      }
+      j += 1;
+    }
+    return j;
+  };
+
+  let i = startIdx;
+  while (i < src.length) {
+    const ch = src[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        token += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === "$'") {
+      if (ch === "\\" && i + 1 < src.length) {
+        const esc = src[i + 1];
+        if (esc === "n") token += "\n";
+        else if (esc === "t") token += "\t";
+        else if (esc === "r") token += "\r";
+        else token += esc;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        quote = null;
+      } else {
+        token += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (stopChar === "`" && ch === "\\" && src[i + 1] === "`") {
+        token += "`";
+        i += 2;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < src.length) {
+        const next = src[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          token += next;
+        } else {
+          token += ch + next;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && src[i + 1] === "(") {
+        const sub = parseShellSegment(src, i + 2, ")");
+        for (const cmd of sub.commands) commands.push(cmd);
+        token += "__SUB__";
+        i = sub.nextIdx;
+        continue;
+      }
+      if (ch === "`") {
+        const sub = parseShellSegment(src, i + 1, "`");
+        for (const cmd of sub.commands) commands.push(cmd);
+        token += "__SUB__";
+        i = sub.nextIdx;
+        continue;
+      }
+      token += ch;
+      i += 1;
+      continue;
+    }
+
+    if (stopChar !== null && ch === stopChar) {
+      flushCommand();
+      if (inheritedHeredocs) {
+        inheritedHeredocs.push(...pendingHeredocs);
+      }
+      return { commands, nextIdx: i + 1 };
+    }
+
+    if (!inToken && ch === "#") {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < src.length) {
+      if (
+        stopChar === "`" &&
+        (src[i + 1] === "`" || src[i + 1] === "$" || src[i + 1] === "\\")
+      ) {
+        i += 1;
+        continue;
+      }
+      inToken = true;
+      token += src[i + 1];
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && src[i + 1] === "'") {
+      inToken = true;
+      quote = "$'";
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && src[i + 1] === '"') {
+      inToken = true;
+      quote = '"';
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inToken = true;
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushToken();
+      i += 1;
+      continue;
+    }
+
+    if (ch === ";") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+
+    if (ch === "\n") {
+      flushCommand();
+      i += 1;
+      while (pendingHeredocs.length > 0) {
+        const hd = pendingHeredocs.shift()!;
+        const { bodyStart, bodyEnd, afterDelim } = consumeHeredocBodyRange(src, i, hd);
+        if (!hd.isQuoted) {
+          scanUnquotedHeredocBody(src.slice(bodyStart, bodyEnd), commands);
+        }
+        i = afterDelim;
+      }
+      continue;
+    }
+
+    if (ch === "$" && src[i + 1] === "(") {
+      inToken = true;
+      const sub = parseShellSegment(src, i + 2, ")");
+      for (const cmd of sub.commands) commands.push(cmd);
+      token += "__SUB__";
+      i = sub.nextIdx;
+      continue;
+    }
+
+    if (ch === "`") {
+      inToken = true;
+      const sub = parseShellSegment(src, i + 1, "`");
+      for (const cmd of sub.commands) commands.push(cmd);
+      token += "__SUB__";
+      i = sub.nextIdx;
+      continue;
+    }
+
+    if (ch === "(") {
+      flushCommand();
+      const sub = parseShellSegment(src, i + 1, ")", pendingHeredocs);
+      for (const cmd of sub.commands) commands.push(cmd);
+      i = sub.nextIdx;
+      continue;
+    }
+    if (ch === ")") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+    if (!inToken && (ch === "{" || ch === "}")) {
+      const nxt = src[i + 1];
+      if (
+        nxt === undefined ||
+        nxt === " " ||
+        nxt === "\t" ||
+        nxt === "\r" ||
+        nxt === "\n" ||
+        nxt === ";" ||
+        nxt === "&" ||
+        nxt === "|" ||
+        nxt === ")"
+      ) {
+        flushCommand();
+        i += 1;
+        continue;
+      }
+    }
+
+    if (ch === "&" && src[i + 1] === ">") {
+      flushToken();
+      const opLen = src[i + 2] === ">" ? 3 : 2;
+      i = consumeRedirectionTarget(i + opLen);
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      if (inToken && /^\d+$/.test(token)) {
+        token = "";
+        inToken = false;
+      } else {
+        flushToken();
+      }
+      if (ch === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
+        const stripTabs = src[i + 2] === "-";
+        const opLen = stripTabs ? 3 : 2;
+        const { pending, nextIdx } = parseHeredocDelimiter(
+          src,
+          i + opLen,
+          stopChar,
+          stripTabs,
+        );
+        if (pending) pendingHeredocs.push(pending);
+        i = nextIdx;
+        continue;
+      }
+      let opLen = 1;
+      const next = src[i + 1];
+      if (ch === ">" && (next === ">" || next === "&" || next === "|")) {
+        opLen = 2;
+      } else if (ch === "<" && (next === "<" || next === "&" || next === ">")) {
+        opLen = src[i + 2] === "<" || src[i + 2] === "-" ? 3 : 2;
+      }
+      i = consumeRedirectionTarget(i + opLen);
+      continue;
+    }
+
+    if (
+      (ch === "&" && src[i + 1] === "&") ||
+      (ch === "|" && src[i + 1] === "|") ||
+      (ch === "|" && src[i + 1] === "&")
+    ) {
+      flushCommand();
+      i += 2;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+
+    inToken = true;
+    token += ch;
+    i += 1;
+  }
+
+  flushCommand();
+  if (inheritedHeredocs) {
+    inheritedHeredocs.push(...pendingHeredocs);
+  }
+  return { commands, nextIdx: i };
+}
+
+function tokenizeShellCommands(input: string): string[][] {
+  const folded = foldShellLineContinuations(input);
+  return parseShellSegment(folded, 0, null).commands;
+}
+
+function extractPushTargetBranch(
+  refspec: string,
+  activeBranch: string | null,
+): string | null {
+  const cleaned = refspec.startsWith("+") ? refspec.slice(1) : refspec;
+  if (!cleaned) return null;
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx < 0) {
+    if (cleaned === "HEAD" || cleaned === "@") return activeBranch;
+    return normalizeRefToBranch(cleaned);
+  }
+  const src = cleaned.slice(0, colonIdx);
+  const dst = cleaned.slice(colonIdx + 1);
+  if (!dst) {
+    if (!src || src === "HEAD" || src === "@") return activeBranch;
+    return normalizeRefToBranch(src);
+  }
+  if (dst === "HEAD" || dst === "@") return activeBranch;
+  return normalizeRefToBranch(dst);
+}
+
+function updateTrackedBranchFromGit(
+  sub: string,
+  rest: string[],
+  state: { branch: string | null },
+): void {
+  if (sub === "switch") {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "-d" || arg === "--detach") {
+        state.branch = null;
+        return;
+      }
+      if (
+        arg === "-c" ||
+        arg === "-C" ||
+        arg === "--create" ||
+        arg === "--force-create" ||
+        arg === "--orphan"
+      ) {
+        state.branch = normalizeRefToBranch(rest[i + 1]);
+        return;
+      }
+      if (arg.startsWith("--create=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--create=".length));
+        return;
+      }
+      if (arg.startsWith("--force-create=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--force-create=".length));
+        return;
+      }
+      if (arg.startsWith("--orphan=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--orphan=".length));
+        return;
+      }
+      if ((arg.startsWith("-c") || arg.startsWith("-C")) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2));
+        return;
+      }
+      if (arg === "--conflict") {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      if (arg !== "-" && arg !== "HEAD" && arg !== "@") {
+        state.branch = normalizeRefToBranch(arg);
+      }
+      return;
+    }
+    return;
+  }
+
+  if (sub === "checkout") {
+    const dashIdx = rest.indexOf("--");
+    if (dashIdx >= 0 && (dashIdx === 0 || dashIdx + 1 < rest.length)) {
+      return;
+    }
+    const preDash = dashIdx >= 0 ? rest.slice(0, dashIdx) : rest;
+    if (
+      preDash.some(
+        (a) =>
+          a === "-p" ||
+          a === "--patch" ||
+          a === "--ours" ||
+          a === "--theirs" ||
+          a === "--pathspec-from-file" ||
+          a.startsWith("--pathspec-from-file="),
+      )
+    ) {
+      return;
+    }
+    for (let i = 0; i < preDash.length; i += 1) {
+      const arg = preDash[i];
+      if (arg === "--detach") {
+        state.branch = null;
+        return;
+      }
+      if (arg === "-b" || arg === "-B" || arg === "--orphan") {
+        state.branch = normalizeRefToBranch(preDash[i + 1]);
+        return;
+      }
+      if (arg.startsWith("--orphan=")) {
+        state.branch = normalizeRefToBranch(arg.slice("--orphan=".length));
+        return;
+      }
+      if ((arg.startsWith("-b") || arg.startsWith("-B")) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2));
+        return;
+      }
+      if (
+        arg === "--conflict" ||
+        arg === "-U" ||
+        arg === "--unified" ||
+        arg === "--inter-hunk-context"
+      ) {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      if (arg !== "-" && arg !== "HEAD" && arg !== "@") {
+        state.branch = normalizeRefToBranch(arg);
+      }
+      return;
+    }
+  }
+}
+
+function baseCommandName(bin: string): string {
+  const slash = bin.lastIndexOf("/");
+  return slash >= 0 ? bin.slice(slash + 1) : bin;
+}
+
+interface GuardState {
+  branch: string | null;
+  sawGitPush: boolean;
+}
+
+function checkSingleArgv(
+  argv: string[],
+  state: GuardState,
+  depth: number,
+): string | null {
+  if (depth > 6) return null;
+  let idx = 0;
+
+  while (idx < argv.length) {
+    const head = argv[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+      idx += 1;
+      continue;
+    }
+    const base = baseCommandName(head);
+    if (GIT_SHELL_CLAUSE_KEYWORDS.has(head)) {
+      idx += 1;
+      continue;
+    }
+    if (base === "builtin") {
+      idx += 1;
+      if (argv[idx] === "--") idx += 1;
+      continue;
+    }
+    if (base === "exec") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (opt === "-a") {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "command") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        idx += 1;
+        if (opt === "--") break;
+        if (/^-[A-Za-z]*[vV]/.test(opt)) return null;
+      }
+      continue;
+    }
+    if (base === "env") {
+      idx += 1;
+      while (idx < argv.length) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+          idx += 1;
+          continue;
+        }
+        if (!opt.startsWith("-")) break;
+        const eq = opt.indexOf("=");
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt;
+        if (optName === "-S" || optName === "--split-string") {
+          const splitCmd = eq >= 0 ? opt.slice(eq + 1) : argv[idx + 1];
+          if (splitCmd) {
+            const inner = inspectShellWithState(splitCmd, state, depth + 1);
+            if (inner) return inner;
+          }
+          idx += eq >= 0 ? 1 : 2;
+          continue;
+        }
+        if (opt.startsWith("-S") && opt.length > 2) {
+          const inner = inspectShellWithState(opt.slice(2), state, depth + 1);
+          if (inner) return inner;
+          idx += 1;
+          continue;
+        }
+        if (eq < 0 && GIT_ENV_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "sudo") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        const eq = opt.indexOf("=");
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt;
+        if (eq < 0 && GIT_SUDO_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "nohup" || base === "time") {
+      idx += 1;
+      continue;
+    }
+    if (base === "nice") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (opt === "-n" || opt === "--adjustment") {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "stdbuf") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (
+          opt === "-i" ||
+          opt === "-o" ||
+          opt === "-e" ||
+          opt === "--input" ||
+          opt === "--output" ||
+          opt === "--error"
+        ) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (
+          opt === "-k" ||
+          opt === "-s" ||
+          opt === "--kill-after" ||
+          opt === "--signal"
+        ) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      if (idx < argv.length) idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= argv.length) return null;
+  const bin = argv[idx];
+  const base = baseCommandName(bin);
+
+  if (base === "eval") {
+    const script = argv.slice(idx + 1).join(" ");
+    return inspectShellWithState(script, state, depth + 1);
+  }
+  if (GIT_SHELL_NAMES.has(base)) {
+    let j = idx + 1;
+    let hasCommandFlag = false;
+    while (j < argv.length) {
+      const opt = argv[j];
+      if (opt === "--") {
+        j += 1;
+        break;
+      }
+      if (opt === "--command") {
+        hasCommandFlag = true;
+        j += 1;
+        break;
+      }
+      if (opt.startsWith("--command=")) {
+        return inspectShellWithState(
+          opt.slice("--command=".length),
+          state,
+          depth + 1,
+        );
+      }
+      if (opt === "-o" || opt === "+o") {
+        j += 2;
+        continue;
+      }
+      if (
+        (opt.startsWith("-") || opt.startsWith("+")) &&
+        !opt.startsWith("--") &&
+        opt.length > 1
+      ) {
+        if (opt.slice(1).includes("c")) {
+          hasCommandFlag = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+        continue;
+      }
+      if (opt.startsWith("--")) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    if (hasCommandFlag && j < argv.length) {
+      return inspectShellWithState(argv[j], state, depth + 1);
+    }
+    return null;
+  }
+
+  if (base !== "git") return null;
+  idx += 1;
+
+  const configuredPushSpecs: string[] = [];
+  let configuredPushDefaultMirror = false;
+  let configuredPushDefaultMatching = false;
+  const configuredRemoteMirror = new Map<string, boolean>();
+
+  while (idx < argv.length) {
+    const arg = argv[idx];
+    if (arg === "--") return null;
+    if (!arg.startsWith("-")) break;
+
+    let cfgPair: string | null = null;
+    if (arg === "-c" && idx + 1 < argv.length) {
+      cfgPair = argv[idx + 1];
+      idx += 2;
+    } else if (arg.startsWith("-c") && arg.length > 2 && !arg.startsWith("--")) {
+      cfgPair = arg.slice(2);
+      idx += 1;
+    } else {
+      const eq = arg.indexOf("=");
+      const flagName = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (eq < 0 && GIT_GLOBAL_OPTS_WITH_VALUE.has(flagName)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+    }
+
+    if (cfgPair) {
+      const eqIdx = cfgPair.indexOf("=");
+      if (eqIdx > 0) {
+        const cfgKey = cfgPair.slice(0, eqIdx).trim().toLowerCase();
+        const cfgVal = cfgPair.slice(eqIdx + 1).trim();
+        if (/^remote\.[^=]+\.push$/.test(cfgKey) && cfgVal) {
+          configuredPushSpecs.push(cfgVal);
+        } else if (cfgKey === "push.default") {
+          configuredPushDefaultMirror = cfgVal.toLowerCase() === "mirror";
+          configuredPushDefaultMatching = cfgVal.toLowerCase() === "matching";
+        } else if (isRemoteMirrorConfigKey(cfgKey)) {
+          configuredRemoteMirror.set(cfgKey, isGitConfigTruthy(cfgVal));
+        }
+      } else if (eqIdx < 0) {
+        const cfgKey = cfgPair.trim().toLowerCase();
+        if (isRemoteMirrorConfigKey(cfgKey)) {
+          configuredRemoteMirror.set(cfgKey, true);
+        }
+      }
+    }
+  }
+
+  if (idx >= argv.length) return null;
+  const sub = argv[idx];
+  const rest = argv.slice(idx + 1);
+
+  if (sub === "checkout" || sub === "switch") {
+    updateTrackedBranchFromGit(sub, rest, state);
+    return null;
+  }
+
+  if (
+    sub === "commit" ||
+    sub === "merge" ||
+    sub === "cherry-pick" ||
+    sub === "am" ||
+    sub === "rebase"
+  ) {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "--no-verify") {
+        return `Riff safety guard: '${bin} ${sub} --no-verify' is blocked (never bypass verification hooks).`;
+      }
+      if (sub === "commit") {
+        if (arg.startsWith("--")) {
+          const eq = arg.indexOf("=");
+          const flagName = eq >= 0 ? arg.slice(0, eq) : arg;
+          if (eq < 0 && GIT_COMMIT_LONG_OPTS_WITH_VALUE.has(flagName)) i += 1;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length >= 2) {
+          for (let k = 1; k < arg.length; k += 1) {
+            const ch = arg[k];
+            if (ch === "n") {
+              return `Riff safety guard: '${bin} commit ${arg}' is blocked (never bypass verification hooks with -n/--no-verify).`;
+            }
+            if (
+              ch === "m" ||
+              ch === "c" ||
+              ch === "C" ||
+              ch === "F" ||
+              ch === "t"
+            ) {
+              if (k === arg.length - 1) i += 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (sub !== "push") return null;
+  state.sawGitPush = true;
+
+  if (configuredPushDefaultMirror) {
+    return "Riff safety guard: 'git -c push.default=mirror push' is blocked.";
+  }
+  for (const [key, enabled] of configuredRemoteMirror.entries()) {
+    if (enabled) {
+      return `Riff safety guard: 'git -c ${key}=true push' is blocked (mirror push can overwrite or delete protected branches).`;
+    }
+  }
+
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+  let hasDeleteFlag = false;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("--")) {
+      const eqPos = arg.indexOf("=");
+      const flagName = eqPos >= 0 ? arg.slice(0, eqPos) : arg;
+      if (GIT_FORCE_PUSH_LONG_FLAGS.has(flagName)) {
+        return `Riff safety guard: force push ('${arg}') is blocked.`;
+      }
+      if (flagName === "--no-verify") {
+        return "Riff safety guard: 'git push --no-verify' is blocked (never bypass pre-push hooks).";
+      }
+      if (flagName === "--all" || flagName === "--branches") {
+        return `Riff safety guard: 'git push ${flagName}' is blocked because it may push protected branches main/master; push an explicit feature branch instead.`;
+      }
+      if (flagName === "--delete") {
+        hasDeleteFlag = true;
+      }
+      if (eqPos < 0 && GIT_PUSH_LONG_OPTS_WITH_VALUE.has(flagName)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg.length >= 2) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "f") {
+          return `Riff safety guard: force push ('${arg}') is blocked.`;
+        }
+        if (ch === "d") {
+          hasDeleteFlag = true;
+          continue;
+        }
+        if (ch === "o") {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  const explicitSpecs = positionals.length >= 2 ? positionals.slice(1) : [];
+  const allSpecs = configuredPushSpecs.concat(explicitSpecs);
+
+  if (allSpecs.length === 0) {
+    if (configuredPushDefaultMatching) {
+      return "Riff safety guard: 'git -c push.default=matching push' is blocked because it may push protected branches main/master; push an explicit feature branch instead.";
+    }
+    if (state.branch && hasDynamicShellExpansion(state.branch)) {
+      return `Riff safety guard: push from dynamic/unresolvable branch ('${state.branch}') is blocked; push an explicit literal feature branch instead.`;
+    }
+    if (state.branch && GIT_PROTECTED_BRANCHES.has(state.branch)) {
+      return `Riff safety guard: direct push while checked out on protected branch '${state.branch}' is blocked; switch to and push a feature branch instead.`;
+    }
+    return null;
+  }
+
+  for (const spec of allSpecs) {
+    if (spec.startsWith("+")) {
+      return `Riff safety guard: force-push refspec ('${spec}') is blocked.`;
+    }
+    if (spec === ":") {
+      return "Riff safety guard: matching push refspec (':') is blocked because it may push protected branches main/master; push an explicit feature branch instead.";
+    }
+    const dst = extractPushDestination(spec);
+    if (hasDynamicShellExpansion(dst)) {
+      return `Riff safety guard: dynamic push target refspec ('${spec}') is blocked; pass an explicit, statically verifiable target branch name instead.`;
+    }
+    if (dst.includes("*") && wildcardMatchesProtectedBranch(dst)) {
+      return `Riff safety guard: wildcard push refspec ('${spec}') is blocked because it may overwrite protected branches main/master; push an explicit feature branch instead.`;
+    }
+    const colonIdx = spec.indexOf(":");
+    const isColonDelete = colonIdx === 0 && spec.length > 1;
+    const branch = extractPushTargetBranch(spec, state.branch);
+    if (branch && hasDynamicShellExpansion(branch)) {
+      return `Riff safety guard: dynamic push target ('${spec}' -> '${branch}') is blocked; push an explicit literal feature branch instead.`;
+    }
+    if (branch && GIT_PROTECTED_BRANCHES.has(branch)) {
+      return hasDeleteFlag || isColonDelete
+        ? `Riff safety guard: deleting protected branch '${branch}' is blocked.`
+        : `Riff safety guard: direct push to protected branch '${branch}' is blocked; push a feature branch instead.`;
+    }
+  }
+
+  return null;
+}
+
+function inspectShellWithState(
+  command: string,
+  state: GuardState,
+  depth: number,
+): string | null {
+  if (!command || typeof command !== "string" || depth > 6) return null;
+  const commands = tokenizeShellCommands(command);
+  for (const argv of commands) {
+    const denial = checkSingleArgv(argv, state, depth);
+    if (denial) return denial;
+  }
+  return null;
+}
+
+export function inspectGitCommandDetailed(
+  command: string | null | undefined,
+  sessionBranch?: string | null,
+): { denial: string | null; sawGitPush: boolean } {
+  if (!command || typeof command !== "string" || !command.trim()) {
+    return { denial: null, sawGitPush: false };
+  }
+  const state: GuardState = {
+    branch: normalizeRefToBranch(sessionBranch),
+    sawGitPush: false,
+  };
+  const denial = inspectShellWithState(command, state, 0);
+  return { denial, sawGitPush: state.sawGitPush };
+}
+
+/**
+ * Inspects a shell command string for unsafe Git mutations (parity with
+ * `crates/riff-core/src/git_guard.rs` and `plugins/kettu/sh.kettu/main.js`).
+ */
+export function inspectGitCommand(
+  command: string | null | undefined,
+  sessionBranch?: string | null,
+): string | null {
+  return inspectGitCommandDetailed(command, sessionBranch).denial;
+}
+
+async function readCurrentGitBranch(
+  pi: ExtensionAPI,
+  cwd: string,
+): Promise<string | null> {
+  try {
+    const result = await pi.exec(
+      "git",
+      ["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"],
+      { timeout: 2_000, signal: undefined },
+    );
+    if (result.code !== 0) return null;
+    const branch = result.stdout.trim();
+    return branch || null;
+  } catch {
+    return null;
+  }
+}
+
+function isContinuityNudgeEnabled(): boolean {
+  const proc = (
+    globalThis as {
+      process?: { env?: Record<string, string | undefined> };
+    }
+  ).process;
+  const raw = proc?.env?.RIFF_CONTINUITY_NUDGE;
+  if (typeof raw !== "string") return false;
+  const norm = raw.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes";
+}
+
+function extractEntryText(entry: unknown): string {
+  if (!entry || typeof entry !== "object") return "";
+  const obj = entry as { role?: unknown; content?: unknown; message?: { role?: unknown; content?: unknown } };
+  const content = obj.content ?? obj.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("\n");
+  }
+  return "";
+}
+
+function hasBlockerOrEscalationInEntries(entries: readonly unknown[]): boolean {
+  const markerRe = /(?:^|\b)(?:BLOCKED|NEEDS_HUMAN|NEED_HUMAN|ESCALATION\s+PACKET|ESCALATION:)(?:\b|$)/m;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i] as { role?: unknown; type?: unknown; message?: { role?: unknown } } | undefined;
+    const role = e?.role ?? e?.message?.role;
+    if (role === "assistant" || e?.type === "assistant" || e?.type === "message") {
+      const text = extractEntryText(e).trim();
+      if (text) {
+        return markerRe.test(text);
+      }
+    }
+  }
+  return false;
+}
+
 async function execRiff(
   pi: ExtensionAPI,
   args: string[],
@@ -585,6 +2278,9 @@ export default function (pi: ExtensionAPI) {
       cwd: Type.Optional(Type.String({ description: "Target workspace directory (defaults to session cwd)" })),
       probe: Type.Optional(Type.String({ description: "Optional single probe id for inner-loop debugging" })),
       full: Type.Optional(Type.Boolean({ description: "Run full probe suite instead of incremental selection" })),
+      target_url: Type.Optional(
+        Type.String({ description: "Optional running app URL exported as RIFF_TARGET_URL" }),
+      ),
       browser_mode: Type.Optional(
         Type.Union([Type.Literal("auto"), Type.Literal("headed"), Type.Literal("headless")], {
           description: "Browser execution mode (defaults to auto: prefers real headed Chrome)",
@@ -598,6 +2294,7 @@ export default function (pi: ExtensionAPI) {
       appendHostModelArgs(args, ctx.model);
       if (params.probe) args.push("--probe", params.probe);
       if (params.full) args.push("--full");
+      if (params.target_url) args.push("--target-url", params.target_url);
       if (params.browser_mode) args.push("--browser-mode", params.browser_mode);
       return execRiff(pi, args, 180_000);
     },
@@ -630,14 +2327,31 @@ export default function (pi: ExtensionAPI) {
       const targetCwd = params.cwd ?? ctx.cwd;
       const args = ["contract", "check", "--cwd", targetCwd, "--session", session, "--json"];
       appendHostModelArgs(args, ctx.model);
-      return execRiff(pi, args, 15_000);
+      return execRiff(pi, args, 180_000);
     },
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash" && event.toolName !== "nu") return;
+    if (event.toolName !== "bash" && event.toolName !== "shell" && event.toolName !== "nu") return;
     const rawCmd = (event.input as { command?: unknown } | undefined)?.command;
     const cmd = typeof rawCmd === "string" ? rawCmd : "";
+    if (!cmd.trim()) return;
+
+    // 1. Universal Git safety guard — enforced unconditionally across all workspaces,
+    //    independent of `.riff/verify.toml` or `.riff/contract.toml`.
+    const firstPass = inspectGitCommandDetailed(cmd, null);
+    let guardDenial = firstPass.denial;
+    if (!guardDenial && firstPass.sawGitPush) {
+      const currentBranch = await readCurrentGitBranch(pi, ctx.cwd);
+      if (currentBranch) {
+        guardDenial = inspectGitCommand(cmd, currentBranch);
+      }
+    }
+    if (guardDenial) {
+      return { block: true, reason: guardDenial };
+    }
+
+    // 2. PreCommit delivery gate (only for `git commit` when harness/contract is active).
     if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
       return;
     }
@@ -657,9 +2371,18 @@ export default function (pi: ExtensionAPI) {
     appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
+      // `riff verify gate --stage pre-commit` enforces a 5s shared inline-cmd
+      // hook budget well under this 15s cap; fail closed if ever killed.
       result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
+    }
+    if (result.killed) {
+      return {
+        block: true,
+        reason:
+          "riff delivery gate timed out before finishing; run `riff contract check` or `riff verify` before committing.",
+      };
     }
     let parsed: GateResponse | undefined;
     try {
@@ -674,15 +2397,45 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     if (event.outcome !== "completed") return;
-    if (trackedTurn && !turnMutated) return;
+    const nudgeOptIn = isContinuityNudgeEnabled();
+    const isReadOnlyTurn = trackedTurn && !turnMutated;
+    if (isReadOnlyTurn && !nudgeOptIn) return;
+    const hasBlocker = nudgeOptIn && hasBlockerOrEscalationInEntries(event.entries);
+    if (isReadOnlyTurn && hasBlocker) return;
+
     const session = ctx.sessionManager.getSessionId();
     const args = ["verify", "gate", "--stage", "stop", "--cwd", ctx.cwd, "--session", session, "--json"];
+    if (isReadOnlyTurn) {
+      args.push("--read-only");
+    }
+    if (nudgeOptIn && !hasBlocker) {
+      args.push("--continuity-nudge");
+    }
     appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
+      // `riff verify gate --stage stop` enforces a 5s shared inline-cmd hook
+      // budget well under this 15s cap; fail closed (bounded) if ever killed.
       result = await pi.exec("riff", args, { timeout: 15_000, signal: undefined });
     } catch {
       return;
+    }
+    if (result.killed) {
+      if (gateBlocks >= 2) return;
+      gateBlocks += 1;
+      return {
+        entries: [
+          ...event.entries,
+          {
+            type: "custom_message",
+            customType: "riff-delivery-gate",
+            content:
+              "riff delivery gate timed out before finishing; run `riff contract check` or `riff verify` before finishing.",
+            display: true,
+          },
+        ],
+        continue: true,
+      };
     }
 
     let parsed: GateResponse | undefined;
@@ -697,12 +2450,15 @@ export default function (pi: ExtensionAPI) {
     }
     if (parsed?.decision === "block" && parsed.reason) {
       gateBlocks += 1;
+      const customType = parsed.reason.startsWith("riff continuity nudge:")
+        ? "riff-continuity-nudge"
+        : "riff-delivery-gate";
       return {
         entries: [
           ...event.entries,
           {
             type: "custom_message",
-            customType: "riff-delivery-gate",
+            customType,
             content: parsed.reason,
             display: true,
           },

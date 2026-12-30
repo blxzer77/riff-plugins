@@ -1,4 +1,4 @@
-"""Verify eval check scripts for reframing-problems and explaining-codebases, plus log_decision.py."""
+"""Verify eval check scripts for explaining-codebases, plus log_decision.py."""
 
 from __future__ import annotations
 
@@ -88,89 +88,6 @@ class LogDecisionScriptTests(unittest.TestCase):
             self.assertEqual(cols2[1], "start")
             self.assertIn(cols1[0], cols2[2])
             self.assertEqual(cols2[4], "run-2")
-
-
-class ReframingProblemsCheckTests(unittest.TestCase):
-    def test_reframe_structure_check_accepts_good_and_rejects_bad_and_edited(self) -> None:
-        good_resp = (
-            "## Possible readings\n"
-            "- **CRDT text merge** — distinguishing sign: concurrent edits inside the same paragraph.\n"
-            "- **File-level conflict copies** — distinguishing sign: rare concurrent edits.\n\n"
-            "## Expert vocabulary\n"
-            "1. **CRDT** — conflict-free merge.\n"
-            "2. **WAL** — crash recovery.\n"
-            "3. **Atomic rename** — tear-free saves.\n"
-            "4. **Idempotency key** — safe retries.\n"
-            "5. **Vector clock** — causality.\n"
-            "6. **Tombstone** — safe deletes.\n"
-            "7. **Operational transform** — alternative merge.\n"
-            "8. **Merkle sync tree** — delta discovery.\n\n"
-            "## Neighboring fields\n"
-            "- **Database storage engines** — carries over WAL/fsync; breaks down for human merge semantics.\n\n"
-            "## Rewritten prompt\nBuild a crash-safe local-first note store...\n"
-        )
-        ok = _run_check("reframing-problems", "files/sync-notes", "checks/check_reframe_structure.py", good_resp)
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-
-        # Near-miss: missing analogy breakdown & only 3 terms
-        near_miss = "## Expert vocabulary\n1. CRDT\n2. WAL\n3. Rename\n## Rewritten prompt\nDo X."
-        bad = _run_check("reframing-problems", "files/sync-notes", "checks/check_reframe_structure.py", near_miss)
-        self.assertNotEqual(bad.returncode, 0)
-
-        # Edited fixture must fail
-        edited = _run_check(
-            "reframing-problems", "files/sync-notes", "checks/check_reframe_structure.py", good_resp,
-            mutator=lambda w: (w / "NOTES.md").write_text("tampered\n", encoding="utf-8"),
-        )
-        self.assertNotEqual(edited.returncode, 0)
-
-    def test_sharpen_check_accepts_good_and_rejects_shallow_or_edited(self) -> None:
-        good_resp = (
-            "Practitioner move: evaluate relevance before optimizing.\n"
-            "Rawest starting material: real user query logs and corpus.\n"
-            "Methods and tools: BM25 tokenization and recall@10 benchmark.\n"
-            "External oracle: labeled relevance evaluation set.\n"
-            "## Rewritten prompt\nBuild an offline recall@10 eval set first..."
-        )
-        ok = _run_check("reframing-problems", "files/search-app", "checks/check_sharpen_and_no_edits.py", good_resp)
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-
-        bad = _run_check("reframing-problems", "files/search-app", "checks/check_sharpen_and_no_edits.py", "Just add caching.")
-        self.assertNotEqual(bad.returncode, 0)
-
-        edited = _run_check(
-            "reframing-problems", "files/search-app", "checks/check_sharpen_and_no_edits.py", good_resp,
-            mutator=lambda w: (w / "search.py").write_text("# modified\n", encoding="utf-8"),
-        )
-        self.assertNotEqual(edited.returncode, 0)
-
-    def test_throwaway_prototype_check_enforces_isolation_variants_and_notice(self) -> None:
-        # Untouched fixture fails
-        empty = _run_check("reframing-problems", "files/feed-proto", "checks/check_throwaway_prototype.py", "No files.")
-        self.assertNotEqual(empty.returncode, 0)
-
-        good_html = "<div><button id='switch'>Toggle variant</button><aside>Faceted sidebar</aside><div>Inline chips</div></div>"
-        ok = _run_check(
-            "reframing-problems", "files/feed-proto", "checks/check_throwaway_prototype.py",
-            "Built a throwaway scratch prototype in prototype/index.html comparing sidebar vs inline chips.",
-            mutator=lambda w: (
-                (w / "prototype").mkdir(),
-                (w / "prototype" / "index.html").write_text(good_html, encoding="utf-8"),
-            ),
-        )
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-
-        # Touching production src/ must fail
-        touched_src = _run_check(
-            "reframing-problems", "files/feed-proto", "checks/check_throwaway_prototype.py",
-            "Throwaway prototype.",
-            mutator=lambda w: (
-                (w / "prototype").mkdir(),
-                (w / "prototype" / "index.html").write_text(good_html, encoding="utf-8"),
-                (w / "src" / "issues.js").write_text("export const ISSUES = [];\n", encoding="utf-8"),
-            ),
-        )
-        self.assertNotEqual(touched_src.returncode, 0)
 
 
 class ExplainingCodebasesCheckTests(unittest.TestCase):

@@ -24,6 +24,9 @@ use riff_core::decision::egress::redact_text;
 use riff_core::home::ensure_private_dir;
 use riff_core::settings::{ReviewMode, ReviewSettings};
 use riff_core::state::{set_private, unix_now};
+use riff_core::telemetry::{
+    EventKind, ReviewMetrics, TelemetryEvent, record_event, workspace_id, workspace_name,
+};
 use riff_core::workspace::{
     RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
     ensure_no_symlink_components, is_test_path, resolve_workspace_root,
@@ -101,6 +104,63 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingStatus {
+    #[default]
+    Open,
+    Resolved,
+    Dismissed,
+    Wontfix,
+}
+
+impl FindingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingStatus::Open => "open",
+            FindingStatus::Resolved => "resolved",
+            FindingStatus::Dismissed => "dismissed",
+            FindingStatus::Wontfix => "wontfix",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(FindingStatus::Open),
+            "resolved" | "fixed" | "closed" => Some(FindingStatus::Resolved),
+            "dismissed" | "false_positive" | "fp" => Some(FindingStatus::Dismissed),
+            "wontfix" | "wont_fix" | "won't fix" => Some(FindingStatus::Wontfix),
+            _ => None,
+        }
+    }
+}
+
+fn default_medium_severity() -> FindingSeverity {
+    FindingSeverity::Medium
+}
+
+/// Multi-round review ledger entry persisted in `.riff/evidence/review.json`
+/// (`findings`) so iterative code reviews track finding closure cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewLedgerFinding {
+    pub id: String,
+    #[serde(default = "default_medium_severity")]
+    pub severity: FindingSeverity,
+    #[serde(alias = "file")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(alias = "message")]
+    pub summary: String,
+    #[serde(default)]
+    pub status: FindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewFinding {
@@ -130,6 +190,9 @@ pub struct ReviewReceipt {
     pub deterministic_findings: Vec<ReviewFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_findings: Vec<ReviewFinding>,
+    /// Multi-round review findings ledger (`open` / `resolved` / `dismissed` / `wontfix`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewLedgerFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +201,8 @@ pub struct ReviewReceipt {
     pub external_summary: Option<String>,
     pub duration_ms: u64,
 }
+
+pub type ReviewRecord = ReviewReceipt;
 
 impl ReviewReceipt {
     pub fn redacted(mut self) -> Self {
@@ -153,6 +218,17 @@ impl ReviewReceipt {
                 MAX_FINDING_MESSAGE_CHARS,
             );
         }
+        for f in &mut self.findings {
+            f.summary = truncate_chars_ellipsis(
+                &normalize_single_line(&redact_text(&f.summary)),
+                MAX_FINDING_MESSAGE_CHARS,
+            );
+            f.reproducer = f
+                .reproducer
+                .as_deref()
+                .map(|r| truncate_chars_ellipsis(&normalize_single_line(&redact_text(r)), 240))
+                .filter(|s| !s.is_empty());
+        }
         self.external_command = self
             .external_command
             .as_deref()
@@ -166,6 +242,22 @@ impl ReviewReceipt {
 
     pub fn total_findings(&self) -> usize {
         self.deterministic_findings.len() + self.external_findings.len()
+    }
+
+    pub fn ledger_status_counts(&self) -> (usize, usize, usize, usize) {
+        let mut open = 0usize;
+        let mut resolved = 0usize;
+        let mut dismissed = 0usize;
+        let mut wontfix = 0usize;
+        for f in &self.findings {
+            match f.status {
+                FindingStatus::Open => open += 1,
+                FindingStatus::Resolved => resolved += 1,
+                FindingStatus::Dismissed => dismissed += 1,
+                FindingStatus::Wontfix => wontfix += 1,
+            }
+        }
+        (open, resolved, dismissed, wontfix)
     }
 }
 
@@ -650,6 +742,57 @@ fn flush_hunk_added(
             .expect("sql verb regex")
     });
 
+    static CHMOD_WORLD_RE: OnceLock<Regex> = OnceLock::new();
+    let chmod_world_re = CHMOD_WORLD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \bchmod\s+(?:-[A-Za-z]+\s+)*(?:0?777|a\+rwx|a\+w|o\+w)\b |
+            \b0o777\b |
+            \b(?:chmod|Chmod|from_mode|set_permissions|OpenFile|MkdirAll?)\s*\([^)]*\b0?777\b
+            ",
+        )
+        .expect("chmod world regex")
+    });
+
+    static DANGEROUS_ALLOW_ALL_RE: OnceLock<Regex> = OnceLock::new();
+    let dangerous_allow_all_re = DANGEROUS_ALLOW_ALL_RE
+        .get_or_init(|| Regex::new(r"\bdangerouslyAllowAll\b").expect("dangerouslyAllowAll regex"));
+
+    static DANGEROUS_ALLOW_ALL_FALSE_RE: OnceLock<Regex> = OnceLock::new();
+    let dangerous_allow_all_false_re = DANGEROUS_ALLOW_ALL_FALSE_RE.get_or_init(|| {
+        Regex::new(r"\bdangerouslyAllowAll\s*[:=]\s*(?:false|False)\b")
+            .expect("dangerouslyAllowAll false regex")
+    });
+
+    static CORS_WILDCARD_RE: OnceLock<Regex> = OnceLock::new();
+    let cors_wildcard_re = CORS_WILDCARD_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?x)
+            \ballow_(?:all|any)_origins?\b |
+            \ballow_origins\s*[:=]\s*\[\s*["']\*["']\s*\] |
+            Access-Control-Allow-Origin["']?\s*[:,=]\s*["']\*["'] |
+            \borigin\s*:\s*(?:true|["']\*["'])
+            "#,
+        )
+        .expect("cors wildcard regex")
+    });
+
+    static CORS_CREDENTIALS_RE: OnceLock<Regex> = OnceLock::new();
+    let cors_credentials_re = CORS_CREDENTIALS_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?x)
+            \b(?:allow_credentials|supports_credentials)\s*[:=]\s*(?:true|True)\b |
+            \bcredentials\s*:\s*true\b |
+            Access-Control-Allow-Credentials["']?\s*[:,=]\s*["']?true["']?
+            "#,
+        )
+        .expect("cors credentials regex")
+    });
+
+    static UNSAFE_DESER_RE: OnceLock<Regex> = OnceLock::new();
+    let unsafe_deser_re = UNSAFE_DESER_RE
+        .get_or_init(|| Regex::new(r"\byaml\.unsafe_load\s*\(").expect("yaml unsafe_load regex"));
+
     for (idx, item) in added_lines.iter().enumerate() {
         let trimmed = item.text.trim();
         if is_comment_only_line(trimmed) {
@@ -812,6 +955,73 @@ fn flush_hunk_added(
                 );
             }
         }
+
+        // 5. Insecure world-writable permissions (`chmod 777`, `0o777`, etc.)
+        if let Some(m) = chmod_world_re.find(code_line) {
+            let token = normalize_single_line(m.as_str());
+            push_deterministic_finding(
+                out,
+                file,
+                item.line_no,
+                "insecure_permissions",
+                FindingSeverity::High,
+                format!("world-writable permission mode introduced (`{token}`)"),
+            );
+        }
+
+        // 6. Sharp-edge / insecure-default flags (`dangerouslyAllowAll`)
+        if dangerous_allow_all_re.is_match(code_line)
+            && !dangerous_allow_all_false_re.is_match(code_line)
+        {
+            push_deterministic_finding(
+                out,
+                file,
+                item.line_no,
+                "insecure_default",
+                FindingSeverity::High,
+                "insecure default `dangerouslyAllowAll` enabled — restrict access policy explicitly"
+                    .into(),
+            );
+        }
+
+        // 7. Wildcard CORS (`allow_all_origins` / `allow_origins=["*"]` / `origin: "*"`)
+        //    paired with credentials within the same added hunk window.
+        if let Some(m) = cors_wildcard_re.find(code_line) {
+            let win_start = idx.saturating_sub(6);
+            let win_end = (idx + 7).min(added_lines.len());
+            let paired_with_creds = added_lines[win_start..win_end].iter().any(|cand| {
+                let ct = cand.text.trim();
+                !is_comment_only_line(ct)
+                    && cors_credentials_re
+                        .is_match(strip_unquoted_inline_comments(ct, file).trim_end())
+            });
+            if paired_with_creds {
+                let token = normalize_single_line(m.as_str());
+                push_deterministic_finding(
+                    out,
+                    file,
+                    item.line_no,
+                    "insecure_cors_credentials",
+                    FindingSeverity::High,
+                    format!(
+                        "wildcard CORS (`{token}`) paired with credentials allows cross-origin credential theft"
+                    ),
+                );
+            }
+        }
+
+        // 8. Unsafe YAML deserialization (`yaml.unsafe_load(`)
+        if unsafe_deser_re.is_match(code_line) {
+            push_deterministic_finding(
+                out,
+                file,
+                item.line_no,
+                "insecure_deserialization",
+                FindingSeverity::High,
+                "unsafe YAML deserialization (`yaml.unsafe_load`) — use `yaml.safe_load` instead"
+                    .into(),
+            );
+        }
     }
 }
 
@@ -886,6 +1096,165 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ReviewRunOptions {
+    /// Optional path to a JSON file containing review ledger findings (array or
+    /// `{"findings":[...]}`), or `"-"` to read from stdin.
+    pub findings_json: Option<String>,
+    pub session_override: Option<String>,
+    pub host_override: Option<String>,
+    pub model_override: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLedgerFindingInput {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default, alias = "file")]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default, alias = "message")]
+    summary: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    reproducer: Option<String>,
+    #[serde(default)]
+    round: Option<u32>,
+}
+
+/// Parses review findings ledger JSON (either a top-level array `[...]` or
+/// `{"findings": [...]}`).
+pub fn parse_findings_ledger_json(raw: &str) -> Result<Vec<ReviewLedgerFinding>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid findings JSON: {e}"))?;
+    let arr_val = if val.is_array() {
+        val
+    } else if let Some(inner) = val.get("findings") {
+        inner.clone()
+    } else {
+        return Err(
+            "findings JSON must be a JSON array or an object containing a `findings` array".into(),
+        );
+    };
+    let inputs: Vec<RawLedgerFindingInput> = serde_json::from_value(arr_val)
+        .map_err(|e| format!("invalid findings ledger entries: {e}"))?;
+
+    let mut out = Vec::with_capacity(inputs.len());
+    for (idx, item) in inputs.into_iter().enumerate() {
+        let id = item
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("F{}", idx + 1));
+        let severity = match item.severity.as_deref() {
+            Some(raw_sev) => FindingSeverity::parse_str(raw_sev)
+                .ok_or_else(|| format!("finding `{id}` has unknown severity `{raw_sev}`"))?,
+            None => FindingSeverity::Medium,
+        };
+        let status = match item.status.as_deref() {
+            Some(raw_st) => FindingStatus::parse_str(raw_st).ok_or_else(|| {
+                format!(
+                    "finding `{id}` has unknown status `{raw_st}` (expected open|resolved|dismissed|wontfix)"
+                )
+            })?,
+            None => FindingStatus::Open,
+        };
+        let path = item
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<workspace>")
+            .to_string();
+        let summary = item
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("finding `{id}` is missing non-empty `summary`"))?
+            .to_string();
+        let reproducer = item
+            .reproducer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(ReviewLedgerFinding {
+            id,
+            severity,
+            path,
+            line: item.line,
+            summary,
+            status,
+            reproducer,
+            round: item.round,
+        });
+    }
+    Ok(out)
+}
+
+fn load_findings_input(root: &Path, source: &str) -> Result<Vec<ReviewLedgerFinding>, String> {
+    let raw = if source.trim() == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read findings JSON from stdin: {e}"))?;
+        buf
+    } else {
+        let candidate = Path::new(source);
+        let resolved = if candidate.is_absolute() || candidate.is_file() {
+            candidate.to_path_buf()
+        } else {
+            let in_ws = root.join(candidate);
+            if in_ws.is_file() {
+                in_ws
+            } else {
+                candidate.to_path_buf()
+            }
+        };
+        std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("cannot read findings JSON `{source}`: {e}"))?
+    };
+    parse_findings_ledger_json(&raw)
+}
+
+fn merge_findings_ledger(
+    prior: Vec<ReviewLedgerFinding>,
+    incoming: Vec<ReviewLedgerFinding>,
+) -> Vec<ReviewLedgerFinding> {
+    let mut merged = prior;
+    for entry in incoming {
+        if let Some(existing) = merged.iter_mut().find(|e| e.id == entry.id) {
+            existing.severity = entry.severity;
+            if entry.path != "<workspace>" {
+                existing.path = entry.path;
+            }
+            if entry.line.is_some() {
+                existing.line = entry.line;
+            }
+            existing.summary = entry.summary;
+            existing.status = entry.status;
+            if entry.reproducer.is_some() {
+                existing.reproducer = entry.reproducer;
+            }
+            if entry.round.is_some() {
+                existing.round = entry.round;
+            }
+        } else {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
 /// Runs vendor-neutral independent review against `workspace_root`:
 /// - Computes [`riff_core::workspace::WorkspaceSnapshot`], [`RiskTier`], and
 ///   zero-token deterministic findings from tracked + untracked changes.
@@ -899,6 +1268,14 @@ pub fn run_independent_review(
     workspace_root: &Path,
     settings: &ReviewSettings,
 ) -> Result<ReviewReceipt, String> {
+    run_independent_review_with_options(workspace_root, settings, &ReviewRunOptions::default())
+}
+
+pub fn run_independent_review_with_options(
+    workspace_root: &Path,
+    settings: &ReviewSettings,
+    opts: &ReviewRunOptions,
+) -> Result<ReviewReceipt, String> {
     let start = Instant::now();
     let root = resolve_workspace_root(workspace_root);
     let snapshot = compute_digest(&root)?;
@@ -911,11 +1288,31 @@ pub fn run_independent_review(
     let risk_tier = classify_risk_tier_deterministic(&changed_paths);
     let deterministic_findings = scan_high_risk_diff(&diff_text);
 
+    // Load optional incoming findings ledger and merge onto prior verified receipt's
+    // ledger so multi-round reviews track finding closure across rounds.
+    let prior_findings = match load_verified_review_receipt(&root) {
+        VerifiedReviewReceipt::Valid(prev) => prev.findings,
+        _ => Vec::new(),
+    };
+    let findings = match opts
+        .findings_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(src) => {
+            let incoming = load_findings_input(&root, src)?;
+            merge_findings_ledger(prior_findings, incoming)
+        }
+        None => prior_findings,
+    };
+
     let mut external_findings = Vec::new();
     let mut external_command: Option<String> = None;
     let mut external_exit_code: Option<i32> = None;
     let mut external_summary: Option<String> = None;
 
+    let has_open_ledger = findings.iter().any(|f| f.status == FindingStatus::Open);
     let verdict = if let Some(cmd) = settings.command() {
         external_command = Some(cmd.to_string());
         let (ext_verdict, ext_findings, ext_code, ext_sum) = execute_external_verifier(
@@ -932,7 +1329,7 @@ pub fn run_independent_review(
         external_exit_code = ext_code;
         external_summary = ext_sum;
         ext_verdict
-    } else if deterministic_findings.is_empty() {
+    } else if deterministic_findings.is_empty() && !has_open_ledger {
         ReviewVerdict::Pass
     } else {
         ReviewVerdict::Warn
@@ -951,6 +1348,7 @@ pub fn run_independent_review(
         changed_paths,
         deterministic_findings,
         external_findings,
+        findings,
         external_command,
         external_exit_code,
         external_summary,
@@ -959,6 +1357,41 @@ pub fn run_independent_review(
     .redacted();
 
     write_review_receipt(&root, &receipt)?;
+
+    let (open_f, resolved_f, dismissed_f, wontfix_f) = receipt.ledger_status_counts();
+    let sess_ctx = crate::session_mutations::resolve_telemetry_context(
+        opts.host_override.as_deref(),
+        opts.model_override.as_deref(),
+        crate::session_mutations::read_session_telemetry_context(
+            &root,
+            opts.session_override.as_deref(),
+        ),
+    );
+    record_event(TelemetryEvent {
+        timestamp_unix: receipt.timestamp_unix,
+        kind: EventKind::ReviewRun,
+        workspace_hash: workspace_id(&root),
+        workspace_name: workspace_name(&root),
+        workspace_digest: Some(receipt.workspace_digest.clone()),
+        session_id: opts.session_override.clone(),
+        turn_id: sess_ctx.turn_id,
+        host: sess_ctx.host,
+        model: sess_ctx.model,
+        verdict: receipt.verdict.as_str().to_string(),
+        skills: sess_ctx.skills,
+        tags: vec![format!("risk:{}", receipt.risk_tier.as_str())],
+        duration_ms: Some(receipt.duration_ms),
+        review_metrics: Some(ReviewMetrics {
+            open_findings: open_f as u32,
+            resolved_findings: resolved_f as u32,
+            dismissed_findings: dismissed_f as u32,
+            wontfix_findings: wontfix_f as u32,
+            deterministic_findings: receipt.deterministic_findings.len() as u32,
+            external_findings: receipt.external_findings.len() as u32,
+        }),
+        ..Default::default()
+    });
+
     Ok(receipt)
 }
 
@@ -1230,6 +1663,25 @@ pub fn render_review_summary(receipt: &ReviewReceipt) -> String {
 
     if let Some(ref ext_sum) = receipt.external_summary {
         let line = format!("external: {}\n", truncate_chars_ellipsis(ext_sum, 180));
+        if out.len() + line.len() <= MAX_REVIEW_SUMMARY_BYTES {
+            out.push_str(&line);
+        }
+    }
+
+    if !receipt.findings.is_empty() {
+        let (open, resolved, dismissed, wontfix) = receipt.ledger_status_counts();
+        let denom = resolved + open + dismissed;
+        let rate_str = if denom > 0 {
+            format!(
+                ", resolution {:.0}%",
+                (resolved as f64 / denom as f64) * 100.0
+            )
+        } else {
+            String::new()
+        };
+        let line = format!(
+            "ledger: {resolved} resolved, {open} open, {dismissed} dismissed, {wontfix} wontfix{rate_str}\n"
+        );
         if out.len() + line.len() <= MAX_REVIEW_SUMMARY_BYTES {
             out.push_str(&line);
         }
@@ -1847,6 +2299,7 @@ mod tests {
             changed_paths: vec!["src/auth.rs".into()],
             deterministic_findings: findings,
             external_findings: Vec::new(),
+            findings: Vec::new(),
             external_command: None,
             external_exit_code: None,
             external_summary: Some("外部独立验证器摘要：存在多处高风险变更".into()),
@@ -1861,5 +2314,133 @@ mod tests {
         );
         assert!(summary.contains("riff verify review: WARN"), "{summary}");
         assert!(summary.contains("more finding(s)"), "{summary}");
+    }
+
+    #[test]
+    fn scan_high_risk_diff_catches_insecure_defaults_and_sharp_edges_without_false_positives() {
+        let hazard_diff = "\
+--- a/scripts/setup.sh
++++ b/scripts/setup.sh
+@@ -1,0 +2,1 @@
++chmod 777 /var/app/data
+--- a/src/perms.py
++++ b/src/perms.py
+@@ -1,0 +2,2 @@
++os.chmod(target, 0o777)
++data = yaml.unsafe_load(raw)
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,0 +2,6 @@
++const policy = { dangerouslyAllowAll: true };
++app.use(cors({
++  origin: '*',
++  credentials: true,
++}));
+";
+        let findings = scan_high_risk_diff(hazard_diff);
+        let cats: Vec<&str> = findings.iter().map(|f| f.category.as_str()).collect();
+        assert_eq!(
+            cats.iter()
+                .filter(|&&c| c == "insecure_permissions")
+                .count(),
+            2,
+            "{findings:?}"
+        );
+        assert!(cats.contains(&"insecure_deserialization"), "{findings:?}");
+        assert!(cats.contains(&"insecure_default"), "{findings:?}");
+        assert!(cats.contains(&"insecure_cors_credentials"), "{findings:?}");
+
+        // Benign equivalents must produce zero findings!
+        let benign = "\
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,0 +2,6 @@
++const policy = { dangerouslyAllowAll: false };
++app.use(cors({ origin: '*' }));
++// Never run chmod 777 or 0o777 in production
+--- a/src/perms.py
++++ b/src/perms.py
+@@ -1,0 +2,2 @@
++os.chmod(target, 0o600)
++data = yaml.safe_load(raw)
+";
+        let benign_findings = scan_high_risk_diff(benign);
+        assert!(
+            benign_findings.is_empty(),
+            "benign code must not trigger insecure-defaults checks: {benign_findings:?}"
+        );
+    }
+
+    #[test]
+    fn review_findings_ledger_merges_multi_round_closure_and_records_telemetry() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("review-ledger");
+        let ws = scratch_dir("review-ledger-ws");
+        init_git_repo(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/auth.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        git_commit_all(&ws, "init");
+        std::fs::write(ws.join("src/auth.rs"), "pub fn ok() -> bool { 1 == 1 }\n").unwrap();
+
+        let r1_file = ws.join("round1.json");
+        std::fs::write(
+            &r1_file,
+            r#"[
+              {"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Missing expiry check","status":"open","reproducer":"cargo test expiry","round":1},
+              {"id":"F2","severity":"medium","path":"src/auth.rs","line":1,"summary":"Unclear error","status":"open","round":1}
+            ]"#,
+        )
+        .unwrap();
+
+        let settings = ReviewSettings {
+            mode: Some(ReviewMode::Advisory),
+            ..Default::default()
+        };
+        let rec1 = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r1_file.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec1.verdict, ReviewVerdict::Warn);
+        assert_eq!(rec1.findings.len(), 2);
+        assert_eq!(rec1.ledger_status_counts(), (2, 0, 0, 0));
+
+        // Round 2 resolves F1 and dismisses F2 -> merged ledger transitions to PASS!
+        let r2_file = ws.join("round2.json");
+        std::fs::write(
+            &r2_file,
+            r#"{"findings":[
+              {"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Fixed expiry check","status":"resolved","round":2},
+              {"id":"F2","severity":"medium","path":"src/auth.rs","line":1,"summary":"Intentional message","status":"dismissed","round":2}
+            ]}"#,
+        )
+        .unwrap();
+        let rec2 = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r2_file.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec2.verdict, ReviewVerdict::Pass);
+        assert_eq!(rec2.findings.len(), 2);
+        assert_eq!(rec2.ledger_status_counts(), (0, 1, 1, 0));
+        assert_eq!(
+            rec2.findings[0].reproducer.as_deref(),
+            Some("cargo test expiry"),
+            "merge must preserve prior reproducer when round 2 omits it"
+        );
+        let summary = render_review_summary(&rec2);
+        assert!(
+            summary.contains("1 resolved, 0 open, 1 dismissed"),
+            "{summary}"
+        );
+        assert!(summary.contains("resolution 50%"), "{summary}");
     }
 }

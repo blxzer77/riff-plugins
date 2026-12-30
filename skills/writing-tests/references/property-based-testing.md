@@ -24,7 +24,7 @@ space justifies the maintenance and dependency cost.
 | Round-trip | `decode(encode(x)) == x`; parse ∘ format; serialize ∘ deserialize |
 | Invariant | sort keeps length and elements; slug never exceeds max length and never ends with `-` |
 | Idempotence | `normalize(normalize(x)) == normalize(x)`; applying a migration twice |
-| Oracle / model | fast implementation agrees with a slow obviously-correct one, or with a simple in-memory model of a stateful system |
+| Differential oracle / model | fast or complex implementation agrees byte-for-byte with a simple, obviously-correct reference oracle or in-memory state model across generated inputs |
 | Different paths, same result | `apply(a, then b) == apply(b, then a)` where order should not matter |
 | Hard to compute, easy to check | a solver's answer satisfies the constraints |
 

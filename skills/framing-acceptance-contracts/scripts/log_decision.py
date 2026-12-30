@@ -6,8 +6,8 @@ ISO-8601 timestamp, flattens stray tabs/newlines, and prefixes cells starting wi
 `=`, `+`, `-`, or `@` with a single quote to neutralize spreadsheet formula injection.
 
 Examples:
-    log_decision.py decisions.tsv frame "Locked allowed_globs" "Prevent billing drift" "commit abc1234" "contract locked"
-    log_decision.py decisions.tsv --start-run session-2
+    log_decision.py .riff/decisions.tsv frame "Locked allowed_globs" "Prevent billing drift" "commit abc1234" "contract locked"
+    log_decision.py .riff/decisions.tsv --start-run session-2
 """
 
 from __future__ import annotations

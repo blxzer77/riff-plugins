@@ -48,6 +48,8 @@ pub struct FailureItem {
     pub log_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +156,11 @@ pub fn build_failure_packet(
             let headline = build_headline(probe, &tail_excerpt, MAX_HEADLINE_CHARS);
             let repro_cmd = build_repro_cmd(probe, receipt.target_url_hint.as_deref());
             let artifacts: Vec<String> = probe.artifacts.iter().take(3).cloned().collect();
+            let remediation = probe
+                .remediation
+                .as_deref()
+                .map(|r| truncate_chars_ellipsis(&normalize_single_line(r), 200))
+                .filter(|s| !s.is_empty());
 
             FailureItem {
                 id: probe.id.clone(),
@@ -163,6 +170,7 @@ pub fn build_failure_packet(
                 tail_excerpt,
                 log_path,
                 artifacts,
+                remediation,
             }
         })
         .collect();
@@ -306,6 +314,11 @@ pub fn render_hook_reason(
                 .first()
                 .map(|a| format!("; shot: `{a}`"))
                 .unwrap_or_default();
+            let rem_part = item
+                .remediation
+                .as_deref()
+                .map(|r| format!("; fix: {}", truncate_chars_ellipsis(r, 120)))
+                .unwrap_or_default();
             let fixed = prefix.len() + repro_part.len() + log_part.len() + shot_part.len() + 1;
             let remaining_after_header = max_bytes.saturating_sub(out.len());
             let include_shot = !shot_part.is_empty() && remaining_after_header > fixed + 48;
@@ -314,8 +327,21 @@ pub fn render_hook_reason(
             } else {
                 String::new()
             };
-            let effective_fixed =
-                prefix.len() + repro_part.len() + log_part.len() + effective_shot.len() + 1;
+            let include_rem = !rem_part.is_empty()
+                && remaining_after_header
+                    > prefix.len()
+                        + repro_part.len()
+                        + log_part.len()
+                        + effective_shot.len()
+                        + rem_part.len()
+                        + 48;
+            let effective_rem = if include_rem { rem_part } else { String::new() };
+            let effective_fixed = prefix.len()
+                + repro_part.len()
+                + log_part.len()
+                + effective_shot.len()
+                + effective_rem.len()
+                + 1;
             let headline_cap = if packet.items.len() == 1 && cleaned_extras.is_empty() {
                 remaining_after_header.saturating_sub(effective_fixed)
             } else {
@@ -333,6 +359,9 @@ pub fn render_hook_reason(
             out.push_str(&prefix);
             out.push_str(&hl);
             out.push_str(&repro_part);
+            if !effective_rem.is_empty() {
+                out.push_str(&effective_rem);
+            }
             if !log_part.is_empty() {
                 out.push_str(&log_part);
                 any_log_path_shown = true;
@@ -401,13 +430,17 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
     let receipt_path = deterministic_receipt_path(&receipt.run_id);
 
     if receipt.verdict == Verdict::Pass {
+        let tier_suffix = match receipt.tier {
+            Some(t) => format!(" [tier: {}]", t.as_str()),
+            None => String::new(),
+        };
         let ext_suffix = if receipt.external_target {
             " [external-target; local gate unchanged]"
         } else {
             ""
         };
         let mut full = format!(
-            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`){ext_suffix}\nreceipt: `{receipt_path}`\n",
+            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`){tier_suffix}{ext_suffix}\nreceipt: `{receipt_path}`\n",
             packet.passed_count,
             packet.total_count,
             packet.skipped_count,
@@ -481,6 +514,9 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
             "\n### [{badge}] `{}` (`{}`)\n- headline: {}\n- repro: `{}`\n",
             item.id, item.kind, item.headline, item.repro_cmd
         );
+        if let Some(ref rem) = item.remediation {
+            meta.push_str(&format!("- remediation: {rem}\n"));
+        }
         if let Some(ref lp) = item.log_path {
             meta.push_str(&format!("- log: `{lp}`\n"));
         }
@@ -1918,5 +1954,48 @@ mod tests {
         assert!(md3.contains("secrets/prod.env"), "{md3}");
         assert!(md3.contains("### Unmet criteria"), "{md3}");
         assert!(md3.contains("requires passing probe `unit-tests`"), "{md3}");
+    }
+
+    #[test]
+    fn failure_packet_and_renderers_surface_probe_remediation_within_byte_caps() {
+        let mut p = make_probe(
+            "api-latency",
+            "http",
+            false,
+            false,
+            "latency budget exceeded (950 ms > max_duration_ms 200 ms); HTTP 200",
+            None,
+        );
+        p.remediation = Some("Check N+1 query in /api/items handler.".into());
+        p.max_duration_ms = Some(200);
+        p.latency_budget_exceeded = true;
+
+        let rec = make_receipt(
+            "20261230T120000Z-rem00001",
+            Verdict::Fail,
+            vec![p],
+            vec![],
+            vec![],
+        );
+        let pkt = build_failure_packet(&rec, None);
+        assert_eq!(
+            pkt.items[0].remediation.as_deref(),
+            Some("Check N+1 query in /api/items handler.")
+        );
+
+        let cli_md = render_cli_summary(&rec, None);
+        assert!(cli_md.len() <= CLI_FAILURE_MAX_BYTES);
+        assert!(
+            cli_md.contains("- remediation: Check N+1 query in /api/items handler."),
+            "{cli_md}"
+        );
+        assert!(cli_md.contains("latency budget exceeded"), "{cli_md}");
+
+        let hook_reason = render_hook_reason(&pkt, &[], DEFAULT_HOOK_REASON_MAX_BYTES);
+        assert!(hook_reason.len() <= DEFAULT_HOOK_REASON_MAX_BYTES);
+        assert!(
+            hook_reason.contains("fix: Check N+1 query in /api/items handler."),
+            "{hook_reason}"
+        );
     }
 }

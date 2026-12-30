@@ -14,12 +14,15 @@ will underperform), or **minor** (polish). Report file and line for each.
   internal mechanics. Covers indirect phrasings where the user never names the domain.
 - States what it is not for when a neighboring skill or common request is close.
 - No trigger-phrase dumps, no vendor or tool names. At most 1024 characters by spec;
-  aim for about 300, because some clients cut longer descriptions.
+  this repository enforces a 300-character hard cap and warns above **200 characters**
+  (`WARN_DESCRIPTION_CHARS = 200`) to minimize per-turn resident prompt overhead.
 
 ## Body
 
-- Every paragraph passes the test "would the agent get this wrong without it?".
-  Background the agent already knows is a major finding.
+- Every paragraph passes the test "would a capable frontier agent get this wrong
+  without it?". Background knowledge, tutorial prose, or rigid step choreography
+  that constrains reasoning trajectories instead of finish-line invariants is a
+  major finding.
 - Gives defaults, not menus: one recommended path, alternatives as exceptions.
 - Explains *why* behind rules; all-caps MUST/NEVER without a reason is minor.
 - Gotchas live in `SKILL.md`, not only in references.

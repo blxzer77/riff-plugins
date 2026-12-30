@@ -122,103 +122,35 @@ function normalizeRefToBranch(ref) {
 }
 
 /**
- * Fold backslash-newline line continuations outside single-quoted strings (`'...'` and `$'...'`).
+ * Skip zero or more backslash-newline (`\<LF>` / `\<CRLF>`) line continuations starting at `idx`.
  *
- * @param {string} input
- * @returns {string}
+ * @param {string} src
+ * @param {number} idx
+ * @returns {number}
  */
-function foldLineContinuations(input) {
-  let out = ''
-  let inSingle = false
-  let inAnsiSingle = false
-  let inDouble = false
-  let inComment = false
-  let atWordStart = true
-
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]
-    if (inComment) {
-      out += ch
-      if (ch === '\n') {
-        inComment = false
-        atWordStart = true
-      }
-      continue
-    }
-    if (inSingle) {
-      out += ch
-      if (ch === "'") inSingle = false
-      continue
-    }
-    if (inAnsiSingle) {
-      out += ch
-      if (ch === '\\' && i + 1 < input.length) {
-        out += input[i + 1]
-        i += 1
-        continue
-      }
-      if (ch === "'") inAnsiSingle = false
-      continue
-    }
-    if (!inDouble && atWordStart && ch === '#') {
-      inComment = true
-      out += ch
-      continue
-    }
-    if (!inDouble && ch === '$' && input[i + 1] === "'") {
-      out += "$'"
-      inAnsiSingle = true
-      atWordStart = false
-      i += 1
-      continue
-    }
-    if (!inDouble && ch === "'") {
-      out += ch
-      inSingle = true
-      atWordStart = false
-      continue
-    }
-    if (ch === '"') {
-      out += ch
-      inDouble = !inDouble
-      atWordStart = false
-      continue
-    }
-    if (ch === '\\') {
-      if (input[i + 1] === '\n') {
-        i += 1
-        continue
-      }
-      if (input[i + 1] === '\r' && input[i + 2] === '\n') {
-        i += 2
-        continue
-      }
-      if (i + 1 < input.length) {
-        out += ch + input[i + 1]
-        atWordStart = false
-        i += 1
-        continue
-      }
-    }
-    out += ch
-    if (!inDouble && (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')')) {
-      atWordStart = true
+function skipLineCont(src, idx) {
+  let k = idx
+  while (k < src.length && src[k] === '\\') {
+    if (src[k + 1] === '\n') {
+      k += 2
+    } else if (src[k + 1] === '\r' && src[k + 2] === '\n') {
+      k += 3
     } else {
-      atWordStart = false
+      break
     }
   }
-  return out
+  return k
 }
 
 /**
  * Recursively tokenize a shell command segment up to `stopChar` (`null`, `')'`, or `` '`' ``),
- * stripping comments and IO redirections and extracting nested `$(...)`, `` `...` ``, and `(...)`
- * subshells in execution order.
+ * stripping comments, IO redirections, and heredoc bodies while extracting nested `$(...)`,
+ * `` `...` ``, and `(...)` subshells in execution order.
  *
  * @param {string} src
  * @param {number} startIdx
  * @param {null | ')' | '`'} stopChar
- * @returns {{ commands: string[][], nextIdx: number }}
+ * @returns {{ commands: string[][], nextIdx: number, pendingHeredocs: { delimiter: string, stripTabs: boolean, isQuoted: boolean }[] }}
  */
 function parseShellSegment(src, startIdx, stopChar) {
   /** @type {string[][]} */
@@ -229,6 +161,8 @@ function parseShellSegment(src, startIdx, stopChar) {
   let inToken = false
   /** @type {null | "'" | "$'" | '"'} */
   let quote = null
+  /** @type {{ delimiter: string, stripTabs: boolean, isQuoted: boolean }[]} */
+  const pendingHeredocs = []
 
   const flushToken = () => {
     if (inToken) {
@@ -246,6 +180,241 @@ function parseShellSegment(src, startIdx, stopChar) {
   }
 
   /**
+   * Scan an unquoted heredoc body for unescaped `$(...)` and backtick command substitutions.
+   * Per POSIX 2.7.4, single and double quotes do not suppress expansion in unquoted heredocs;
+   * only `\`, `\$`, `` \` ``, and `\<newline>` are special.
+   *
+   * @param {string} rawBody
+   */
+  const scanUnquotedHeredocBody = (rawBody) => {
+    let body = ''
+    for (let k = 0; k < rawBody.length; k += 1) {
+      if (rawBody[k] === '\\') {
+        if (rawBody[k + 1] === '\n') {
+          k += 1
+          continue
+        }
+        if (rawBody[k + 1] === '\r' && rawBody[k + 2] === '\n') {
+          k += 2
+          continue
+        }
+        if (k + 1 < rawBody.length) {
+          body += rawBody[k] + rawBody[k + 1]
+          k += 1
+          continue
+        }
+      }
+      body += rawBody[k]
+    }
+
+    let j = 0
+    while (j < body.length) {
+      const c = body[j]
+      if (c === '\\' && j + 1 < body.length) {
+        const next = body[j + 1]
+        if (next === '\\' || next === '$' || next === '`') {
+          j += 2
+          continue
+        }
+        j += 1
+        continue
+      }
+      if (c === '$' && body[j + 1] === '(') {
+        const sub = parseShellSegment(body, j + 2, ')')
+        for (const cmd of sub.commands) commands.push(cmd)
+        j = sub.nextIdx
+        continue
+      }
+      if (c === '`') {
+        const sub = parseShellSegment(body, j + 1, '`')
+        for (const cmd of sub.commands) commands.push(cmd)
+        j = sub.nextIdx
+        continue
+      }
+      j += 1
+    }
+  }
+
+  /**
+   * Parse the delimiter word following `<<` or `<<-`. Any quoting or backslash-escaping
+   * (excluding `\<newline>` line continuations) marks the heredoc as quoted (`isQuoted: true`).
+   *
+   * @param {number} idx
+   * @param {boolean} stripTabs
+   * @returns {{ delimiter: string, stripTabs: boolean, isQuoted: boolean, hasDelimiter: boolean, nextIdx: number }}
+   */
+  const parseHeredocDelimiter = (idx, stripTabs) => {
+    let j = idx
+    while (j < src.length) {
+      const nextJ = skipLineCont(src, j)
+      if (nextJ !== j) {
+        j = nextJ
+        continue
+      }
+      if (src[j] === ' ' || src[j] === '\t') {
+        j += 1
+        continue
+      }
+      break
+    }
+
+    let delimiter = ''
+    let isQuoted = false
+    let hasDelimiter = false
+    /** @type {null | "'" | "$'" | '"'} */
+    let dq = null
+
+    while (j < src.length) {
+      const c = src[j]
+      if (dq === "'") {
+        if (c === "'") {
+          dq = null
+        } else {
+          delimiter += c
+        }
+        j += 1
+        continue
+      }
+      if (dq === "$'") {
+        if (c === '\\' && j + 1 < src.length) {
+          const esc = src[j + 1]
+          if (esc === 'n') delimiter += '\n'
+          else if (esc === 't') delimiter += '\t'
+          else if (esc === 'r') delimiter += '\r'
+          else delimiter += esc
+          j += 2
+          continue
+        }
+        if (c === "'") {
+          dq = null
+        } else {
+          delimiter += c
+        }
+        j += 1
+        continue
+      }
+      if (dq === '"') {
+        if (c === '\\' && j + 1 < src.length) {
+          const next = src[j + 1]
+          if (next === '\n') {
+            j += 2
+            continue
+          }
+          if (next === '\r' && src[j + 2] === '\n') {
+            j += 3
+            continue
+          }
+          if (next === '"' || next === '\\' || next === '$' || next === '`') {
+            delimiter += next
+          } else {
+            delimiter += c + next
+          }
+          j += 2
+          continue
+        }
+        if (c === '"') {
+          dq = null
+          j += 1
+          continue
+        }
+        delimiter += c
+        j += 1
+        continue
+      }
+
+      if (stopChar !== null && c === stopChar) break
+      if (
+        c === ' ' ||
+        c === '\t' ||
+        c === '\r' ||
+        c === '\n' ||
+        c === ';' ||
+        c === '&' ||
+        c === '|' ||
+        c === '(' ||
+        c === ')' ||
+        c === '>' ||
+        c === '<'
+      ) {
+        break
+      }
+      if (c === '\\') {
+        const afterCont = skipLineCont(src, j)
+        if (afterCont !== j) {
+          j = afterCont
+          continue
+        }
+        if (j + 1 < src.length) {
+          isQuoted = true
+          hasDelimiter = true
+          delimiter += src[j + 1]
+          j += 2
+          continue
+        }
+      }
+      if (c === '$') {
+        const afterDollar = skipLineCont(src, j + 1)
+        if (src[afterDollar] === "'") {
+          isQuoted = true
+          hasDelimiter = true
+          dq = "$'"
+          j = afterDollar + 1
+          continue
+        }
+        if (src[afterDollar] === '"') {
+          isQuoted = true
+          hasDelimiter = true
+          dq = '"'
+          j = afterDollar + 1
+          continue
+        }
+      }
+      if (c === "'" || c === '"') {
+        isQuoted = true
+        hasDelimiter = true
+        dq = c
+        j += 1
+        continue
+      }
+      hasDelimiter = true
+      delimiter += c
+      j += 1
+    }
+
+    return { delimiter, stripTabs, isQuoted, hasDelimiter, nextIdx: j }
+  }
+
+  /**
+   * Consume all queued heredoc bodies starting immediately after an unquoted newline.
+   *
+   * @param {number} startPos
+   * @returns {number}
+   */
+  const consumePendingHeredocs = (startPos) => {
+    let pos = startPos
+    const queue = pendingHeredocs.splice(0, pendingHeredocs.length)
+    for (const hd of queue) {
+      let body = ''
+      while (pos < src.length) {
+        const nlIdx = src.indexOf('\n', pos)
+        const lineEnd = nlIdx === -1 ? src.length : nlIdx
+        let line = src.slice(pos, lineEnd)
+        if (line.endsWith('\r')) line = line.slice(0, -1)
+        pos = nlIdx === -1 ? src.length : nlIdx + 1
+        const candidate = hd.stripTabs ? line.replace(/^\t+/, '') : line
+        if (candidate === hd.delimiter) {
+          break
+        }
+        body += (hd.stripTabs ? candidate : line) + '\n'
+      }
+      if (!hd.isQuoted && body.length > 0) {
+        scanUnquotedHeredocBody(body)
+      }
+    }
+    return pos
+  }
+
+  /**
    * Consume one redirection target word starting at `idx`, extracting any embedded
    * command substitutions into `commands` without pushing the target path into `current`.
    * @param {number} idx
@@ -253,7 +422,18 @@ function parseShellSegment(src, startIdx, stopChar) {
    */
   const consumeRedirectionTarget = (idx) => {
     let j = idx
-    while (j < src.length && (src[j] === ' ' || src[j] === '\t')) j += 1
+    while (j < src.length) {
+      const nextJ = skipLineCont(src, j)
+      if (nextJ !== j) {
+        j = nextJ
+        continue
+      }
+      if (src[j] === ' ' || src[j] === '\t') {
+        j += 1
+        continue
+      }
+      break
+    }
     /** @type {null | "'" | "$'" | '"'} */
     let rq = null
     while (j < src.length) {
@@ -274,6 +454,10 @@ function parseShellSegment(src, startIdx, stopChar) {
       }
       if (rq === '"') {
         if (c === '\\' && j + 1 < src.length) {
+          if (src[j + 1] === '\r' && src[j + 2] === '\n') {
+            j += 3
+            continue
+          }
           j += 2
           continue
         }
@@ -282,11 +466,14 @@ function parseShellSegment(src, startIdx, stopChar) {
           j += 1
           continue
         }
-        if (c === '$' && src[j + 1] === '(') {
-          const sub = parseShellSegment(src, j + 2, ')')
-          for (const cmd of sub.commands) commands.push(cmd)
-          j = sub.nextIdx
-          continue
+        if (c === '$') {
+          const afterDollar = skipLineCont(src, j + 1)
+          if (src[afterDollar] === '(') {
+            const sub = parseShellSegment(src, afterDollar + 1, ')')
+            for (const cmd of sub.commands) commands.push(cmd)
+            j = sub.nextIdx
+            continue
+          }
         }
         if (c === '`') {
           const sub = parseShellSegment(src, j + 1, '`')
@@ -314,29 +501,39 @@ function parseShellSegment(src, startIdx, stopChar) {
       ) {
         break
       }
-      if (c === '\\' && j + 1 < src.length) {
-        j += 2
-        continue
+      if (c === '\\') {
+        const afterCont = skipLineCont(src, j)
+        if (afterCont !== j) {
+          j = afterCont
+          continue
+        }
+        if (j + 1 < src.length) {
+          j += 2
+          continue
+        }
       }
-      if (c === '$' && src[j + 1] === "'") {
-        rq = "$'"
-        j += 2
-        continue
-      }
-      if (c === '$' && src[j + 1] === '"') {
-        rq = '"'
-        j += 2
-        continue
+      if (c === '$') {
+        const afterDollar = skipLineCont(src, j + 1)
+        if (src[afterDollar] === "'") {
+          rq = "$'"
+          j = afterDollar + 1
+          continue
+        }
+        if (src[afterDollar] === '"') {
+          rq = '"'
+          j = afterDollar + 1
+          continue
+        }
+        if (src[afterDollar] === '(') {
+          const sub = parseShellSegment(src, afterDollar + 1, ')')
+          for (const cmd of sub.commands) commands.push(cmd)
+          j = sub.nextIdx
+          continue
+        }
       }
       if (c === "'" || c === '"') {
         rq = c
         j += 1
-        continue
-      }
-      if (c === '$' && src[j + 1] === '(') {
-        const sub = parseShellSegment(src, j + 2, ')')
-        for (const cmd of sub.commands) commands.push(cmd)
-        j = sub.nextIdx
         continue
       }
       if (c === '`') {
@@ -391,6 +588,14 @@ function parseShellSegment(src, startIdx, stopChar) {
       }
       if (ch === '\\' && i + 1 < src.length) {
         const next = src[i + 1]
+        if (next === '\n') {
+          i += 2
+          continue
+        }
+        if (next === '\r' && src[i + 2] === '\n') {
+          i += 3
+          continue
+        }
         if (next === '"' || next === '\\' || next === '$' || next === '`') {
           token += next
         } else {
@@ -404,12 +609,15 @@ function parseShellSegment(src, startIdx, stopChar) {
         i += 1
         continue
       }
-      if (ch === '$' && src[i + 1] === '(') {
-        const sub = parseShellSegment(src, i + 2, ')')
-        for (const cmd of sub.commands) commands.push(cmd)
-        token += '__SUB__'
-        i = sub.nextIdx
-        continue
+      if (ch === '$') {
+        const afterDollar = skipLineCont(src, i + 1)
+        if (src[afterDollar] === '(') {
+          const sub = parseShellSegment(src, afterDollar + 1, ')')
+          for (const cmd of sub.commands) commands.push(cmd)
+          token += '__SUB__'
+          i = sub.nextIdx
+          continue
+        }
       }
       if (ch === '`') {
         const sub = parseShellSegment(src, i + 1, '`')
@@ -426,7 +634,7 @@ function parseShellSegment(src, startIdx, stopChar) {
     // Unquoted context
     if (stopChar !== null && ch === stopChar) {
       flushCommand()
-      return { commands, nextIdx: i + 1 }
+      return { commands, nextIdx: i + 1, pendingHeredocs }
     }
 
     if (!inToken && ch === '#') {
@@ -435,6 +643,14 @@ function parseShellSegment(src, startIdx, stopChar) {
     }
 
     if (ch === '\\' && i + 1 < src.length) {
+      if (src[i + 1] === '\n') {
+        i += 2
+        continue
+      }
+      if (src[i + 1] === '\r' && src[i + 2] === '\n') {
+        i += 3
+        continue
+      }
       if (stopChar === '`' && (src[i + 1] === '`' || src[i + 1] === '$' || src[i + 1] === '\\')) {
         i += 1
         continue
@@ -445,17 +661,28 @@ function parseShellSegment(src, startIdx, stopChar) {
       continue
     }
 
-    if (ch === '$' && src[i + 1] === "'") {
-      inToken = true
-      quote = "$'"
-      i += 2
-      continue
-    }
-    if (ch === '$' && src[i + 1] === '"') {
-      inToken = true
-      quote = '"'
-      i += 2
-      continue
+    if (ch === '$') {
+      const afterDollar = skipLineCont(src, i + 1)
+      if (src[afterDollar] === "'") {
+        inToken = true
+        quote = "$'"
+        i = afterDollar + 1
+        continue
+      }
+      if (src[afterDollar] === '"') {
+        inToken = true
+        quote = '"'
+        i = afterDollar + 1
+        continue
+      }
+      if (src[afterDollar] === '(') {
+        inToken = true
+        const sub = parseShellSegment(src, afterDollar + 1, ')')
+        for (const cmd of sub.commands) commands.push(cmd)
+        token += '__SUB__'
+        i = sub.nextIdx
+        continue
+      }
     }
     if (ch === "'" || ch === '"') {
       inToken = true
@@ -470,18 +697,18 @@ function parseShellSegment(src, startIdx, stopChar) {
       continue
     }
 
-    if (ch === ';' || ch === '\n') {
+    if (ch === '\n') {
       flushCommand()
       i += 1
+      if (pendingHeredocs.length > 0) {
+        i = consumePendingHeredocs(i)
+      }
       continue
     }
 
-    if (ch === '$' && src[i + 1] === '(') {
-      inToken = true
-      const sub = parseShellSegment(src, i + 2, ')')
-      for (const cmd of sub.commands) commands.push(cmd)
-      token += '__SUB__'
-      i = sub.nextIdx
+    if (ch === ';') {
+      flushCommand()
+      i += 1
       continue
     }
 
@@ -498,6 +725,7 @@ function parseShellSegment(src, startIdx, stopChar) {
       flushCommand()
       const sub = parseShellSegment(src, i + 1, ')')
       for (const cmd of sub.commands) commands.push(cmd)
+      for (const hd of sub.pendingHeredocs) pendingHeredocs.push(hd)
       i = sub.nextIdx
       continue
     }
@@ -515,11 +743,18 @@ function parseShellSegment(src, startIdx, stopChar) {
       }
     }
 
-    // IO redirections: `&>` / `&>>` (stdout+stderr) and `[fd]>...` / `[fd]<...`
-    if (ch === '&' && src[i + 1] === '>') {
-      flushToken()
-      const opLen = src[i + 2] === '>' ? 3 : 2
-      i = consumeRedirectionTarget(i + opLen)
+    // IO redirections: `&>` / `&>>` (stdout+stderr), `[fd]<<` / `[fd]<<-` heredocs, `[fd]<<<` here-strings, `[fd]>...` / `[fd]<...`
+    if (ch === '&') {
+      const afterAmp = skipLineCont(src, i + 1)
+      if (src[afterAmp] === '>') {
+        flushToken()
+        const afterGt = skipLineCont(src, afterAmp + 1)
+        const targetStart = src[afterGt] === '>' ? afterGt + 1 : afterAmp + 1
+        i = consumeRedirectionTarget(targetStart)
+        continue
+      }
+      flushCommand()
+      i = src[afterAmp] === '&' ? afterAmp + 1 : i + 1
       continue
     }
     if (ch === '>' || ch === '<') {
@@ -529,25 +764,43 @@ function parseShellSegment(src, startIdx, stopChar) {
       } else {
         flushToken()
       }
-      let opLen = 1
-      const next = src[i + 1]
-      if (ch === '>' && (next === '>' || next === '&' || next === '|')) {
-        opLen = 2
-      } else if (ch === '<' && (next === '<' || next === '&' || next === '>')) {
-        opLen = src[i + 2] === '<' || src[i + 2] === '-' ? 3 : 2
+      const afterOp = skipLineCont(src, i + 1)
+      const next = src[afterOp]
+      if (ch === '<' && next === '<') {
+        const afterSecond = skipLineCont(src, afterOp + 1)
+        if (src[afterSecond] === '<') {
+          i = consumeRedirectionTarget(afterSecond + 1)
+          continue
+        }
+        const stripTabs = src[afterSecond] === '-'
+        const delimStart = stripTabs ? afterSecond + 1 : afterOp + 1
+        const hd = parseHeredocDelimiter(delimStart, stripTabs)
+        if (hd.hasDelimiter) {
+          pendingHeredocs.push({
+            delimiter: hd.delimiter,
+            stripTabs: hd.stripTabs,
+            isQuoted: hd.isQuoted,
+          })
+        }
+        i = hd.nextIdx
+        continue
       }
-      i = consumeRedirectionTarget(i + opLen)
+      if (ch === '>' && (next === '>' || next === '&' || next === '|')) {
+        i = consumeRedirectionTarget(afterOp + 1)
+        continue
+      }
+      if (ch === '<' && (next === '&' || next === '>')) {
+        i = consumeRedirectionTarget(afterOp + 1)
+        continue
+      }
+      i = consumeRedirectionTarget(i + 1)
       continue
     }
 
-    if ((ch === '&' && src[i + 1] === '&') || (ch === '|' && src[i + 1] === '|') || (ch === '|' && src[i + 1] === '&')) {
+    if (ch === '|') {
+      const afterPipe = skipLineCont(src, i + 1)
       flushCommand()
-      i += 2
-      continue
-    }
-    if (ch === '|' || ch === '&') {
-      flushCommand()
-      i += 1
+      i = src[afterPipe] === '|' || src[afterPipe] === '&' ? afterPipe + 1 : i + 1
       continue
     }
 
@@ -557,7 +810,7 @@ function parseShellSegment(src, startIdx, stopChar) {
   }
 
   flushCommand()
-  return { commands, nextIdx: i }
+  return { commands, nextIdx: i, pendingHeredocs }
 }
 
 /**
@@ -566,8 +819,57 @@ function parseShellSegment(src, startIdx, stopChar) {
  * @returns {string[][]}
  */
 function tokenizeShellCommands(input) {
-  const folded = foldLineContinuations(input)
-  return parseShellSegment(folded, 0, null).commands
+  return parseShellSegment(input, 0, null).commands
+}
+
+/**
+ * Return true when a ref expression contains an unresolved shell expansion (`$var`, `${...}`,
+ * positional/special `$1`/`$@`, or command substitution `__SUB__`).
+ *
+ * @param {string | null | undefined} ref
+ * @returns {boolean}
+ */
+function isDynamicRef(ref) {
+  if (!ref || typeof ref !== 'string') return false
+  if (ref.includes('__SUB__')) return true
+  return /\$(?:[A-Za-z_][A-Za-z0-9_]*|\{|[0-9@*#?$!-])/.test(ref)
+}
+
+/**
+ * Extract the raw destination/target ref expression from a git push refspec (before branch normalization).
+ * Returns null for empty input or the bare matching refspec `:`.
+ *
+ * @param {string} refspec
+ * @returns {string | null}
+ */
+function extractPushTargetRaw(refspec) {
+  const cleaned = refspec.startsWith('+') ? refspec.slice(1) : refspec
+  if (!cleaned || cleaned === ':') return null
+  const colonIdx = cleaned.indexOf(':')
+  if (colonIdx < 0) return cleaned
+  const src = cleaned.slice(0, colonIdx)
+  const dst = cleaned.slice(colonIdx + 1)
+  return dst || src || null
+}
+
+/**
+ * Return true when a wildcard refspec pattern (containing `*`) can match a protected branch
+ * (`main`, `master`, `refs/heads/main`, `refs/heads/master`).
+ *
+ * @param {string | null | undefined} pattern
+ * @returns {boolean}
+ */
+function wildcardMatchesProtectedBranch(pattern) {
+  if (!pattern || !pattern.includes('*')) return false
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+  const re = new RegExp(`^${escaped}$`)
+  const hasRefsPrefix = pattern.startsWith('refs/')
+  for (const branch of PROTECTED_BRANCHES) {
+    const fullRef = `refs/heads/${branch}`
+    if (re.test(fullRef)) return true
+    if (!hasRefsPrefix && re.test(branch)) return true
+  }
+  return false
 }
 
 /**
@@ -580,7 +882,7 @@ function tokenizeShellCommands(input) {
  */
 function extractPushTargetBranch(refspec, activeBranch) {
   const cleaned = refspec.startsWith('+') ? refspec.slice(1) : refspec
-  if (!cleaned) return null
+  if (!cleaned || cleaned === ':') return null
   const colonIdx = cleaned.indexOf(':')
   if (colonIdx < 0) {
     if (cleaned === 'HEAD' || cleaned === '@') return activeBranch
@@ -598,6 +900,7 @@ function extractPushTargetBranch(refspec, activeBranch) {
 
 /**
  * Update tracked `state.branch` when a command runs `git checkout` or `git switch`.
+ * Preserves the tracked branch on file-restore invocations such as `git checkout HEAD -- <pathspec>`.
  *
  * @param {string} sub
  * @param {string[]} rest
@@ -612,36 +915,86 @@ function updateTrackedBranchFromGit(sub, rest, state) {
         state.branch = null
         return
       }
-      if (arg === '-c' || arg === '-C' || arg === '--create' || arg === '--force-create') {
+      if (arg === '-c' || arg === '-C' || arg === '--create' || arg === '--force-create' || arg === '--orphan') {
         state.branch = normalizeRefToBranch(rest[i + 1])
         return
       }
+      if (arg.startsWith('--create=')) {
+        state.branch = normalizeRefToBranch(arg.slice('--create='.length))
+        return
+      }
+      if (arg.startsWith('--force-create=')) {
+        state.branch = normalizeRefToBranch(arg.slice('--force-create='.length))
+        return
+      }
+      if (arg.startsWith('--orphan=')) {
+        state.branch = normalizeRefToBranch(arg.slice('--orphan='.length))
+        return
+      }
+      if ((arg.startsWith('-c') || arg.startsWith('-C')) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2))
+        return
+      }
+      if (arg === '--conflict') {
+        i += 1
+        continue
+      }
       if (arg.startsWith('-')) continue
-      if (arg !== '-') state.branch = normalizeRefToBranch(arg)
+      if (arg !== '-' && arg !== 'HEAD' && arg !== '@') {
+        state.branch = normalizeRefToBranch(arg)
+      }
       return
     }
     return
   }
 
   if (sub === 'checkout') {
-    if (rest.includes('--')) {
-      const dashIdx = rest.indexOf('--')
-      const beforeDash = rest.slice(0, dashIdx)
-      if (beforeDash.length === 0) return
+    const dashIdx = rest.indexOf('--')
+    // `git checkout [<tree-ish>] -- <pathspec>...` restores files without changing HEAD/branch.
+    if (dashIdx >= 0 && (dashIdx === 0 || dashIdx < rest.length - 1)) {
+      return
     }
-    for (let i = 0; i < rest.length; i += 1) {
-      const arg = rest[i]
-      if (arg === '--') return
+    const preDash = dashIdx >= 0 ? rest.slice(0, dashIdx) : rest
+    for (let i = 0; i < preDash.length; i += 1) {
+      const arg = preDash[i]
+      if (
+        arg === '-p' ||
+        arg === '--patch' ||
+        arg === '--ours' ||
+        arg === '--theirs' ||
+        arg === '--pathspec-from-file' ||
+        arg.startsWith('--pathspec-from-file=')
+      ) {
+        return
+      }
+    }
+    for (let i = 0; i < preDash.length; i += 1) {
+      const arg = preDash[i]
       if (arg === '--detach') {
         state.branch = null
         return
       }
       if (arg === '-b' || arg === '-B' || arg === '--orphan') {
-        state.branch = normalizeRefToBranch(rest[i + 1])
+        state.branch = normalizeRefToBranch(preDash[i + 1])
         return
       }
+      if (arg.startsWith('--orphan=')) {
+        state.branch = normalizeRefToBranch(arg.slice('--orphan='.length))
+        return
+      }
+      if ((arg.startsWith('-b') || arg.startsWith('-B')) && arg.length > 2) {
+        state.branch = normalizeRefToBranch(arg.slice(2))
+        return
+      }
+      if (arg === '--conflict' || arg === '-U' || arg === '--unified' || arg === '--inter-hunk-context') {
+        i += 1
+        continue
+      }
       if (arg.startsWith('-')) continue
-      if (arg !== '-') state.branch = normalizeRefToBranch(arg)
+      // `git checkout HEAD` (without `--detach`) keeps the current branch intact.
+      if (arg !== '-' && arg !== 'HEAD' && arg !== '@') {
+        state.branch = normalizeRefToBranch(arg)
+      }
       return
     }
   }
@@ -881,7 +1234,10 @@ function checkSingleArgv(argv, state, depth) {
 
   /** @type {string[]} */
   const configuredPushSpecs = []
-  let configuredMirror = false
+  let configuredPushDefaultMirror = false
+  let configuredPushDefaultMatching = false
+  /** @type {Map<string, boolean>} */
+  const configuredRemoteMirrors = new Map()
 
   // Advance past global `git` flags (`-C dir`, `-c k=v`, `--no-pager`, etc.) to find the subcommand.
   while (idx < argv.length) {
@@ -908,14 +1264,23 @@ function checkSingleArgv(argv, state, depth) {
 
     if (cfgPair) {
       const eqIdx = cfgPair.indexOf('=')
-      if (eqIdx > 0) {
-        const cfgKey = cfgPair.slice(0, eqIdx).trim().toLowerCase()
-        const cfgVal = cfgPair.slice(eqIdx + 1).trim()
-        if (/^remote\.[^=]+\.push$/.test(cfgKey) && cfgVal) {
-          configuredPushSpecs.push(cfgVal)
-        } else if (cfgKey === 'push.default' && cfgVal.toLowerCase() === 'mirror') {
-          configuredMirror = true
-        }
+      const cfgKey = (eqIdx >= 0 ? cfgPair.slice(0, eqIdx) : cfgPair).trim().toLowerCase()
+      const cfgVal = eqIdx >= 0 ? cfgPair.slice(eqIdx + 1).trim() : null
+      if (cfgKey.startsWith('remote.') && cfgKey.endsWith('.push') && cfgKey.length > 'remote..push'.length && cfgVal) {
+        configuredPushSpecs.push(cfgVal)
+      } else if (cfgKey.startsWith('remote.') && cfgKey.endsWith('.mirror') && cfgKey.length > 'remote..mirror'.length) {
+        const remoteName = cfgKey.slice('remote.'.length, -'.mirror'.length)
+        const lowerVal = cfgVal === null ? 'true' : cfgVal.toLowerCase()
+        const isTruthy =
+          lowerVal === 'true' ||
+          lowerVal === 'yes' ||
+          lowerVal === 'on' ||
+          (/^[+-]?\d+$/.test(lowerVal) && Number(lowerVal) !== 0)
+        configuredRemoteMirrors.set(remoteName, isTruthy)
+      } else if (cfgKey === 'push.default' && cfgVal !== null) {
+        const lowerVal = cfgVal.toLowerCase()
+        configuredPushDefaultMirror = lowerVal === 'mirror'
+        configuredPushDefaultMatching = lowerVal === 'matching'
       }
     }
   }
@@ -962,8 +1327,13 @@ function checkSingleArgv(argv, state, depth) {
 
   if (sub !== 'push') return null
 
-  if (configuredMirror) {
+  if (configuredPushDefaultMirror) {
     return "Riff safety guard: 'git -c push.default=mirror push' is blocked."
+  }
+  for (const [remoteName, enabled] of configuredRemoteMirrors.entries()) {
+    if (enabled) {
+      return `Riff safety guard: 'git -c remote.${ remoteName }.mirror=true push' is blocked.`
+    }
   }
 
   /** @type {string[]} */
@@ -1022,6 +1392,12 @@ function checkSingleArgv(argv, state, depth) {
   const allSpecs = configuredPushSpecs.concat(explicitSpecs)
 
   if (allSpecs.length === 0) {
+    if (configuredPushDefaultMatching) {
+      return "Riff safety guard: 'git -c push.default=matching push' is blocked because it may push protected branches main/master; push an explicit feature branch instead."
+    }
+    if (isDynamicRef(state.branch)) {
+      return `Riff safety guard: push from dynamic/unresolvable branch ('${ state.branch }') is blocked; push an explicit literal feature branch instead.`
+    }
     if (state.branch && PROTECTED_BRANCHES.has(state.branch)) {
       return `Riff safety guard: direct push while checked out on protected branch '${ state.branch }' is blocked; switch to and push a feature branch instead.`
     }
@@ -1032,9 +1408,22 @@ function checkSingleArgv(argv, state, depth) {
     if (spec.startsWith('+')) {
       return `Riff safety guard: force-push refspec ('${ spec }') is blocked.`
     }
+    if (spec === ':') {
+      return "Riff safety guard: matching push refspec (':') is blocked because it may push protected branches main/master; push an explicit feature branch instead."
+    }
     const colonIdx = spec.indexOf(':')
     const isColonDelete = colonIdx === 0 && spec.length > 1
+    const targetRaw = extractPushTargetRaw(spec)
+    if (isDynamicRef(targetRaw)) {
+      return `Riff safety guard: dynamic push target refspec ('${ spec }') is blocked; push an explicit literal feature branch instead.`
+    }
+    if (wildcardMatchesProtectedBranch(targetRaw)) {
+      return `Riff safety guard: wildcard push refspec ('${ spec }') may target protected branches main/master and is blocked; push an explicit feature branch instead.`
+    }
     const branch = extractPushTargetBranch(spec, state.branch)
+    if (isDynamicRef(branch)) {
+      return `Riff safety guard: dynamic push target ('${ spec }' -> '${ branch }') is blocked; push an explicit literal feature branch instead.`
+    }
     if (branch && PROTECTED_BRANCHES.has(branch)) {
       return hasDeleteFlag || isColonDelete
         ? `Riff safety guard: deleting protected branch '${ branch }' is blocked.`

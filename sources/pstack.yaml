@@ -112,11 +112,8 @@ adopted:
       practice: "riskiest-unknown-first phase loops, append-only TSV decision trail with formula-safe sanitization and multi-run start markers (scripts/log_decision.py), transcript audit, and independent Attention review (commit aa9d1df)"
     - path: skills/poteto-mode/playbooks/{pause-safely,session-pickup}.md
       practice: "safe boundary wip: commits with off-context resume notes, and authoritative cold-start pickup without redoing completed work (commit aa9d1df)"
-  reframing-problems:
     - path: skills/{reframe,sharpen}/SKILL.md
-      practice: "disambiguate vague descriptions into 2-3 plausible readings with distinguishing signs; 8-12 impact-ranked expert terms with verified citations; 2-3 neighboring fields with explicit analogy breakdown limits; four-part prompt deepening (practitioner move, rawest material, methods/tools, external oracle) and rewritten prompt (commit aa9d1df)"
-    - path: skills/poteto-mode/playbooks/prototype.md
-      practice: "isolated throwaway scratch-dir prototypes comparing 2-3 distinct variants behind one switcher, judged by direct observation/screenshots/timings (commit aa9d1df)"
+      practice: "separate the underlying goal from any prescribed mechanism before locking scope (folded from the standalone reframing skill retired on 2026-12-30)"
   explaining-codebases:
     - path: skills/{how,why,teach}/SKILL.md
       practice: "read-only architecture and placement walkthroughs grounded in file:line; git/commit archaeology separating cited record facts from explicit inferences; staged incremental Mermaid diagrams (adding one part per step for 3+ moving parts) without framing theater (commit aa9d1df)"
@@ -161,3 +158,5 @@ dropped:
     reason: vendor- and model-specific routing; skills here must stay portable across clients and models
   - claim: unmeasured bulk deletion of architect/references/design-red-flags.md and principle leaves (commit 2f87c85)
     reason: this repository prunes skill content by eval and ablation evidence rather than dropping structured references unmeasured
+  - claim: standalone vocabulary-worksheet reframing skill (skills/{reframe,sharpen}/SKILL.md, playbooks/prototype.md)
+    reason: retired on 2026-12-30 after 0 real-session activations and 0 published evals; core invariant (separate underlying goal from prescribed mechanism) folded into framing-acceptance-contracts

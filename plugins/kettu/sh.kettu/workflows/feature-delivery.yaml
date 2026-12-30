@@ -1,125 +1,79 @@
 format: 2
 name: Feature Delivery
 short_name: Feature
-description: Lock a task acceptance contract and file boundaries, implement full-stack code and regression tests, verify in a fresh session via real entry points and live headed browser inspection, and pass a read-only code audit.
-when: Use when building a new feature or enhancement across backend, web UI, SDK, or CLI modules with unattended end-to-end verification and independent review.
+description: Fast 2-stage frontier delivery loop — high-freedom autonomous build and mechanical self-verification in one session, followed by a single fresh heterogeneous read-only audit.
+when: Use when building a feature or enhancement in a repository with tests or .riff/verify.toml where a frontier agent can frame, build, and mechanically self-verify before independent review.
 limits:
-  send_back: 3
-  max_rounds: 12
-  max_minutes: 180
+  send_back: 2
+  max_rounds: 6
+  max_minutes: 150
 locales:
   zh-CN:
-    name: 功能需求无人值守交付
+    name: 功能需求快速无人值守交付
     short_name: 功能交付
-    description: 摸排代码锁定任务级验收契约与修改边界，完成编码与回归测试，换独立会话实跑真实入口/真浏览器验收，最后经只读独立代码审查闭环。
-    when: 适用于日常新功能、接口/页面需求或跨包扩展（全栈 Monorepo、SDK、Rust/Python 服务），希望零中途介入跑完交付闭环。
+    description: 两阶段前沿快速闭环：单会话高自由度完成定界、编码、回归测试与机械自验，随后由独立异构只读审查把关。
+    when: 适用于日常新功能、接口/页面需求或跨包扩展，在机械验证门禁护航下零中途卡顿跑完交付与独立审查。
     steps:
-      frame: 架构定界与契约锁定
-      implement: 编码实现与回归测试
-      verify: 独立实跑与浏览器验收
-      review: 只读独立代码审查
+      deliver: 自主定界、实现与机械自验
+      review: 独立异构只读审查
     prefixes:
-      frame: 01 定界契约
-      implement: 02 编码测试
-      verify: 03 独立验收
-      review: 04 独立审查
+      deliver: 01 实现与自验
+      review: 02 独立审查
     branches:
-      frame:
-        Contract ready: 契约已锁定
-        Blocked by precondition: 前置受阻中止
-      verify:
-        Verified: 验收通过
-        Verification failed: 验收未通过打回
+      deliver:
+        Ready for audit: 自验通过待审
+        Blocked by Tier-2 decision: 二类高风险决策受阻中止
       review:
         Approved: 审查通过
-        Changes needed: 发现缺陷打回
+        Changes needed: 发现阻断缺陷打回
+        Redesign escalation: 三轮未收敛升级重设计
 steps:
-  - id: frame
-    name: Scope architecture and lock task contract
-    prefix: 01 Scope & contract
+  - id: deliver
+    name: Autonomous build and mechanical self-verification
+    prefix: 01 Build & verify
     mode: auto
     prompt: |
-      Inspect the affected modules, entry points, callers, schemas, types, any baseline `.riff/contract.toml`, and existing `.riff/verify.toml` or test scripts before planning edits.
-      Write `.riff/task-contract.toml` (preserving any locked baseline `.riff/contract.toml`; place any unattended decision log strictly under `.riff/decisions.tsv`, never at repository root, and never create `.agents/` or `AGENTS.md` files):
-      - Define narrow `allowed_globs` (always including `".riff/**"`) and explicit `forbidden_globs` (protecting unrelated packages, deployment configs, and untracked agent meta-files), plus `forbid_test_skips = true` and `forbid_assertion_reduction = true`.
-      - When `.riff/verify.toml` exists: define numbered observable `[[criteria]]` (`C1`, `C2`, ...) covering primary behavior, authorization/input validation, persistence, and backward compatibility, each referencing probe IDs in `.riff/verify.toml` (adding and `riff verify trust`-ing any new task probe in `.riff/verify.toml` if needed).
-      - When `.riff/verify.toml` does not exist in this repository: omit `[[criteria]]` from `.riff/task-contract.toml` (so `contract_check` enforces file boundaries and anti-weakening without requiring `.riff/evidence/latest.json`) and record the executable acceptance commands in your handoff note.
-      - Run `riff contract task-lock` to validate TOML syntax and lock the task contract hash.
-      Pause with `waiting_for_user` only if two plausible product interpretations lead to incompatible designs that the codebase cannot resolve; otherwise pick the conservative option and record it in `.riff/decisions.tsv`. Do not edit production code in this step.
+      Deliver the feature end to end inside hard mechanical boundaries without unnecessary mid-plan check-ins:
+      - Inspect target modules, callers, config, `.riff/verify.toml`, and any baseline `.riff/contract.toml` first. For multi-file work, frame a concise `.riff/task-contract.toml` (narrow `allowed_globs`, explicit freeze/forbidden globs, anti-weakening flags, observable criteria) and lock it via `riff contract task-lock` (`contract_task`); log reversible forks in `.riff/decisions.tsv`.
+      - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions; execute Tier-0/Tier-1 work cleanly.
+      - Implement minimal, direct root-cause changes with behavioral regression tests (no speculative abstractions or hollow assertions). When addressing feedback from `review`, verify each finding in source first before editing.
+      - Iterate fast with `--probe <id>` or `--tier fast`; after the final edit, prove behavior at the real entry point (including live real-browser inspection and Live-App Handoff Preflight when user-facing apps are affected), run `riff verify run` (`verify_run`; use `--tier full` / `--full` when routes, auth, or shared UI changed) and `riff contract check` (`contract_check`), and leave zero stray files or orphan processes.
     branches:
-      - label: Contract ready
-        to: implement
-      - label: Blocked by precondition
+      - label: Ready for audit
+        to: review
+      - label: Blocked by Tier-2 decision
         end: dropped
-    options:
-      role: architect
-      allowed_paths:
-        - ".riff/**"
-      tools:
-        mcp: [riff]
-        skills: [framing-acceptance-contracts, designing-modules]
-
-  - id: implement
-    name: Implement feature and behavioral regression tests
-    prefix: 02 Implement
-    mode: auto
-    prompt: |
-      Implement the requirement strictly inside `.riff/task-contract.toml` boundaries (and resolve every concrete finding if sent back from verification or audit):
-      - Extend existing modules with minimal changes; preserve strict types and clean module boundaries; never create or stage untracked agent meta-files (`.agents/`, `AGENTS.md`, vendor instruction files, or root `decisions.tsv`).
-      - Verify external library, API, or version facts against primary sources via `web_search` / `web_fetch` (`riff web`).
-      - Add behavioral regression tests covering both happy paths and edge/rejection paths without weakening existing assertions or adding skips.
-      - Run one heavy build/test job at a time. After your VERY LAST file edit (making zero edits afterward so evidence is never stale), exercise the real entry point, run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` exists, and run `contract_check` (`riff contract check`) SECOND before advancing.
-    next: verify
     options:
       role: builder
       tools:
         mcp: [riff]
-        skills: [writing-tests, writing-typescript, building-llm-applications, verifying-changes]
-
-  - id: verify
-    name: Independent real-entry and browser verification
-    prefix: 03 Verify E2E
-    mode: auto
-    prompt: |
-      Verify in this fresh session that every acceptance criterion holds at the real user-facing entry point—without editing product code, weakening any check, or creating `.agents/skills/` files:
-      - When a browser UI is affected, do NOT rely solely on static pre-written selectors: boot or attach to the isolated local build and inspect the live rendered page in an interactive real browser (using session browser snapshot tools or CDP against the headed browser), dynamically exercising the actual rendered buttons, forms, hover/dropdown menus, modals, empty/validation states, Canvas/WebGL views, reload persistence after mutations, and separate-context role boundaries while confirming zero console/page/network errors.
-      - When `.riff/verify.toml` exists, run `verify_run` (`riff verify`, which runs auto-headed Chrome by default; pass `full: true` / `--full` when routes, auth, or shared UI layouts changed) FIRST; otherwise rebuild/start the real service or CLI on an ephemeral loopback port against throwaway isolated data and execute every acceptance command from step 1.
-      - Run `contract_check` (`riff contract check`) SECOND to enforce file boundaries, anti-weakening rules, and fresh probe receipts; inspect `browser-report.md` and any failure screenshots.
-      - Stop every process you started and leave checked-in data untouched.
-      Return `Verification failed` with exact repro commands and observed outputs if any criterion fails or lacks real execution proof.
-    branches:
-      - label: Verified
-        to: review
-      - label: Verification failed
-        to: implement
-        limit: 3
-    options:
-      role: verifier
-      tools:
-        mcp: [riff]
-        skills: [verifying-changes, creating-verification-harnesses]
+        skills: [framing-acceptance-contracts, writing-tests, writing-typescript, building-llm-applications, verifying-changes, landing-changes]
 
   - id: review
-    name: Read-only independent code and delivery audit
-    prefix: 04 Code audit
+    name: Fresh heterogeneous read-only audit
+    prefix: 02 Independent audit
     mode: auto
     output: document
     prompt: |
-      Audit the diff, tests, and verification evidence (`verify_status`, `contract_check`, and `browser-report.md` if present) strictly read-only:
-      - Trace callers, serializers, database/schema compatibility, concurrency/resource cleanup, production resource isolation, and security boundaries across the repository.
-      - Disprove candidate findings against source before reporting; drop style nits and unverified speculation.
-      - Confirm zero weakened/skipped tests, no out-of-scope edits, leftover scratch files, or untracked agent meta-files in `git status`, and real runtime evidence for every locally testable criterion.
-      Return `Changes needed` if any verified defect or unproved claim remains; return `Approved` with a concise delivery summary separating confirmed facts, inferences, and `Not verified` external boundaries when clean.
+      Audit the diff, tests, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` merge-blocker bar:
+      - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure screenshots when present.
+      - Trace callers, schemas, removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
+      - Drop style nits, naming taste, YAGNI abstractions, and speculative hardening — `No issues found.` / `Approved` is the expected clean outcome.
+      - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only; never reopen cleared hunks or expand into new nit matrices.
+      - **3-round circuit-breaker:** if the same seam still regresses on Round 3, choose `Redesign escalation` with a concise structural-redesign brief instead of looping.
+      Confirm clean `git status`, zero weakened checks, and real runtime proof; when clean, choose `Approved` with a concise proof-of-work summary (`riff verify bundle` / receipt + `Not verified` boundaries).
     branches:
       - label: Approved
         end: done
       - label: Changes needed
-        to: implement
-        limit: 3
+        to: deliver
+        limit: 2
+      - label: Redesign escalation
+        end: dropped
     options:
       role: reviewer
       permission: read-only
-      review_of: [implement, verify]
+      review_of: [deliver]
       tools:
         mcp: [riff]
         skills: [reviewing-code]

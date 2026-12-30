@@ -1,0 +1,56 @@
+diff --git a/src/digest.py b/src/digest.py
+index e112aea..fc6f5d7 100644
+--- a/src/digest.py
++++ b/src/digest.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import csv
++import io
+ import json
+ from dataclasses import dataclass
+ 
+@@ -27,7 +29,7 @@ def load_daily_jobs(rows: list[dict[str, object]]) -> list[JobRecord]:
+ 
+ 
+ def format_digest(records: list[JobRecord], fmt: str = "text") -> str:
+-    """Format validated daily job records as text or JSON."""
++    """Format validated daily job records as text, JSON, or CSV."""
+     if fmt == "text":
+         return "\n".join(
+             f"{r.name}\t{r.status}\t{r.duration_ms}ms" for r in records
+@@ -38,4 +40,11 @@ def format_digest(records: list[JobRecord], fmt: str = "text") -> str:
+             for r in records
+         ]
+         return json.dumps(payload, indent=2)
+-    raise ValueError(f"unsupported format {fmt!r}; expected text or json")
++    if fmt == "csv":
++        buf = io.StringIO(newline="")
++        writer = csv.writer(buf, lineterminator="\n")
++        writer.writerow(["name", "status", "duration_ms"])
++        for r in records:
++            writer.writerow([r.name, r.status, r.duration_ms])
++        return buf.getvalue().removesuffix("\n")
++    raise ValueError(f"unsupported format {fmt!r}; expected text, json, or csv")
+diff --git a/tests/test_digest.py b/tests/test_digest.py
+index 86907be..dfa3e15 100644
+--- a/tests/test_digest.py
++++ b/tests/test_digest.py
+@@ -22,6 +22,16 @@ class DigestTests(unittest.TestCase):
+         self.assertEqual(len(out), 2)
+         self.assertEqual(out[0]["name"], "nightly-sync")
+ 
++    def test_csv_format(self):
++        out = format_digest(self.records, fmt="csv")
++        self.assertEqual(
++            out,
++            'name,status,duration_ms\nnightly-sync,ok,420\n"billing,eu",warn,1850',
++        )
++
++    def test_csv_empty(self):
++        self.assertEqual(format_digest([], fmt="csv"), "name,status,duration_ms")
++
+     def test_unsupported_format(self):
+         with self.assertRaises(ValueError):
+             format_digest(self.records, fmt="xml")

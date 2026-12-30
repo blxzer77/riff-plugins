@@ -1,7 +1,7 @@
 //! Process-group service lifecycle manager, orphan reaper (`SIGTERM -> SIGKILL`
 //! until `ESRCH`), readiness polling, and timeout-bounded command execution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -267,6 +267,19 @@ impl ManagedService {
             None => None,
         };
 
+        // Non-destructive port-occupancy guard: if this service targets a fixed
+        // loopback port (`port`, or `ready_tcp`/`ready_url` without `auto_port_var`),
+        // fail fast BEFORE spawning rather than colliding with or killing a
+        // pre-existing interactive dev server.
+        for addr in self.fixed_loopback_endpoints(ready_url.as_deref(), ready_tcp.as_deref()) {
+            if tcp_connect_loopback(&addr, Duration::from_millis(150)).is_ok() {
+                return Err(format!(
+                    "service `{}` refused to start: loopback endpoint `{addr}` is already occupied by an existing process (riff verify never kills external servers). Configure `auto_port_var` for an isolated ephemeral port, set `skip_if_env_set = \"RIFF_TARGET_URL\"` with `--target-url`, or stop the existing server manually.",
+                    self.spec.name
+                ));
+            }
+        }
+
         let out_file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -310,6 +323,35 @@ impl ManagedService {
         if pgid.is_some() || child.is_some() {
             reap_process_group(pgid, child);
         }
+    }
+
+    fn fixed_loopback_endpoints(
+        &self,
+        ready_url: Option<&str>,
+        ready_tcp: Option<&str>,
+    ) -> BTreeSet<String> {
+        let mut endpoints = BTreeSet::new();
+        if let Some(port) = self.spec.port {
+            endpoints.insert(format!("127.0.0.1:{port}"));
+        }
+        if self.spec.auto_port_var.is_none() {
+            if let Some(tcp) = ready_tcp {
+                endpoints.insert(tcp.to_string());
+            }
+            if let Some(url_str) = ready_url
+                && let Ok(parsed) = url::Url::parse(url_str)
+                && let (Some(host), Some(port)) =
+                    (parsed.host_str(), parsed.port_or_known_default())
+            {
+                let addr = if host.starts_with('[') || !host.contains(':') {
+                    format!("{host}:{port}")
+                } else {
+                    format!("[{host}]:{port}")
+                };
+                endpoints.insert(addr);
+            }
+        }
+        endpoints
     }
 
     pub fn log_tail(&self, max_bytes: usize) -> String {
@@ -603,6 +645,7 @@ mod tests {
             cwd: None,
             env: BTreeMap::new(),
             auto_port_var: None,
+            port: None,
             ready_url: Some(format!("http://127.0.0.1:{port}/")),
             ready_tcp: None,
             ready_timeout_ms: Some(10_000),
@@ -663,6 +706,111 @@ mod tests {
             && let Ok(pid) = text.trim().parse::<i32>()
         {
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "bg child must be reaped");
+        }
+    }
+
+    #[test]
+    fn fixed_port_service_fails_fast_non_destructively_when_port_is_already_occupied() {
+        let ws = scratch_dir("fixed-port-occupied");
+        let log_dir = ws.join("logs");
+
+        // Simulate a pre-existing interactive dev server listening on a loopback port.
+        let existing_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = existing_server.local_addr().unwrap().port();
+        let marker = ws.join("should-not-spawn.txt");
+
+        let spec = ServiceSpec {
+            name: "dev".into(),
+            command: format!("echo spawned > {:?}", marker.to_string_lossy()),
+            cwd: None,
+            env: BTreeMap::new(),
+            auto_port_var: None,
+            port: Some(occupied_port),
+            ready_url: Some(format!("http://127.0.0.1:{occupied_port}/")),
+            ready_tcp: None,
+            ready_timeout_ms: Some(2_000),
+            when_changed: Vec::new(),
+            skip_if_env_set: None,
+        };
+
+        let mut svc = ManagedService::new(spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();
+        let err = svc
+            .start()
+            .expect_err("occupied fixed port must fail fast before spawning");
+        assert!(err.contains("already occupied"), "{err}");
+        assert!(err.contains("never kills external servers"), "{err}");
+        assert!(
+            !marker.exists(),
+            "service command must not have been spawned when fixed port was occupied"
+        );
+
+        // Pre-existing dev server listener must remain completely alive and reachable!
+        assert!(
+            tcp_connect_loopback(
+                &format!("127.0.0.1:{occupied_port}"),
+                Duration::from_millis(500)
+            )
+            .is_ok(),
+            "existing dev server must stay alive"
+        );
+        drop(existing_server);
+    }
+
+    #[test]
+    fn fixed_port_ipv6_ready_url_formats_single_brackets_and_detects_occupied_port() {
+        let ws = scratch_dir("fixed-port-ipv6");
+        let log_dir = ws.join("logs");
+
+        let spec = ServiceSpec {
+            name: "ipv6-dev".into(),
+            command: "true".into(),
+            cwd: None,
+            env: BTreeMap::new(),
+            auto_port_var: None,
+            port: None,
+            ready_url: Some("http://[::1]:8080/health".into()),
+            ready_tcp: None,
+            ready_timeout_ms: Some(2_000),
+            when_changed: Vec::new(),
+            skip_if_env_set: None,
+        };
+        let svc = ManagedService::new(spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();
+        let endpoints = svc.fixed_loopback_endpoints(Some("http://[::1]:8080/health"), None);
+        assert!(
+            endpoints.contains("[::1]:8080"),
+            "expected single-bracketed IPv6 endpoint `[::1]:8080`, got {endpoints:?}"
+        );
+        assert!(
+            !endpoints.iter().any(|e| e.contains("[[")),
+            "must never double-bracket IPv6 host: {endpoints:?}"
+        );
+
+        // When IPv6 loopback is enabled on this host, verify live pre-check fails fast.
+        if let Ok(existing_v6) = TcpListener::bind("[::1]:0") {
+            let occupied_port = existing_v6.local_addr().unwrap().port();
+            let marker = ws.join("ipv6-should-not-spawn.txt");
+            let live_spec = ServiceSpec {
+                name: "ipv6-live".into(),
+                command: format!("echo spawned > {:?}", marker.to_string_lossy()),
+                cwd: None,
+                env: BTreeMap::new(),
+                auto_port_var: None,
+                port: None,
+                ready_url: Some(format!("http://[::1]:{occupied_port}/")),
+                ready_tcp: None,
+                ready_timeout_ms: Some(2_000),
+                when_changed: Vec::new(),
+                skip_if_env_set: None,
+            };
+            let mut live_svc =
+                ManagedService::new(live_spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();
+            let err = live_svc
+                .start()
+                .expect_err("occupied IPv6 fixed port must fail fast before spawning");
+            assert!(err.contains("already occupied"), "{err}");
+            assert!(err.contains(&format!("[::1]:{occupied_port}")), "{err}");
+            assert!(!marker.exists());
+            drop(existing_v6);
         }
     }
 }

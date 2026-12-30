@@ -1,47 +1,48 @@
 format: 2
 name: Pre-Release Full Audit
 short_name: Release Audit
-description: Run a full multi-role browser and runtime audit (riff verify --full) with route coverage and visual screenshot inspection, repair pure harness drift without touching product code, and issue a Go/No-Go release report.
-when: Use before merging a release branch or deploying a web application/service to run a full-site multi-role browser, API, and route-coverage audit.
+description: Full pre-release and cutover readiness audit — reconcile live topology and verified rollback, run riff verify --full (or --target-url smoke), repair pure harness drift, and issue a Go/No-Go report with one crisp authorization gate.
+when: Use before merging a release branch, cutting over a production deployment, or running a full multi-role browser, route-coverage, and rollback-readiness audit.
 limits:
   send_back: 2
-  max_rounds: 7
-  max_minutes: 180
+  max_rounds: 6
+  max_minutes: 150
 locales:
   zh-CN:
-    name: 上线前全站真浏览器巡检
+    name: 上线前全站巡检与发布门禁
     short_name: 发版巡检
-    description: 执行全量多角色真浏览器与服务巡检（riff verify --full）及路由完备性核验，仅在不碰业务代码前提下修正纯巡检配置漂移，最终出具上线 Go/No-Go 评估报告。
-    when: 适用于发版或上线前对整站全部路由、多角色权限隔离、Canvas/WebGL 渲染、核心读写流与资源隔离做完整巡检。
+    description: 核对真实线上拓扑与回滚预案，执行全量多角色真浏览器与 --target-url 实跑巡检，在不改业务代码前提下修正纯配置漂移，最终出具 Go/No-Go 报告与单次授权门禁。
+    when: 适用于发版合并或生产切流前，核验整站路由完备性、多角色隔离、真实冒烟探针与可执行回滚方案。
     steps:
-      full-audit: 全站实跑巡检与截图取证
+      full-audit: 全站实跑、拓扑与回滚核验
       fix-drift: 修正纯巡检配置漂移
-      verdict: 出具上线 Go/No-Go 报告
+      verdict: Go/No-Go 报告与单次授权门禁
     prefixes:
       full-audit: 01 全站巡检
       fix-drift: 02 修正漂移
-      verdict: 03 评估报告
+      verdict: 03 发布门禁
     branches:
       full-audit:
         All checks passed: 全量通过
         Harness drift only: 仅巡检配置漂移
-        Product defects found: 发现真实产品缺陷
+        Product defects found: 发现真实产品或运维缺陷
       fix-drift:
         Harness updated: 已修正配置重新巡检
 steps:
   - id: full-audit
-    name: Run full browser and runtime audit
+    name: Full audit, live topology, and rollback check
     prefix: 01 Full audit
     mode: auto
     prompt: |
-      Run the full verification suite (`riff verify run --full`, which automatically prefers real headed Chrome; add `--target-url` only if the task explicitly asked to audit an external staging/preview URL—and state clearly when external-target mode was used):
-      - Inspect `.riff/evidence/runs/<run_id>/browser-report.md` (including the executed browser engine), `[route_coverage]` results, service logs, and every captured failure screenshot directly.
-      - For key user journeys or newly changed routes, also open the served app in an interactive real browser snapshot to probe live rendered menus, hover/popover controls, dialogs, form edge cases, and responsive/Canvas behavior that static selectors might miss.
-      - Do not modify product code and do not create `.agents/` or `AGENTS.md` files. Classify every failure with concrete evidence:
-        1. `All checks passed` -> advance to `verdict`.
-        2. `Harness drift only` (intentional route/selector/version rename in product code broke an outdated probe while actual app behavior is healthy) -> route to `fix-drift`.
-        3. `Product defects found` (even if mixed with drift: real runtime JS errors, HTTP 4xx/5xx, broken auth boundaries, blank Canvas/DOM, lost reload persistence, or uncovered routes) -> advance directly to `verdict` with full defect evidence and screenshots preserved.
-      Stop any temporary processes spawned during manual inspection.
+      Audit release and cutover readiness without modifying product code:
+      - **Live topology & landing hygiene:** apply `landing-changes` and `operating-deployments` invariants — reconcile actual running services, containers, staging/prod storage isolation, and secrets wiring against repo docs (never assume docs match live state), and confirm clean branch/worktree landing state.
+      - **Verified rollback before prod cutover:** when preparing a deployment or production cutover, verify the exact rollback artifact, image, or command **exists and works** before any production mutation (prefer direct cutover with verified rollback over unrequested canary theater).
+      - **Real end-to-end & `--target-url` smoke:** run `riff verify run --full` (pass `--target-url <url>` when auditing a deployed preview/staging/prod target; keep external-target receipts distinct from local diff-bound checks). Inspect `browser-report.md`, `[route_coverage]`, service logs, and failure screenshots directly; reject fake-green `/health` stubs or unverified backup/cron logs without real read-back proof.
+      - Classify with concrete evidence:
+        1. `All checks passed` -> `verdict`.
+        2. `Harness drift only` (intentional route/selector rename broke a stale probe while app behavior is healthy) -> `fix-drift`.
+        3. `Product defects found` (runtime JS/HTTP errors, auth boundary breaks, blank Canvas/DOM, lost reload persistence, uncovered routes, missing/broken rollback, or live topology mismatch) -> `verdict`.
+      Stop only temporary processes you started.
     branches:
       - label: All checks passed
         to: verdict
@@ -53,16 +54,16 @@ steps:
       role: verifier
       tools:
         mcp: [riff]
-        skills: [verifying-changes, creating-verification-harnesses]
+        skills: [verifying-changes, creating-verification-harnesses, landing-changes, operating-deployments]
 
   - id: fix-drift
     name: Repair stale .riff/verify.toml definitions only
     prefix: 02 Fix harness drift
     mode: auto
     prompt: |
-      Update only `.riff/**` to align stale selectors, renamed routes, or intentional version bumps identified in `full-audit` (never create `.agents/skills/` or root files).
-      Never weaken assertions, never add blanket console/HTTP error ignores, never ignore uncovered routes to hide gaps, and never touch product code.
-      Re-trust if needed (`riff verify trust`) and return to `full-audit` for a clean full rerun.
+      Update `.riff/**` ONLY to align stale selectors, renamed routes, or intentional version bumps identified in `full-audit`.
+      Never weaken assertions, suppress console/HTTP errors, ignore uncovered routes, or edit product code.
+      Re-trust (`riff verify trust`) and return to `full-audit` for a clean full rerun.
     branches:
       - label: Harness updated
         to: full-audit
@@ -76,16 +77,16 @@ steps:
         skills: [creating-verification-harnesses]
 
   - id: verdict
-    name: Issue Go or No-Go release audit report
-    prefix: 03 Release verdict
+    name: Issue Go/No-Go report and single authorization gate
+    prefix: 03 Release gate
     mode: auto
     output: document
     prompt: |
-      Produce a concise, evidence-backed Pre-Release Audit Report artifact strictly read-only:
-      - Lead with a clear `GO` or `NO-GO` verdict and distinguish local isolated build verification from external `--target-url` checks.
-      - Report exact probe counts, `[route_coverage]` covered/total/uncovered routes, role isolation results, resource isolation checks, and run duration.
-      - For any `NO-GO` defect, cite the failing route/step, console or HTTP error, failure screenshot path, and one-command `riff verify --probe <id>` repro.
-      - Explicitly list `Not verified` external dependencies or production-only surfaces.
+      Produce a concise, evidence-backed Pre-Release Report strictly read-only:
+      - Lead with a clear `GO` or `NO-GO` verdict distinguishing local isolated build verification from external `--target-url` smoke checks.
+      - Summarize `riff verify bundle` / receipt proof (probe counts, `[route_coverage]`, role & resource isolation, verified rollback artifact/command, and run duration), plus explicit `Not verified` boundaries.
+      - For `NO-GO`, cite each failing route/step, error, failure screenshot path, and one-command `riff verify run --probe <id>` repro.
+      - For `GO` on a release or production cutover, emit **one crisp Tier-2 authorization gate** (blast radius, verified rollback path, post-deploy `--target-url` smoke command, and resume command) with zero repetitive lecturing once authorized.
     next: done
     options:
       role: reviewer
@@ -93,4 +94,4 @@ steps:
       review_of: [full-audit]
       tools:
         mcp: [riff]
-        skills: [reviewing-code, verifying-changes]
+        skills: [reviewing-code, verifying-changes, landing-changes, operating-deployments]
