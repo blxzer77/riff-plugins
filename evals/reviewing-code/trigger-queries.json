@@ -60,6 +60,12 @@
     "fixture": "files/trigger-repo"
   },
   {
+    "query": "round 2 re-review: I pushed the fixes for the two bugs from your first pass on billing/refund.py — safe to merge now?",
+    "should_trigger": true,
+    "set": "validation",
+    "fixture": "files/trigger-repo"
+  },
+  {
     "query": "fix the bug in billing/refund.py where partial refunds round to the wrong cent",
     "should_trigger": false,
     "set": "train",
@@ -117,6 +123,12 @@
     "query": "address the review comments my teammate left on PR #482 and push the fixes",
     "should_trigger": false,
     "set": "train",
+    "fixture": "files/trigger-repo"
+  },
+  {
+    "query": "refactor billing/refund.py into a strategy pattern with dependency injection so it's easier to extend",
+    "should_trigger": false,
+    "set": "validation",
     "fixture": "files/trigger-repo"
   }
 ]

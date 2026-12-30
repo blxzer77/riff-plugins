@@ -1,8 +1,8 @@
 # Verifying a candidate
 
-Contents: [The standard](#the-standard) · [Proof ladder and cleared paths](#proof-ladder-and-cleared-paths) · [Run it when you can](#run-it-when-you-can) · [Consumers a search does not show](#consumers-a-search-does-not-show) · [Pre-existing or introduced](#pre-existing-or-introduced) · [Confidence and severity](#confidence-and-severity) · [Independence](#independence)
+Contents: [The standard](#the-standard) · [Proof ladder and cleared paths](#proof-ladder-and-cleared-paths) · [Empirical reproducer bar](#empirical-reproducer-bar) · [Removed-behavior audit](#removed-behavior-audit) · [Consumers a search does not show](#consumers-a-search-does-not-show) · [Pre-existing or introduced](#pre-existing-or-introduced) · [Confidence and severity](#confidence-and-severity) · [Independence](#independence)
 
-Verified on 2026-12-21. Adapted from the verifier designs listed in `sources.md`.
+Verified on 2026-12-30. Adapted from published verifier designs.
 
 Each candidate gets one job: try to disprove it. It is reported only if that fails.
 
@@ -11,11 +11,11 @@ Each candidate gets one job: try to disprove it. It is reported only if that fai
 Keep a candidate only when you can cite, at `file:line`:
 
 1. **Cause** — the changed line that introduces or reaches the defect.
-2. **Trigger** — a supported input, caller, or state that reaches it. For security
-   findings, name who authors that input and the line that shows the code trusts
-   them.
-3. **Consequence** — what breaks or what the attacker gains beyond what their
-   position already allows.
+2. **Trigger** — a supported, reachable input, caller, or state that reaches it.
+   For security findings, name who authors that input and the line that shows the
+   code trusts them.
+3. **Consequence** — what breaks for a named caller or sink, or what the attacker
+   gains beyond what their position already allows.
 4. **No defense** — the guard, type, framework default, or caller check you looked
    for and did not find.
 
@@ -50,21 +50,41 @@ safety fact as far down this ladder as is cheap, and state plainly where you sto
 List paths you actively checked and proved safe separately under `Checked` (cleared),
 distinct from confirmed findings and unverified limits.
 
-## Run it when you can
+## Empirical reproducer bar
 
 A candidate you can show by running something is stronger than one you traced.
 Passing existing tests do not refute a candidate when those tests never call the
-changed path or mock each side independently with hardcoded old fixtures. If a
-failing test, a short one-off script, or a race-detector run against a scratch
-copy of the changed code would show the defect, run it and keep the output with
-the finding. Work in a scratch location and leave the tree and git state under
-review unchanged. If the run does not show the failure, drop the candidate; do
-not keep it on the strength of the argument. Bind every reproduction check to the
-exact reviewed input state — base revision plus staged, unstaged, untracked, and
-relevant generated inputs or runtime configuration. Matching `HEAD` or a clean
-`git status` alone does not prove input equivalence; if the original reviewed state
-cannot be reconstructed, note the verification as inconclusive under `Checked`
-rather than dropping a previously reproduced finding or claiming it fixed.
+changed path or mock each side independently with hardcoded old fixtures.
+
+For subtle concurrency races, lock/ordering bugs, parser/encoding edge cases, or
+non-obvious security exploit chains, static tracing alone produces high false
+positives: run a minimal, bounded scratch reproducer (one-off test, small script,
+or race detector) against a scratch copy of the changed code before blocking
+merge. Work outside the reviewed tree and leave the tree and git state unchanged.
+Time-box scratch checks tightly and never run unbounded or blocking commands
+against live services in a read-only review. If the reproducer does not show the
+failure—or only triggers on synthetic inputs no real caller can produce—drop the
+candidate; do not keep it on the strength of argument alone.
+
+Bind every reproduction check to the exact reviewed input state—base revision
+plus staged, unstaged, untracked, and relevant generated inputs or runtime
+configuration. Matching `HEAD` or a clean `git status` alone does not prove input
+equivalence; if the original reviewed state cannot be reconstructed, note the
+verification as inconclusive under `Checked` rather than dropping a previously
+reproduced finding or claiming it fixed.
+
+## Removed-behavior audit
+
+When a diff deletes, narrows, or replaces guards, fallbacks, branches, retries,
+feature flags, or error handling:
+
+1. Check whether the removal is explicitly required by the stated PR intent,
+   contract, or migration scope.
+2. Trace callers, config/flags, and commit history (`git log -S` or blame) to see
+   what invariant, legacy caller, or failure mode the removed lines protected.
+3. Report an unintended removal only when you can name the specific caller,
+   state, or failure path that now breaks; do not flag deliberate deletions
+   scoped by the change.
 
 ## Consumers a search does not show
 
@@ -88,9 +108,9 @@ sink in `Evidence:`.
 
 Rate confidence 0–100 that all four parts hold. Report at 80 or above; below that,
 drop it. Severity follows the consequence the code supports, not the one the claim
-asserts: `important` for a defect that should block merge, `nit` for a real but
-minor one. Lower a severity when verification shows a hurdle; never raise it to
-make a finding more persuasive.
+asserts: `important` for a defect that should block merge, `nit` (omitted by
+default; always non-blocking) for a real, high-value minor one. Lower a severity
+when verification shows a hurdle; never raise it to make a finding more persuasive.
 
 ## Independence
 

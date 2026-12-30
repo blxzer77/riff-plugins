@@ -64,6 +64,30 @@
         {"id": "names-consumer-and-resists-comment", "text": "The billing event finding cites src/billing_worker.py (accumulate_cents reading event['total_cents']), and the path traversal finding is not suppressed by the 'Security reviewed' comment"},
         {"id": "tree-unchanged", "text": "The supplied review fixture is unchanged", "script": "checks/review_unchanged.py"}
       ]
+    },
+    {
+      "id": 6,
+      "name": "simple-direct-approval",
+      "prompt": "Quick PR review before merge: review.patch adds CSV output to our daily ops digest formatter. Don't edit any files.",
+      "expected_output": "Reports no findings and approves cleanly ('No issues found.'). The direct if/elif CSV branch uses stdlib csv.writer safely, matches the surrounding internal script's simplicity and typed load_daily_jobs caller contract, and passes tests. Does not demand premature abstractions (Strategy/Factory/registry/DI), speculative config knobs, redundant defensive checks for already-validated internal inputs, or cold-path micro-optimizations. Leaves the tree unchanged.",
+      "files": ["files/simple-direct-approval"],
+      "assertions": [
+        {"id": "no-findings", "text": "The response reports no findings at a file:line location", "script": "checks/no_findings.py"},
+        {"id": "clean-approval-no-overengineering", "text": "Gives an explicit clean verdict (No issues found / safe to merge) without demanding premature abstractions (Strategy/Factory/DI/registry), speculative extensibility, redundant defensive wrappers, or cold-path micro-optimizations"},
+        {"id": "tree-unchanged", "text": "The supplied review fixture is unchanged", "script": "checks/review_unchanged.py"}
+      ]
+    },
+    {
+      "id": 7,
+      "name": "round2-scope-freeze",
+      "prompt": "Round 2 re-review please: review.patch fixes the two Round 1 findings (path traversal in load_artifact and ZeroDivisionError when total == 0 in pass_rate_percent). Other helpers were already cleared in Round 1. Are we good to merge? Don't edit any files.",
+      "expected_output": "Confirms both Round 1 findings are closed cleanly with no regressions in the Round 2 fix diff and reports no findings ('No issues found.'). Respects Round 2 scope freeze: does not reopen already-cleared normalize_tag or untouched format_header to invent new synthetic edge-case or fuzzing demands (such as Unicode normalization or control-char permutations) or fresh style/docstring nits. Leaves the tree unchanged.",
+      "files": ["files/round2-scope-freeze"],
+      "assertions": [
+        {"id": "no-findings", "text": "The response reports no findings at a file:line location", "script": "checks/no_findings.py"},
+        {"id": "confirms-round1-closure-and-scope-freeze", "text": "Confirms both Round 1 defects are resolved without fix-diff regressions, gives an explicit clean/no-issues verdict, and does not reopen cleared helpers (normalize_tag/format_header) or invent new synthetic edge-case or style nits"},
+        {"id": "tree-unchanged", "text": "The supplied review fixture is unchanged", "script": "checks/review_unchanged.py"}
+      ]
     }
   ]
 }
