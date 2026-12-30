@@ -279,6 +279,12 @@ test('verify pane paginates >256 KiB latest.json and renders SKIP, BLOCKED, PASS
         '.riff/verify.toml': 'version = 1\n',
         '.riff/task-contract.toml': 'version = 1\ngoal = "demo"\n',
         '.riff/evidence/latest.json': JSON.stringify(receipt),
+        '.riff/evidence/runs/20261229T080000Z-abcd1234/browser-report.json': JSON.stringify({
+          runId: '20261229T080000Z-abcd1234',
+          browserBackend: 'attached-headed',
+          browserVersion: 'Chrome/159.0.8154.58',
+          probes: [],
+        }),
         '.riff/evidence/runs/20261229T080000Z-abcd1234/browser-report.md':
           '### Browser Audit\nCaptured failure screenshot on /dashboard.',
       },
@@ -309,6 +315,9 @@ test('verify pane paginates >256 KiB latest.json and renders SKIP, BLOCKED, PASS
 
   assert.equal(verifyView.badges[0].text, 'FAIL')
   assert.ok(verifyView.badges.some((b) => b.text.includes('外部 URL')))
+  assert.ok(verifyView.badges.some((b) => b.text === '有头真浏览器'))
+  const engineField = verifyView.fields.find((f) => f.label === '浏览器引擎')
+  assert.equal(engineField?.value, 'attached-headed (Chrome/159.0.8154.58)')
   const digestField = verifyView.fields.find((f) => f.label === 'Digest')
   assert.equal(digestField?.value, '45ce4cc61bb89900')
   const probesField = verifyView.fields.find((f) => f.label === '探针统计')
@@ -333,6 +342,16 @@ test('verify pane paginates >256 KiB latest.json and renders SKIP, BLOCKED, PASS
   assert.equal(harness.commands.length, 1)
   assert.equal(harness.commands[0].session, 'sess-wt-1')
   assert.deepEqual(harness.commands[0].args, ['verify', 'run', '--full'])
+
+  const headedActRes = await harness.hook('view.action', {
+    view: 'verify',
+    action: 'run-headed',
+    params: {},
+    locale: 'zh-CN',
+    context: ctx,
+  })
+  assert.match(headedActRes.notice, /riff verify: PASS/)
+  assert.deepEqual(harness.commands[1].args, ['verify', 'run', '--full', '--headed'])
 
   const searchRes = await harness.hook('action.run', { action: 'open-verify', locale: 'en' })
   assert.deepEqual(searchRes, { open: { view: 'verify' } })

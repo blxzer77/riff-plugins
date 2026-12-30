@@ -2,7 +2,7 @@
 
 Read this only when the app has a browser UI (SPA, multi-role web app, or
 canvas/WebGL pages). Skip it for pure CLIs, libraries, or headless APIs.
-Verified on 2026-12-28.
+Verified on 2026-12-30.
 
 ## Dual backend: isolated local build plus optional URL override
 
@@ -18,9 +18,25 @@ Verified on 2026-12-28.
 
 ## Real browser runtime checks, not curl proxies
 
+- **Match end-user desktop Chrome fidelity (headed-first, desktop-parity fallback).**
+  Plain Linux headless flags without desktop pointer settings report
+  `@media (hover: hover)` and `(pointer: fine)` as `false` and `window.outerWidth`
+  as `0`, hiding hover menus, tooltips, and desktop layout bugs. Prefer real
+  headed desktop Chrome (via isolated `BrowserContext` attachment to a local
+  headed CDP instance or a native GUI window, which `riff verify` uses
+  automatically in `auto` mode; pass `--headed` to require headed execution), and
+  ensure headless CI fallbacks enable desktop pointer/hover settings, software
+  WebGL fallback (`--enable-unsafe-swiftshader` on GPU-less hosts), focus
+  emulation, and standard desktop User-Agent strings.
+- **Combine live exploratory inspection with deterministic sweeps and flows.**
+  Static manifests catch regressions on known selectors; when adding or changing
+  pages, also inspect the live rendered accessibility/DOM snapshot in an
+  interactive browser driver to exercise newly rendered drawers, dialogs, hover
+  actions, and validation states, then fold durable paths into `browser_sweep` /
+  `browser_flow`.
 - **Assert browser health on every visited route.** Drive the UI in a real
-  headless browser (using `riff` `browser_sweep` / `browser_flow` when `riff` is
-  installed, or a headless Chrome/browser helper script when absent). Require:
+  Chrome browser (using `riff` `browser_sweep` / `browser_flow` when `riff` is
+  installed, or a real Chrome helper script when absent). Require:
   - zero uncaught `pageerror` exceptions and zero `console.error` messages,
   - zero unexpected HTTP 4xx/5xx or failed network requests,
   - non-empty rendered UI (not a blank shell or error boundary) with expected

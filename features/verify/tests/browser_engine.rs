@@ -2429,3 +2429,340 @@ when_changed = ["src/unrelated.ts"]
         "editing config/app.routes must trigger sweep with routes_file = '${{ROUTES_DIR}}/app.routes'"
     );
 }
+
+#[test]
+fn desktop_parity_and_attached_cdp_socks_bridge_preserve_sentinel_tabs_and_block_egress() {
+    use riff_core::settings::BrowserMode;
+    use riff_verify::browser::{
+        BrowserBackendKind, BrowserOutcome, parse_loopback_cdp_url, run_browser_dom_on_pool,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let Some(chrome_bin) = find_chrome_binary() else {
+        return;
+    };
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-attached-cdp-parity");
+    let scratch = scratch_dir("browser-attached-cdp-parity-scratch");
+
+    // 0. Boundary validation for CDP URLs and proxy bind IPs:
+    assert!(parse_loopback_cdp_url("http://127.0.0.1:9222").is_ok());
+    assert!(parse_loopback_cdp_url("http://localhost:9222").is_ok());
+    assert!(parse_loopback_cdp_url("http://[::1]:9222").is_ok());
+    assert!(parse_loopback_cdp_url("http://10.144.0.4:9222").is_err());
+    assert!(parse_loopback_cdp_url("https://127.0.0.1:9222").is_err());
+    assert!(parse_loopback_cdp_url("http://user:pass@127.0.0.1:9222").is_err());
+    let bad_ip_cfg = BrowserSettings {
+        headed_proxy_bind_ip: Some("0.0.0.0".into()),
+        ..BrowserSettings::default()
+    };
+    assert!(bad_ip_cfg.headed_proxy_bind_ip().is_err());
+
+    // 1. Start a local test HTTP server checking desktop media queries, WebGL2, UA, focus, and isSecureContext:
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut req_buf = [0u8; 2048];
+            let n = s.read(&mut req_buf).unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&req_buf[..n]);
+            let body = if req_line.starts_with("GET /api/ping ") {
+                r#"{"pong":true}"#.to_string()
+            } else {
+                r#"<!doctype html>
+<html>
+<body>
+  <div id="traits">loading</div>
+  <script>
+    (async () => {
+      const gl2 = !!document.createElement('canvas').getContext('webgl2');
+      let apiOk = false;
+      try {
+        const r = await fetch('/api/ping');
+        const j = await r.json();
+        apiOk = j.pong === true;
+      } catch (_) {}
+      const payload = {
+        hover: matchMedia('(hover: hover)').matches,
+        pointerFine: matchMedia('(pointer: fine)').matches,
+        webgl2: gl2,
+        secure: window.isSecureContext,
+        vis: document.visibilityState,
+        focus: document.hasFocus(),
+        headlessUa: navigator.userAgent.includes('HeadlessChrome/'),
+        apiOk,
+      };
+      document.getElementById('traits').textContent = JSON.stringify(payload);
+    })();
+  </script>
+</body>
+</html>"#
+                    .to_string()
+            };
+            let content_type = if req_line.starts_with("GET /api/ping ") {
+                "application/json"
+            } else {
+                "text/html; charset=utf-8"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // 2. Verify spawned `BrowserMode::Headless` enforces full desktop parity AND blocks self-CDP subresource fetches:
+    let mut headless_pool = BrowserPool::new(
+        scratch.join("headless-parity"),
+        BrowserSettings {
+            mode: Some(BrowserMode::Headless),
+            ..BrowserSettings::default()
+        },
+    );
+    assert!(
+        headless_pool
+            .ensure_started(Duration::from_secs(30))
+            .unwrap()
+    );
+    let hl_debug_port = headless_pool.debug_port().unwrap();
+    let hl_out = run_browser_dom_on_pool(
+        &mut headless_pool,
+        &BrowserProbeRequest {
+            url: &format!("http://localhost:{app_port}/"),
+            wait_ms: 120,
+            eval_js: Some(&format!(
+                r#"(async () => {{
+                    let cdpBlocked = false;
+                    try {{
+                        await fetch('http://127.0.0.1:{hl_debug_port}/json/version');
+                    }} catch (_) {{
+                        cdpBlocked = true;
+                    }}
+                    const base = JSON.parse(document.getElementById('traits').textContent);
+                    base.cdpBlocked = cdpBlocked;
+                    return JSON.stringify(base);
+                }})()"#
+            )),
+            reload_after_eval: false,
+            post_reload_js: None,
+            timeout: Duration::from_secs(30),
+            scratch_dir: &scratch,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        headless_pool.backend_kind(),
+        Some(BrowserBackendKind::HeadlessDesktopParity)
+    );
+    match hl_out {
+        BrowserOutcome::Executed {
+            eval_result: Some(raw_json),
+            ..
+        } => {
+            let v: serde_json::Value = serde_json::from_str(&raw_json).expect(&raw_json);
+            assert_eq!(v["hover"], true, "desktop hover must be true: {v}");
+            assert_eq!(v["pointerFine"], true, "pointer:fine must be true: {v}");
+            assert_eq!(v["webgl2"], true, "WebGL2 SwiftShader must be true: {v}");
+            assert_eq!(v["secure"], true, "localhost secure context: {v}");
+            assert_eq!(v["vis"], "visible", "{v}");
+            assert_eq!(v["focus"], true, "focus emulation must be true: {v}");
+            assert_eq!(
+                v["headlessUa"], false,
+                "HeadlessChrome token must be normalized out of UA: {v}"
+            );
+            assert_eq!(v["apiOk"], true, "{v}");
+            assert_eq!(
+                v["cdpBlocked"], true,
+                "spawned Chrome Fetch guard must block page subresource access to its own debug_port: {v}"
+            );
+        }
+        other => panic!("unexpected headless outcome: {other:?}"),
+    }
+    drop(headless_pool);
+
+    // 3. Spawn an independent persistent Chrome CDP instance with a pre-existing sentinel tab,
+    //    attach `BrowserPool` via `headedCdpUrl` + `headedProxyBindIp = "127.0.0.1"`, and verify:
+    //    - SOCKS5 loopback routing preserves `localhost` origin & `isSecureContext`
+    //    - Self-CDP port access (`http://127.0.0.1:<ext_cdp_port>/json/version`) is rejected
+    //    - Pre-existing sentinel tab and external Chrome PID remain 100% alive after `drop(pool)`
+    let ext_cdp_port = riff_verify::process::allocate_ephemeral_port().unwrap();
+    let ext_profile = scratch.join("external-persistent-chrome");
+    std::fs::create_dir_all(&ext_profile).unwrap();
+    let mut ext_cmd = Command::new(&chrome_bin);
+    ext_cmd.args([
+        "--headless=new",
+        "--enable-unsafe-swiftshader",
+        "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-dev-shm-usage",
+    ]);
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        ext_cmd.arg("--no-sandbox");
+    }
+    ext_cmd
+        .arg(format!("--remote-debugging-port={ext_cdp_port}"))
+        .arg(format!("--user-data-dir={}", ext_profile.display()))
+        .arg("data:text/html,<title>SENTINEL_USER_TAB</title><h1>keep-me</h1>")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        ext_cmd.process_group(0);
+    }
+    let ext_child = ext_cmd.spawn().unwrap();
+    #[cfg(unix)]
+    let ext_pgid = i32::try_from(ext_child.id()).ok();
+    #[cfg(not(unix))]
+    let ext_pgid: Option<i32> = None;
+
+    struct ExtCleanup(Option<i32>, Option<std::process::Child>);
+    impl Drop for ExtCleanup {
+        fn drop(&mut self) {
+            riff_verify::process::reap_process_group(self.0.take(), self.1.take());
+        }
+    }
+    let mut ext_guard = ExtCleanup(ext_pgid, Some(ext_child));
+
+    let client =
+        riff_verify::process::build_loopback_http_client(Duration::from_millis(800)).unwrap();
+    let list_url = format!("http://127.0.0.1:{ext_cdp_port}/json/list");
+    let mut ready = false;
+    for _ in 0..80 {
+        let cl = client.clone();
+        let u = list_url.clone();
+        if let Ok(resp) = riff_core::runtime::block_on(async move { cl.get(&u).send().await })
+            && let Ok(arr) =
+                riff_core::runtime::block_on(
+                    async move { resp.json::<Vec<serde_json::Value>>().await },
+                )
+            && !arr.is_empty()
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(ready, "external Chrome CDP failed to start");
+
+    let initial_tabs: Vec<serde_json::Value> = {
+        let cl = client.clone();
+        let u = list_url.clone();
+        riff_core::runtime::block_on(async move {
+            cl.get(&u).send().await.unwrap().json().await.unwrap()
+        })
+    };
+    let sentinel_ids: Vec<String> = initial_tabs
+        .iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    assert!(!sentinel_ids.is_empty());
+
+    let mut attached_pool = BrowserPool::new(
+        scratch.join("attached-pool"),
+        BrowserSettings {
+            mode: Some(BrowserMode::Auto),
+            headed_cdp_url: Some(format!("http://127.0.0.1:{ext_cdp_port}")),
+            headed_proxy_bind_ip: Some("127.0.0.1".into()),
+            ..BrowserSettings::default()
+        },
+    )
+    .with_explicit_cdp_required(true);
+
+    let att_out = run_browser_dom_on_pool(
+        &mut attached_pool,
+        &BrowserProbeRequest {
+            url: &format!("http://localhost:{app_port}/"),
+            wait_ms: 120,
+            eval_js: Some(&format!(
+                r#"(async () => {{
+                        let cdpBlocked = false;
+                        try {{
+                            await fetch('http://127.0.0.1:{ext_cdp_port}/json/version');
+                        }} catch (_) {{
+                            cdpBlocked = true;
+                        }}
+                        const base = JSON.parse(document.getElementById('traits').textContent);
+                        base.cdpBlocked = cdpBlocked;
+                        return JSON.stringify(base);
+                    }})()"#
+            )),
+            reload_after_eval: false,
+            post_reload_js: None,
+            timeout: Duration::from_secs(30),
+            scratch_dir: &scratch,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        attached_pool.backend_kind(),
+        Some(BrowserBackendKind::AttachedHeaded)
+    );
+    assert_eq!(attached_pool.last_pgid(), None);
+    match att_out {
+        BrowserOutcome::Executed {
+            eval_result: Some(raw_json),
+            ..
+        } => {
+            let v: serde_json::Value = serde_json::from_str(&raw_json).expect(&raw_json);
+            assert_eq!(v["secure"], true, "{v}");
+            assert_eq!(v["apiOk"], true, "{v}");
+            assert_eq!(
+                v["cdpBlocked"], true,
+                "SOCKS5 bridge must block page from probing Chrome's own CDP port: {v}"
+            );
+        }
+        other => panic!("unexpected attached CDP outcome: {other:?}"),
+    }
+
+    // Strict `BrowserMode::Headed` must reject an endpoint reporting `HeadlessChrome/`:
+    let mut strict_headed_pool = BrowserPool::new(
+        scratch.join("strict-headed-reject"),
+        BrowserSettings {
+            mode: Some(BrowserMode::Headed),
+            headed_cdp_url: Some(format!("http://127.0.0.1:{ext_cdp_port}")),
+            headed_proxy_bind_ip: Some("127.0.0.1".into()),
+            ..BrowserSettings::default()
+        },
+    );
+    assert!(
+        !strict_headed_pool
+            .ensure_started(Duration::from_secs(5))
+            .unwrap(),
+        "strict --headed mode must report BLOCKED when CDP endpoint reports HeadlessChrome"
+    );
+
+    drop(attached_pool);
+    drop(strict_headed_pool);
+
+    // External Chrome process must still be alive AND sentinel tab must remain untouched with zero leaked tabs!
+    assert!(
+        ext_guard.1.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "dropping attached BrowserPool must NEVER kill external Chrome"
+    );
+    let post_tabs: Vec<serde_json::Value> = {
+        let cl = client;
+        let u = list_url;
+        riff_core::runtime::block_on(async move {
+            cl.get(&u).send().await.unwrap().json().await.unwrap()
+        })
+    };
+    let post_ids: Vec<String> = post_tabs
+        .iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    assert_eq!(
+        post_ids, sentinel_ids,
+        "sentinel tab(s) must survive untouched and zero riff tabs may leak: {post_tabs:?}"
+    );
+}

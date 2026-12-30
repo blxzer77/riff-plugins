@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::browser::actions::{
@@ -20,6 +19,7 @@ use crate::browser::observer::{ObserverConfig, inspect_page_health_with_assertio
 use crate::browser::pool::{
     BrowserPool, BrowserTab, PreparedProfile, ResolvedProfileSpec, ScreenshotPolicy, Viewport,
     close_tab_async, open_tab_async, resolve_target_url, validate_browser_url,
+    validate_browser_url_not_cdp,
 };
 use crate::browser::report::BrowserProbeReport;
 
@@ -107,8 +107,12 @@ pub fn run_browser_flow(
 
     if !pool.ensure_started(Duration::from_secs(30))? {
         return Ok(FlowOutcome::Blocked {
-            reason: "Headless Chrome/Chromium not found (install google-chrome/chromium or set RIFF_CHROME_BIN)".into(),
+            reason: pool.block_reason().to_string(),
         });
+    }
+    let cdp_port = pool.debug_port().ok();
+    if let Some(base) = effective_base {
+        validate_browser_url_not_cdp(base, &settings, true, cdp_port)?;
     }
 
     let prepared: Option<PreparedProfile> = match req.profile {
@@ -126,9 +130,7 @@ pub fn run_browser_flow(
         None => (pool.create_context()?, true, BTreeMap::new(), None),
     };
 
-    let control = pool.control_handle()?;
-    let debug_port = pool.debug_port()?;
-    let tracker = pool.tab_tracker();
+    let endpoint = pool.endpoint()?;
     let observer_cfg = ObserverConfig {
         forbid_console_errors: req.forbid_console_errors,
         forbid_http_status_gte: req.forbid_http_status_gte,
@@ -156,8 +158,7 @@ pub fn run_browser_flow(
     let run_result = riff_core::runtime::block_on(async move {
         let open_budget = timeout.min(Duration::from_secs(10));
         let mut tab = open_tab_async(
-            Arc::clone(&control),
-            debug_port,
+            &endpoint,
             Some(&ctx_for_run),
             &viewport,
             &settings,
@@ -165,7 +166,6 @@ pub fn run_browser_flow(
             profile_origin.as_deref(),
             &headers,
             observer_cfg,
-            &tracker,
             open_budget,
         )
         .await?;
@@ -323,7 +323,7 @@ pub fn run_browser_flow(
             }
         }
 
-        let closed = close_tab_async(control, &tab.target_id, &tracker).await;
+        let closed = close_tab_async(&endpoint, &tab.target_id).await;
         Ok::<
             (
                 usize,
@@ -549,7 +549,12 @@ async fn execute_single_step(
             timeout_ms,
         } => {
             let full = resolve_target_url(base_url, url)?;
-            let valid = validate_browser_url(&full, &tab.settings, tab.is_mutating_flow)?;
+            let valid = validate_browser_url_not_cdp(
+                &full,
+                &tab.settings,
+                tab.is_mutating_flow,
+                Some(tab.debug_port),
+            )?;
             // Bind `expected_origin` to the explicitly requested Goto origin so a
             // cross-origin redirect cannot silently accept subsequent `fill` credentials.
             *expected_origin = Some(url_origin_key(&valid));

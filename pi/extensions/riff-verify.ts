@@ -580,11 +580,16 @@ export default function (pi: ExtensionAPI) {
     name: "verify_run",
     label: "Run deterministic verification",
     description:
-      "Run `.riff/verify.toml` services and probes (command, HTTP, TCP, SQLite, file, restart, Headless Chrome DOM, TLA+) plus `.riff/contract.toml` checks, and write a diff-bound evidence receipt.",
+      "Run `.riff/verify.toml` services and probes (command, HTTP, TCP, SQLite, file, restart, real Chrome browser sweep/flow/DOM in auto-headed or desktop-parity headless mode, TLA+) plus `.riff/contract.toml` checks, and write a diff-bound evidence receipt.",
     parameters: Type.Object({
       cwd: Type.Optional(Type.String({ description: "Target workspace directory (defaults to session cwd)" })),
       probe: Type.Optional(Type.String({ description: "Optional single probe id for inner-loop debugging" })),
       full: Type.Optional(Type.Boolean({ description: "Run full probe suite instead of incremental selection" })),
+      browser_mode: Type.Optional(
+        Type.Union([Type.Literal("auto"), Type.Literal("headed"), Type.Literal("headless")], {
+          description: "Browser execution mode (defaults to auto: prefers real headed Chrome)",
+        }),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionToolContext) {
       const session = ctx.sessionManager.getSessionId();
@@ -593,6 +598,7 @@ export default function (pi: ExtensionAPI) {
       appendHostModelArgs(args, ctx.model);
       if (params.probe) args.push("--probe", params.probe);
       if (params.full) args.push("--full");
+      if (params.browser_mode) args.push("--browser-mode", params.browser_mode);
       return execRiff(pi, args, 180_000);
     },
   });

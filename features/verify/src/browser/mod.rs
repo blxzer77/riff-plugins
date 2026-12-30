@@ -17,6 +17,7 @@ pub mod flow;
 pub mod observer;
 pub mod pool;
 pub mod report;
+pub mod socks_bridge;
 pub mod sweep;
 
 use std::collections::BTreeMap;
@@ -29,8 +30,10 @@ pub use actions::FlowStep;
 pub use flow::{FlowOutcome, FlowRequest, run_browser_flow};
 pub use observer::{FailedRequestRecord, HttpErrorRecord, ObserverConfig};
 pub use pool::{
-    BrowserPool, BrowserProfileSpec, ProfileCookieSpec, ProfileLoginHttpSpec, ResolvedProfileSpec,
-    ScreenshotPolicy, Viewport, find_chrome_binary, resolve_target_url, validate_browser_url,
+    BrowserBackendKind, BrowserPool, BrowserProfileSpec, PoolEndpoint, ProfileCookieSpec,
+    ProfileLoginHttpSpec, ResolvedProfileSpec, ScreenshotPolicy, Viewport, find_chrome_binary,
+    has_local_gui_display, parse_loopback_cdp_url, resolve_target_url, validate_browser_url,
+    validate_browser_url_not_cdp,
 };
 pub use report::{
     BrowserAuditReport, BrowserProbeReport, RouteAuditEntry, RouteCoverageReport,
@@ -84,14 +87,13 @@ pub fn run_browser_dom_on_pool(
     let valid_url = validate_browser_url(req.url, &settings, executes_js)?;
     if !pool.ensure_started(req.timeout)? {
         return Ok(BrowserOutcome::Blocked {
-            reason: "Headless Chrome/Chromium not found (install google-chrome/chromium or set RIFF_CHROME_BIN)".into(),
+            reason: pool.block_reason().to_string(),
         });
     }
+    let _ = validate_browser_url_not_cdp(req.url, &settings, executes_js, pool.debug_port().ok())?;
 
     let context_id = pool.create_context()?;
-    let control = pool.control_handle()?;
-    let debug_port = pool.debug_port()?;
-    let tracker = pool.tab_tracker();
+    let endpoint = pool.endpoint()?;
     let viewport = Viewport::from_settings(None, None, &settings);
 
     let target_url = valid_url.to_string();
@@ -106,8 +108,7 @@ pub fn run_browser_dom_on_pool(
         let deadline = tokio::time::Instant::now() + timeout;
         let open_budget = timeout.min(Duration::from_secs(10));
         let mut tab = match open_tab_async(
-            std::sync::Arc::clone(&control),
-            debug_port,
+            &endpoint,
             Some(&ctx_for_run),
             &viewport,
             &settings,
@@ -121,7 +122,6 @@ pub fn run_browser_dom_on_pool(
                 forbid_failed_requests: false,
                 ignore_url_patterns: Vec::new(),
             },
-            &tracker,
             open_budget,
         )
         .await
@@ -198,7 +198,7 @@ pub fn run_browser_dom_on_pool(
         )
         .await;
 
-        let closed = close_tab_async(control, &target_id, &tracker).await;
+        let closed = close_tab_async(&endpoint, &target_id).await;
         let out = match run_res {
             Ok(inner) => inner,
             Err(_) => Err(format!(

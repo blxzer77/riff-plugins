@@ -32,17 +32,25 @@ pub fn decision_settings() -> Option<DecisionSettings> {
     config().and_then(|config| config.decision.clone())
 }
 
-/// Runs an async future to completion on a shared background Tokio runtime.
-pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    let rt = RT.get_or_init(|| {
+    RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio runtime")
-    });
-    rt.block_on(future)
+    })
+}
+
+/// Returns a handle to the shared background Tokio runtime.
+pub fn handle() -> tokio::runtime::Handle {
+    shared_runtime().handle().clone()
+}
+
+/// Runs an async future to completion on a shared background Tokio runtime.
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    shared_runtime().block_on(future)
 }
 
 /// Cooperative cancellation shared by one invocation (nyan's

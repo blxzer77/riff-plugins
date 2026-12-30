@@ -1326,13 +1326,18 @@ async function buildVerifyPane(req) {
   const defaultActions = [
     {
       id: 'run-fast',
-      label: t(locale, '运行增量验证', 'Run Verify'),
+      label: t(locale, '运行验证 (自动有头优先)', 'Run Verify (Auto-Headed)'),
       icon: 'play',
       primary: true,
     },
     {
       id: 'run-full',
-      label: t(locale, '全量浏览器巡检 (--full)', 'Full Audit (--full)'),
+      label: t(locale, '全量巡检 (--full)', 'Full Audit (--full)'),
+      icon: 'globe',
+    },
+    {
+      id: 'run-headed',
+      label: t(locale, '强制有头全巡 (--headed --full)', 'Force Headed (--headed --full)'),
       icon: 'globe',
     },
     {
@@ -1486,11 +1491,41 @@ async function buildVerifyPane(req) {
     }
 
     if (runId && /^[A-Za-z0-9._-]+$/.test(String(runId))) {
-      const browserReport = await readFilePaginated(
-        target.place,
-        `.riff/evidence/runs/${ runId }/browser-report.md`,
-        READ_CHUNK_BYTES,
-      )
+      const [browserReportJson, browserReport] = await Promise.all([
+        readFilePaginated(
+          target.place,
+          `.riff/evidence/runs/${ runId }/browser-report.json`,
+          READ_CHUNK_BYTES,
+        ),
+        readFilePaginated(
+          target.place,
+          `.riff/evidence/runs/${ runId }/browser-report.md`,
+          READ_CHUNK_BYTES,
+        ),
+      ])
+      if (browserReportJson.exists && browserReportJson.text && !browserReportJson.truncated) {
+        try {
+          const parsedReport = JSON.parse(browserReportJson.text)
+          const backend = typeof parsedReport?.browserBackend === 'string' ? parsedReport.browserBackend : ''
+          const bver = typeof parsedReport?.browserVersion === 'string' ? parsedReport.browserVersion : ''
+          if (backend) {
+            const isHeaded = backend === 'attached-headed' || backend === 'spawned-headed'
+            badges.push({
+              text: isHeaded
+                ? t(locale, '有头真浏览器', 'Headed Chrome')
+                : t(locale, '桌面化无头', 'Desktop Headless'),
+              tone: isHeaded ? 'info' : 'neutral',
+            })
+            fields.push({
+              label: t(locale, '浏览器引擎', 'Browser Engine'),
+              value: bver ? `${ backend } (${ bver })` : backend,
+              mono: true,
+            })
+          }
+        } catch {
+          // Ignore optional browser-report.json parse errors while preserving main pane.
+        }
+      }
       if (browserReport.exists && browserReport.text) {
         bodyMd += `\n---\n\n${ browserReport.text.slice(0, 12000) }`
       }
@@ -1605,6 +1640,8 @@ kettu.on('view.action', async (req) => {
     args = ['verify', 'run']
   } else if (req.action === 'run-full') {
     args = ['verify', 'run', '--full']
+  } else if (req.action === 'run-headed') {
+    args = ['verify', 'run', '--full', '--headed']
   } else if (req.action === 'check-status') {
     args = ['verify', 'status']
   }

@@ -34,8 +34,9 @@ steps:
     prefix: 01 Full audit
     mode: auto
     prompt: |
-      Run the full verification suite (`riff verify run --full`, adding `--target-url` only if the task explicitly asked to audit an external staging/preview URL—and state clearly when external-target mode was used):
-      - Inspect `.riff/evidence/runs/<run_id>/browser-report.md`, `[route_coverage]` results, service logs, and every captured failure screenshot directly.
+      Run the full verification suite (`riff verify run --full`, which automatically prefers real headed Chrome; add `--target-url` only if the task explicitly asked to audit an external staging/preview URL—and state clearly when external-target mode was used):
+      - Inspect `.riff/evidence/runs/<run_id>/browser-report.md` (including the executed browser engine), `[route_coverage]` results, service logs, and every captured failure screenshot directly.
+      - For key user journeys or newly changed routes, also open the served app in an interactive real browser snapshot to probe live rendered menus, hover/popover controls, dialogs, form edge cases, and responsive/Canvas behavior that static selectors might miss.
       - Do not modify product code and do not create `.agents/` or `AGENTS.md` files. Classify every failure with concrete evidence:
         1. `All checks passed` -> advance to `verdict`.
         2. `Harness drift only` (intentional route/selector/version rename in product code broke an outdated probe while actual app behavior is healthy) -> route to `fix-drift`.

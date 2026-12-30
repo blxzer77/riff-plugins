@@ -1206,6 +1206,8 @@ pub fn validate_env_key(key: &str, scope: &str) -> Result<(), String> {
         "RIFF_VERIFY_RUN",
         "RIFF_TARGET_URL",
         "RIFF_CHROME_BIN",
+        "RIFF_BROWSER_MODE",
+        "RIFF_CDP_URL",
         "TLA2TOOLS",
     ];
     if upper.starts_with("LD_")

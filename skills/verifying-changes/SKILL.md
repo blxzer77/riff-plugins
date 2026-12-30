@@ -3,7 +3,7 @@ name: verifying-changes
 description: Proves changes work by running them for real. Use when confirming edits, defaults, or config work, someone claims a fix is done, or tests pass unconfirmed. Not for tests, reviews, or debugging.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-28"
+  verified-on: "2026-12-30"
 ---
 
 # Verifying changes
@@ -21,14 +21,22 @@ after the final edit and state plainly what you could not exercise.
 - [ ] **Run the real entry point after the last edit** and read its output (run
       existing tests separately). Ensure the running binary/bundle/package/server
       reflects your edit—rebuild, reinstall, or restart as the project requires.
-      Read `references/live-environments.md` only for a live server, browser UI,
-      schema/data migration, compiled/packaged artifact, or someone else's branch.
+      For a web UI, open the served page in a real browser (preferring headed
+      desktop Chrome when a local display or CDP browser is available), inspect
+      the live rendered snapshot/DOM and screenshots, and dynamically exercise
+      the actual controls, hover/dropdown states, dialogs, validation edges, and
+      reload persistence rendered on the page rather than blindly replaying only
+      pre-written selectors. Read `references/live-environments.md` only for a
+      live server, browser UI, schema/data migration, compiled/packaged artifact,
+      or someone else's branch.
 - [ ] **Run the project's deterministic harness if present.** When
-      `.riff/verify.toml` exists and `riff` (or `verify_run`) is available, run
-      `riff verify` (or `riff verify --full` for pre-release or full-site browser
-      checks) after the last edit for a fresh diff-bound receipt and inspect any
-      failure screenshots or `browser-report.md`; an external `--target-url` check
-      does not replace verifying uncommitted local changes. Otherwise run the
+      `.riff/verify.toml` exists and `riff` (or `verify_run`) is available, fold
+      any newly added user-facing route or critical flow into `.riff/verify.toml`
+      if needed, then run `riff verify` (which defaults to auto-headed Chrome
+      when available; pass `--full` for pre-release or full-site browser checks)
+      after the last edit for a fresh diff-bound receipt and inspect any failure
+      screenshots or `browser-report.md`; an external `--target-url` check does
+      not replace verifying uncommitted local changes. Otherwise run the
       project's verify skill or entry-point commands directly.
 - [ ] **Exercise implied edges:** preserved old behavior (`--format table`), both
       sides of limits, expected failures (503, reset), and failures it must not

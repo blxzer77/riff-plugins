@@ -1,14 +1,17 @@
-//! Shared single-process Headless Chrome pool with immediate PGID RAII guard,
+//! Shared single-process or CDP-attached Chrome pool with immediate RAII guards
+//! (`ChromeProcessGuard` for spawned instances, non-destructive `AttachedChromeGuard`
+//! and per-context `SocksBridgeGuard` for persistent headed CDP instances),
 //! per-profile isolated `BrowserContext`s, origin-bound authentication bootstrap
 //! (`login_http`, static cookies/headers/localStorage, or UI `login_steps`),
 //! structured host/port/flow enforcement, Fetch-level request policy gating,
 //! and deterministic launch/concurrency metrics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -16,17 +19,24 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use url::Url;
 
-use riff_core::settings::BrowserSettings;
+use riff_core::settings::{BrowserMode, BrowserSettings};
 
 use crate::browser::actions::{FlowStep, navigate_and_settle_tab, url_origin_key};
 use crate::browser::cdp::{CdpConn, NullEventSink};
 use crate::browser::observer::{
     FetchPolicy, ObserverConfig, PageObserver, WEBGL_WATCH_INIT_SCRIPT,
 };
+use crate::browser::socks_bridge::{
+    DEFAULT_HEADED_DOCKER_BRIDGE_IP, SocksBridgeGuard, has_default_headed_docker_bridge,
+};
 use crate::harness::is_loopback_host;
 use crate::process::{allocate_ephemeral_port, build_loopback_http_client, reap_process_group};
 
 const MAX_LOGIN_HTTP_BODY_BYTES: usize = 256 * 1024;
+const DEFAULT_LOCAL_HEADED_CDP_URL: &str = "http://127.0.0.1:9222";
+/// Restores `@media (hover: hover)` and `@media (pointer: fine)` to `true` on
+/// Linux Chrome instances without a physical mouse device attached.
+const DESKTOP_POINTER_BLINK_SETTINGS: &str = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -235,6 +245,91 @@ pub fn validate_browser_url(
     Ok(parsed)
 }
 
+/// Validates a target URL and additionally rejects requests targeting Chrome's
+/// own loopback `--remote-debugging-port` (`blocked_loopback_port`).
+pub fn validate_browser_url_not_cdp(
+    raw: &str,
+    settings: &BrowserSettings,
+    is_mutating_action: bool,
+    blocked_loopback_port: Option<u16>,
+) -> Result<Url, String> {
+    let parsed = validate_browser_url(raw, settings, is_mutating_action)?;
+    if let Some(cdp_port) = blocked_loopback_port
+        && parsed.host_str().is_some_and(is_loopback_host)
+        && parsed.port_or_known_default() == Some(cdp_port)
+    {
+        return Err(format!(
+            "browser URL `{raw}` is blocked from contacting Chrome CDP port {cdp_port}"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Parses and validates a host-configured CDP discovery URL (`http://127.0.0.1:9222`).
+/// Strictly restricted to loopback HTTP without credentials, query parameters, or fragments.
+pub fn parse_loopback_cdp_url(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid CDP URL `{trimmed}`: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "CDP URL `{trimmed}` must use `http://` scheme (got `{}`)",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("CDP URL `{trimmed}` must not embed credentials"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "CDP URL `{trimmed}` must not contain query or fragment components"
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("CDP URL `{trimmed}` has no host"));
+    };
+    if !is_loopback_host(host) {
+        return Err(format!(
+            "CDP URL `{trimmed}` targets non-loopback host `{host}` (only 127.0.0.1, localhost, or [::1] allowed)"
+        ));
+    }
+    let port = parsed.port().unwrap_or(80);
+    if port == 0 {
+        return Err(format!("CDP URL `{trimmed}` has invalid port 0"));
+    }
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string();
+    Ok((clean_host, port))
+}
+
+pub fn has_local_gui_display() -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        return true;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserBackendKind {
+    AttachedHeaded,
+    SpawnedHeaded,
+    HeadlessDesktopParity,
+}
+
+impl BrowserBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AttachedHeaded => "attached-headed",
+            Self::SpawnedHeaded => "spawned-headed",
+            Self::HeadlessDesktopParity => "headless-desktop-parity",
+        }
+    }
+}
+
 /// Resolves a route or full URL against an optional `base_url`.
 /// Relative routes must stay on the exact same origin (`scheme://host:port`) as
 /// `base_url`, blocking WHATWG `\` / `\t` / `//` authority-escape payloads.
@@ -288,10 +383,146 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
-struct ActiveChrome {
-    guard: ChromeProcessGuard,
+/// Non-destructive RAII guard for an attached persistent Chrome CDP instance:
+/// never terminates the external Chrome process or touches pre-existing tabs;
+/// disposes only the isolated `BrowserContext`s and targets created by this pool
+/// and shuts down the ephemeral SOCKS5 loopback/egress bridge on drop.
+struct AttachedChromeGuard {
+    cdp_host: String,
     debug_port: u16,
     control: Arc<Mutex<CdpConn>>,
+    created_contexts: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    created_targets: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    socks_bridge: SocksBridgeGuard,
+}
+
+impl Drop for AttachedChromeGuard {
+    fn drop(&mut self) {
+        let targets: Vec<String> = {
+            let mut g = self
+                .created_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g).into_iter().collect()
+        };
+        let contexts: Vec<String> = {
+            let mut g = self
+                .created_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g).into_iter().collect()
+        };
+        if targets.is_empty() && contexts.is_empty() {
+            return;
+        }
+        let control = Arc::clone(&self.control);
+        let cdp_host = self.cdp_host.clone();
+        let debug_port = self.debug_port;
+        riff_core::runtime::block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                let mut sink = NullEventSink;
+                let mut used_existing = false;
+                if let Ok(mut guard) =
+                    tokio::time::timeout(Duration::from_millis(400), control.lock()).await
+                {
+                    let mut all_ok = true;
+                    for tid in &targets {
+                        if guard
+                            .call_with_timeout(
+                                "Target.closeTarget",
+                                json!({ "targetId": tid }),
+                                Duration::from_millis(400),
+                                &mut sink,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        for cid in &contexts {
+                            if guard
+                                .call_with_timeout(
+                                    "Target.disposeBrowserContext",
+                                    json!({ "browserContextId": cid }),
+                                    Duration::from_millis(400),
+                                    &mut sink,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    used_existing = all_ok;
+                }
+
+                if !used_existing
+                    && let Ok((_, _, ws_path)) =
+                        fetch_cdp_version_async(&cdp_host, debug_port, Duration::from_millis(600))
+                            .await
+                    && let Ok(mut fresh) = CdpConn::connect_host_with_timeout(
+                        &cdp_host,
+                        debug_port,
+                        &ws_path,
+                        Duration::from_millis(600),
+                    )
+                    .await
+                {
+                    for tid in &targets {
+                        let _ = fresh
+                            .call_with_timeout(
+                                "Target.closeTarget",
+                                json!({ "targetId": tid }),
+                                Duration::from_millis(300),
+                                &mut sink,
+                            )
+                            .await;
+                    }
+                    for cid in &contexts {
+                        let _ = fresh
+                            .call_with_timeout(
+                                "Target.disposeBrowserContext",
+                                json!({ "browserContextId": cid }),
+                                Duration::from_millis(300),
+                                &mut sink,
+                            )
+                            .await;
+                    }
+                }
+            })
+            .await;
+        });
+    }
+}
+
+enum ChromeGuard {
+    Spawned(ChromeProcessGuard),
+    Attached(Box<AttachedChromeGuard>),
+}
+
+struct ActiveChrome {
+    guard: ChromeGuard,
+    backend_kind: BrowserBackendKind,
+    browser_version: String,
+    normalized_desktop_ua: Option<String>,
+    cdp_host: String,
+    debug_port: u16,
+    control: Arc<Mutex<CdpConn>>,
+}
+
+#[derive(Clone)]
+pub struct PoolEndpoint {
+    pub control: Arc<Mutex<CdpConn>>,
+    pub cdp_host: String,
+    pub debug_port: u16,
+    pub normalized_desktop_ua: Option<String>,
+    pub tracker: TabTracker,
+    created_targets: Option<Arc<std::sync::Mutex<BTreeSet<String>>>>,
 }
 
 #[derive(Clone)]
@@ -341,19 +572,25 @@ impl TabTracker {
     }
 }
 
-/// Shared Headless Chrome pool for one verification run.
+/// Shared Chrome pool for one verification run (`auto` headed-first, `headed`, or `headless`).
 pub struct BrowserPool {
     scratch_dir: PathBuf,
     settings: BrowserSettings,
+    require_explicit_cdp: bool,
     state: Option<ActiveChrome>,
     profiles: BTreeMap<String, PreparedProfile>,
     launch_count: usize,
     last_pgid: Option<i32>,
+    last_backend: Option<BrowserBackendKind>,
+    last_browser_version: Option<String>,
+    last_block_reason: Option<String>,
+    contacted_non_loopback: Arc<AtomicBool>,
     tracker: TabTracker,
 }
 
 pub struct BrowserTab {
     pub target_id: String,
+    pub debug_port: u16,
     pub conn: CdpConn,
     pub observer: PageObserver,
     pub settings: BrowserSettings,
@@ -368,12 +605,24 @@ impl BrowserPool {
         Self {
             scratch_dir,
             settings,
+            require_explicit_cdp: false,
             state: None,
             profiles: BTreeMap::new(),
             launch_count: 0,
             last_pgid: None,
+            last_backend: None,
+            last_browser_version: None,
+            last_block_reason: None,
+            contacted_non_loopback: Arc::new(AtomicBool::new(false)),
             tracker: TabTracker::new(),
         }
+    }
+
+    /// Marks `settings.headed_cdp_url` as an explicit CLI `--cdp-url` override so
+    /// connection failures fail fast instead of falling back in `Auto` mode.
+    pub fn with_explicit_cdp_required(mut self, required: bool) -> Self {
+        self.require_explicit_cdp = required;
+        self
     }
 
     pub fn settings(&self) -> &BrowserSettings {
@@ -388,6 +637,24 @@ impl BrowserPool {
         self.last_pgid
     }
 
+    pub fn backend_kind(&self) -> Option<BrowserBackendKind> {
+        self.last_backend
+    }
+
+    pub fn browser_version(&self) -> Option<&str> {
+        self.last_browser_version.as_deref()
+    }
+
+    pub fn contacted_non_loopback(&self) -> bool {
+        self.contacted_non_loopback.load(Ordering::SeqCst)
+    }
+
+    pub fn block_reason(&self) -> &str {
+        self.last_block_reason.as_deref().unwrap_or(
+            "Chrome/Chromium not found (install google-chrome/chromium or set RIFF_CHROME_BIN)",
+        )
+    }
+
     pub fn active_tabs(&self) -> usize {
         self.tracker.active_count()
     }
@@ -400,20 +667,21 @@ impl BrowserPool {
         self.tracker.clone()
     }
 
-    /// Discards the active Chrome process (reaping PGID), clears cached profile
-    /// contexts, and resets live tab tracking so the next probe launches cleanly.
+    /// Discards the active Chrome connection/process, clears cached profile
+    /// contexts, and resets live tab tracking so the next probe starts cleanly.
     pub fn invalidate(&mut self) {
         self.state = None;
         self.profiles.clear();
         self.tracker.reset_active();
     }
 
-    /// Lazily spawns one Headless Chrome instance for the whole run.
-    /// Returns `Ok(false)` when Chrome is not installed (`BLOCKED` semantics).
+    /// Lazily connects or spawns one Chrome instance for the whole run according
+    /// to `BrowserSettings::mode()` (`Auto` headed-first, `Headed`, or `Headless`).
+    /// Returns `Ok(false)` when the required browser/display environment is unavailable (`BLOCKED`).
     pub fn ensure_started(&mut self, startup_timeout: Duration) -> Result<bool, String> {
         if let Some(ref mut active) = self.state {
-            // Check process liveness before reusing cached control connection.
-            if let Some(ref mut child) = active.guard.child
+            if let ChromeGuard::Spawned(ref mut proc_guard) = active.guard
+                && let Some(ref mut child) = proc_guard.child
                 && let Ok(Some(_)) = child.try_wait()
             {
                 self.invalidate();
@@ -422,7 +690,210 @@ impl BrowserPool {
             }
         }
 
+        self.last_block_reason = None;
+
+        // Validate host settings upfront so invalid IPs or non-loopback CDP URLs fail loudly.
+        let explicit_proxy_ip = self.settings.headed_proxy_bind_ip()?;
+        let configured_cdp = match self.settings.headed_cdp_url() {
+            Some(raw) => Some((raw.to_string(), parse_loopback_cdp_url(raw)?)),
+            None => None,
+        };
+
+        if self.require_explicit_cdp {
+            let Some((raw_url, (host, port))) = configured_cdp else {
+                return Err("`--cdp-url` override was requested without a URL".into());
+            };
+            let require_headed = self.settings.mode() == BrowserMode::Headed;
+            return match self.try_attach_cdp(
+                &raw_url,
+                &host,
+                port,
+                explicit_proxy_ip,
+                require_headed,
+                startup_timeout.clamp(Duration::from_secs(2), Duration::from_secs(15)),
+            ) {
+                Ok(()) => Ok(true),
+                Err(e) => Err(e),
+            };
+        }
+
+        match self.settings.mode() {
+            BrowserMode::Headless => self.try_spawn_chrome(true, startup_timeout),
+            BrowserMode::Headed => {
+                if let Some((raw_url, (host, port))) = configured_cdp {
+                    return match self.try_attach_cdp(
+                        &raw_url,
+                        &host,
+                        port,
+                        explicit_proxy_ip,
+                        true,
+                        Duration::from_secs(3).min(startup_timeout.max(Duration::from_secs(1))),
+                    ) {
+                        Ok(()) => Ok(true),
+                        Err(e) => {
+                            self.last_block_reason =
+                                Some(format!("Headed Chrome CDP `{raw_url}` unavailable: {e}"));
+                            Ok(false)
+                        }
+                    };
+                }
+
+                if !has_local_gui_display() && has_default_headed_docker_bridge() {
+                    let (host, port) = parse_loopback_cdp_url(DEFAULT_LOCAL_HEADED_CDP_URL)?;
+                    if self
+                        .try_attach_cdp(
+                            DEFAULT_LOCAL_HEADED_CDP_URL,
+                            &host,
+                            port,
+                            explicit_proxy_ip.or(Some(DEFAULT_HEADED_DOCKER_BRIDGE_IP)),
+                            true,
+                            Duration::from_millis(1200),
+                        )
+                        .is_ok()
+                    {
+                        return Ok(true);
+                    }
+                }
+
+                if has_local_gui_display() {
+                    return self.try_spawn_chrome(false, startup_timeout);
+                }
+
+                self.last_block_reason = Some(
+                    "Headed Chrome unavailable: no reachable `headedCdpUrl` and neither `DISPLAY` nor `WAYLAND_DISPLAY` is set".into(),
+                );
+                Ok(false)
+            }
+            BrowserMode::Auto => {
+                // 1. Prefer warm attached headed CDP when configured or when the local
+                //    `br-headed0` Docker headed-browser stack is online.
+                if let Some((raw_url, (host, port))) = configured_cdp {
+                    if self
+                        .try_attach_cdp(
+                            &raw_url,
+                            &host,
+                            port,
+                            explicit_proxy_ip,
+                            false,
+                            Duration::from_millis(1200),
+                        )
+                        .is_ok()
+                    {
+                        return Ok(true);
+                    }
+                } else if !has_local_gui_display()
+                    && has_default_headed_docker_bridge()
+                    && let Ok((host, port)) = parse_loopback_cdp_url(DEFAULT_LOCAL_HEADED_CDP_URL)
+                    && self
+                        .try_attach_cdp(
+                            DEFAULT_LOCAL_HEADED_CDP_URL,
+                            &host,
+                            port,
+                            explicit_proxy_ip.or(Some(DEFAULT_HEADED_DOCKER_BRIDGE_IP)),
+                            true,
+                            Duration::from_millis(800),
+                        )
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
+
+                // 2. On interactive desktop hosts (Wayland/X11/macOS/Windows), spawn real
+                //    headed Chrome; if the GUI display is stale/disconnected, fall back to
+                //    desktop-parity headless instead of failing the run.
+                if has_local_gui_display() {
+                    match self.try_spawn_chrome(false, startup_timeout) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => return Ok(false),
+                        Err(_) => {}
+                    }
+                }
+
+                // 3. Fallback: desktop-parity `--headless=new` (hover/pointer:fine, WebGL2
+                //    SwiftShader, normalized desktop UA, and focus emulation).
+                self.try_spawn_chrome(true, startup_timeout)
+            }
+        }
+    }
+
+    fn try_attach_cdp(
+        &mut self,
+        display_url: &str,
+        cdp_host: &str,
+        debug_port: u16,
+        explicit_proxy_ip: Option<IpAddr>,
+        require_headed_ua: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(300));
+        let (browser_version, raw_ua, ws_path) =
+            riff_core::runtime::block_on(fetch_cdp_version_async(cdp_host, debug_port, timeout))
+                .map_err(|e| format!("cannot query `{display_url}/json/version`: {e}"))?;
+
+        if require_headed_ua && raw_ua.contains("HeadlessChrome/") {
+            return Err(format!(
+                "CDP endpoint `{display_url}` reports HeadlessChrome (`{browser_version}`), but headed Chrome is required"
+            ));
+        }
+
+        let bind_ip = match explicit_proxy_ip {
+            Some(ip) => ip,
+            None if has_default_headed_docker_bridge() => DEFAULT_HEADED_DOCKER_BRIDGE_IP,
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let socks_bridge = SocksBridgeGuard::start(
+            bind_ip,
+            debug_port,
+            self.settings.clone(),
+            Some(Arc::clone(&self.contacted_non_loopback)),
+        )?;
+
+        let hs_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(500), Duration::from_secs(10));
+        let conn = riff_core::runtime::block_on(CdpConn::connect_host_with_timeout(
+            cdp_host, debug_port, &ws_path, hs_timeout,
+        ))?;
+
+        let control = Arc::new(Mutex::new(conn));
+        let normalized_desktop_ua = raw_ua
+            .contains("HeadlessChrome/")
+            .then(|| raw_ua.replace("HeadlessChrome/", "Chrome/"));
+        let attached = AttachedChromeGuard {
+            cdp_host: cdp_host.to_string(),
+            debug_port,
+            control: Arc::clone(&control),
+            created_contexts: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            created_targets: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            socks_bridge,
+        };
+
+        self.last_pgid = None;
+        self.last_backend = Some(BrowserBackendKind::AttachedHeaded);
+        self.last_browser_version = Some(browser_version.clone());
+        self.launch_count += 1;
+        self.state = Some(ActiveChrome {
+            guard: ChromeGuard::Attached(Box::new(attached)),
+            backend_kind: BrowserBackendKind::AttachedHeaded,
+            browser_version,
+            normalized_desktop_ua,
+            cdp_host: cdp_host.to_string(),
+            debug_port,
+            control,
+        });
+        Ok(())
+    }
+
+    fn try_spawn_chrome(
+        &mut self,
+        headless: bool,
+        startup_timeout: Duration,
+    ) -> Result<bool, String> {
         let Some(chrome_bin) = find_chrome_binary() else {
+            self.last_block_reason = Some(
+                "Chrome/Chromium not found (install google-chrome/chromium or set RIFF_CHROME_BIN)"
+                    .into(),
+            );
             return Ok(false);
         };
 
@@ -436,9 +907,12 @@ impl BrowserPool {
 
         let resolver_rules = build_host_resolver_rules(&self.settings);
         let mut cmd = Command::new(&chrome_bin);
+        if headless {
+            cmd.arg("--headless=new");
+        }
         cmd.args([
-            "--headless=new",
-            "--disable-gpu",
+            "--enable-unsafe-swiftshader",
+            DESKTOP_POINTER_BLINK_SETTINGS,
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
@@ -450,6 +924,11 @@ impl BrowserPool {
             "--disable-dev-shm-usage",
             "--proxy-server=direct://",
         ]);
+        cmd.arg(format!(
+            "--window-size={},{}",
+            self.settings.viewport_width(),
+            self.settings.viewport_height()
+        ));
         cmd.arg(format!("--host-resolver-rules={resolver_rules}"));
         if should_use_no_sandbox() {
             cmd.arg("--no-sandbox");
@@ -491,7 +970,7 @@ impl BrowserPool {
         let clamped_timeout =
             startup_timeout.clamp(Duration::from_secs(15), Duration::from_secs(60));
         let deadline = Instant::now() + clamped_timeout;
-        let ws_url = wait_for_browser_ws_url(
+        let (browser_version, raw_ua, ws_url) = wait_for_browser_version_info(
             debug_port,
             clamped_timeout,
             guard.child.as_mut(),
@@ -512,9 +991,24 @@ impl BrowserPool {
             debug_port, &ws_path, hs_timeout,
         ))?;
 
+        let backend_kind = if headless {
+            BrowserBackendKind::HeadlessDesktopParity
+        } else {
+            BrowserBackendKind::SpawnedHeaded
+        };
+        let normalized_desktop_ua = raw_ua
+            .contains("HeadlessChrome/")
+            .then(|| raw_ua.replace("HeadlessChrome/", "Chrome/"));
+
+        self.last_backend = Some(backend_kind);
+        self.last_browser_version = Some(browser_version.clone());
         self.launch_count += 1;
         self.state = Some(ActiveChrome {
-            guard,
+            guard: ChromeGuard::Spawned(guard),
+            backend_kind,
+            browser_version,
+            normalized_desktop_ua,
+            cdp_host: "127.0.0.1".into(),
             debug_port,
             control: Arc::new(Mutex::new(conn)),
         });
@@ -535,25 +1029,71 @@ impl BrowserPool {
             .ok_or_else(|| "browser pool is not started".into())
     }
 
+    pub fn endpoint(&self) -> Result<PoolEndpoint, String> {
+        let active = self
+            .state
+            .as_ref()
+            .ok_or_else(|| "browser pool is not started".to_string())?;
+        let _ = active.backend_kind;
+        let _ = &active.browser_version;
+        let created_targets = match active.guard {
+            ChromeGuard::Spawned(_) => None,
+            ChromeGuard::Attached(ref att) => Some(Arc::clone(&att.created_targets)),
+        };
+        Ok(PoolEndpoint {
+            control: Arc::clone(&active.control),
+            cdp_host: active.cdp_host.clone(),
+            debug_port: active.debug_port,
+            normalized_desktop_ua: active.normalized_desktop_ua.clone(),
+            tracker: self.tracker.clone(),
+            created_targets,
+        })
+    }
+
     pub fn create_context(&mut self) -> Result<String, String> {
-        let control = self.control_handle()?;
+        let active = self
+            .state
+            .as_ref()
+            .ok_or_else(|| "browser pool is not started".to_string())?;
+        let control = Arc::clone(&active.control);
+        let (dispose_on_detach, proxy_url, created_contexts) = match active.guard {
+            ChromeGuard::Spawned(_) => (false, None, None),
+            ChromeGuard::Attached(ref att) => (
+                true,
+                Some(att.socks_bridge.proxy_url().to_string()),
+                Some(Arc::clone(&att.created_contexts)),
+            ),
+        };
+
         let res = riff_core::runtime::block_on(async move {
             let mut guard = control.lock().await;
             let mut sink = NullEventSink;
+            let mut params = json!({ "disposeOnDetach": dispose_on_detach });
+            if let Some(prx) = proxy_url {
+                params["proxyServer"] = json!(prx);
+                params["proxyBypassList"] = json!("<-loopback>");
+            }
             let val = guard
                 .call_with_timeout(
                     "Target.createBrowserContext",
-                    json!({ "disposeOnDetach": false }),
+                    params,
                     Duration::from_secs(10),
                     &mut sink,
                 )
                 .await?;
-            val.get("browserContextId")
+            let cid = val
+                .get("browserContextId")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or_else(|| {
                     "Target.createBrowserContext returned no browserContextId".to_string()
-                })
+                })?;
+            if let Some(ref set) = created_contexts {
+                set.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cid.clone());
+            }
+            Ok::<String, String>(cid)
         });
         if res.is_err() {
             self.invalidate();
@@ -562,14 +1102,19 @@ impl BrowserPool {
     }
 
     pub fn dispose_context(&mut self, context_id: &str) {
-        let Ok(control) = self.control_handle() else {
+        let Some(ref active) = self.state else {
             return;
+        };
+        let control = Arc::clone(&active.control);
+        let created_contexts = match active.guard {
+            ChromeGuard::Spawned(_) => None,
+            ChromeGuard::Attached(ref att) => Some(Arc::clone(&att.created_contexts)),
         };
         let id = context_id.to_string();
         let failed = riff_core::runtime::block_on(async move {
             let mut guard = control.lock().await;
             let mut sink = NullEventSink;
-            guard
+            let ok = guard
                 .call_with_timeout(
                     "Target.disposeBrowserContext",
                     json!({ "browserContextId": id }),
@@ -577,7 +1122,11 @@ impl BrowserPool {
                     &mut sink,
                 )
                 .await
-                .is_err()
+                .is_ok();
+            if ok && let Some(ref set) = created_contexts {
+                set.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            }
+            !ok
         });
         if failed {
             self.invalidate();
@@ -614,8 +1163,14 @@ impl BrowserPool {
 
         // Validate all profile URLs, interpolated login_steps, and remote-flow policy
         // BEFORE creating a BrowserContext so unauthorized/invalid configs fail fast.
+        let blocked_port = self.debug_port().ok();
         if let Some(ref base) = spec.base_url {
-            validate_browser_url(base, &self.settings, !spec.login_steps.is_empty())?;
+            validate_browser_url_not_cdp(
+                base,
+                &self.settings,
+                !spec.login_steps.is_empty(),
+                blocked_port,
+            )?;
         }
         if let Some(ref login) = spec.login_http {
             let method_upper = login
@@ -626,13 +1181,18 @@ impl BrowserPool {
                 .to_ascii_uppercase();
             let is_mutating_http = !matches!(method_upper.as_str(), "GET" | "HEAD");
             let login_url = resolve_target_url(spec.base_url.as_deref(), &login.url)?;
-            validate_browser_url(&login_url, &self.settings, is_mutating_http)?;
+            validate_browser_url_not_cdp(
+                &login_url,
+                &self.settings,
+                is_mutating_http,
+                blocked_port,
+            )?;
         }
         for (idx, step) in spec.login_steps.iter().enumerate() {
             step.validate(&format!("profile `{}` login_steps[{idx}]", spec.name))?;
             if let FlowStep::Goto { url, .. } = step {
                 let full = resolve_target_url(spec.base_url.as_deref(), url)?;
-                validate_browser_url(&full, &self.settings, true)?;
+                validate_browser_url_not_cdp(&full, &self.settings, true, blocked_port)?;
             }
         }
 
@@ -683,6 +1243,8 @@ impl BrowserPool {
         let mut cookies_to_set: Vec<Value> = Vec::new();
         let mut storage_to_set: BTreeMap<String, String> = spec.local_storage.clone();
 
+        let blocked_port = self.debug_port().ok();
+
         // 1. Optional fast HTTP API login -> extract Set-Cookie headers & JSON localStorage fields.
         if let Some(ref login) = spec.login_http {
             let method_upper = login
@@ -693,9 +1255,19 @@ impl BrowserPool {
                 .to_ascii_uppercase();
             let is_mutating_http = !matches!(method_upper.as_str(), "GET" | "HEAD");
             let login_url = resolve_target_url(spec.base_url.as_deref(), &login.url)?;
-            let valid_login = validate_browser_url(&login_url, &self.settings, is_mutating_http)?;
-            let (http_cookies, extracted_storage, extracted_secrets) =
-                execute_login_http(&valid_login, &method_upper, login, &self.settings)?;
+            let valid_login = validate_browser_url_not_cdp(
+                &login_url,
+                &self.settings,
+                is_mutating_http,
+                blocked_port,
+            )?;
+            let (http_cookies, extracted_storage, extracted_secrets) = execute_login_http(
+                &valid_login,
+                &method_upper,
+                login,
+                &self.settings,
+                blocked_port,
+            )?;
             for s in extracted_secrets {
                 record_secret(discovered_secrets, &s);
             }
@@ -709,7 +1281,10 @@ impl BrowserPool {
         // 2. Static cookies declared in profile.
         for c in &spec.cookies {
             let cookie_url = match c.url.as_deref().or(spec.base_url.as_deref()) {
-                Some(u) => Some(validate_browser_url(u, &self.settings, false)?.to_string()),
+                Some(u) => Some(
+                    validate_browser_url_not_cdp(u, &self.settings, false, blocked_port)?
+                        .to_string(),
+                ),
                 None => None,
             };
             let mut obj = json!({
@@ -771,7 +1346,8 @@ impl BrowserPool {
                     "profile `local_storage` requires `base_url` (or `login_http.url`) to establish origin"
                         .to_string()
                 })?;
-            let valid_origin = validate_browser_url(origin_url, &self.settings, false)?;
+            let valid_origin =
+                validate_browser_url_not_cdp(origin_url, &self.settings, false, blocked_port)?;
             let expected_origin_key = url_origin_key(&valid_origin);
             let seed_url = format!(
                 "{}://{}{}/",
@@ -783,21 +1359,18 @@ impl BrowserPool {
                     .unwrap_or_default()
             );
 
-            let control = self.control_handle()?;
-            let port = self.debug_port()?;
+            let endpoint = self.endpoint()?;
             let ctx_id = context_id.to_string();
             let headers = spec.headers.clone();
             let vp = viewport.clone();
             let settings = self.settings.clone();
-            let tracker = self.tracker.clone();
             let orig_opt = profile_origin
                 .map(str::to_string)
                 .or(Some(expected_origin_key.clone()));
 
             let (ls_res, ls_closed) = riff_core::runtime::block_on(async move {
                 let mut tab = match open_tab_async(
-                    Arc::clone(&control),
-                    port,
+                    &endpoint,
                     Some(&ctx_id),
                     &vp,
                     &settings,
@@ -810,7 +1383,6 @@ impl BrowserPool {
                         forbid_failed_requests: false,
                         ignore_url_patterns: Vec::new(),
                     },
-                    &tracker,
                     Duration::from_secs(10),
                 )
                 .await
@@ -870,7 +1442,7 @@ impl BrowserPool {
                     Ok::<(), String>(())
                 }
                 .await;
-                let closed = close_tab_async(control, &tab.target_id, &tracker).await;
+                let closed = close_tab_async(&endpoint, &tab.target_id).await;
                 (res, closed)
             });
             if !ls_closed {
@@ -884,31 +1456,28 @@ impl BrowserPool {
         //    so `allowRemoteFlows = false` blocks remote clicks/fills/JS unconditionally.
         if !spec.login_steps.is_empty() {
             if let Some(ref base) = spec.base_url {
-                validate_browser_url(base, &self.settings, true)?;
+                validate_browser_url_not_cdp(base, &self.settings, true, blocked_port)?;
             }
             for step in &spec.login_steps {
                 if let FlowStep::Goto { url, .. } = step {
                     let full = resolve_target_url(spec.base_url.as_deref(), url)?;
-                    validate_browser_url(&full, &self.settings, true)?;
+                    validate_browser_url_not_cdp(&full, &self.settings, true, blocked_port)?;
                 }
             }
 
-            let control = self.control_handle()?;
-            let port = self.debug_port()?;
+            let endpoint = self.endpoint()?;
             let ctx_id = context_id.to_string();
             let headers = spec.headers.clone();
             let base_url = spec.base_url.clone();
             let steps = spec.login_steps.clone();
             let settings = self.settings.clone();
             let vp = viewport.clone();
-            let tracker = self.tracker.clone();
             let orig_opt = profile_origin.map(str::to_string);
 
             let (login_res, login_closed) = riff_core::runtime::block_on(async move {
                 let login_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 let mut tab = match open_tab_async(
-                    Arc::clone(&control),
-                    port,
+                    &endpoint,
                     Some(&ctx_id),
                     &vp,
                     &settings,
@@ -916,7 +1485,6 @@ impl BrowserPool {
                     orig_opt.as_deref(),
                     &headers,
                     ObserverConfig::default(),
-                    &tracker,
                     Duration::from_secs(10),
                 )
                 .await
@@ -963,7 +1531,7 @@ impl BrowserPool {
                         ));
                     }
                 }
-                let closed = close_tab_async(control, &tab.target_id, &tracker).await;
+                let closed = close_tab_async(&endpoint, &tab.target_id).await;
                 (res, closed)
             });
             if !login_closed {
@@ -979,8 +1547,7 @@ impl BrowserPool {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn open_tab_async(
-    control: Arc<Mutex<CdpConn>>,
-    debug_port: u16,
+    endpoint: &PoolEndpoint,
     context_id: Option<&str>,
     viewport: &Viewport,
     settings: &BrowserSettings,
@@ -988,19 +1555,21 @@ pub async fn open_tab_async(
     profile_origin: Option<&str>,
     extra_headers: &BTreeMap<String, String>,
     observer_cfg: ObserverConfig,
-    tracker: &TabTracker,
     open_timeout: Duration,
 ) -> Result<BrowserTab, String> {
     let deadline = tokio::time::Instant::now() + open_timeout.max(Duration::from_millis(200));
     let rem_create = deadline.saturating_duration_since(tokio::time::Instant::now());
     let target_id = {
-        let mut guard = tokio::time::timeout(rem_create, control.lock())
+        let mut guard = tokio::time::timeout(rem_create, endpoint.control.lock())
             .await
             .map_err(|_| {
                 "timed out acquiring CDP control lock for Target.createTarget".to_string()
             })?;
         let mut sink = NullEventSink;
-        let mut params = json!({ "url": "about:blank" });
+        // `background: true` avoids raising/stealing OS or tab focus in headed Chrome
+        // while `Emulation.setFocusEmulationEnabled` keeps `document.visibilityState === "visible"`
+        // and `document.hasFocus() === true` at >2x lower per-tab latency.
+        let mut params = json!({ "url": "about:blank", "background": true });
         if let Some(ctx) = context_id {
             params["browserContextId"] = json!(ctx);
         }
@@ -1011,37 +1580,59 @@ pub async fn open_tab_async(
         let res = guard
             .call_with_timeout("Target.createTarget", params, rem, &mut sink)
             .await?;
-        res.get("targetId")
+        let tid = res
+            .get("targetId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?
+            .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?;
+        if let Some(ref set) = endpoint.created_targets {
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tid.clone());
+        }
+        tid
     };
 
-    tracker.record_open();
+    endpoint.tracker.record_open();
 
     let rem_ws = deadline.saturating_duration_since(tokio::time::Instant::now());
     let page_path = format!("/devtools/page/{target_id}");
     let mut conn = if rem_ws.is_zero() {
-        close_tab_async(control, &target_id, tracker).await;
+        close_tab_async(endpoint, &target_id).await;
         return Err(format!("timed out connecting to page target `{target_id}`"));
     } else {
-        match CdpConn::connect_with_timeout(debug_port, &page_path, rem_ws).await {
+        match CdpConn::connect_host_with_timeout(
+            &endpoint.cdp_host,
+            endpoint.debug_port,
+            &page_path,
+            rem_ws,
+        )
+        .await
+        {
             Ok(c) => c,
             Err(e) => {
-                close_tab_async(control, &target_id, tracker).await;
+                close_tab_async(endpoint, &target_id).await;
                 return Err(format!("cannot connect to page target `{target_id}`: {e}"));
             }
         }
     };
-    // Enable Fetch request interception whenever origin-scoped headers are configured
-    // or non-loopback hosts are allowlisted (enforcing per-hop port/origin boundaries).
-    let fetch_intercept_enabled = !extra_headers.is_empty() || !settings.allowed_hosts().is_empty();
+    // Enable full Fetch interception when origin-scoped headers or non-loopback
+    // `allowedHosts` are configured; otherwise, whenever SOCKS5 context-level
+    // port blocking is not active (spawned Chrome or `context_id: None`), enable
+    // narrow port-scoped Fetch interception strictly on `endpoint.debug_port` so
+    // subresources and 30x redirects cannot probe Chrome's own CDP endpoint while
+    // normal application requests pay zero extra CDP RPC round-trips.
+    let full_fetch_intercept = !extra_headers.is_empty() || !settings.allowed_hosts().is_empty();
+    let socks_protects_tab = endpoint.created_targets.is_some() && context_id.is_some();
+    let cdp_port_fetch_guard = !full_fetch_intercept && !socks_protects_tab;
+    let fetch_intercept_enabled = full_fetch_intercept || cdp_port_fetch_guard;
     let mut observer = if fetch_intercept_enabled {
         PageObserver::new(observer_cfg).with_fetch_policy(FetchPolicy {
             settings: settings.clone(),
             allow_mutating_doc: is_mutating_flow,
             profile_origin: profile_origin.map(str::to_string),
             profile_headers: extra_headers.clone(),
+            blocked_loopback_port: Some(endpoint.debug_port),
         })
     } else {
         PageObserver::new(observer_cfg)
@@ -1096,6 +1687,23 @@ pub async fn open_tab_async(
             &mut observer,
         )
         .await?;
+        let _ = conn
+            .call_with_timeout(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+                step_rem("Emulation.setFocusEmulationEnabled")?,
+                &mut observer,
+            )
+            .await;
+        if let Some(ref ua) = endpoint.normalized_desktop_ua {
+            conn.call_with_timeout(
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": ua }),
+                step_rem("Emulation.setUserAgentOverride")?,
+                &mut observer,
+            )
+            .await?;
+        }
         conn.call_with_timeout(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": WEBGL_WATCH_INIT_SCRIPT }),
@@ -1104,9 +1712,19 @@ pub async fn open_tab_async(
         )
         .await?;
         if fetch_intercept_enabled {
+            let patterns = if full_fetch_intercept || matches!(endpoint.debug_port, 80 | 443) {
+                json!([{ "urlPattern": "*", "requestStage": "Request" }])
+            } else {
+                let p = endpoint.debug_port;
+                json!([
+                    { "urlPattern": format!("*://*:{p}/*"), "requestStage": "Request" },
+                    { "urlPattern": format!("*://*:{p}"), "requestStage": "Request" },
+                    { "urlPattern": format!("*://*:{p}?*"), "requestStage": "Request" },
+                ])
+            };
             conn.call_with_timeout(
                 "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+                json!({ "patterns": patterns }),
                 step_rem("Fetch.enable")?,
                 &mut observer,
             )
@@ -1117,12 +1735,13 @@ pub async fn open_tab_async(
     .await;
 
     if let Err(e) = init_res {
-        close_tab_async(control, &target_id, tracker).await;
+        close_tab_async(endpoint, &target_id).await;
         return Err(e);
     }
 
     Ok(BrowserTab {
         target_id,
+        debug_port: endpoint.debug_port,
         conn,
         observer,
         settings: settings.clone(),
@@ -1133,12 +1752,8 @@ pub async fn open_tab_async(
     })
 }
 
-pub async fn close_tab_async(
-    control: Arc<Mutex<CdpConn>>,
-    target_id: &str,
-    tracker: &TabTracker,
-) -> bool {
-    let ok = match tokio::time::timeout(Duration::from_secs(3), control.lock()).await {
+pub async fn close_tab_async(endpoint: &PoolEndpoint, target_id: &str) -> bool {
+    let ok = match tokio::time::timeout(Duration::from_secs(3), endpoint.control.lock()).await {
         Ok(mut guard) => {
             let mut sink = NullEventSink;
             guard
@@ -1154,7 +1769,12 @@ pub async fn close_tab_async(
         Err(_) => false,
     };
     if ok {
-        tracker.record_close();
+        if let Some(ref set) = endpoint.created_targets {
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(target_id);
+        }
+        endpoint.tracker.record_close();
     }
     ok
 }
@@ -1187,6 +1807,7 @@ fn execute_login_http(
     method_upper: &str,
     spec: &ProfileLoginHttpSpec,
     settings: &BrowserSettings,
+    blocked_port: Option<u16>,
 ) -> Result<LoginHttpOutput, String> {
     let timeout = Duration::from_millis(spec.timeout_ms.unwrap_or(15_000));
     let client = reqwest::Client::builder()
@@ -1238,7 +1859,8 @@ fn execute_login_http(
             && let Ok(loc_str) = loc.to_str()
             && let Ok(joined) = Url::parse(&url_str).and_then(|u| u.join(loc_str))
         {
-            let _ = validate_browser_url(joined.as_str(), &settings_cl, false)?;
+            let _ =
+                validate_browser_url_not_cdp(joined.as_str(), &settings_cl, false, blocked_port)?;
         }
 
         let mut cookies = Vec::new();
@@ -1357,12 +1979,61 @@ fn read_chrome_stderr_tail(path: &Path) -> String {
     format!("; chrome stderr: {tail}")
 }
 
-fn wait_for_browser_ws_url(
+async fn fetch_cdp_version_async(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(String, String, String), String> {
+    let client = build_loopback_http_client(timeout)?;
+    let clean_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let host_hdr = if clean_host.contains(':') {
+        format!("[{clean_host}]:{port}")
+    } else {
+        format!("{clean_host}:{port}")
+    };
+    let ver_url = format!("http://{host_hdr}/json/version");
+    let resp = client
+        .get(&ver_url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let info: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let ws = info
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `webSocketDebuggerUrl` in /json/version".to_string())?;
+    let parsed_ws =
+        Url::parse(ws).map_err(|e| format!("invalid browser CDP ws url `{ws}`: {e}"))?;
+    let ws_path = match parsed_ws.query() {
+        Some(q) => format!("{}?{q}", parsed_ws.path()),
+        None => parsed_ws.path().to_string(),
+    };
+    let browser_ver = info
+        .get("Browser")
+        .and_then(Value::as_str)
+        .unwrap_or("Chrome")
+        .to_string();
+    let user_agent = info
+        .get("User-Agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((browser_ver, user_agent, ws_path))
+}
+
+fn wait_for_browser_version_info(
     port: u16,
     timeout: Duration,
     mut child: Option<&mut Child>,
     stderr_log: &Path,
-) -> Result<String, String> {
+) -> Result<(String, String, String), String> {
     let client = build_loopback_http_client(Duration::from_millis(800))?;
     let ver_url = format!("http://127.0.0.1:{port}/json/version");
     let deadline = Instant::now() + timeout;
@@ -1371,7 +2042,7 @@ fn wait_for_browser_ws_url(
             && let Ok(Some(status)) = ch.try_wait()
         {
             return Err(format!(
-                "Headless Chrome exited early with {status} before exposing CDP on 127.0.0.1:{port}{}",
+                "Chrome exited early with {status} before exposing CDP on 127.0.0.1:{port}{}",
                 read_chrome_stderr_tail(stderr_log)
             ));
         }
@@ -1383,12 +2054,22 @@ fn wait_for_browser_ws_url(
                 riff_core::runtime::block_on(async move { resp.json::<Value>().await })
             && let Some(ws) = info.get("webSocketDebuggerUrl").and_then(Value::as_str)
         {
-            return Ok(ws.to_string());
+            let browser_ver = info
+                .get("Browser")
+                .and_then(Value::as_str)
+                .unwrap_or("Chrome")
+                .to_string();
+            let user_agent = info
+                .get("User-Agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            return Ok((browser_ver, user_agent, ws.to_string()));
         }
         std::thread::sleep(Duration::from_millis(40));
     }
     Err(format!(
-        "Headless Chrome CDP on 127.0.0.1:{port} did not expose /json/version within {}ms{}",
+        "Chrome CDP on 127.0.0.1:{port} did not expose /json/version within {}ms{}",
         timeout.as_millis(),
         read_chrome_stderr_tail(stderr_log)
     ))
