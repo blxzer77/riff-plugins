@@ -27,9 +27,10 @@ Always lock high-blast-radius and collaborative freeze zones in `forbidden_globs
 **Intentional feature/test retirement (`retired_globs`):** When deleting an
 obsolete feature and its tests, `forbid_assertion_reduction = true` blocks
 test-assertion removal by design. Place `retired_globs` only in tracked,
-human-locked `.riff/contract.toml` (`riff contract lock`)—never in an agent-written
+human-locked `.riff/contract.toml` approved outside agent sessions
+(`riff contract lock --approve-retirement`)—never in an agent-written
 `.riff/task-contract.toml` overlay, which is strictly monotonic and rejects
-self-waivers.
+self-waivers. Retirement exemptions apply only to actually deleted test files.
 
 ## Extracting implied and unchanged-behavior invariants
 
