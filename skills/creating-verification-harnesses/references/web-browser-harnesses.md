@@ -45,7 +45,7 @@ Verified on 2026-12-30.
 - **Check Canvas and WebGL pages for actual drawn pixels.** A `<canvas>` element
   can mount in the DOM while WebGL context creation failed or rendered transparent.
   On canvas-heavy routes, verify non-uniform rendered pixels
-  (`require_canvas_non_blank = true` in `browser_sweep` or comparing a canvas
+  (`check_canvas_non_blank = true` in `browser_sweep` or comparing a canvas
   render capture) instead of only checking element existence.
 
 ## Multi-role auth isolation

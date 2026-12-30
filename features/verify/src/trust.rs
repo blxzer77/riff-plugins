@@ -124,6 +124,25 @@ pub fn trust_verify_toml(workspace_root: &Path, verify_bytes: &[u8]) -> std::io:
     Ok(digest)
 }
 
+fn sibling_trusted_hashes<'a>(
+    ledger: &'a TrustLedger,
+    workspace_root: &Path,
+    self_key: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let common_dir = canonical_git_common_dir(workspace_root);
+    ledger
+        .workspaces
+        .iter()
+        .filter_map(move |(other_key, other_entry)| {
+            let common_dir = common_dir.as_deref()?;
+            if other_key == self_key {
+                return None;
+            }
+            let other_sha = other_entry.verify_toml_sha256.as_deref()?;
+            entry_matches_git_common_dir(other_key, other_entry, common_dir).then_some(other_sha)
+        })
+}
+
 pub fn check_verify_trust(
     workspace_root: &Path,
     verify_bytes: &[u8],
@@ -150,28 +169,20 @@ pub fn check_verify_trust(
     // the exact same `git_common_dir` AND byte-identical `.riff/verify.toml`
     // SHA-256, inherit trust automatically. If a sibling under the same
     // `git_common_dir` trusted a different hash, reject with `ModifiedHarness`.
-    if let Some(common_dir) = canonical_git_common_dir(workspace_root) {
-        let mut sibling_trusted: Option<&str> = None;
-        for (other_key, other_entry) in &ledger.workspaces {
-            let Some(other_sha) = other_entry.verify_toml_sha256.as_deref() else {
-                continue;
-            };
-            if !entry_matches_git_common_dir(other_key, other_entry, &common_dir) {
-                continue;
-            }
-            if other_sha == actual {
-                return Ok(actual);
-            }
-            if sibling_trusted.is_none() {
-                sibling_trusted = Some(other_sha);
-            }
+    let mut sibling_trusted: Option<&str> = None;
+    for other_sha in sibling_trusted_hashes(&ledger, workspace_root, &key) {
+        if other_sha == actual {
+            return Ok(actual);
         }
-        if let Some(trusted) = sibling_trusted {
-            return Err(TrustError::ModifiedHarness {
-                trusted: trusted.to_string(),
-                actual,
-            });
+        if sibling_trusted.is_none() {
+            sibling_trusted = Some(other_sha);
         }
+    }
+    if let Some(trusted) = sibling_trusted {
+        return Err(TrustError::ModifiedHarness {
+            trusted: trusted.to_string(),
+            actual,
+        });
     }
 
     Err(TrustError::UntrustedHarness { actual })
@@ -180,10 +191,21 @@ pub fn check_verify_trust(
 pub fn trusted_harness_sha256(workspace_root: &Path) -> Option<String> {
     let key = canonical_key(workspace_root);
     let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
-    ledger
-        .workspaces
-        .get(&key)
-        .and_then(|w| w.verify_toml_sha256.clone())
+    ledger.workspaces.get(&key).and_then(|w| {
+        w.verify_toml_sha256
+            .clone()
+            .or_else(|| w.latest_receipt_harness_sha256.clone())
+    })
+}
+
+/// Returns a trusted `.riff/verify.toml` SHA-256 recorded for a sibling Git
+/// worktree sharing the same `git_common_dir` as `workspace_root`.
+pub fn sibling_trusted_harness_sha256(workspace_root: &Path) -> Option<String> {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    sibling_trusted_hashes(&ledger, workspace_root, &key)
+        .next()
+        .map(str::to_string)
 }
 
 pub fn record_verified_receipt(
@@ -661,6 +683,96 @@ mod tests {
             after_prune
                 .workspaces
                 .contains_key(&canonical_key(&main_wt))
+        );
+    }
+
+    #[test]
+    fn trusted_harness_sha256_falls_back_to_receipt_and_sibling_lookup_matches_common_dir() {
+        use std::process::Command;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("trust-sibling-lookup");
+        let main_wt = scratch_dir("trust-sib-main");
+        let wt_parent = scratch_dir("trust-sib-parent");
+        let secondary_wt = wt_parent.join("feat-sib");
+        let unrelated_repo = scratch_dir("trust-sib-unrelated");
+        let non_git = scratch_dir("trust-sib-nongit");
+
+        let manifest = b"version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n";
+
+        for repo in [&main_wt, &unrelated_repo] {
+            std::fs::create_dir_all(repo.join(".riff")).unwrap();
+            std::fs::write(repo.join(".riff/verify.toml"), manifest).unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["config", "user.email", "t@example.com"],
+                vec!["config", "user.name", "T"],
+                vec!["add", "."],
+                vec!["commit", "-q", "-m", "init"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .args(&args)
+                        .current_dir(repo)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/sib",
+                    &secondary_wt.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        assert_eq!(trusted_harness_sha256(&main_wt), None);
+        assert_eq!(sibling_trusted_harness_sha256(&secondary_wt), None);
+
+        let sha = trust_verify_toml(&main_wt, manifest).unwrap();
+
+        // Main worktree finds its own trusted hash, not itself as a sibling.
+        assert_eq!(
+            trusted_harness_sha256(&main_wt).as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(sibling_trusted_harness_sha256(&main_wt), None);
+
+        // Secondary linked worktree has no own entry yet, but sibling lookup resolves main's hash.
+        assert_eq!(trusted_harness_sha256(&secondary_wt), None);
+        assert_eq!(
+            sibling_trusted_harness_sha256(&secondary_wt).as_deref(),
+            Some(sha.as_str())
+        );
+
+        // Unrelated repo and non-git directories never inherit a sibling hash.
+        assert_eq!(sibling_trusted_harness_sha256(&unrelated_repo), None);
+        assert_eq!(sibling_trusted_harness_sha256(&non_git), None);
+
+        // Once the secondary worktree records a verified receipt (without its own `verify_toml_sha256`),
+        // `trusted_harness_sha256` falls back to `latest_receipt_harness_sha256`.
+        let receipt_bytes = br#"{"verdict":"PASS","workspaceDigest":"ws-sha256:bbb"}"#;
+        record_verified_receipt(&secondary_wt, receipt_bytes, "ws-sha256:bbb", &sha, "PASS")
+            .unwrap();
+        let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+        let sec_entry = ledger
+            .workspaces
+            .get(&canonical_key(&secondary_wt))
+            .expect("secondary entry");
+        assert_eq!(sec_entry.verify_toml_sha256, None);
+        assert_eq!(
+            trusted_harness_sha256(&secondary_wt).as_deref(),
+            Some(sha.as_str())
         );
     }
 }

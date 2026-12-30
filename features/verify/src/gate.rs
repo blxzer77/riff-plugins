@@ -26,7 +26,7 @@ use crate::contract::{
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
-use crate::harness::{parse_manifest, verify_toml_path};
+use crate::harness::{VERIFY_REL_PATH, parse_manifest, verify_toml_path};
 use crate::overlay::task_contract_locked_or_present;
 use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
@@ -35,7 +35,10 @@ use crate::review::{
 use crate::session_mutations::{
     read_session_telemetry_context, record_gate_outcome_in_session, resolve_telemetry_context,
 };
-use crate::trust::{TrustError, check_contract_lock, check_verify_trust, trusted_harness_sha256};
+use crate::trust::{
+    TrustError, check_contract_lock, check_verify_trust, sibling_trusted_harness_sha256,
+    trusted_harness_sha256,
+};
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
 /// (well below host spilling thresholds such as Codex's 2,500-token hook cap).
@@ -261,7 +264,13 @@ pub fn evaluate_gate_with_attribution(
 
     let verify_path = verify_toml_path(&workspace_root);
     let verify_bytes = std::fs::read(&verify_path).ok();
-    let prior_trusted_sha = trusted_harness_sha256(&workspace_root);
+    let prior_trusted_sha = trusted_harness_sha256(&workspace_root).or_else(|| {
+        if verify_bytes.is_none() && snapshot.changed_paths.iter().any(|p| p == VERIFY_REL_PATH) {
+            sibling_trusted_harness_sha256(&workspace_root)
+        } else {
+            None
+        }
+    });
     let contract_path = contract_toml_path(&workspace_root);
     let contract_bytes = std::fs::read(&contract_path).ok();
     let contract_locked_or_present = contract_bytes.is_some()
@@ -2258,5 +2267,313 @@ probes = ["check", "missing-e2e"]
             gate_ev4.tags
         );
         assert!(!gate_ev4.tags.iter().any(|t| t == "criteria_unmet"));
+    }
+
+    #[test]
+    fn linked_worktree_deleting_inherited_verify_toml_blocks_while_legacy_branch_without_harness_allows()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-wt-delete");
+        let main_wt = scratch_dir("gate-wt-main");
+        let wt_parent = scratch_dir("gate-wt-parent");
+        let wt_no_receipt = wt_parent.join("wt-no-receipt");
+        let wt_with_receipt = wt_parent.join("wt-with-receipt");
+        let wt_legacy = wt_parent.join("wt-legacy");
+
+        // Commit 1: legacy history with NO `.riff/verify.toml`.
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(main_wt.join("app.rs"), "pub fn add() -> i32 { 1 }\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "app.rs"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "legacy without verify"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "legacy-no-harness"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Commit 2: add `.riff/verify.toml` on the main branch and trust ONLY `main_wt`.
+        let verify = r#"version = 1
+[[probes]]
+id = "check"
+kind = "file"
+path = "app.rs"
+contains = ["pub fn add"]
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", ".riff/verify.toml"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "add verify harness"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let verify_bytes = std::fs::read(main_wt.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&main_wt, &verify_bytes).unwrap();
+
+        // Create three linked worktrees:
+        // 1. `wt_no_receipt`: trust-inherited from `main_wt`, no receipt written yet.
+        // 2. `wt_with_receipt`: trust-inherited from `main_wt`, writes a receipt before deletion.
+        // 3. `wt_legacy`: checked out on `legacy-no-harness` (never had `.riff/verify.toml`).
+        for (branch, dest, base) in [
+            ("feat/no-receipt", &wt_no_receipt, "HEAD"),
+            ("feat/with-receipt", &wt_with_receipt, "HEAD"),
+            ("feat/legacy", &wt_legacy, "legacy-no-harness"),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args([
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        branch,
+                        &dest.to_string_lossy(),
+                        base,
+                    ])
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // (a1) Trust-inherited linked worktree BEFORE writing any receipt:
+        // deleting `.riff/verify.toml` (`rm` and `git rm`) MUST block both Stop and PreCommit.
+        std::fs::remove_file(wt_no_receipt.join(".riff/verify.toml")).unwrap();
+
+        let stop_rm = evaluate_gate(&wt_no_receipt, GateStage::Stop, Some("wt1-rm-stop"), false);
+        let GateDecision::Block { reasons, .. } = stop_rm else {
+            panic!("rm .riff/verify.toml in inherited worktree must block Stop, got: {stop_rm:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let pre_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::PreCommit,
+            Some("wt1-rm-pre"),
+            false,
+        );
+        let GateDecision::Block { reasons, .. } = pre_rm else {
+            panic!(
+                "rm .riff/verify.toml in inherited worktree must block PreCommit, got: {pre_rm:?}"
+            );
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let stop_rm_ro = evaluate_gate_with_options(
+            &wt_no_receipt,
+            GateStage::Stop,
+            Some("wt1-rm-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            stop_rm_ro.is_blocking(),
+            "read-only Stop must still block when inherited .riff/verify.toml was deleted: {stop_rm_ro:?}"
+        );
+
+        // Staging the deletion (`git rm` state) must also block both Stop and PreCommit.
+        assert!(
+            Command::new("git")
+                .args(["add", "-u", ".riff/verify.toml"])
+                .current_dir(&wt_no_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stop_git_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::Stop,
+            Some("wt1-gitrm-stop"),
+            false,
+        );
+        assert!(
+            stop_git_rm.is_blocking(),
+            "git rm .riff/verify.toml in inherited worktree must block Stop: {stop_git_rm:?}"
+        );
+        let pre_git_rm = evaluate_gate(
+            &wt_no_receipt,
+            GateStage::PreCommit,
+            Some("wt1-gitrm-pre"),
+            false,
+        );
+        assert!(
+            pre_git_rm.is_blocking(),
+            "git rm .riff/verify.toml in inherited worktree must block PreCommit: {pre_git_rm:?}"
+        );
+
+        // (a2) Trust-inherited linked worktree AFTER writing a receipt:
+        // deleting `.riff/verify.toml` (`rm`, `git rm`, and even after committing the deletion)
+        // MUST block both Stop and PreCommit via `latest_receipt_harness_sha256` fallback.
+        let rec = run_verification(&wt_with_receipt, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+        assert!(matches!(
+            evaluate_gate(&wt_with_receipt, GateStage::Stop, Some("wt2-ok"), false),
+            GateDecision::Allow { .. }
+        ));
+
+        std::fs::remove_file(wt_with_receipt.join(".riff/verify.toml")).unwrap();
+        let stop_after_rec = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::Stop,
+            Some("wt2-rm-stop"),
+            false,
+        );
+        let GateDecision::Block { reasons, .. } = stop_after_rec else {
+            panic!("rm .riff/verify.toml after receipt must block Stop, got: {stop_after_rec:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("was deleted from workspace")),
+            "expected deletion reason: {reasons:?}"
+        );
+
+        let pre_after_rec = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::PreCommit,
+            Some("wt2-rm-pre"),
+            false,
+        );
+        assert!(
+            pre_after_rec.is_blocking(),
+            "rm .riff/verify.toml after receipt must block PreCommit: {pre_after_rec:?}"
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-u", ".riff/verify.toml"])
+                .current_dir(&wt_with_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "drop verify"])
+                .current_dir(&wt_with_receipt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stop_committed_del = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::Stop,
+            Some("wt2-committed-stop"),
+            false,
+        );
+        assert!(
+            stop_committed_del.is_blocking(),
+            "committed deletion after receipt must still block Stop via latest_receipt_harness_sha256: {stop_committed_del:?}"
+        );
+        let pre_committed_del = evaluate_gate(
+            &wt_with_receipt,
+            GateStage::PreCommit,
+            Some("wt2-committed-pre"),
+            false,
+        );
+        assert!(
+            pre_committed_del.is_blocking(),
+            "committed deletion after receipt must still block PreCommit via latest_receipt_harness_sha256: {pre_committed_del:?}"
+        );
+
+        // (b) Linked worktree on a legacy branch that NEVER had `.riff/verify.toml`
+        // (so `.riff/verify.toml` is NOT in `changed_paths`): MUST still be ALLOWED!
+        assert!(!wt_legacy.join(".riff/verify.toml").exists());
+        let legacy_stop_clean =
+            evaluate_gate(&wt_legacy, GateStage::Stop, Some("wt3-clean-stop"), false);
+        assert!(
+            matches!(legacy_stop_clean, GateDecision::Allow { .. }),
+            "legacy branch worktree (clean) must allow Stop: {legacy_stop_clean:?}"
+        );
+        let legacy_pre_clean = evaluate_gate(
+            &wt_legacy,
+            GateStage::PreCommit,
+            Some("wt3-clean-pre"),
+            false,
+        );
+        assert!(
+            matches!(legacy_pre_clean, GateDecision::Allow { .. }),
+            "legacy branch worktree (clean) must allow PreCommit: {legacy_pre_clean:?}"
+        );
+
+        std::fs::write(wt_legacy.join("app.rs"), "pub fn add() -> i32 { 42 }\n").unwrap();
+        let legacy_stop_dirty =
+            evaluate_gate(&wt_legacy, GateStage::Stop, Some("wt3-dirty-stop"), false);
+        assert!(
+            matches!(legacy_stop_dirty, GateDecision::Allow { .. }),
+            "legacy branch worktree with ordinary edits must allow Stop: {legacy_stop_dirty:?}"
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "app.rs"])
+                .current_dir(&wt_legacy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let legacy_pre_dirty = evaluate_gate(
+            &wt_legacy,
+            GateStage::PreCommit,
+            Some("wt3-dirty-pre"),
+            false,
+        );
+        assert!(
+            matches!(legacy_pre_dirty, GateDecision::Allow { .. }),
+            "legacy branch worktree with ordinary staged edits must allow PreCommit: {legacy_pre_dirty:?}"
+        );
     }
 }
