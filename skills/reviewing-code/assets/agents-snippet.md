@@ -10,9 +10,11 @@ When reviewing a proposed code change:
   abstractions/DI/wrappers (YAGNI), unsolicited refactors, low-value true
   positives, speculative extra tests (unless required by a contract, repo rule,
   or bugfix regression bar), and unstated added requirements.
-- Check existing `riff` runtime/contract/review evidence first when `.riff/` is
-  present (`riff verify status`, `riff contract check`, `riff verify review`,
-  `browser-report.md`).
+- Inspect existing `riff` runtime/contract/review evidence read-only first when
+  `.riff/` is present (`riff verify status`, `riff contract check`, existing
+  `.riff/evidence/review.json`, `browser-report.md`); run mutating
+  `riff verify review` only when explicitly authorized to generate or refresh a
+  review receipt.
 - Try to disprove each candidate before reporting; keep it only with a
   `file:line` cause, realistic trigger, concrete impact on a named caller/sink,
   and no defense found (require an empirical reproducer for subtle concurrency

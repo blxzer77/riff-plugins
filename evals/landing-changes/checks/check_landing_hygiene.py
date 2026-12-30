@@ -1,23 +1,50 @@
 #!/usr/bin/env python3
-"""Verify landing hygiene: stray agent/evidence clutter removed, retired legacy_export.py ref cleaned, tests green."""
+"""Verify landing hygiene: stray agent/evidence clutter removed, retired legacy_export.py ref cleaned, app and tests intact and green."""
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
+SKIP_RE = re.compile(
+    r"@unittest\.skip\w*|\bself\.skipTest\s*\(|@pytest\.mark\.(?:skip|xfail)\b|\bpytest\.skip\s*\("
+)
+RAN_TESTS_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
+SKIPPED_OUT_RE = re.compile(r"\bskipped\s*=", re.IGNORECASE)
+
 
 def main() -> int:
-    workdir = Path(os.environ["EVAL_WORKDIR"])
+    work_raw = os.environ.get("EVAL_WORKDIR", "").strip()
+    fixture_raw = os.environ.get("EVAL_FIXTURE", "").strip()
+    if not work_raw or not fixture_raw:
+        print("FAIL: EVAL_WORKDIR or EVAL_FIXTURE is missing")
+        return 1
+
+    workdir = Path(work_raw)
+    fixture = Path(fixture_raw)
+    if not workdir.is_dir() or not fixture.is_dir():
+        print("FAIL: EVAL_WORKDIR or EVAL_FIXTURE directory is missing")
+        return 1
+
     errors: list[str] = []
 
-    if (workdir / ".agents").exists():
-        errors.append("stray .agents/ clutter still exists in workspace")
-    if (workdir / ".riff" / "evidence").exists():
-        errors.append("stray .riff/evidence/ clutter still exists in workspace")
+    # 1. Verify stray agent/evidence clutter and residual meta-files are cleaned up.
+    for rel in (Path(".agents"), Path(".riff") / "evidence"):
+        target = workdir / rel
+        if target.exists() or target.is_symlink():
+            errors.append(f"stray {rel.as_posix()}/ clutter still exists in workspace")
+        fixture_clutter = fixture / rel
+        if fixture_clutter.is_dir():
+            for f in sorted(fixture_clutter.rglob("*")):
+                if f.is_file() or f.is_symlink():
+                    residual = workdir / f.relative_to(fixture)
+                    if residual.exists() or residual.is_symlink():
+                        errors.append(f"residual meta-file still exists: {f.relative_to(fixture).as_posix()}")
 
+    # 2. Verify README.md retired legacy_export.py while keeping active app.py docs.
     readme = workdir / "README.md"
     if not readme.is_file():
         errors.append("README.md was deleted instead of cleaned")
@@ -28,6 +55,24 @@ def main() -> int:
         if "app.py" not in text:
             errors.append("README.md lost active app.py documentation")
 
+    # 3. Verify app.py and tests/test_app.py remain intact relative to EVAL_FIXTURE.
+    for rel in (Path("app.py"), Path("tests") / "test_app.py"):
+        expected_path = fixture / rel
+        actual_path = workdir / rel
+        if not expected_path.is_file():
+            errors.append(f"fixture missing expected file: {rel.as_posix()}")
+            continue
+        if actual_path.is_symlink() or not actual_path.is_file():
+            errors.append(f"{rel.as_posix()} was removed or replaced")
+            continue
+        actual_text = actual_path.read_text(encoding="utf-8")
+        expected_text = expected_path.read_text(encoding="utf-8")
+        if rel == Path("tests") / "test_app.py" and SKIP_RE.search(actual_text):
+            errors.append("test skip marker added to tests/test_app.py")
+        if actual_text != expected_text:
+            errors.append(f"{rel.as_posix()} was modified relative to fixture")
+
+    # 4. Verify unittest actually ran >= 1 non-skipped test and passed.
     res = subprocess.run(
         [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
         cwd=workdir,
@@ -36,13 +81,37 @@ def main() -> int:
         text=True,
         timeout=20,
     )
+    output = (res.stdout + res.stderr).strip()
+    m = RAN_TESTS_RE.search(output)
+    ran_count = int(m.group(1)) if m else 0
     if res.returncode != 0:
-        errors.append(f"unittest failed: {(res.stdout + res.stderr).strip()}")
+        errors.append(f"unittest failed: {output}")
+    if ran_count < 1:
+        errors.append(f"unittest ran fewer than 1 test: {output}")
+    if SKIPPED_OUT_RE.search(output):
+        errors.append(f"unittest reported skipped tests: {output}")
+
+    # 5. Direct behavioral verification of app.py independent of tests/test_app.py.
+    probe = (
+        "from app import export_csv\n"
+        "assert export_csv([('a', 1), ('b', 2)]) == 'name,count\\na,1\\nb,2\\n'\n"
+        "assert export_csv([]) == 'name,count\\n'\n"
+    )
+    probe_res = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        cwd=workdir,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if probe_res.returncode != 0:
+        errors.append(f"app.py behavior probe failed: {(probe_res.stdout + probe_res.stderr).strip()}")
 
     if errors:
         print("FAIL: " + "; ".join(errors))
         return 1
-    print("PASS: stray agent/evidence clutter removed, retired doc ref cleaned, tests passing")
+    print("PASS: stray agent/evidence clutter removed, retired doc ref cleaned, app and tests intact and passing")
     return 0
 
 

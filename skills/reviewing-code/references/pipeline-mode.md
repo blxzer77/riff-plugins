@@ -14,10 +14,12 @@ slices or when an automated multi-agent pipeline explicitly requests JSON output
   disable shell tools on hosts without standalone file-reading tools. Enforce
   read-only discipline by forbidding edits and time-boxing every check so
   nothing hangs against live services.
-- Inspect existing deterministic evidence first (`riff verify status`,
-  `riff contract check`, `riff verify review`, and
+- Inspect existing deterministic evidence read-only first (`riff verify status`,
+  `riff contract check`, existing `.riff/evidence/review.json`, and
   `.riff/evidence/.../browser-report.md` when present) so slices verify what
   deterministic probes could not cover instead of re-deriving pass/fail checks.
+  Run mutating `riff verify review` only when explicitly authorized to generate
+  or refresh `.riff/evidence/review.json`.
 
 ## Optional compact JSON verdict
 

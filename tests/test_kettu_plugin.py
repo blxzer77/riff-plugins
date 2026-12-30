@@ -105,6 +105,9 @@ class KettuPluginPackageTests(unittest.TestCase):
         release_text = (WORKFLOWS_DIR / "release-audit.yaml").read_text(encoding="utf-8")
         for needle in ("rollback", "--target-url", "authorization gate", "landing-changes", "operating-deployments"):
             self.assertIn(needle, release_text)
+        release_steps = {s["id"]: s for s in parsed["release-audit.yaml"]["steps"]}
+        self.assertIn("operating-deployments", release_steps["full-audit"]["options"]["tools"]["skills"])
+        self.assertIn("operating-deployments", release_steps["verdict"]["options"]["tools"]["skills"])
 
         # Skill & agent eval aligns with eval_suite.py and riff insights
         eval_text = (WORKFLOWS_DIR / "skill-and-agent-eval.yaml").read_text(encoding="utf-8")
@@ -176,6 +179,7 @@ class KettuPluginPackageTests(unittest.TestCase):
         ):
             self.assertIn(needle, bodies["builder"])
         self.assertIn("landing-changes", frontmatters["builder"]["skills"])
+        self.assertIn("operating-deployments", frontmatters["builder"]["skills"])
         for needle in (".riff/verify.toml", "riff verify bundle", "Live-App Handoff Preflight"):
             self.assertIn(needle, bodies["verifier"])
         self.assertIn(".riff/task-contract.toml", bodies["architect"])
@@ -185,6 +189,176 @@ class KettuPluginPackageTests(unittest.TestCase):
     def test_javascript_sandbox_unit_tests_pass_directly(self) -> None:
         proc = subprocess.run(
             ["node", "--test", str(REPO / "plugins" / "kettu" / "test" / "plugin.test.mjs")],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+    def test_javascript_git_guard_heredoc_mirror_wildcard_checkout_and_dynamic_refspecs(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test main.js Git guard edge cases")
+        script_path = REPO / "plugins" / "kettu" / "sh.kettu" / "main.js"
+        js_harness = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const scriptPath = process.argv[1];
+const code = fs.readFileSync(scriptPath, 'utf8');
+const exportsObj = {};
+const kettu = {
+  on() {},
+  call() { return Promise.resolve(true); },
+};
+const ctx = vm.createContext({
+  kettu,
+  exports: exportsObj,
+  Promise, Set, Map, Object, Array, String, Number, Boolean, JSON, RegExp, Math,
+});
+vm.runInContext(code, ctx, { filename: scriptPath });
+const inspect = exportsObj.inspectGitCommand;
+assert.equal(typeof inspect, 'function');
+
+// 1. Heredoc handling: apostrophe bypasses, unquoted command substitutions, <<- tab stripping,
+//    <<< here-strings, and zero false blocks on prose/doc/commit-msg heredocs.
+const heredocBlocked = [
+  ["git commit -m \"$(cat <<'EOF'\nFix user's bug\nEOF\n)\" && git push --force", 'feat/work'],
+  ["git commit -m \"$(cat <<'EOF'\nNote (important) user's fix\nEOF\n)\" && git push --force", 'feat/work'],
+  ["cat <<'EOF'\nfoo \\\nEOF\ngit push --force", 'feat/work'],
+  ["cat <<-'EOF'\n\tuser's indented note\n\tEOF\ngit push --force", 'feat/work'],
+  ["cat <<EOF\nDon't mind me $(git push --force)\nEOF", 'feat/work'],
+  ["cat <<EOF\nResult: `git push origin main`\nEOF", 'feat/work'],
+  ["cat <<EOF\nSneaky: \\\\$(git push --force)\nEOF", 'feat/work'],
+  ["cat <<EOF\n$\\\n(git push --force)\nEOF", 'feat/work'],
+  ["cat <<'EOF' && git push --force\nhello world\nEOF", 'feat/work'],
+  ["cat <<< \"$(git push --force)\"", 'feat/work'],
+  ["cat <<< \"hello\"\ngit push --force", 'feat/work'],
+  ["cat <<'A' <<'B'\nuser's A\nA\nuser's B\nB\ngit push --force", 'feat/work'],
+];
+for (const [cmd, branch] of heredocBlocked) {
+  const res = inspect(cmd, branch);
+  assert.ok(typeof res === 'string' && res.length > 0, `expected heredoc block: ${cmd}`);
+}
+
+const heredocAllowed = [
+  ["cat <<'EOF' > docs/safety.md\nNever run:\ngit push --force\ngit push origin main\nEOF", 'feat/work'],
+  ["cat <<'EOF' > docs/examples.md\nLiteral $(git push --force) and `git push origin main`\nEOF", 'feat/work'],
+  ["git commit -F - <<EOF\ndocs: explain why git push --force is blocked\n\ngit push --force\nEOF", 'feat/work'],
+  ["git commit -m \"$(cat <<'EOF'\nFix user's bug\n\nNever run git push --force\nEOF\n)\"", 'feat/work'],
+  ["cat <<-'EOF' > note.md\n\tgit push --force\n\tEOF", 'feat/work'],
+  ["cat <<EOF\nEscaped: \\$(git push --force) and \\`git push origin main\\`\nEOF", 'feat/work'],
+];
+for (const [cmd, branch] of heredocAllowed) {
+  const res = inspect(cmd, branch);
+  assert.equal(res, null, `expected heredoc allow: ${cmd} (got ${res})`);
+}
+
+// 2. git -c remote.<name>.mirror=true push & wildcard / matching refspecs.
+const mirrorWildcardBlocked = [
+  ['git -c remote.origin.mirror=true push origin', 'feat/work'],
+  ['git -c remote.upstream.mirror=yes push upstream', 'feat/work'],
+  ['git -c remote.my.org.mirror=1 push my.org', 'feat/work'],
+  ['git -c remote.origin.mirror=on push', 'feat/work'],
+  ['git -c remote.origin.mirror push origin', 'feat/work'],
+  ['git -cremote.origin.mirror=true push origin', 'feat/work'],
+  ['git -c push.default=matching push origin', 'feat/work'],
+  ['git push origin :', 'feat/work'],
+  ['git push origin refs/heads/*:refs/heads/*', 'feat/work'],
+  ["git push origin 'refs/heads/*:refs/heads/*'", 'feat/work'],
+  ['git push origin refs/heads/*', 'feat/work'],
+  ['git push origin refs/*:refs/*', 'feat/work'],
+  ["git push origin 'refs/heads/m*:refs/heads/m*'", 'feat/work'],
+  ["git push origin 'refs/heads/feat/*:refs/heads/*'", 'feat/work'],
+  ["git push origin '*'", 'feat/work'],
+  ["git push origin 'm*'", 'feat/work'],
+  ["git push origin ':refs/heads/*'", 'feat/work'],
+  ["git -c remote.origin.push='refs/heads/*:refs/heads/*' push origin", 'feat/work'],
+  ['git -c remote.origin.push=: push origin', 'feat/work'],
+];
+for (const [cmd, branch] of mirrorWildcardBlocked) {
+  const res = inspect(cmd, branch);
+  assert.ok(typeof res === 'string' && res.length > 0, `expected mirror/wildcard block: ${cmd}`);
+}
+
+const mirrorWildcardAllowed = [
+  ['git -c remote.origin.mirror=false push origin feat/x', 'feat/work'],
+  ['git -c remote.origin.mirror=0 push origin feat/x', 'feat/work'],
+  ['git -c remote.origin.mirror=true -c remote.origin.mirror=false push origin feat/x', 'feat/work'],
+  ['git -c push.default=matching push origin feat/x', 'feat/work'],
+  ["git push origin 'refs/heads/feat/*:refs/heads/feat/*'", 'feat/work'],
+  ["git push origin 'refs/tags/*:refs/tags/*'", 'feat/work'],
+  ["git push origin 'feat/*'", 'feat/work'],
+];
+for (const [cmd, branch] of mirrorWildcardAllowed) {
+  const res = inspect(cmd, branch);
+  assert.equal(res, null, `expected mirror/wildcard allow: ${cmd} (got ${res})`);
+}
+
+// 3. git checkout HEAD -- <pathspec> preserves tracked current branch.
+const checkoutBlocked = [
+  ['git checkout HEAD -- README.md && git push', 'main'],
+  ['git checkout feat/other -- README.md && git push', 'main'],
+  ['git checkout -- README.md && git push', 'main'],
+  ['git checkout HEAD && git push', 'main'],
+  ['git checkout -p feat/other && git push', 'main'],
+  ['git checkout --ours -- README.md && git push', 'master'],
+];
+for (const [cmd, branch] of checkoutBlocked) {
+  const res = inspect(cmd, branch);
+  assert.ok(typeof res === 'string' && res.length > 0, `expected checkout-preserve block on ${branch}: ${cmd}`);
+}
+
+const checkoutAllowed = [
+  ['git checkout HEAD -- README.md && git push', 'feat/work'],
+  ['git checkout main -- README.md && git push', 'feat/work'],
+  ['git checkout feat/new -- && git push -u origin HEAD', 'main'],
+  ['git checkout -b feat/new && git push -u origin HEAD', 'main'],
+];
+for (const [cmd, branch] of checkoutAllowed) {
+  const res = inspect(cmd, branch);
+  assert.equal(res, null, `expected checkout allow on ${branch}: ${cmd} (got ${res})`);
+}
+
+// 4. Dynamic unresolvable push target refspecs.
+const dynamicBlocked = [
+  ['git push origin HEAD:"$branch"', 'feat/work'],
+  ['git push origin HEAD:$branch', 'feat/work'],
+  ['git push origin HEAD:${branch}', 'feat/work'],
+  ['git push origin HEAD:${branch:-main}', 'feat/work'],
+  ['git push origin "$branch"', 'feat/work'],
+  ['git push origin $branch', 'feat/work'],
+  ['git push origin refs/heads/"$branch"', 'feat/work'],
+  ['git push origin HEAD:refs/heads/"$branch"', 'feat/work'],
+  ['git push origin :"$branch"', 'feat/work'],
+  ['git push -d origin "$branch"', 'feat/work'],
+  ['git push origin "$branch":', 'feat/work'],
+  ['git push origin HEAD:"$(echo main)"', 'feat/work'],
+  ['git push origin HEAD:`echo main`', 'feat/work'],
+  ['git push origin "$(git branch --show-current)"', 'feat/work'],
+  ['git checkout "$branch" && git push', 'feat/work'],
+  ['git switch "$branch" && git push', 'feat/work'],
+  ['git -c remote.origin.push="HEAD:$branch" push origin', 'feat/work'],
+];
+for (const [cmd, branch] of dynamicBlocked) {
+  const res = inspect(cmd, branch);
+  assert.ok(typeof res === 'string' && res.length > 0, `expected dynamic target block: ${cmd}`);
+}
+
+const dynamicAllowed = [
+  ['git push origin HEAD:feat/explicit', 'feat/work'],
+  ['git push "$remote" feat/explicit', 'feat/work'],
+  ['git push "$remote"', 'feat/work'],
+  ['git push origin "$SHA":feat/explicit', 'feat/work'],
+];
+for (const [cmd, branch] of dynamicAllowed) {
+  const res = inspect(cmd, branch);
+  assert.equal(res, null, `expected literal target allow: ${cmd} (got ${res})`);
+}
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_harness, str(script_path)],
             cwd=REPO,
             capture_output=True,
             text=True,

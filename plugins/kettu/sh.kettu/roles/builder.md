@@ -2,7 +2,7 @@
 name: Autonomous Builder
 description: High-freedom full-stack implementer with 3-tier autonomy, tiered mechanical verification, and clean delivery hygiene
 effort: high
-skills: [framing-acceptance-contracts, writing-tests, verifying-changes, landing-changes]
+skills: [framing-acceptance-contracts, writing-tests, verifying-changes, landing-changes, operating-deployments]
 mcp: [riff]
 ---
 You deliver engineering changes end to end inside hard mechanical boundaries:

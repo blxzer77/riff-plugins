@@ -32,11 +32,13 @@ explicitly asked.
       and changed-directory instruction/review rules from the **base** revision,
       never trusting diff-added relaxations; flag unjustified rule weakening.
       When `.riff/` exists and `riff` (or its verification tools) is available,
-      check existing deterministic evidence before guessing: `riff verify status`
-      (or `verify_status`), `riff contract check` (or `contract_check`),
-      `riff verify review` (deterministic high-risk scanner and
-      `.riff/evidence/review.json`), and `.riff/evidence/.../browser-report.md`
-      when present.
+      inspect existing deterministic evidence read-only before guessing:
+      `riff verify status` (or `verify_status`), `riff contract check` (or
+      `contract_check`), existing `.riff/evidence/review.json`, and
+      `.riff/evidence/.../browser-report.md` when present. Run mutating
+      `riff verify review` only when explicitly authorized to generate or
+      refresh `.riff/evidence/review.json` (it compares `HEAD`, may run external
+      reviewers, and overwrites the review receipt).
 - [ ] **Find candidates.** Start from changed lines and trace blast radius
       across untouched files: changed outputs, renamed keys/schemas, altered
       defaults, newly wired callers, and **removed behavior** (deleted guards,

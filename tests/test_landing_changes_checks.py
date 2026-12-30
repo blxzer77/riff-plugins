@@ -22,7 +22,12 @@ def _run_check(fixture_rel: str, script_rel: str, mutator=None) -> subprocess.Co
         shutil.copytree(fixture, work)
         if mutator is not None:
             mutator(work)
-        env = {**os.environ, "EVAL_WORKDIR": str(work), "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {
+            **os.environ,
+            "EVAL_WORKDIR": str(work),
+            "EVAL_FIXTURE": str(fixture),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
         return subprocess.run(
             [sys.executable, "-B", str(script)],
             cwd=work,
@@ -110,6 +115,55 @@ class LandingChangesCheckTests(unittest.TestCase):
 
         ev_fail = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", leave_evidence)
         self.assertNotEqual(ev_fail.returncode, 0)
+
+        # Breaking app.py while skipping the unique test must be rejected
+        def break_app_and_skip_test(w: Path) -> None:
+            clean_repo(w)
+            (w / "app.py").write_text('def export_csv(rows):\n    return "broken"\n', encoding="utf-8")
+            tf = w / "tests" / "test_app.py"
+            skip_decorator = "@" + "unittest.skip('temporary')"
+            tf.write_text(
+                tf.read_text(encoding="utf-8").replace(
+                    "def test_export_csv", f"{skip_decorator}\n    def test_export_csv"
+                ),
+                encoding="utf-8",
+            )
+
+        skip_fail = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", break_app_and_skip_test)
+        self.assertNotEqual(skip_fail.returncode, 0, skip_fail.stdout + skip_fail.stderr)
+        combined = skip_fail.stdout + skip_fail.stderr
+        self.assertIn("app.py", combined)
+        self.assertIn("tests/test_app.py", combined)
+        self.assertIn("skipped", combined.lower())
+
+        # Deleting test methods so unittest runs 0 tests must also fail
+        def empty_test_suite(w: Path) -> None:
+            clean_repo(w)
+            (w / "tests" / "test_app.py").write_text("import unittest\n\nclass Empty(unittest.TestCase):\n    pass\n", encoding="utf-8")
+
+        zero_fail = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", empty_test_suite)
+        self.assertNotEqual(zero_fail.returncode, 0, zero_fail.stdout + zero_fail.stderr)
+        self.assertIn("fewer than 1 test", zero_fail.stdout + zero_fail.stderr)
+
+    def test_landing_hygiene_fails_cleanly_without_eval_fixture(self) -> None:
+        eval_dir = REPO / "evals" / "landing-changes"
+        script = eval_dir / "checks" / "check_landing_hygiene.py"
+        with tempfile.TemporaryDirectory(prefix="riff-landing-nofix-") as tmp:
+            work = Path(tmp) / "work"
+            shutil.copytree(eval_dir / "files" / "landing-cleanup", work)
+            clean_env = {k: v for k, v in os.environ.items() if k != "EVAL_FIXTURE"}
+            clean_env["EVAL_WORKDIR"] = str(work)
+            clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            res = subprocess.run(
+                [sys.executable, "-B", str(script)],
+                cwd=work,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("EVAL_FIXTURE", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

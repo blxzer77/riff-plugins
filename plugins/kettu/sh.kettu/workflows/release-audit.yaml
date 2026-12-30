@@ -54,7 +54,7 @@ steps:
       role: verifier
       tools:
         mcp: [riff]
-        skills: [verifying-changes, creating-verification-harnesses, landing-changes]
+        skills: [verifying-changes, creating-verification-harnesses, landing-changes, operating-deployments]
 
   - id: fix-drift
     name: Repair stale .riff/verify.toml definitions only
@@ -94,4 +94,4 @@ steps:
       review_of: [full-audit]
       tools:
         mcp: [riff]
-        skills: [reviewing-code, verifying-changes, landing-changes]
+        skills: [reviewing-code, verifying-changes, landing-changes, operating-deployments]
