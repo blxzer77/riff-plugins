@@ -1,0 +1,102 @@
+[
+  {
+    "query": "a reviewer and a bot left 6 comments on PR #412 — check which ones are real bugs, push back on the false positives, and update the branch",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "CI is red on my PR head commit after the last push; diagnose the failure, fix it without touching workflow files, and get the PR merge-ready",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "rebase feat/billing-export onto origin/main, resolve conflicts safely, re-run full verification, and write a proof-of-work PR summary",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "we just merged PR #88 and #89 — clean up the merged local/remote branches, stale worktrees, and any stray .agents/ or .riff/evidence/ clutter",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "we retired the legacy v1 importer on this branch; sweep all dangling references from docs, manifests, and tests so it lands cleanly",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "address the incoming review feedback on this external PR while keeping the frozen UI header directory untouched",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "PR checks failed after I pushed a fix — figure out if it's a flake or a real regression, fix within bounded retries, and tell me when it's ready to merge",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "the automated review bot wants me to wrap this 15-line helper in a factory and skip a flaky test; verify its claims and reply with evidence",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "prepare this feature branch for merge: rebase onto main, clear the ephemeral task contract, verify everything post-rebase, and package the PR summary",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "we bumped sdk to 2.4.0 — coordinate the upstream-to-downstream version pin cleanup and land the remaining app branch cleanly",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "review PR #214 diff for bugs, regressions, and security vulnerabilities before I approve it",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "tests pass on my branch, run the real CLI end to end to confirm the new --json default actually works",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "checkout crashes with TypeError when coupon is None in local dev — find the root cause and fix it",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "set up .riff/verify.toml so any agent can launch the web app and verify routes in a real browser",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "write regression unit tests for src/auth/tokens.py covering expired and malformed JWTs",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "lock down scope boundaries and acceptance criteria in .riff/task-contract.toml before we start coding the billing refactor",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "look over the diff on feat/webhook-retry and flag any merge-blocking defects (read-only, do not edit files)",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "another agent says ticket #57 is fixed on their branch — run the reporter's CSV against base and fix to verify their claim",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "fan out parallel worktree workers across packages/auth, packages/billing, and packages/search to implement the new logger interface",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "explain how the retry queue in worker.py works and why MAX_BACKOFF_MS was set to 4500 in git history",
+    "should_trigger": false,
+    "set": "validation"
+  }
+]

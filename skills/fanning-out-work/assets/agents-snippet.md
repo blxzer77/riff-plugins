@@ -1,9 +1,10 @@
 ## Fan-out work
 
-- List every slice before starting; the final report accounts for each one.
-- Each worker that writes or applies anything gets its own copy of the tree.
-- Workers return PASS, ISSUES (all provable problems) or BLOCKED (could not check,
-  why), with evidence. Gaps and BLOCKED are not passes.
-- For a race between alternatives, state the selection rule before measuring and
-  measure every attempt the same way.
-- Report one table, not raw worker output; check, do not fix, unless asked.
+- List every slice before starting; account for every slice in the final summary.
+- Freeze shared interfaces before parallel writes; give every writer its own git
+  worktree and disjoint `.riff/task-contract.toml` `allowed_globs`.
+- State exact verification commands and skill invariants in every worker brief;
+  serialize heavy builds (`heavy = true` / host lock) to respect RAM limits.
+- Require explicit verifier-fix ack/re-verify handshakes until clean or `BLOCKED`,
+  rebase sequentially onto base, and re-run full verification post-merge.
+- Keep `PASS`, `ISSUES`, and `BLOCKED` separate; gaps and `BLOCKED` are not passes.
