@@ -13,7 +13,7 @@
 //!   Evaluates a shell command against `$RIFF_HOME/policy.toml` (used by host
 //!   extensions such as Pi's `tool_call` hook and for operator dry-runs).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -21,6 +21,7 @@ use riff_core::policy::{
     AutonomyGovernor, DEFAULT_APPROVAL_TTL_SECS, PolicyDecision, grant_approval,
     inspect_policy_status, revoke_approval,
 };
+use riff_core::workspace::resolve_workspace_root;
 
 pub const APPROVE_HELP: &str = "\
 Usage: riff approve <digest> [--ttl-secs <secs>] [--note <text>] [--cwd <dir>]
@@ -46,9 +47,27 @@ Subcommands:
 ";
 
 pub fn run_approve(args: &[String]) -> i32 {
+    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match execute_approve(args, &default_cwd) {
+        Ok(Some(msg)) => {
+            println!("{msg}");
+            0
+        }
+        Ok(None) => 0,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            code
+        }
+    }
+}
+
+pub(crate) fn execute_approve(
+    args: &[String],
+    default_cwd: &Path,
+) -> Result<Option<String>, (i32, String)> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{APPROVE_HELP}");
-        return 0;
+        return Ok(None);
     }
 
     let mut digest: Option<String> = None;
@@ -62,14 +81,15 @@ pub fn run_approve(args: &[String]) -> i32 {
             "--ttl-secs" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("riff approve: `--ttl-secs` requires a value");
-                    return 2;
+                    return Err((2, "riff approve: `--ttl-secs` requires a value".into()));
                 };
                 match val.parse::<u64>() {
                     Ok(n) => ttl_secs = n,
                     Err(_) => {
-                        eprintln!("riff approve: invalid `--ttl-secs` value `{val}`");
-                        return 2;
+                        return Err((
+                            2,
+                            format!("riff approve: invalid `--ttl-secs` value `{val}`"),
+                        ));
                     }
                 }
             }
@@ -78,16 +98,17 @@ pub fn run_approve(args: &[String]) -> i32 {
                 match val.parse::<u64>() {
                     Ok(n) => ttl_secs = n,
                     Err(_) => {
-                        eprintln!("riff approve: invalid `--ttl-secs` value `{val}`");
-                        return 2;
+                        return Err((
+                            2,
+                            format!("riff approve: invalid `--ttl-secs` value `{val}`"),
+                        ));
                     }
                 }
             }
             "--note" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("riff approve: `--note` requires a value");
-                    return 2;
+                    return Err((2, "riff approve: `--note` requires a value".into()));
                 };
                 note = Some(val.clone());
             }
@@ -97,8 +118,7 @@ pub fn run_approve(args: &[String]) -> i32 {
             "--cwd" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("riff approve: `--cwd` requires a value");
-                    return 2;
+                    return Err((2, "riff approve: `--cwd` requires a value".into()));
                 };
                 cwd = Some(PathBuf::from(val));
             }
@@ -106,13 +126,17 @@ pub fn run_approve(args: &[String]) -> i32 {
                 cwd = Some(PathBuf::from(&flag["--cwd=".len()..]));
             }
             flag if flag.starts_with('-') => {
-                eprintln!("riff approve: unexpected flag `{flag}`\n\n{APPROVE_HELP}");
-                return 2;
+                return Err((
+                    2,
+                    format!("riff approve: unexpected flag `{flag}`\n\n{APPROVE_HELP}"),
+                ));
             }
             positional => {
                 if digest.is_some() {
-                    eprintln!("riff approve: unexpected extra argument `{positional}`");
-                    return 2;
+                    return Err((
+                        2,
+                        format!("riff approve: unexpected extra argument `{positional}`"),
+                    ));
                 }
                 digest = Some(positional.to_string());
             }
@@ -121,26 +145,25 @@ pub fn run_approve(args: &[String]) -> i32 {
     }
 
     let Some(digest) = digest else {
-        eprintln!("riff approve: missing <digest>\n\n{APPROVE_HELP}");
-        return 2;
+        return Err((
+            2,
+            format!("riff approve: missing <digest>\n\n{APPROVE_HELP}"),
+        ));
     };
 
-    let target_cwd = cwd
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let target_cwd = cwd.unwrap_or_else(|| default_cwd.to_path_buf());
+    let resolved_root = resolve_workspace_root(&target_cwd);
 
-    match grant_approval(&target_cwd, &digest, ttl_secs, note.as_deref()) {
-        Ok(entry) => {
-            println!(
-                "riff approve: granted single-use approval `{}` for workspace `{}` (ttl={}s, expires_at={})",
-                entry.digest, entry.workspace_hash, ttl_secs, entry.expires_at
-            );
-            0
-        }
-        Err(err) => {
-            eprintln!("riff approve: {err}");
-            1
-        }
+    match grant_approval(&resolved_root, &digest, ttl_secs, note.as_deref()) {
+        Ok(entry) => Ok(Some(format!(
+            "riff approve: granted single-use approval `{}` for workspace `{}` ({}) (ttl={}s, expires_at={})",
+            entry.digest,
+            resolved_root.display(),
+            entry.workspace_hash,
+            ttl_secs,
+            entry.expires_at
+        ))),
+        Err(err) => Err((1, format!("riff approve: {err}"))),
     }
 }
 
@@ -616,6 +639,108 @@ patterns = ['terraform\s+apply']
                 "--consume",
             ])),
             1
+        );
+    }
+
+    #[test]
+    fn approve_prints_resolved_workspace_path_and_exact_packet_cwd_works_from_tmp() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-approve-cwd-from-tmp");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let base = scratch_dir("cli-approve-cwd-base");
+        let ws = base.join("team repo 'prod'");
+        let nested = ws.join("services/api");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(
+            policy_path(),
+            r#"
+[[rules]]
+id = "deploy-approval"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        let cmd = "terraform apply -auto-approve";
+        let resolved_ws = resolve_workspace_root(&nested);
+        let ws_hash = workspace_hash_for_cwd(&nested);
+
+        // 1. Trigger Escalation Packet from nested dir inside workspace.
+        let decision = AutonomyGovernor::evaluate_for_cwd(&nested, cmd, true);
+        let (digest, packet) = match decision {
+            PolicyDecision::RequiresApproval { digest, reason, .. } => (digest, reason),
+            other => panic!("expected RequiresApproval, got {other:?}"),
+        };
+
+        // 2. Extract the exact `approve: ...` command printed in the Escalation Packet.
+        let approve_line = packet
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("approve: "))
+            .expect("Escalation Packet must include an `approve:` command line");
+        assert!(
+            approve_line.starts_with(&format!("riff approve {digest} --cwd ")),
+            "unexpected approve line: {approve_line}"
+        );
+
+        // 3. Parse the EXACT printed command using POSIX `/bin/sh` from `/tmp` (no writes to /tmp!).
+        let sh_out = Command::new("sh")
+            .current_dir("/tmp")
+            .arg("-c")
+            .arg(format!("set -- {approve_line}; printf '%s\\0' \"$@\""))
+            .output()
+            .expect("spawn sh to parse printed approve command");
+        assert!(sh_out.status.success(), "{sh_out:?}");
+        let parsed_argv: Vec<String> = sh_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect();
+        assert_eq!(parsed_argv[0], "riff");
+        assert_eq!(parsed_argv[1], "approve");
+
+        // 4. Running `riff approve <digest>` WITHOUT `--cwd` from `/tmp` binds to `/tmp`, NOT `ws`!
+        let wrong_ws_msg = execute_approve(&args(&[&digest]), Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert!(wrong_ws_msg.contains("/tmp"), "{wrong_ws_msg}");
+        assert!(
+            matches!(
+                AutonomyGovernor::evaluate_for_cwd(&nested, cmd, true),
+                PolicyDecision::RequiresApproval { .. }
+            ),
+            "approval granted for /tmp must NOT unblock workspace"
+        );
+
+        // 5. Running the EXACT printed `--cwd <workspace>` command from `/tmp` displays BOTH
+        //    the resolved workspace path and `ws-...` hash, and grants approval for `ws`!
+        let ok_msg = execute_approve(&parsed_argv[2..], Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            ok_msg.contains(&resolved_ws.display().to_string()),
+            "approve output must include resolved workspace path: {ok_msg}"
+        );
+        assert!(
+            ok_msg.contains(&ws_hash),
+            "approve output must include workspace hash: {ok_msg}"
+        );
+
+        let retried = AutonomyGovernor::evaluate_for_cwd(&nested, cmd, true);
+        assert!(
+            matches!(
+                retried,
+                PolicyDecision::AllowedWithApproval { consumed: true, .. }
+            ),
+            "retried command must be unblocked after running printed --cwd command from /tmp: {retried:?}"
         );
     }
 }

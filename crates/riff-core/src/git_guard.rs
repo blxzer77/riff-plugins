@@ -1147,10 +1147,452 @@ fn parse_shell_segment_inner(
     (commands, i)
 }
 
-fn tokenize_shell_commands(input: &str) -> Vec<Vec<String>> {
+pub fn tokenize_shell_commands(input: &str) -> Vec<Vec<String>> {
     let folded = fold_line_continuations(input);
     let chars: Vec<char> = folded.chars().collect();
     parse_shell_segment(&chars, 0, None).0
+}
+
+/// Quotes a string as a single POSIX shell argument (`'...'`, escaping embedded
+/// single quotes as `'\''`).
+pub fn shell_quote_posix(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn format_canonical_shell_token(token: &str) -> String {
+    if !token.is_empty()
+        && !token.starts_with('~')
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'=' | b',' | b'%'
+                )
+        })
+    {
+        token.to_string()
+    } else {
+        shell_quote_posix(token)
+    }
+}
+
+/// Returns `true` only when a line-continuation-folded command is a single
+/// simple shell command with no control operators, redirections, heredocs,
+/// comments, expansions, unquoted globs, unclosed quotes, or unsupported
+/// ANSI-C escapes — meaning token-level canonicalization is lossless.
+fn is_canonicalizable_simple_command(folded: &str) -> bool {
+    let chars: Vec<char> = folded.chars().collect();
+    let mut quote: Option<QuoteKind> = None;
+    let mut at_word_start = true;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some(QuoteKind::Single) => {
+                if ch == '\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            Some(QuoteKind::AnsiSingle) => {
+                if ch == '\\' {
+                    if i + 1 >= chars.len() {
+                        return false;
+                    }
+                    let esc = chars[i + 1];
+                    if matches!(
+                        esc,
+                        'x' | 'u' | 'U' | 'c' | '0'..='7' | 'a' | 'b' | 'e' | 'E' | 'f' | 'v'
+                    ) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            Some(QuoteKind::Double) => {
+                if ch == '\\' {
+                    if i + 1 >= chars.len() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == '$' || ch == '`' {
+                    return false;
+                }
+                if ch == '"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            None => {}
+        }
+
+        if matches!(ch, ' ' | '\t' | '\r') {
+            at_word_start = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            ch,
+            ';' | '&'
+                | '|'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '\n'
+                | '#'
+                | '`'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+        ) {
+            return false;
+        }
+        if at_word_start && ch == '~' {
+            return false;
+        }
+        if ch == '$' {
+            if chars.get(i + 1) == Some(&'\'') {
+                quote = Some(QuoteKind::AnsiSingle);
+                at_word_start = false;
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if ch == '\\' {
+            if i + 1 >= chars.len() {
+                return false;
+            }
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            quote = Some(QuoteKind::Single);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            quote = Some(QuoteKind::Double);
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        at_word_start = false;
+        i += 1;
+    }
+
+    quote.is_none()
+}
+
+/// Canonicalizes a shell command for deterministic approval digest binding:
+/// folds backslash-newline line continuations, unquotes cosmetic quoting/escapes
+/// on simple single commands while preserving argument boundaries (single-quoting
+/// arguments containing whitespace or shell metacharacters), and falls back to
+/// whitespace-collapsed line-continuation-folded text for compound/redirected/
+/// expanded commands so redirections, chaining, and expansions never collide.
+pub fn canonicalize_shell_command(cmd: &str) -> String {
+    let folded = fold_line_continuations(cmd);
+    if folded.trim().is_empty() {
+        return String::new();
+    }
+    if is_canonicalizable_simple_command(&folded) {
+        let parsed = tokenize_shell_commands(&folded);
+        if parsed.len() == 1 && !parsed[0].is_empty() {
+            return parsed[0]
+                .iter()
+                .map(|t| format_canonical_shell_token(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const MAX_SURFACE_UNWRAP_DEPTH: usize = 6;
+const MAX_COMMAND_SURFACES: usize = 128;
+
+fn push_unique_surface(out: &mut Vec<String>, surface: String) {
+    if surface.is_empty() || out.len() >= MAX_COMMAND_SURFACES {
+        return;
+    }
+    if !out.iter().any(|existing| existing == &surface) {
+        out.push(surface);
+    }
+}
+
+fn extract_shell_c_script(argv: &[String], shell_idx: usize) -> Option<&str> {
+    let mut j = shell_idx + 1;
+    let mut has_command_flag = false;
+    while j < argv.len() {
+        let opt = argv[j].as_str();
+        if opt == "--" {
+            j += 1;
+            break;
+        }
+        if opt == "--command" {
+            has_command_flag = true;
+            j += 1;
+            continue;
+        }
+        if let Some(script) = opt.strip_prefix("--command=") {
+            return Some(script);
+        }
+        if opt == "-o" || opt == "+o" {
+            j += 2;
+            continue;
+        }
+        if (opt.starts_with('-') || opt.starts_with('+')) && !opt.starts_with("--") && opt.len() > 1
+        {
+            if opt[1..].contains('c') {
+                has_command_flag = true;
+            }
+            j += 1;
+            continue;
+        }
+        if opt.starts_with("--") {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    if has_command_flag {
+        argv.get(j).map(String::as_str)
+    } else {
+        None
+    }
+}
+
+fn collect_shell_command_surfaces(cmd: &str, out: &mut Vec<String>, depth: usize) {
+    if cmd.trim().is_empty()
+        || depth > MAX_SURFACE_UNWRAP_DEPTH
+        || out.len() >= MAX_COMMAND_SURFACES
+    {
+        return;
+    }
+    let commands = tokenize_shell_commands(cmd);
+    for argv in &commands {
+        if argv.is_empty() {
+            continue;
+        }
+        push_unique_surface(out, argv.join(" "));
+
+        let mut idx = 0;
+        let mut is_query_only = false;
+        while idx < argv.len() {
+            let head = argv[idx].as_str();
+            if is_env_assignment(head) || SHELL_CLAUSE_KEYWORDS.contains(&head) {
+                idx += 1;
+                continue;
+            }
+            let base = base_command_name(head);
+            if base == "builtin" {
+                idx += 1;
+                if argv.get(idx).map(String::as_str) == Some("--") {
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "exec" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if opt == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "command" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    idx += 1;
+                    if opt == "--" {
+                        break;
+                    }
+                    if is_command_query_flag(opt) {
+                        is_query_only = true;
+                        break;
+                    }
+                }
+                if is_query_only {
+                    break;
+                }
+                continue;
+            }
+            if base == "env" {
+                idx += 1;
+                while idx < argv.len() {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if is_env_assignment(opt) {
+                        idx += 1;
+                        continue;
+                    }
+                    if !opt.starts_with('-') {
+                        break;
+                    }
+                    let eq = opt.find('=');
+                    let opt_name = match eq {
+                        Some(pos) => &opt[..pos],
+                        None => opt,
+                    };
+                    if opt_name == "-S" || opt_name == "--split-string" {
+                        let split_cmd = match eq {
+                            Some(pos) => Some(&opt[pos + 1..]),
+                            None => argv.get(idx + 1).map(String::as_str),
+                        };
+                        if let Some(inner) = split_cmd {
+                            collect_shell_command_surfaces(inner, out, depth + 1);
+                        }
+                        idx += if eq.is_some() { 1 } else { 2 };
+                        continue;
+                    }
+                    if let Some(rest) = opt.strip_prefix("-S")
+                        && !rest.is_empty()
+                    {
+                        collect_shell_command_surfaces(rest, out, depth + 1);
+                        idx += 1;
+                        continue;
+                    }
+                    if eq.is_none() && ENV_OPTS_WITH_VALUE.contains(&opt_name) {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "sudo" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    let eq = opt.find('=');
+                    let opt_name = match eq {
+                        Some(pos) => &opt[..pos],
+                        None => opt,
+                    };
+                    if eq.is_none() && SUDO_OPTS_WITH_VALUE.contains(&opt_name) {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "nohup" || base == "time" {
+                idx += 1;
+                continue;
+            }
+            if base == "nice" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if opt == "-n" || opt == "--adjustment" {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "stdbuf" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(opt, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if base == "timeout" {
+                idx += 1;
+                while idx < argv.len() && argv[idx].starts_with('-') {
+                    let opt = argv[idx].as_str();
+                    if opt == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(opt, "-k" | "-s" | "--kill-after" | "--signal") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                if idx < argv.len() {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+
+        if is_query_only || idx >= argv.len() {
+            continue;
+        }
+        if idx > 0 {
+            push_unique_surface(out, argv[idx..].join(" "));
+        }
+        let base = base_command_name(&argv[idx]);
+        if base == "eval" {
+            let script = argv[idx + 1..].join(" ");
+            collect_shell_command_surfaces(&script, out, depth + 1);
+        } else if SHELL_NAMES.contains(&base)
+            && let Some(script) = extract_shell_c_script(argv, idx)
+        {
+            collect_shell_command_surfaces(script, out, depth + 1);
+        }
+    }
+}
+
+/// Derives unquoted, line-continuation-folded `argv.join(" ")` command surfaces
+/// from `cmd`, including bounded unwrapping of `sh`/`bash`/`zsh` `-c` and `eval`
+/// payloads, command wrappers (`env`, `sudo`, `timeout`, etc.), and subshells.
+pub fn extract_shell_command_surfaces(cmd: &str) -> Vec<String> {
+    let mut surfaces = Vec::new();
+    collect_shell_command_surfaces(cmd, &mut surfaces, 0);
+    surfaces
 }
 
 /// Resolve a git push refspec (`HEAD:main`, `refs/heads/main`, `main`, `HEAD`,
@@ -1865,12 +2307,41 @@ pub fn inspect_git_command(command: &str, session_branch: Option<&str>) -> Optio
 }
 
 /// Strictly conservative classifier for shell commands that are unambiguously
-/// read-only. Any redirection, command chaining, subshell, or unrecognized
-/// binary returns `false` so callers treat it as potentially mutating.
+/// read-only. Any redirection, command chaining, subshell, env assignment,
+/// quoting/escape bypass, or unrecognized binary returns `false` so callers
+/// treat it as potentially mutating.
 pub fn is_read_only_shell_command(cmd: &str) -> bool {
+    is_readonly_shell_command_impl(cmd)
+}
+
+/// Strict read-only security boundary for the Autonomy Governor's emergency
+/// `kill_switch = true` mode. Tokenizes pipeline segments with full quote and
+/// escape stripping, refuses ANY leading `VAR=...` environment assignment
+/// (`GIT_EXTERNAL_DIFF=`, `LD_PRELOAD=`, etc.), refuses command-executing or
+/// file-writing flags (`find -exec`/`-delete`, `git diff --output`, `git grep
+/// -O`/`--open-files-in-pager`, `rg --pre`/`--pre-glob`, `sort -o*`/
+/// `--compress-program`, `bat --pager`, `tree -o*`, `fd -x`/`-X`/`--exec*`),
+/// and restricts `riff` strictly to non-mutating subcommands (`doctor`,
+/// `version`/`--version`/`-V`/`--help`/`-h`, `policy status`, `verify
+/// status|bundle`, `insights` without `export`/`--out`, `web` without
+/// `--save`/`-o`/`--out`).
+pub fn is_kill_switch_safe_read_only_command(cmd: &str) -> bool {
+    is_readonly_shell_command_impl(cmd)
+}
+
+fn is_readonly_shell_command_impl(cmd: &str) -> bool {
+    let Some(segments) = parse_readonly_pipeline_segments(cmd) else {
+        return false;
+    };
+    segments
+        .iter()
+        .all(|tokens| is_readonly_tokenized_segment(tokens))
+}
+
+fn parse_readonly_pipeline_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return true;
+        return Some(Vec::new());
     }
     if trimmed.contains('>')
         || trimmed.contains('<')
@@ -1881,59 +2352,102 @@ pub fn is_read_only_shell_command(cmd: &str) -> bool {
         || trimmed.contains('\n')
         || trimmed.contains('\r')
     {
-        return false;
+        return None;
     }
 
-    let Some(segments) = split_unquoted_pipes(trimmed) else {
-        return false;
-    };
-    if segments.is_empty() {
-        return false;
+    let raw_segments = split_unquoted_pipes(trimmed)?;
+    if raw_segments.is_empty() {
+        return None;
     }
 
-    segments
-        .iter()
-        .all(|seg| is_readonly_pipeline_segment(seg.trim()))
+    let mut parsed_segments = Vec::with_capacity(raw_segments.len());
+    for seg in raw_segments {
+        let mut cmds = tokenize_shell_commands(&seg);
+        if cmds.len() != 1 || cmds[0].is_empty() {
+            return None;
+        }
+        parsed_segments.push(cmds.remove(0));
+    }
+    Some(parsed_segments)
 }
 
 fn split_unquoted_pipes(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
 
-    for ch in input.chars() {
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
         if escaped {
             current.push(ch);
             escaped = false;
+            i += 1;
             continue;
         }
-        if ch == '\\' && !in_single {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                current.push(ch);
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        // Unquoted context: refuse ANSI-C `$'...'` escapes (could smuggle hex/octal
+        // flag encodings like `$'\x2ddelete'`) and unquoted subshell parens `(`/`)`.
+        if ch == '$' && chars.get(i + 1) == Some(&'\'') {
+            return None;
+        }
+        if ch == '\\' {
             current.push(ch);
             escaped = true;
+            i += 1;
             continue;
         }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
+        if ch == '\'' {
+            in_single = true;
             current.push(ch);
+            i += 1;
             continue;
         }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
+        if ch == '"' {
+            in_double = true;
             current.push(ch);
+            i += 1;
             continue;
         }
-        if ch == '|' && !in_single && !in_double {
+        if ch == '(' || ch == ')' {
+            return None;
+        }
+        if ch == '|' {
             let trimmed = current.trim();
             if trimmed.is_empty() {
                 return None;
             }
             segments.push(trimmed.to_string());
             current.clear();
+            i += 1;
             continue;
         }
         current.push(ch);
+        i += 1;
     }
 
     if in_single || in_double || escaped {
@@ -1947,31 +2461,28 @@ fn split_unquoted_pipes(input: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
-fn is_readonly_pipeline_segment(seg: &str) -> bool {
-    let tokens: Vec<&str> = seg.split_whitespace().collect();
-    let mut idx = 0;
-    while idx < tokens.len() && is_env_assignment(tokens[idx]) {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
+fn is_readonly_tokenized_segment(tokens: &[String]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    // Refuse ANY leading `VAR=...` environment assignment (`GIT_EXTERNAL_DIFF=`,
+    // `LD_PRELOAD=`, `PAGER=`, `RIPGREP_CONFIG_PATH=`, etc.).
+    if is_env_assignment(first) {
         return false;
     }
-    let bin = tokens[idx];
-    let args = &tokens[idx + 1..];
+    let bin = first.as_str();
+    let args = &tokens[1..];
 
     match bin {
         "git" => is_readonly_git_command(args),
         "riff" => is_readonly_riff_command(args),
         "env" => args.is_empty(),
-        "tree" => !args.iter().any(|a| {
-            *a == "-o" || a.starts_with("-o") || *a == "--output" || a.starts_with("--output=")
-        }),
-        "sort" => !args
-            .iter()
-            .any(|a| *a == "-o" || *a == "--output" || a.starts_with("--output=")),
-        "find" => !args.iter().any(|a| {
+        "rg" => !has_rg_unsafe_flag(args),
+        "tree" => !has_tree_unsafe_flag(args),
+        "sort" => !has_sort_unsafe_flag(args),
+        "find" => !args.iter().any(|arg| {
             matches!(
-                *a,
+                arg.as_str(),
                 "-delete"
                     | "-exec"
                     | "-execdir"
@@ -1983,31 +2494,147 @@ fn is_readonly_pipeline_segment(seg: &str) -> bool {
                     | "-fls"
             )
         }),
-        "fd" => !args
+        "fd" => !has_fd_unsafe_flag(args),
+        "bat" => !args
             .iter()
-            .any(|a| *a == "-x" || *a == "-X" || *a == "--exec" || *a == "--exec-batch"),
-        "rg" | "grep" | "egrep" | "fgrep" | "ls" | "ll" | "la" | "cat" | "head" | "tail" | "wc"
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--pager" || a.starts_with("--pager=")),
+        "date" => !args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "-s" || a.starts_with("-s") || a == "--set" || a.starts_with("--set=")),
+        "grep" | "egrep" | "fgrep" | "ls" | "ll" | "la" | "cat" | "head" | "tail" | "wc"
         | "pwd" | "which" | "type" | "file" | "stat" | "readlink" | "realpath" | "basename"
         | "dirname" | "echo" | "printf" | "true" | "false" | "test" | "[" | "cut" | "tr" | "nl"
-        | "bat" | "du" | "df" | "free" | "uname" | "whoami" | "id" | "date" | "printenv" | "ps"
-        | "pgrep" => true,
+        | "du" | "df" | "free" | "uname" | "whoami" | "id" | "printenv" | "ps" | "pgrep" => true,
         _ => false,
     }
 }
 
-fn is_readonly_git_command(args: &[&str]) -> bool {
+fn has_rg_unsafe_flag(args: &[String]) -> bool {
+    for arg in args {
+        let a = arg.as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--pre"
+            || a.starts_with("--pre=")
+            || a == "--pre-glob"
+            || a.starts_with("--pre-glob=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_tree_unsafe_flag(args: &[String]) -> bool {
+    for arg in args {
+        let a = arg.as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-o" || a.starts_with("-o") || a == "--output" || a.starts_with("--output=") {
+            return true;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            for ch in a[1..].chars() {
+                if ch == 'o' {
+                    return true;
+                }
+                if matches!(ch, 'L' | 'P' | 'I' | 'T' | 'H') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_sort_unsafe_flag(args: &[String]) -> bool {
+    for arg in args {
+        let a = arg.as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-o"
+            || a.starts_with("-o")
+            || a == "--output"
+            || a.starts_with("--output=")
+            || a == "--compress-program"
+            || a.starts_with("--compress-program=")
+        {
+            return true;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            for ch in a[1..].chars() {
+                if ch == 'o' {
+                    return true;
+                }
+                if matches!(ch, 'k' | 't' | 'T' | 'S') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_fd_unsafe_flag(args: &[String]) -> bool {
+    for arg in args {
+        let a = arg.as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-x"
+            || a == "-X"
+            || a == "--exec"
+            || a.starts_with("--exec=")
+            || a == "--exec-batch"
+            || a.starts_with("--exec-batch=")
+        {
+            return true;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            for ch in a[1..].chars() {
+                if ch == 'x' || ch == 'X' {
+                    return true;
+                }
+                if matches!(ch, 'd' | 't' | 'e' | 'E' | 'c' | 'j' | 'S' | 'o') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_readonly_git_command(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
-        if args[i] == "-c" || args[i].starts_with("-c") {
+        let arg = args[i].as_str();
+        if arg == "--" {
             return false;
         }
-        if matches!(args[i], "-C" | "--git-dir" | "--work-tree") {
+        if arg == "-c"
+            || arg.starts_with("-c")
+            || arg == "--config-env"
+            || arg.starts_with("--config-env=")
+            || arg == "--exec-path"
+            || arg.starts_with("--exec-path=")
+        {
+            return false;
+        }
+        if matches!(
+            arg,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
             i += 2;
         } else {
             i += 1;
         }
     }
-    let Some(&sub) = args.get(i) else {
+    let Some(sub) = args.get(i).map(String::as_str) else {
         return false;
     };
     if !matches!(
@@ -2027,20 +2654,68 @@ fn is_readonly_git_command(args: &[&str]) -> bool {
     ) {
         return false;
     }
-    !args[i + 1..]
-        .iter()
-        .any(|a| *a == "-o" || *a == "--output" || a.starts_with("--output="))
+    for arg in &args[i + 1..] {
+        let a = arg.as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-o" || a == "--output" || a.starts_with("--output=") || a == "--ext-diff" {
+            return false;
+        }
+        if sub == "grep" {
+            if a == "-O"
+                || a.starts_with("-O")
+                || a == "--open-files-in-pager"
+                || a.starts_with("--open-files-in-pager=")
+            {
+                return false;
+            }
+            if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    if ch == 'O' {
+                        return false;
+                    }
+                    if matches!(ch, 'e' | 'f' | 'm' | 'A' | 'B' | 'C') {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
-fn is_readonly_riff_command(args: &[&str]) -> bool {
-    let Some(&sub) = args.first() else {
+fn has_riff_out_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--out" || a.starts_with("--out=") || a == "-o" || a.starts_with("-o"))
+}
+
+fn is_readonly_riff_command(args: &[String]) -> bool {
+    let Some(sub) = args.first().map(String::as_str) else {
         return true;
     };
+    let rest = &args[1..];
     match sub {
-        "doctor" | "web" | "insights" | "version" | "--version" | "-V" | "--help" | "-h" => true,
-        "verify" => !matches!(args.get(1).copied(), Some("init" | "trust")),
-        "contract" => matches!(args.get(1).copied(), Some("check" | "--help" | "-h")),
-        "policy" => matches!(args.get(1).copied(), Some("status" | "--help" | "-h")),
+        "doctor" | "version" | "--version" | "-V" | "--help" | "-h" => true,
+        "policy" => matches!(
+            rest.first().map(String::as_str),
+            Some("status" | "--help" | "-h")
+        ),
+        "verify" => {
+            matches!(
+                rest.first().map(String::as_str),
+                Some("status" | "bundle" | "--help" | "-h")
+            ) && !has_riff_out_flag(rest)
+        }
+        "contract" => matches!(rest.first().map(String::as_str), Some("--help" | "-h")),
+        "insights" => !rest.iter().any(|a| a == "export") && !has_riff_out_flag(rest),
+        "web" => {
+            !matches!(rest.first().map(String::as_str), Some("reset"))
+                && !rest
+                    .iter()
+                    .any(|a| a == "--save" || a.starts_with("--save="))
+                && !has_riff_out_flag(rest)
+        }
         _ => false,
     }
 }
@@ -2374,6 +3049,7 @@ mod tests {
         struct VectorSuite {
             git_guard_cases: Vec<GitGuardVector>,
             read_only_shell_cases: Vec<ReadOnlyVector>,
+            kill_switch_cases: Vec<KillSwitchVector>,
         }
 
         #[derive(serde::Deserialize)]
@@ -2389,6 +3065,13 @@ mod tests {
             label: String,
             cmd: String,
             expect_read_only: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct KillSwitchVector {
+            label: String,
+            cmd: String,
+            expect_allowed: bool,
         }
 
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2408,6 +3091,11 @@ mod tests {
             "expected >=12 read_only_shell_cases, got {}",
             suite.read_only_shell_cases.len()
         );
+        assert!(
+            suite.kill_switch_cases.len() >= 20,
+            "expected >=20 kill_switch_cases, got {}",
+            suite.kill_switch_cases.len()
+        );
 
         for case in &suite.git_guard_cases {
             let reason = inspect_git_command(&case.cmd, case.current_branch.as_deref());
@@ -2424,6 +3112,15 @@ mod tests {
             assert_eq!(
                 actual, case.expect_read_only,
                 "read_only_shell_case `{}` failed for cmd=`{}`",
+                case.label, case.cmd
+            );
+        }
+
+        for case in &suite.kill_switch_cases {
+            let actual = is_kill_switch_safe_read_only_command(&case.cmd);
+            assert_eq!(
+                actual, case.expect_allowed,
+                "kill_switch_case `{}` failed for cmd=`{}`",
                 case.label, case.cmd
             );
         }

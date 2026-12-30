@@ -331,6 +331,313 @@
       "label": "riff_approve_not_readonly",
       "cmd": "riff approve deadbeefcafe",
       "expect_read_only": false
+    },
+    {
+      "label": "find_quoted_exec_not_readonly",
+      "cmd": "find . -maxdepth 0 '-exec' rm -rf build +",
+      "expect_read_only": false
+    },
+    {
+      "label": "find_quoted_delete_not_readonly",
+      "cmd": "find . \"-delete\"",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_diff_quoted_output_not_readonly",
+      "cmd": "git diff \"--output=evil.patch\"",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_grep_open_files_short_not_readonly",
+      "cmd": "git grep -O sh foo",
+      "expect_read_only": false
+    },
+    {
+      "label": "git_grep_open_files_long_not_readonly",
+      "cmd": "git grep --open-files-in-pager=sh foo",
+      "expect_read_only": false
+    },
+    {
+      "label": "rg_pre_not_readonly",
+      "cmd": "rg --pre sh foo",
+      "expect_read_only": false
+    },
+    {
+      "label": "rg_pre_glob_not_readonly",
+      "cmd": "rg --pre-glob '*.txt' foo",
+      "expect_read_only": false
+    },
+    {
+      "label": "sort_attached_output_not_readonly",
+      "cmd": "sort -oout.txt file.txt",
+      "expect_read_only": false
+    },
+    {
+      "label": "env_prefix_git_external_diff_not_readonly",
+      "cmd": "GIT_EXTERNAL_DIFF=touch git diff",
+      "expect_read_only": false
+    },
+    {
+      "label": "riff_verify_run_not_readonly",
+      "cmd": "riff verify run",
+      "expect_read_only": false
+    },
+    {
+      "label": "riff_contract_check_not_readonly",
+      "cmd": "riff contract check",
+      "expect_read_only": false
+    },
+    {
+      "label": "riff_insights_export_out_not_readonly",
+      "cmd": "riff insights export --out /tmp/out.json",
+      "expect_read_only": false
+    }
+  ],
+  "kill_switch_cases": [
+    {
+      "label": "ks_allow_git_status",
+      "cmd": "git status",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_git_diff_dash_c_dir",
+      "cmd": "git -C /tmp/repo diff --stat",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_rg_piped_wc",
+      "cmd": "rg \"foo|bar\" src/ | wc -l",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_find_listing",
+      "cmd": "find src -name '*.rs'",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_sort_readonly",
+      "cmd": "sort -rn file.txt",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_doctor",
+      "cmd": "riff doctor",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_version",
+      "cmd": "riff version",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_version_flag",
+      "cmd": "riff --version",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_policy_status",
+      "cmd": "riff policy status",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_verify_status",
+      "cmd": "riff verify status",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_verify_bundle",
+      "cmd": "riff verify bundle --json",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_insights_readonly",
+      "cmd": "riff insights --days 7",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_allow_riff_web_search",
+      "cmd": "riff web search -- rust",
+      "expect_allowed": true
+    },
+    {
+      "label": "ks_block_find_quoted_exec",
+      "cmd": "find . -maxdepth 0 '-exec' rm -rf build +",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_find_quoted_delete",
+      "cmd": "find . \"-delete\"",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_find_escaped_delete",
+      "cmd": "find . -del\\ete",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_find_ansi_c_hex_delete",
+      "cmd": "find . $'\\x2ddelete'",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_diff_quoted_output",
+      "cmd": "git diff \"--output=evil.patch\"",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_quoted_config_override",
+      "cmd": "git \"-c\" core.pager=sh diff",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_config_env",
+      "cmd": "git --config-env=diff.external=EVIL diff",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_exec_path",
+      "cmd": "git --exec-path=/tmp/evil status",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_env_git_external_diff",
+      "cmd": "GIT_EXTERNAL_DIFF=touch git diff",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_env_ld_preload",
+      "cmd": "LD_PRELOAD=/tmp/evil.so ls",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_env_generic_prefix",
+      "cmd": "FOO=1 git status",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_grep_short_o_pager",
+      "cmd": "git grep -O sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_grep_attached_o_pager",
+      "cmd": "git grep -Osh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_grep_combined_short_o_pager",
+      "cmd": "git grep -nO sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_git_grep_open_files_in_pager",
+      "cmd": "git grep --open-files-in-pager=sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_rg_pre",
+      "cmd": "rg --pre sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_rg_pre_equals",
+      "cmd": "rg --pre=sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_rg_quoted_pre",
+      "cmd": "rg \"--pre\" sh foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_rg_pre_glob",
+      "cmd": "rg --pre-glob '*.txt' foo",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_sort_attached_o",
+      "cmd": "sort -oout.txt file.txt",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_sort_quoted_attached_o",
+      "cmd": "sort '-oout.txt' file.txt",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_sort_combined_uo",
+      "cmd": "sort -uo out.txt file.txt",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_sort_compress_program",
+      "cmd": "sort --compress-program=sh file.txt",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_verify_bare_run",
+      "cmd": "riff verify",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_verify_run",
+      "cmd": "riff verify run",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_verify_review",
+      "cmd": "riff verify review",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_verify_install_git_hook",
+      "cmd": "riff verify install-git-hook",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_contract_check",
+      "cmd": "riff contract check",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_insights_export_out",
+      "cmd": "riff insights export --out /tmp/out.json",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_insights_export",
+      "cmd": "riff insights export",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_web_save",
+      "cmd": "riff web fetch https://example.com --save out.html",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_web_short_o",
+      "cmd": "riff web fetch https://example.com -o out.html",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_web_out",
+      "cmd": "riff web fetch https://example.com --out out.html",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_web_reset",
+      "cmd": "riff web reset",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_riff_policy_check_consume",
+      "cmd": "riff policy check --command 'rm -rf /' --consume",
+      "expect_allowed": false
+    },
+    {
+      "label": "ks_block_bat_pager",
+      "cmd": "bat --pager=sh README.md",
+      "expect_allowed": false
     }
   ]
 }

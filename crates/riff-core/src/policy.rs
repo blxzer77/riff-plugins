@@ -22,7 +22,10 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::git_guard::is_read_only_shell_command;
+use crate::git_guard::{
+    canonicalize_shell_command, extract_shell_command_surfaces,
+    is_kill_switch_safe_read_only_command, shell_quote_posix,
+};
 use crate::home::riff_home;
 use crate::state::{Locked, peek_json, state_dir, unix_now};
 use crate::telemetry::workspace_id;
@@ -191,10 +194,12 @@ struct CompiledRule {
 }
 
 impl CompiledRule {
-    fn matches(&self, raw_cmd: &str, normalized_cmd: &str) -> bool {
-        self.patterns
-            .iter()
-            .any(|re| re.is_match(raw_cmd) || re.is_match(normalized_cmd))
+    fn matches(&self, raw_cmd: &str, normalized_cmd: &str, surfaces: &[String]) -> bool {
+        self.patterns.iter().any(|re| {
+            re.is_match(raw_cmd)
+                || re.is_match(normalized_cmd)
+                || surfaces.iter().any(|surface| re.is_match(surface))
+        })
     }
 }
 
@@ -297,8 +302,15 @@ impl AutonomyGovernor {
                 };
             }
         };
-        let workspace_hash = workspace_hash_for_cwd(cwd);
-        governor.evaluate(&workspace_hash, cmd, consume, now_unix)
+        let workspace_root = resolve_workspace_root(cwd);
+        let workspace_hash = workspace_id(&workspace_root);
+        governor.evaluate_with_workspace_root(
+            &workspace_hash,
+            Some(&workspace_root),
+            cmd,
+            consume,
+            now_unix,
+        )
     }
 
     /// Evaluates `cmd` against this loaded policy and the host approval ledger.
@@ -309,18 +321,38 @@ impl AutonomyGovernor {
         consume: bool,
         now_unix: u64,
     ) -> PolicyDecision {
+        self.evaluate_with_workspace_root(workspace_hash, None, cmd, consume, now_unix)
+    }
+
+    /// Evaluates `cmd` against this loaded policy and the host approval ledger,
+    /// including `workspace_root` in emitted Escalation Packets when known.
+    pub fn evaluate_with_workspace_root(
+        &self,
+        workspace_hash: &str,
+        workspace_root: Option<&Path>,
+        cmd: &str,
+        consume: bool,
+        now_unix: u64,
+    ) -> PolicyDecision {
         let normalized_cmd = normalize_shell_command(cmd);
 
-        // 1. Emergency kill switch: blocks every non-read-only command immediately.
-        if self.config.kill_switch && !is_read_only_shell_command(cmd) {
+        // 1. Emergency kill switch: blocks every non-read-only command immediately
+        //    under the strict tokenized kill-switch read-only security boundary.
+        if self.config.kill_switch && !is_kill_switch_safe_read_only_command(cmd) {
             return PolicyDecision::KillSwitchBlocked {
                 reason: "Riff autonomy governor: kill switch is active in `$RIFF_HOME/policy.toml`; all non-read-only shell commands are blocked. Set `kill_switch = false` in `$RIFF_HOME/policy.toml` to resume mutating operations.".into(),
             };
         }
 
+        let surfaces = if self.compiled_rules.is_empty() {
+            Vec::new()
+        } else {
+            extract_shell_command_surfaces(cmd)
+        };
+
         // 2. Permanent `deny` rules take precedence over `require_approval`.
         for rule in &self.compiled_rules {
-            if rule.action == PolicyAction::Deny && rule.matches(cmd, &normalized_cmd) {
+            if rule.action == PolicyAction::Deny && rule.matches(cmd, &normalized_cmd, &surfaces) {
                 return PolicyDecision::Denied {
                     rule_id: rule.id.clone(),
                     reason: format!(
@@ -334,7 +366,9 @@ impl AutonomyGovernor {
         // 3. `require_approval` rules require an unexpired single-use digest-bound approval.
         let mut matched_approval_rules: Vec<&str> = Vec::new();
         for rule in &self.compiled_rules {
-            if rule.action == PolicyAction::RequireApproval && rule.matches(cmd, &normalized_cmd) {
+            if rule.action == PolicyAction::RequireApproval
+                && rule.matches(cmd, &normalized_cmd, &surfaces)
+            {
                 matched_approval_rules.push(&rule.id);
             }
         }
@@ -356,7 +390,12 @@ impl AutonomyGovernor {
                 }
                 Ok(None) => {
                     let rules_label = matched_approval_rules.join(", ");
-                    let reason = format_escalation_packet(&rules_label, &normalized_cmd, &digest);
+                    let reason = format_escalation_packet(
+                        &rules_label,
+                        &normalized_cmd,
+                        &digest,
+                        workspace_root,
+                    );
                     return PolicyDecision::RequiresApproval {
                         rule_id: first_rule_id.to_string(),
                         digest,
@@ -384,9 +423,11 @@ pub fn workspace_hash_for_cwd(cwd: &Path) -> String {
     workspace_id(&root)
 }
 
-/// Normalizes a shell command by trimming and collapsing whitespace runs to a single ASCII space.
+/// Normalizes and canonicalizes a shell command by folding line continuations
+/// and canonicalizing cosmetic quoting/escaping on simple commands without
+/// collapsing redirections, command chaining, or argument boundaries.
 pub fn normalize_shell_command(cmd: &str) -> String {
-    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+    canonicalize_shell_command(cmd)
 }
 
 /// Computes the deterministic 12-hex-char approval digest bound to `(workspace_hash, normalized_cmd)`.
@@ -408,7 +449,12 @@ pub fn normalize_approval_digest(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-fn format_escalation_packet(rule_id: &str, normalized_cmd: &str, digest: &str) -> String {
+fn format_escalation_packet(
+    rule_id: &str,
+    normalized_cmd: &str,
+    digest: &str,
+    workspace_root: Option<&Path>,
+) -> String {
     const MAX_CMD_DISPLAY: usize = 200;
     let display_cmd = if normalized_cmd.chars().count() > MAX_CMD_DISPLAY {
         let truncated: String = normalized_cmd.chars().take(MAX_CMD_DISPLAY).collect();
@@ -416,8 +462,15 @@ fn format_escalation_packet(rule_id: &str, normalized_cmd: &str, digest: &str) -
     } else {
         normalized_cmd.to_string()
     };
+    let approve_cmd = match workspace_root {
+        Some(root) => {
+            let quoted_root = shell_quote_posix(&root.to_string_lossy());
+            format!("riff approve {digest} --cwd {quoted_root}")
+        }
+        None => format!("riff approve {digest}"),
+    };
     format!(
-        "ESCALATION PACKET (riff autonomy governor — approval required)\n  rule: {rule_id}\n  command: {display_cmd}\n  digest: {digest}\n  approve: riff approve {digest}\n  note: Run `riff approve {digest}` from a human shell outside any agent session to grant a single-use approval, then retry."
+        "ESCALATION PACKET (riff autonomy governor — approval required)\n  rule: {rule_id}\n  command: {display_cmd}\n  digest: {digest}\n  approve: {approve_cmd}\n  note: Run `{approve_cmd}` from a human shell outside any agent session to grant a single-use approval, then retry."
     )
 }
 
@@ -1457,6 +1510,205 @@ patterns = [
         assert!(
             matches!(dec, PolicyDecision::InvalidPolicy { .. }),
             "malformed host policy must fail closed: {dec:?}"
+        );
+    }
+
+    #[test]
+    fn shell_aware_rule_matching_blocks_quoting_escaping_continuations_and_wrappers() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-shell-aware");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-shell-aware-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = false
+
+[[rules]]
+id = "no-prod-delete"
+action = "deny"
+patterns = ['kubectl\s+delete\s+namespace\s+prod']
+
+[[rules]]
+id = "approve-terraform"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        // All 6 Carbon #1 bypass forms (+ eval / bash -lc / wrapper forms) MUST be blocked!
+        let approval_bypasses = [
+            "terraform \\\n  apply",
+            "terraform \\\n  apply -auto-approve",
+            "\"terraform\" apply",
+            "terraform 'apply'",
+            r"ter\raform apply",
+            "sh -c 'ter'\"raform apply\"",
+            "bash -lc 'ter\\raform \\\n  apply -auto-approve'",
+            "eval 'ter'\"raform\" apply",
+            "env -S 'terraform apply'",
+            "FOO=1 \"terraform\" 'apply'",
+        ];
+        for cmd in approval_bypasses {
+            let dec = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, 1_750_000_000);
+            assert!(
+                matches!(
+                    dec,
+                    PolicyDecision::RequiresApproval { ref rule_id, .. }
+                        if rule_id == "approve-terraform"
+                ),
+                "bypass `{cmd}` must be blocked by require_approval rule: {dec:?}"
+            );
+        }
+
+        let deny_bypasses = [
+            "\"kubectl\" \"delete\" namespace prod",
+            "kubectl \\\n  delete namespace prod",
+            r"kube\ctl delete 'namespace' prod",
+            "sh -c '\"kubectl\" delete namespace prod'",
+            "eval 'kubectl delete namespace prod'",
+        ];
+        for cmd in deny_bypasses {
+            let dec = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, 1_750_000_000);
+            assert!(
+                matches!(
+                    dec,
+                    PolicyDecision::Denied { ref rule_id, .. } if rule_id == "no-prod-delete"
+                ),
+                "bypass `{cmd}` must be permanently denied: {dec:?}"
+            );
+        }
+
+        // Digest canonicalization: cosmetic quoting, escaping, and line continuations map to the
+        // exact same approval digest, while redirections, chaining, and different arg boundaries do NOT.
+        let ws_hash = workspace_hash_for_cwd(&ws);
+        let canonical = command_approval_digest(&ws_hash, "terraform apply -auto-approve");
+        for equivalent in [
+            "terraform   apply   -auto-approve",
+            "terraform \\\n  apply -auto-approve",
+            "\"terraform\" apply -auto-approve",
+            "terraform 'apply' -auto-approve",
+            r"ter\raform apply -auto-approve",
+        ] {
+            assert_eq!(
+                command_approval_digest(&ws_hash, equivalent),
+                canonical,
+                "equivalent form `{equivalent}` should canonicalize to the same digest"
+            );
+        }
+        for distinct in [
+            "terraform apply -auto-approve > /tmp/leak.txt",
+            "terraform apply -auto-approve && rm -rf build",
+            "terraform apply -var 'a b'",
+            "terraform apply -var a b",
+            "sh -c 'ter'\"raform apply\"",
+        ] {
+            assert_ne!(
+                command_approval_digest(&ws_hash, distinct),
+                canonical,
+                "distinct command `{distinct}` must not collide with canonical digest"
+            );
+        }
+        assert_eq!(
+            command_approval_digest(&ws_hash, "sh -c 'ter'\"raform apply\""),
+            command_approval_digest(&ws_hash, "sh -c 'terraform apply'"),
+        );
+    }
+
+    #[test]
+    fn kill_switch_enforces_all_shared_kill_switch_vectors() {
+        #[derive(serde::Deserialize)]
+        struct VectorSuite {
+            kill_switch_cases: Vec<KillSwitchVector>,
+        }
+        #[derive(serde::Deserialize)]
+        struct KillSwitchVector {
+            label: String,
+            cmd: String,
+            expect_allowed: bool,
+        }
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-kill-switch-vectors");
+        let ws = scratch_dir("policy-kill-switch-vectors-ws");
+        std::fs::write(policy_path(), "kill_switch = true\n").unwrap();
+
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/shell_guard_vectors.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", fixture_path.display()));
+        let suite: VectorSuite = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", fixture_path.display()));
+        assert!(suite.kill_switch_cases.len() >= 20);
+
+        for case in &suite.kill_switch_cases {
+            let dec = AutonomyGovernor::evaluate_for_cwd(&ws, &case.cmd, true);
+            if case.expect_allowed {
+                assert_eq!(
+                    dec,
+                    PolicyDecision::Allow,
+                    "kill_switch vector `{}` should allow `{}`",
+                    case.label,
+                    case.cmd
+                );
+            } else {
+                assert!(
+                    matches!(dec, PolicyDecision::KillSwitchBlocked { .. }),
+                    "kill_switch vector `{}` must block `{}`: got {dec:?}",
+                    case.label,
+                    case.cmd
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escalation_packet_includes_shell_quoted_resolved_workspace_root_cwd() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-packet-cwd");
+        let base = scratch_dir("policy-packet-base");
+        let ws = base.join("ws with spaces & o'reilly");
+        let nested = ws.join("nested/subdir");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(
+            policy_path(),
+            r#"
+[[rules]]
+id = "approve-deploy"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        let resolved_ws = resolve_workspace_root(&nested);
+        let dec = AutonomyGovernor::evaluate_for_cwd_at(
+            &nested,
+            "terraform apply -auto-approve",
+            true,
+            1_750_000_000,
+        );
+        let (digest, packet) = match dec {
+            PolicyDecision::RequiresApproval { digest, reason, .. } => (digest, reason),
+            other => panic!("expected RequiresApproval, got {other:?}"),
+        };
+        let expected_quoted = shell_quote_posix(&resolved_ws.to_string_lossy());
+        let expected_cmd = format!("riff approve {digest} --cwd {expected_quoted}");
+        assert!(
+            packet.contains(&format!("  approve: {expected_cmd}\n")),
+            "packet must include shell-quoted resolved workspace root:\n{packet}"
+        );
+        assert!(
+            packet.contains(&format!("Run `{expected_cmd}`")),
+            "packet note must repeat exact --cwd command:\n{packet}"
         );
     }
 }
