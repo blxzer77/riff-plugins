@@ -91,14 +91,11 @@ pub fn resolve_workspace_root(start: &Path) -> PathBuf {
     canonical_start
 }
 
-/// Resolves the `.git` metadata directory for a Git repository or linked worktree
-/// containing `start`, returning `None` for non-git workspaces (including nested
-/// gitignored directories such as `target/` or `.workspace/`).
-pub fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
+fn resolve_git_worktree_and_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = resolve_workspace_root(start);
     let direct_dot_git = root.join(".git");
     if direct_dot_git.exists() {
-        return parse_dot_git_entry(&root, &direct_dot_git);
+        return parse_dot_git_entry(&root, &direct_dot_git).map(|gd| (root, gd));
     }
 
     // For a nested monorepo subproject owning `.riff/` without its own `.git`,
@@ -113,11 +110,38 @@ pub fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
             {
                 return None;
             }
-            return parse_dot_git_entry(dir, &dot_git);
+            let wt_root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            return parse_dot_git_entry(dir, &dot_git).map(|gd| (wt_root, gd));
         }
         cursor = dir.parent();
     }
     None
+}
+
+/// Resolves the `.git` metadata directory for a Git repository or linked worktree
+/// containing `start`, returning `None` for non-git workspaces (including nested
+/// gitignored directories such as `target/` or `.workspace/`).
+pub fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
+    resolve_git_worktree_and_dir(start).map(|(_, gd)| gd)
+}
+
+/// Resolves the normalized relative path of `workspace_root` from its enclosing
+/// Git worktree root (`""` when the workspace IS the worktree root, `"sub/pkg"`
+/// for an independent nested `.riff/` subproject). Returns `None` outside Git.
+pub fn resolve_git_worktree_rel_path(workspace_root: &Path) -> Option<String> {
+    let root = resolve_workspace_root(workspace_root);
+    let (wt_root, _) = resolve_git_worktree_and_dir(&root)?;
+    let rel = root.strip_prefix(&wt_root).ok()?;
+    let normalized = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if normalized == "." {
+        Some(String::new())
+    } else {
+        Some(normalized)
+    }
 }
 
 fn parse_dot_git_entry(repo_dir: &Path, dot_git: &Path) -> Option<PathBuf> {
@@ -850,28 +874,39 @@ pub fn scan_diff_for_test_weakening_with_retired(
 
     let mut findings = Vec::new();
     let mut current_file: Option<String> = None;
+    let mut current_file_deleted = false;
     let mut pending_old_file: Option<String> = None;
     let mut per_file_counts: std::collections::BTreeMap<String, (usize, usize)> =
         std::collections::BTreeMap::new();
 
     for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            current_file_deleted = false;
+            pending_old_file = None;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("--- a/") {
             current_file = None;
+            current_file_deleted = false;
             pending_old_file = Some(rest.trim().to_string());
             continue;
         }
         if line.starts_with("--- ") {
             current_file = None;
+            current_file_deleted = false;
             pending_old_file = None;
             continue;
         }
         if let Some(rest) = line.strip_prefix("+++ b/") {
             current_file = Some(rest.trim().to_string());
+            current_file_deleted = false;
             pending_old_file = None;
             continue;
         }
         if line.trim() == "+++ /dev/null" {
             current_file = pending_old_file.take();
+            current_file_deleted = current_file.is_some();
             continue;
         }
         if line.starts_with("+++ ") || line.starts_with("@@") {
@@ -883,7 +918,8 @@ pub fn scan_diff_for_test_weakening_with_retired(
         if !is_test_path(file) {
             continue;
         }
-        let is_retired = retired_globs.iter().any(|pat| glob_matches(pat, file));
+        let is_retired_deletion =
+            current_file_deleted && retired_globs.iter().any(|pat| glob_matches(pat, file));
         if let Some(added) = line.strip_prefix('+') {
             let trimmed = added.trim();
             if skip_re.is_match(trimmed) {
@@ -893,7 +929,7 @@ pub fn scan_diff_for_test_weakening_with_retired(
                     detail: format!("added skip/ignore marker: `{trimmed}`"),
                 });
             }
-            if !is_retired
+            if !is_retired_deletion
                 && !trimmed.starts_with("//")
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
@@ -902,7 +938,7 @@ pub fn scan_diff_for_test_weakening_with_retired(
             }
         } else if let Some(removed) = line.strip_prefix('-') {
             let trimmed = removed.trim();
-            if !is_retired
+            if !is_retired_deletion
                 && !trimmed.starts_with("//")
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
@@ -2221,6 +2257,83 @@ mod tests {
         let skip_findings = scan_diff_for_test_weakening_with_retired(skip_on_retired, &retired);
         assert_eq!(skip_findings.len(), 1, "{skip_findings:?}");
         assert_eq!(skip_findings[0].kind, "added_test_skip");
+
+        // Still-existing file matching `retired_globs` (`+++ b/...`, NOT `+++ /dev/null`)
+        // MUST remain flagged when its assertions are removed!
+        let weakened_existing_retired = "\
+--- a/tests/legacy/test_old.py
++++ b/tests/legacy/test_old.py
+@@ -1,3 +1,2 @@
+ def test_old():
+-    assert old_api() == 1
+-    assert old_api() == 2
++    pass
+";
+        let existing_findings =
+            scan_diff_for_test_weakening_with_retired(weakened_existing_retired, &retired);
+        assert_eq!(existing_findings.len(), 1, "{existing_findings:?}");
+        assert_eq!(existing_findings[0].file, "tests/legacy/test_old.py");
+        assert_eq!(existing_findings[0].kind, "assertion_reduction");
+    }
+
+    #[test]
+    fn resolve_git_worktree_rel_path_distinguishes_root_and_nested_subprojects() {
+        use crate::test_env::scratch_dir;
+
+        let primary = scratch_dir("wt-relpath-primary");
+        let sub = primary.join("services/payments");
+        let wt_parent = scratch_dir("wt-relpath-parent");
+        let secondary = wt_parent.join("feat-sub");
+        let nongit = scratch_dir("wt-relpath-nongit");
+        std::fs::create_dir_all(nongit.join(".riff")).unwrap();
+
+        init_git_repo(&primary);
+        std::fs::create_dir_all(primary.join(".riff")).unwrap();
+        std::fs::create_dir_all(sub.join(".riff")).unwrap();
+        std::fs::write(primary.join(".riff/verify.toml"), "version = 1\n").unwrap();
+        std::fs::write(sub.join(".riff/verify.toml"), "version = 1\n").unwrap();
+        std::fs::write(primary.join("README.md"), "root\n").unwrap();
+        std::fs::write(sub.join("README.md"), "sub\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&primary)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&primary)
+            .status()
+            .unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/relpath",
+                    &secondary.to_string_lossy(),
+                ])
+                .current_dir(&primary)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        assert_eq!(resolve_git_worktree_rel_path(&primary).as_deref(), Some(""));
+        assert_eq!(
+            resolve_git_worktree_rel_path(&secondary).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            resolve_git_worktree_rel_path(&sub).as_deref(),
+            Some("services/payments")
+        );
+        assert_eq!(
+            resolve_git_worktree_rel_path(&secondary.join("services/payments")).as_deref(),
+            Some("services/payments")
+        );
+        assert_eq!(resolve_git_worktree_rel_path(&nongit), None);
     }
 
     #[test]

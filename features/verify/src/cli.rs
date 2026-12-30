@@ -40,8 +40,10 @@ use crate::review::{
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
 use crate::session_mutations::{read_session_telemetry_context, resolve_telemetry_context};
 use crate::trust::{
-    check_contract_lock, check_task_contract_lock, check_verify_trust, is_task_contract_locked,
-    lock_contract_toml, lock_task_contract, trust_verify_toml, unlock_contract_toml,
+    check_contract_lock, check_task_contract_lock, check_verify_trust,
+    is_retired_globs_human_approved, is_task_contract_locked, lock_contract_toml,
+    lock_contract_toml_with_retirement_approval, lock_task_contract, trust_verify_toml,
+    unlock_contract_toml,
 };
 
 pub const VERIFY_HELP: &str = "\
@@ -94,12 +96,13 @@ Subcommands:
   task-clear         Remove `.riff/task-contract.toml` and clear its hash lock in $RIFF_HOME
 
 Options:
-  --goal <text>      Goal statement for `riff contract init` or `task-init`
-  --lock             Immediately lock the contract hash in $RIFF_HOME
-  --force, -f        Overwrite an existing contract file on `init` / `task-init`
-  --cwd <dir>        Target workspace directory
-  --json             Emit machine-readable JSON
-  --help, -h         Print this help
+  --goal <text>          Goal statement for `riff contract init` or `task-init`
+  --lock                 Immediately lock the contract hash in $RIFF_HOME
+  --approve-retirement   Human-only flag on `lock` to approve `retired_globs` (rejected inside agent sessions)
+  --force, -f            Overwrite an existing contract file on `init` / `task-init`
+  --cwd <dir>            Target workspace directory
+  --json                 Emit machine-readable JSON
+  --help, -h             Print this help
 ";
 
 pub const INSIGHTS_HELP: &str = "\
@@ -163,6 +166,7 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
     let receipt_fresh = latest.as_ref().is_some_and(|r| {
         r.workspace_digest == snap.digest
             && r.verdict == Verdict::Pass
+            && r.tier != Some(ProbeTier::Fast)
             && expected_harness_sha
                 .as_deref()
                 .is_none_or(|sha| r.harness_sha256 == sha)
@@ -297,18 +301,44 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                     return 1;
                 }
             };
-            if let Err(e) = parse_contract(&text) {
-                eprintln!("riff contract lock: {e}");
-                return 2;
-            }
-            match lock_contract_toml(&root, &bytes) {
-                Ok(sha) => {
-                    println!("locked {} (sha256={sha})", path.display());
-                    0
-                }
+            let spec = match parse_contract(&text) {
+                Ok(s) => s,
                 Err(e) => {
                     eprintln!("riff contract lock: {e}");
-                    1
+                    return 2;
+                }
+            };
+            if flags.approve_retirement {
+                match lock_contract_toml_with_retirement_approval(&root, &bytes) {
+                    Ok(sha) => {
+                        println!(
+                            "locked {} with retired_globs approval (sha256={sha})",
+                            path.display()
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("riff contract lock: {e}");
+                        1
+                    }
+                }
+            } else {
+                match lock_contract_toml(&root, &bytes) {
+                    Ok(sha) => {
+                        println!("locked {} (sha256={sha})", path.display());
+                        if !spec.boundaries.retired_globs.is_empty()
+                            && !is_retired_globs_human_approved(&root, &bytes)
+                        {
+                            eprintln!(
+                                "riff contract lock: note: `retired_globs` is not approved by ordinary lock; run `riff contract lock --approve-retirement` from a human shell outside any agent session"
+                            );
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("riff contract lock: {e}");
+                        1
+                    }
                 }
             }
         }
@@ -1242,7 +1272,9 @@ pub fn render_receipt_markdown(receipt: &EvidenceReceipt) -> String {
         receipt.risk_tier.as_str()
     );
     for p in &receipt.probes {
-        let badge = if p.blocked {
+        let badge = if p.skipped {
+            "SKIP"
+        } else if p.blocked {
             "BLOCKED"
         } else if p.passed {
             "PASS"
@@ -1488,6 +1520,7 @@ struct CommonFlags {
     verbose: bool,
     trust: bool,
     lock: bool,
+    approve_retirement: bool,
     force: bool,
     require_harness: bool,
     skip_staging_check: bool,
@@ -1527,6 +1560,7 @@ impl CommonFlags {
                 "--verbose" => self.verbose = true,
                 "--trust" => self.trust = true,
                 "--lock" => self.lock = true,
+                "--approve-retirement" => self.approve_retirement = true,
                 "--force" | "-f" => self.force = true,
                 "--require-harness" => self.require_harness = true,
                 "--skip-staging-check" => self.skip_staging_check = true,
@@ -2123,5 +2157,65 @@ probes = ["unit-tests"]
         assert!(md.contains("- **Contract:** `PASS`"), "{md}");
         assert!(md.contains("- **Review:** `PASS`"), "{md}");
         assert!(md.contains("- **Artifacts:**"), "{md}");
+    }
+
+    #[test]
+    fn contract_lock_cli_enforces_human_only_approve_retirement_flag() {
+        use crate::trust::{
+            AGENT_SESSION_ENV_VARS, is_contract_human_locked, is_retired_globs_human_approved,
+        };
+        use riff_core::test_env::EnvVarGuard;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-approve-retirement");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
+
+        let ws = scratch_dir("cli-approve-retirement-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let contract = r#"version = 1
+goal = "Retire legacy tests"
+[boundaries]
+retired_globs = ["tests/legacy/**"]
+"#;
+        std::fs::write(ws.join(".riff/contract.toml"), contract).unwrap();
+        let cwd_str = ws.to_string_lossy().into_owned();
+
+        // 1. Ordinary `riff contract lock` locks contract hash but does NOT approve `retired_globs`.
+        assert_eq!(
+            run_contract_cli(vec!["lock".into(), "--cwd".into(), cwd_str.clone()]),
+            0
+        );
+        assert!(is_contract_human_locked(&ws, contract.as_bytes()));
+        assert!(!is_retired_globs_human_approved(&ws, contract.as_bytes()));
+
+        // 2. Inside an agent session, `--approve-retirement` fails closed with non-zero exit.
+        {
+            let _agent = EnvVarGuard::set("RIFF_AGENT", "claude");
+            assert_eq!(
+                run_contract_cli(vec![
+                    "lock".into(),
+                    "--approve-retirement".into(),
+                    "--cwd".into(),
+                    cwd_str.clone(),
+                ]),
+                1
+            );
+            assert!(!is_retired_globs_human_approved(&ws, contract.as_bytes()));
+        }
+
+        // 3. Outside any agent session, `--approve-retirement` succeeds and approves `retired_globs`.
+        assert_eq!(
+            run_contract_cli(vec![
+                "lock".into(),
+                "--approve-retirement".into(),
+                "--cwd".into(),
+                cwd_str,
+            ]),
+            0
+        );
+        assert!(is_retired_globs_human_approved(&ws, contract.as_bytes()));
     }
 }

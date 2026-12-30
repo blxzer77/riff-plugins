@@ -746,9 +746,11 @@ pub fn record_post_tool_use_with_context(
 ///
 /// When `session_override` is `None`, the resolved session fell back to a `cwd-...`
 /// slot, and the direct lookup has no `host`, falls back **only for telemetry
-/// attribution** (never for [`query_session_mutated`] gate safety) to the most
-/// recently updated fresh (<= 5 min) session activity file for the same
-/// `workspace_hash`, provided all fresh candidates agree on `(host, model)`.
+/// attribution** (never for [`query_session_mutated`] gate safety) to the unique
+/// fresh (<= 5 min) active (unsettled) named-session activity file in the same
+/// `workspace_hash`. Mirrors [`resolve_writable_activity_path_at`]: when zero or
+/// `>= 2` fresh active sessions exist in the workspace (ambiguous), returns `None`
+/// so no `turn_id` or skill attribution is guessed across concurrent sessions.
 pub fn read_session_telemetry_context(
     cwd: &Path,
     session_override: Option<&str>,
@@ -779,9 +781,16 @@ fn read_session_telemetry_context_at(
 
     if clean_opt(session_override).is_none()
         && sid.as_str().starts_with("cwd-")
-        && let Some(fallback) = find_recent_workspace_telemetry_context(&workspace_root, now_unix)
+        && let Some(path) = find_unique_active_named_session_path_at(&workspace_root, now_unix)
+        && let Some(act) = read_activity_file(&path)
+        && clean_opt(act.host.as_deref()).is_some()
     {
-        return Some(fallback);
+        return Some(SessionTelemetryContext {
+            host: clean_opt(act.host.as_deref()),
+            model: clean_opt(act.model.as_deref()),
+            turn_id: act.turn_key,
+            skills: act.skills_loaded,
+        });
     }
 
     direct.map(|act| SessionTelemetryContext {
@@ -792,53 +801,40 @@ fn read_session_telemetry_context_at(
     })
 }
 
-fn find_recent_workspace_telemetry_context(
+/// Returns the unique fresh (`<= 5 min`), unsettled named-session activity path
+/// for `workspace_root`, or `None` when zero or `>= 2` fresh active sessions
+/// exist in the same workspace (preventing cross-session misattribution).
+fn find_unique_active_named_session_path_at(
     workspace_root: &Path,
     now_unix: u64,
-) -> Option<SessionTelemetryContext> {
+) -> Option<PathBuf> {
     let entries = std::fs::read_dir(session_activity_dir()).ok()?;
     let suffix = format!("-{}.json", workspace_id(workspace_root));
     let cutoff = now_unix.saturating_sub(TELEMETRY_FALLBACK_MAX_AGE_SECS);
-
-    let mut best: Option<(u64, String, SessionActivity)> = None;
-    let mut seen_identities: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut candidate: Option<PathBuf> = None;
 
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !name_str.ends_with(&suffix) {
+        if !name_str.ends_with(&suffix) || name_str.starts_with("cwd-") {
             continue;
         }
-        let Some(act) = read_activity_file(&entry.path()) else {
+        let path = entry.path();
+        let Some(act) = read_activity_file(&path) else {
             continue;
         };
-        if act.updated_at < cutoff {
+        if act.updated_at < cutoff || act.turn_summary_emitted {
             continue;
         }
-        let Some(host) = clean_opt(act.host.as_deref()) else {
-            continue;
-        };
-        let model = clean_opt(act.model.as_deref());
-        seen_identities.insert((host, model));
-        if seen_identities.len() > 1 {
+        if candidate.is_some() {
             return None;
         }
-        let replace = best.as_ref().is_none_or(|(best_ts, best_name, _)| {
-            (act.updated_at, name_str) > (*best_ts, best_name.as_str())
-        });
-        if replace {
-            best = Some((act.updated_at, name_str.to_string(), act));
-        }
+        candidate = Some(path);
     }
 
-    best.map(|(_, _, act)| SessionTelemetryContext {
-        host: clean_opt(act.host.as_deref()),
-        model: clean_opt(act.model.as_deref()),
-        turn_id: act.turn_key,
-        skills: act.skills_loaded,
-    })
+    candidate
 }
 
 fn has_unverified_mutations(act: &SessionActivity) -> bool {
@@ -941,33 +937,7 @@ fn resolve_writable_activity_path_at(
         return None;
     }
 
-    let entries = std::fs::read_dir(session_activity_dir()).ok()?;
-    let suffix = format!("-{}.json", workspace_id(workspace_root));
-    let cutoff = now_unix.saturating_sub(TELEMETRY_FALLBACK_MAX_AGE_SECS);
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if !name_str.ends_with(&suffix) || name_str.starts_with("cwd-") {
-            continue;
-        }
-        let path = entry.path();
-        let Some(act) = read_activity_file(&path) else {
-            continue;
-        };
-        if act.updated_at < cutoff || act.turn_summary_emitted {
-            continue;
-        }
-        candidates.push(path);
-        if candidates.len() > 1 {
-            return None;
-        }
-    }
-
-    candidates.into_iter().next()
+    find_unique_active_named_session_path_at(workspace_root, now_unix)
 }
 
 /// Updates an existing `SessionActivity` after a `riff verify run` completes.
@@ -2032,7 +2002,8 @@ mod tests {
             .is_none()
         );
 
-        // A second fresh session with the SAME (host, model) remains unambiguous.
+        // A second concurrent active session in the SAME workspace — even with the SAME
+        // `(host, model)` — makes fallback ambiguous -> returns None (no turn_id or skill bleed)!
         let ag2_act = record_turn_baseline_with_context(
             &ws,
             Some("ag-conv-2"),
@@ -2043,13 +2014,44 @@ mod tests {
             },
         )
         .unwrap();
-        let fb_same = read_session_telemetry_context_at(&ws, None, ag2_act.updated_at)
-            .expect("same (host, model) across fresh sessions stays unambiguous");
-        assert_eq!(fb_same.host.as_deref(), Some("antigravity"));
-        assert_eq!(fb_same.model.as_deref(), Some("gemini-4-neon-medium"));
+        record_post_tool_use_with_context(
+            &ws,
+            Some("ag-conv-2"),
+            TurnContext {
+                host: Some("antigravity"),
+                model: Some("gemini-4-neon-medium"),
+                turn_key: Some("t-ag-2"),
+            },
+            "Read",
+            Some("skills/debugging-failures/SKILL.md"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            read_session_telemetry_context_at(&ws, None, ag2_act.updated_at).is_none(),
+            "two concurrent active sessions in the same workspace (even same host/model) must return None"
+        );
 
-        // A second concurrent session with a DIFFERENT (host, model) in the same workspace
-        // within 5 minutes makes attribution ambiguous -> fallback returns None.
+        // Once the first session settles (`turn_summary_emitted = true`), the second
+        // active session becomes unique again and returns its own turn_id and skills cleanly.
+        assert!(emit_turn_summary_once(
+            &ws,
+            Some("ag-conv-1"),
+            Some("antigravity"),
+            Some("gemini-4-neon-medium"),
+            "PASS",
+        ));
+        let fb_unique =
+            read_session_telemetry_context_at(&ws, None, ag2_act.updated_at.max(unix_now()))
+                .expect("unique remaining active session should resolve");
+        assert_eq!(fb_unique.host.as_deref(), Some("antigravity"));
+        assert_eq!(fb_unique.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(fb_unique.turn_id.as_deref(), Some("t-ag-2"));
+        assert_eq!(fb_unique.skills, vec!["debugging-failures"]);
+
+        // A second concurrent active session with a DIFFERENT (host, model) in the same workspace
+        // within 5 minutes also makes attribution ambiguous -> fallback returns None.
         let cx_act = record_turn_baseline_with_context(
             &ws,
             Some("cx-conv-2"),

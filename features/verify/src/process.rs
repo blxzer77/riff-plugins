@@ -343,10 +343,10 @@ impl ManagedService {
                 && let (Some(host), Some(port)) =
                     (parsed.host_str(), parsed.port_or_known_default())
             {
-                let addr = if host.contains(':') {
-                    format!("[{host}]:{port}")
-                } else {
+                let addr = if host.starts_with('[') || !host.contains(':') {
                     format!("{host}:{port}")
+                } else {
+                    format!("[{host}]:{port}")
                 };
                 endpoints.insert(addr);
             }
@@ -754,5 +754,63 @@ mod tests {
             "existing dev server must stay alive"
         );
         drop(existing_server);
+    }
+
+    #[test]
+    fn fixed_port_ipv6_ready_url_formats_single_brackets_and_detects_occupied_port() {
+        let ws = scratch_dir("fixed-port-ipv6");
+        let log_dir = ws.join("logs");
+
+        let spec = ServiceSpec {
+            name: "ipv6-dev".into(),
+            command: "true".into(),
+            cwd: None,
+            env: BTreeMap::new(),
+            auto_port_var: None,
+            port: None,
+            ready_url: Some("http://[::1]:8080/health".into()),
+            ready_tcp: None,
+            ready_timeout_ms: Some(2_000),
+            when_changed: Vec::new(),
+            skip_if_env_set: None,
+        };
+        let svc = ManagedService::new(spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();
+        let endpoints = svc.fixed_loopback_endpoints(Some("http://[::1]:8080/health"), None);
+        assert!(
+            endpoints.contains("[::1]:8080"),
+            "expected single-bracketed IPv6 endpoint `[::1]:8080`, got {endpoints:?}"
+        );
+        assert!(
+            !endpoints.iter().any(|e| e.contains("[[")),
+            "must never double-bracket IPv6 host: {endpoints:?}"
+        );
+
+        // When IPv6 loopback is enabled on this host, verify live pre-check fails fast.
+        if let Ok(existing_v6) = TcpListener::bind("[::1]:0") {
+            let occupied_port = existing_v6.local_addr().unwrap().port();
+            let marker = ws.join("ipv6-should-not-spawn.txt");
+            let live_spec = ServiceSpec {
+                name: "ipv6-live".into(),
+                command: format!("echo spawned > {:?}", marker.to_string_lossy()),
+                cwd: None,
+                env: BTreeMap::new(),
+                auto_port_var: None,
+                port: None,
+                ready_url: Some(format!("http://[::1]:{occupied_port}/")),
+                ready_tcp: None,
+                ready_timeout_ms: Some(2_000),
+                when_changed: Vec::new(),
+                skip_if_env_set: None,
+            };
+            let mut live_svc =
+                ManagedService::new(live_spec, ws.clone(), BTreeMap::new(), &log_dir).unwrap();
+            let err = live_svc
+                .start()
+                .expect_err("occupied IPv6 fixed port must fail fast before spawning");
+            assert!(err.contains("already occupied"), "{err}");
+            assert!(err.contains(&format!("[::1]:{occupied_port}")), "{err}");
+            assert!(!marker.exists());
+            drop(existing_v6);
+        }
     }
 }

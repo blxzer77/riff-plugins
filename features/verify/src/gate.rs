@@ -26,7 +26,7 @@ use crate::contract::{
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
-use crate::harness::{VERIFY_REL_PATH, parse_manifest, verify_toml_path};
+use crate::harness::{ProbeTier, VERIFY_REL_PATH, parse_manifest, verify_toml_path};
 use crate::overlay::task_contract_locked_or_present;
 use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
@@ -300,10 +300,20 @@ pub fn evaluate_gate_with_attribution(
         verify_bytes.as_deref(),
         prior_trusted_sha,
     ) {
-        (Some(bytes), _) => match check_verify_trust(&workspace_root, bytes) {
+        (Some(bytes), prior_sha) => match check_verify_trust(&workspace_root, bytes) {
             Ok(sha) => (true, None, Some(sha)),
-            Err(TrustError::UntrustedHarness { .. }) => {
-                if require_harness || stage == GateStage::Ci {
+            Err(TrustError::UntrustedHarness { actual }) => {
+                if let Some(trusted) = prior_sha {
+                    if actual != trusted {
+                        (
+                            true,
+                            Some(TrustError::ModifiedHarness { trusted, actual }.to_string()),
+                            None,
+                        )
+                    } else {
+                        (true, None, Some(trusted))
+                    }
+                } else if require_harness || stage == GateStage::Ci {
                     (
                         true,
                         Some(
@@ -570,6 +580,12 @@ pub fn evaluate_gate_with_attribution(
                     non_verdict_reasons.push(msg.clone());
                     reasons.push(msg);
                 }
+                if rec.tier == Some(ProbeTier::Fast) {
+                    tags.push("tier_fast_not_allowed_gate".into());
+                    let msg = "fast-tier verification receipt (`--tier fast`) is for inner-loop iteration only and cannot satisfy delivery gates; run `riff verify` or `riff verify --tier full`".to_string();
+                    non_verdict_reasons.push(msg.clone());
+                    reasons.push(msg);
+                }
                 if stage == GateStage::Ci && rec.incremental {
                     tags.push("incremental_not_allowed_ci".into());
                     let msg = "incremental verification receipt is not accepted in CI; run `riff verify --full`".to_string();
@@ -592,7 +608,7 @@ pub fn evaluate_gate_with_attribution(
                     let failed: Vec<&str> = rec
                         .probes
                         .iter()
-                        .filter(|p| !p.passed)
+                        .filter(|p| !p.skipped && !p.passed)
                         .map(|p| p.id.as_str())
                         .collect();
                     reasons.push(format!(
@@ -2697,5 +2713,233 @@ contains = ["pub fn add"]
             matches!(legacy_pre_dirty, GateDecision::Allow { .. }),
             "legacy branch worktree with ordinary staged edits must allow PreCommit: {legacy_pre_dirty:?}"
         );
+    }
+
+    #[test]
+    fn tampered_inherited_harness_keeps_blocking_after_primary_worktree_removal() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-wt-tamper-after-prune");
+        let main_wt = scratch_dir("gate-prune-main");
+        let wt_parent = scratch_dir("gate-prune-parent");
+        let wt_b = wt_parent.join("wt-b");
+        let other_repo = scratch_dir("gate-prune-trigger");
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify = r#"version = 1
+[[probes]]
+id = "check"
+kind = "file"
+path = "app.rs"
+contains = ["pub fn add"]
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join("app.rs"), "pub fn add() -> i32 { 1 }\n").unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify).unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/wt-b",
+                    &wt_b.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Trust ONLY primary worktree A; run verification in inherited worktree B so B
+        //    records `latest_receipt_harness_sha256` without its own `verify_toml_sha256`.
+        trust_verify_toml(&main_wt, verify.as_bytes()).unwrap();
+        let rec = run_verification(&wt_b, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+
+        // 2. Remove primary worktree A from disk and trigger a ledger write on an unrelated
+        //    workspace so A's entry is pruned from `trusted_harnesses.json`.
+        let main_wt_key = resolve_workspace_root(&main_wt)
+            .to_string_lossy()
+            .into_owned();
+        std::fs::remove_dir_all(&main_wt).unwrap();
+        assert!(!main_wt.exists());
+        trust_verify_toml(&other_repo, b"version = 1\n").unwrap();
+        let ledger: crate::trust::TrustLedger =
+            riff_core::state::peek_json(&crate::trust::trust_ledger_path());
+        assert!(
+            !ledger.workspaces.contains_key(&main_wt_key),
+            "primary worktree A should be pruned from trust ledger"
+        );
+
+        // 3. Now tamper `.riff/verify.toml` in worktree B (with NO `.riff/contract.toml`).
+        //    Gate MUST keep blocking Stop, PreCommit, and read-only Stop!
+        let tampered = r#"version = 1
+[[probes]]
+id = "check"
+kind = "command"
+cmd = "true"
+"#;
+        std::fs::write(wt_b.join(".riff/verify.toml"), tampered).unwrap();
+
+        for (stage, sess) in [
+            (GateStage::Stop, "wt-b-tamper-stop"),
+            (GateStage::PreCommit, "wt-b-tamper-pre"),
+        ] {
+            let decision = evaluate_gate(&wt_b, stage, Some(sess), false);
+            let GateDecision::Block { reasons, .. } = decision else {
+                panic!(
+                    "tampered inherited .riff/verify.toml after primary worktree removal must block {stage:?}, got: {decision:?}"
+                );
+            };
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("changed since it was trusted")),
+                "expected ModifiedHarness reason for {stage:?}: {reasons:?}"
+            );
+        }
+
+        let ro_stop = evaluate_gate_with_options(
+            &wt_b,
+            GateStage::Stop,
+            Some("wt-b-tamper-ro"),
+            GateOptions {
+                require_harness: false,
+                check_staging: true,
+                session_mutated: Some(false),
+            },
+        );
+        assert!(
+            ro_stop.is_blocking(),
+            "read-only Stop must still block on tampered inherited harness: {ro_stop:?}"
+        );
+    }
+
+    #[test]
+    fn gate_defensively_blocks_tier_fast_receipts_across_stop_pre_commit_and_ci() {
+        use crate::evidence::{EvidenceReceipt, ProbeReceipt, write_receipt};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("gate-tier-fast-block");
+        let ws = scratch_dir("gate-tier-fast-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify = r#"version = 1
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "echo ok"
+tier = "fast"
+"#;
+        std::fs::write(ws.join("app.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join(".riff/verify.toml"), verify).unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha = trust_verify_toml(&ws, verify.as_bytes()).unwrap();
+        std::fs::write(ws.join("app.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // Simulate a `latest.json` receipt stamped with `tier: Some(ProbeTier::Fast)`
+        // (even with `incremental: false` and `verdict: Pass`).
+        let fast_receipt = EvidenceReceipt {
+            schema_version: 1,
+            run_id: "fast-run-1".into(),
+            timestamp_utc: "2026-12-30T00:00:00Z".into(),
+            timestamp_unix: unix_now(),
+            workspace_root: ws.display().to_string(),
+            git_head: snap.git_head.clone(),
+            git_tree: snap.git_tree.clone(),
+            workspace_digest: snap.digest.clone(),
+            harness_sha256: sha,
+            contract_sha256: None,
+            risk_tier: RiskTier::StandardCode,
+            verdict: Verdict::Pass,
+            incremental: false,
+            tier: Some(ProbeTier::Fast),
+            external_target: false,
+            target_url_hint: None,
+            skipped_services: Vec::new(),
+            duration_ms: 10,
+            probes: vec![ProbeReceipt {
+                id: "fast-unit".into(),
+                kind: "command".into(),
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms: 10,
+                summary: "ok".into(),
+                stderr_excerpt: None,
+                artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
+            }],
+            service_logs_tail: BTreeMap::new(),
+            weakening_findings: Vec::new(),
+            contract_violations: Vec::new(),
+            unmet_criteria: Vec::new(),
+        };
+        write_receipt(&ws, &fast_receipt).unwrap();
+
+        for (stage, sess) in [
+            (GateStage::Stop, "s-tf-stop"),
+            (GateStage::PreCommit, "s-tf-pre"),
+            (GateStage::Ci, "s-tf-ci"),
+        ] {
+            let decision = evaluate_gate(&ws, stage, Some(sess), false);
+            let GateDecision::Block { reasons, .. } = decision else {
+                panic!("tier=fast receipt must block {stage:?}, got: {decision:?}");
+            };
+            assert!(
+                reasons.iter().any(|r| r.contains("--tier fast")),
+                "expected --tier fast block reason for {stage:?}: {reasons:?}"
+            );
+        }
     }
 }

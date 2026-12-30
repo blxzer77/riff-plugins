@@ -160,8 +160,15 @@ impl EvidenceReceipt {
 
     /// Returns `true` when the named probe succeeded (`passed && !blocked`),
     /// including legitimately skipped unaffected probes produced by a trusted
-    /// incremental run.
+    /// incremental run. Probes skipped due to `--tier fast` NEVER satisfy
+    /// required criteria.
     pub fn probe_passed(&self, probe_id: &str) -> bool {
+        if self.tier == Some(ProbeTier::Fast) {
+            return self
+                .probes
+                .iter()
+                .any(|p| p.id == probe_id && p.passed && !p.blocked && !p.skipped);
+        }
         self.probes
             .iter()
             .any(|p| p.id == probe_id && p.passed && !p.blocked)
@@ -356,8 +363,11 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
         VerifiedReceipt::Tampered(err) => (None, Some(err.clone())),
     };
 
-    let receipt_fresh =
-        latest_opt.is_some_and(|r| r.workspace_digest == snap.digest && r.verdict == Verdict::Pass);
+    let receipt_fresh = latest_opt.is_some_and(|r| {
+        r.workspace_digest == snap.digest
+            && r.verdict == Verdict::Pass
+            && r.tier != Some(ProbeTier::Fast)
+    });
 
     let mut artifacts: Vec<String> = Vec::new();
     let mut push_artifact = |rel: String| {
@@ -819,5 +829,14 @@ mod tests {
         assert_eq!(parsed.skipped_count(), 0);
         assert!(parsed.contract_violations.is_empty());
         assert!(parsed.unmet_criteria.is_empty());
+
+        // Fast-tier receipts NEVER treat skipped probes as passed even if `passed == true`.
+        let mut fast_rec = sample_receipt();
+        fast_rec.tier = Some(ProbeTier::Fast);
+        assert!(fast_rec.probe_passed("ran"));
+        assert!(
+            !fast_rec.probe_passed("unaffected"),
+            "skipped probe in a --tier fast receipt must never satisfy probe_passed()"
+        );
     }
 }

@@ -11,6 +11,8 @@
 //! - Blocks `--no-verify` (and `git commit -n`) hook bypasses on `commit`,
 //!   `merge`, `cherry-pick`, `am`, `rebase`, and `push`.
 
+use std::collections::{BTreeMap, VecDeque};
+
 const PROTECTED_BRANCHES: &[&str] = &["main", "master"];
 
 const FORCE_PUSH_LONG_FLAGS: &[&str] = &[
@@ -141,6 +143,93 @@ fn is_remote_push_config_key(cfg_key: &str) -> bool {
     !remote_name.is_empty() && !remote_name.contains('=')
 }
 
+fn is_remote_mirror_config_key(cfg_key: &str) -> bool {
+    let Some(rest) = cfg_key.strip_prefix("remote.") else {
+        return false;
+    };
+    let Some(remote_name) = rest.strip_suffix(".mirror") else {
+        return false;
+    };
+    !remote_name.is_empty() && !remote_name.contains('=')
+}
+
+fn is_git_config_truthy(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "" | "false" | "no" | "off" | "0") {
+        return false;
+    }
+    if matches!(lower.as_str(), "true" | "yes" | "on") {
+        return true;
+    }
+    if let Ok(n) = lower.parse::<i64>() {
+        return n != 0;
+    }
+    true
+}
+
+fn extract_push_destination(refspec: &str) -> &str {
+    let cleaned = refspec.strip_prefix('+').unwrap_or(refspec);
+    match cleaned.split_once(':') {
+        None => cleaned,
+        Some((src, dst)) => {
+            if dst.is_empty() {
+                src
+            } else {
+                dst
+            }
+        }
+    }
+}
+
+fn has_dynamic_shell_expansion(s: &str) -> bool {
+    if s.contains("__SUB__") || s.contains("${") || s.contains("$(") || s.contains('`') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'$'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphanumeric()
+                || matches!(next, b'_' | b'*' | b'@' | b'#' | b'?' | b'-' | b'$' | b'!'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_pattern_matches(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    if let Some(first) = parts.first() {
+        match rest.strip_prefix(first) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    let last = parts.last().copied().unwrap_or("");
+    if !rest.ends_with(last) {
+        return false;
+    }
+    rest = &rest[..rest.len() - last.len()];
+    for middle in &parts[1..parts.len() - 1] {
+        match rest.find(middle) {
+            Some(pos) => rest = &rest[pos + middle.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+fn wildcard_matches_protected_branch(dst: &str) -> bool {
+    ["main", "master", "refs/heads/main", "refs/heads/master"]
+        .iter()
+        .any(|candidate| wildcard_pattern_matches(dst, candidate))
+}
+
 fn is_command_query_flag(opt: &str) -> bool {
     let Some(rest) = opt.strip_prefix('-') else {
         return false;
@@ -159,27 +248,272 @@ fn is_command_query_flag(opt: &str) -> bool {
     false
 }
 
-/// Fold backslash-newline line continuations outside single-quoted strings
-/// (`'...'` and `$'...'`) and comments.
-fn fold_line_continuations(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
+#[derive(Clone, Debug)]
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    is_quoted: bool,
+}
+
+fn parse_heredoc_delimiter(
+    src: &[char],
+    start_idx: usize,
+    stop_char: Option<char>,
+    strip_tabs: bool,
+) -> (Option<PendingHeredoc>, usize) {
+    let mut j = start_idx;
+    while j < src.len() && matches!(src[j], ' ' | '\t') {
+        j += 1;
+    }
+    let mut delimiter = String::new();
+    let mut is_quoted = false;
+    let mut has_word = false;
+
+    while j < src.len() {
+        let c = src[j];
+        if stop_char == Some(c) {
+            break;
+        }
+        if matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '>' | '<'
+        ) {
+            break;
+        }
+        has_word = true;
+        if c == '\\' && j + 1 < src.len() {
+            is_quoted = true;
+            delimiter.push(src[j + 1]);
+            j += 2;
+            continue;
+        }
+        if c == '$' && src.get(j + 1) == Some(&'\'') {
+            is_quoted = true;
+            j += 2;
+            while j < src.len() {
+                let qch = src[j];
+                if qch == '\\' && j + 1 < src.len() {
+                    let esc = src[j + 1];
+                    match esc {
+                        'n' => delimiter.push('\n'),
+                        't' => delimiter.push('\t'),
+                        'r' => delimiter.push('\r'),
+                        other => delimiter.push(other),
+                    }
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                if qch == '\'' {
+                    break;
+                }
+                delimiter.push(qch);
+            }
+            continue;
+        }
+        if c == '$' && src.get(j + 1) == Some(&'"') {
+            is_quoted = true;
+            j += 2;
+            while j < src.len() {
+                let qch = src[j];
+                if qch == '\\' && j + 1 < src.len() {
+                    let next = src[j + 1];
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        delimiter.push(next);
+                    } else {
+                        delimiter.push(qch);
+                        delimiter.push(next);
+                    }
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                if qch == '"' {
+                    break;
+                }
+                delimiter.push(qch);
+            }
+            continue;
+        }
+        if c == '\'' {
+            is_quoted = true;
+            j += 1;
+            while j < src.len() {
+                let qch = src[j];
+                j += 1;
+                if qch == '\'' {
+                    break;
+                }
+                delimiter.push(qch);
+            }
+            continue;
+        }
+        if c == '"' {
+            is_quoted = true;
+            j += 1;
+            while j < src.len() {
+                let qch = src[j];
+                if qch == '\\' && j + 1 < src.len() {
+                    let next = src[j + 1];
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        delimiter.push(next);
+                    } else {
+                        delimiter.push(qch);
+                        delimiter.push(next);
+                    }
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+                if qch == '"' {
+                    break;
+                }
+                delimiter.push(qch);
+            }
+            continue;
+        }
+        delimiter.push(c);
+        j += 1;
+    }
+
+    let pending = has_word.then_some(PendingHeredoc {
+        delimiter,
+        strip_tabs,
+        is_quoted,
+    });
+    (pending, j)
+}
+
+fn line_matches_heredoc_delimiter(line: &[char], hd: &PendingHeredoc) -> bool {
+    let mut start = 0;
+    let mut end = line.len();
+    if end > start && line[end - 1] == '\r' {
+        end -= 1;
+    }
+    if hd.strip_tabs {
+        while start < end && line[start] == '\t' {
+            start += 1;
+        }
+    }
+    let slice = &line[start..end];
+    let mut delim_chars = hd.delimiter.chars();
+    for &ch in slice {
+        if delim_chars.next() != Some(ch) {
+            return false;
+        }
+    }
+    delim_chars.next().is_none()
+}
+
+/// Consumes lines of a heredoc starting at `start_idx` until a line matching
+/// `hd.delimiter` or EOF, returning `(body_start, body_end, after_delimiter)`.
+fn consume_heredoc_body_range(
+    src: &[char],
+    start_idx: usize,
+    hd: &PendingHeredoc,
+) -> (usize, usize, usize) {
+    let body_start = start_idx;
+    let mut pos = start_idx;
+    while pos < src.len() {
+        let line_start = pos;
+        let mut line_end = pos;
+        while line_end < src.len() && src[line_end] != '\n' {
+            line_end += 1;
+        }
+        let next_pos = if line_end < src.len() {
+            line_end + 1
+        } else {
+            src.len()
+        };
+        if line_matches_heredoc_delimiter(&src[line_start..line_end], hd) {
+            return (body_start, line_start, next_pos);
+        }
+        pos = next_pos;
+    }
+    (body_start, src.len(), src.len())
+}
+
+fn fold_unquoted_heredoc_body(body: &[char], out: &mut String) {
+    let mut k = 0;
+    while k < body.len() {
+        let ch = body[k];
+        if ch == '\\' && k + 1 < body.len() {
+            let next = body[k + 1];
+            if matches!(next, '$' | '`' | '\\' | '\n') {
+                out.push(ch);
+                out.push(next);
+                k += 2;
+                continue;
+            }
+            out.push(ch);
+            k += 1;
+            continue;
+        }
+        if ch == '$' && body.get(k + 1) == Some(&'(') {
+            out.push_str("$(");
+            k = fold_segment(body, k + 2, Some(')'), out, None);
+            continue;
+        }
+        if ch == '`' {
+            out.push('`');
+            k = fold_segment(body, k + 1, Some('`'), out, None);
+            continue;
+        }
+        out.push(ch);
+        k += 1;
+    }
+}
+
+fn drain_folded_heredocs(
+    chars: &[char],
+    mut i: usize,
+    pending_heredocs: &mut VecDeque<PendingHeredoc>,
+    out: &mut String,
+) -> usize {
+    while let Some(hd) = pending_heredocs.pop_front() {
+        let (body_start, body_end, after_delim) = consume_heredoc_body_range(chars, i, &hd);
+        if hd.is_quoted {
+            for &c in &chars[body_start..after_delim] {
+                out.push(c);
+            }
+        } else {
+            fold_unquoted_heredoc_body(&chars[body_start..body_end], out);
+            for &c in &chars[body_end..after_delim] {
+                out.push(c);
+            }
+        }
+        i = after_delim;
+    }
+    i
+}
+
+fn fold_segment(
+    chars: &[char],
+    start_idx: usize,
+    stop_char: Option<char>,
+    out: &mut String,
+    inherited_heredocs: Option<&mut VecDeque<PendingHeredoc>>,
+) -> usize {
     let mut in_single = false;
     let mut in_ansi_single = false;
     let mut in_double = false;
     let mut in_comment = false;
     let mut at_word_start = true;
-    let mut i = 0;
+    let mut pending_heredocs: VecDeque<PendingHeredoc> = VecDeque::new();
+    let mut i = start_idx;
 
     while i < chars.len() {
         let ch = chars[i];
         if in_comment {
             out.push(ch);
+            i += 1;
             if ch == '\n' {
                 in_comment = false;
                 at_word_start = true;
+                if !pending_heredocs.is_empty() {
+                    i = drain_folded_heredocs(chars, i, &mut pending_heredocs, out);
+                }
             }
-            i += 1;
             continue;
         }
         if in_single {
@@ -203,20 +537,73 @@ fn fold_line_continuations(input: &str) -> String {
             i += 1;
             continue;
         }
-        if !in_double && at_word_start && ch == '#' {
+        if in_double {
+            if ch == '\\' {
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                    continue;
+                }
+                if chars.get(i + 1) == Some(&'\r') && chars.get(i + 2) == Some(&'\n') {
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < chars.len() {
+                    out.push(ch);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+            }
+            if ch == '"' {
+                out.push(ch);
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                out.push_str("$(");
+                i = fold_segment(chars, i + 2, Some(')'), out, None);
+                continue;
+            }
+            if ch == '`' {
+                out.push('`');
+                i = fold_segment(chars, i + 1, Some('`'), out, None);
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context
+        if stop_char == Some(ch) {
+            out.push(ch);
+            if let Some(parent) = inherited_heredocs {
+                parent.extend(pending_heredocs);
+            }
+            return i + 1;
+        }
+        if at_word_start && ch == '#' {
             in_comment = true;
             out.push(ch);
             i += 1;
             continue;
         }
-        if !in_double && ch == '$' && chars.get(i + 1) == Some(&'\'') {
+        if ch == '$' && chars.get(i + 1) == Some(&'\'') {
             out.push_str("$'");
             in_ansi_single = true;
             at_word_start = false;
             i += 2;
             continue;
         }
-        if !in_double && ch == '\'' {
+        if ch == '$' && chars.get(i + 1) == Some(&'"') {
+            out.push_str("$\"");
+            in_double = true;
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
             out.push(ch);
             in_single = true;
             at_word_start = false;
@@ -225,7 +612,7 @@ fn fold_line_continuations(input: &str) -> String {
         }
         if ch == '"' {
             out.push(ch);
-            in_double = !in_double;
+            in_double = true;
             at_word_start = false;
             i += 1;
             continue;
@@ -247,12 +634,66 @@ fn fold_line_continuations(input: &str) -> String {
                 continue;
             }
         }
+        if ch == '$' && chars.get(i + 1) == Some(&'(') {
+            out.push_str("$(");
+            at_word_start = false;
+            i = fold_segment(chars, i + 2, Some(')'), out, None);
+            continue;
+        }
+        if ch == '`' {
+            out.push('`');
+            at_word_start = false;
+            i = fold_segment(chars, i + 1, Some('`'), out, None);
+            continue;
+        }
+        if ch == '(' {
+            out.push('(');
+            at_word_start = false;
+            i = fold_segment(chars, i + 1, Some(')'), out, Some(&mut pending_heredocs));
+            continue;
+        }
+        if ch == '<' && chars.get(i + 1) == Some(&'<') && chars.get(i + 2) != Some(&'<') {
+            let (strip_tabs, op_len) = if chars.get(i + 2) == Some(&'-') {
+                (true, 3)
+            } else {
+                (false, 2)
+            };
+            let (hd_opt, next_idx) =
+                parse_heredoc_delimiter(chars, i + op_len, stop_char, strip_tabs);
+            for &c in &chars[i..next_idx] {
+                out.push(c);
+            }
+            if let Some(hd) = hd_opt {
+                pending_heredocs.push_back(hd);
+            }
+            at_word_start = false;
+            i = next_idx;
+            continue;
+        }
         out.push(ch);
-        at_word_start =
-            !in_double && matches!(ch, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')');
         i += 1;
+        if ch == '\n' {
+            at_word_start = true;
+            if !pending_heredocs.is_empty() {
+                i = drain_folded_heredocs(chars, i, &mut pending_heredocs, out);
+            }
+        } else {
+            at_word_start = matches!(ch, ' ' | '\t' | '\r' | ';' | '&' | '|' | '(' | ')');
+        }
     }
 
+    if let Some(parent) = inherited_heredocs {
+        parent.extend(pending_heredocs);
+    }
+    i
+}
+
+/// Fold backslash-newline line continuations outside single-quoted strings
+/// (`'...'` and `$'...'`), comments, and heredoc bodies.
+fn fold_line_continuations(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    fold_segment(&chars, 0, None, &mut out, None);
     out
 }
 
@@ -263,19 +704,59 @@ enum QuoteKind {
     Double,
 }
 
+fn scan_unquoted_heredoc_body(body: &[char], commands: &mut Vec<Vec<String>>) {
+    let mut k = 0;
+    while k < body.len() {
+        let ch = body[k];
+        if ch == '\\' && k + 1 < body.len() {
+            let next = body[k + 1];
+            if matches!(next, '$' | '`' | '\\' | '\n') {
+                k += 2;
+                continue;
+            }
+            k += 1;
+            continue;
+        }
+        if ch == '$' && body.get(k + 1) == Some(&'(') {
+            let (sub_cmds, next_idx) = parse_shell_segment_inner(body, k + 2, Some(')'), None);
+            commands.extend(sub_cmds);
+            k = next_idx;
+            continue;
+        }
+        if ch == '`' {
+            let (sub_cmds, next_idx) = parse_shell_segment_inner(body, k + 1, Some('`'), None);
+            commands.extend(sub_cmds);
+            k = next_idx;
+            continue;
+        }
+        k += 1;
+    }
+}
+
 /// Recursively tokenize a shell command segment up to `stop_char` (`None`,
-/// `Some(')')`, or `` Some('`') ``), stripping comments and IO redirections and
-/// extracting nested `$(...)`, `` `...` ``, and `(...)` subshells in order.
+/// `Some(')')`, or `` Some('`') ``), stripping comments, IO redirections, and
+/// heredoc bodies while extracting nested `$(...)`, `` `...` ``, and `(...)`
+/// subshells in order.
 fn parse_shell_segment(
     src: &[char],
     start_idx: usize,
     stop_char: Option<char>,
+) -> (Vec<Vec<String>>, usize) {
+    parse_shell_segment_inner(src, start_idx, stop_char, None)
+}
+
+fn parse_shell_segment_inner(
+    src: &[char],
+    start_idx: usize,
+    stop_char: Option<char>,
+    inherited_heredocs: Option<&mut VecDeque<PendingHeredoc>>,
 ) -> (Vec<Vec<String>>, usize) {
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut token = String::new();
     let mut in_token = false;
     let mut quote: Option<QuoteKind> = None;
+    let mut pending_heredocs: VecDeque<PendingHeredoc> = VecDeque::new();
 
     let flush_token = |in_token: &mut bool, token: &mut String, current: &mut Vec<String>| {
         if *in_token {
@@ -480,6 +961,9 @@ fn parse_shell_segment(
         // Unquoted context
         if stop_char == Some(ch) {
             flush_command(&mut in_token, &mut token, &mut current, &mut commands);
+            if let Some(parent) = inherited_heredocs {
+                parent.extend(pending_heredocs);
+            }
             return (commands, i + 1);
         }
 
@@ -532,9 +1016,22 @@ fn parse_shell_segment(
             continue;
         }
 
-        if ch == ';' || ch == '\n' {
+        if ch == ';' {
             flush_command(&mut in_token, &mut token, &mut current, &mut commands);
             i += 1;
+            continue;
+        }
+
+        if ch == '\n' {
+            flush_command(&mut in_token, &mut token, &mut current, &mut commands);
+            i += 1;
+            while let Some(hd) = pending_heredocs.pop_front() {
+                let (body_start, body_end, after_delim) = consume_heredoc_body_range(src, i, &hd);
+                if !hd.is_quoted {
+                    scan_unquoted_heredoc_body(&src[body_start..body_end], &mut commands);
+                }
+                i = after_delim;
+            }
             continue;
         }
 
@@ -558,7 +1055,8 @@ fn parse_shell_segment(
 
         if ch == '(' {
             flush_command(&mut in_token, &mut token, &mut current, &mut commands);
-            let (sub_cmds, next_idx) = parse_shell_segment(src, i + 1, Some(')'));
+            let (sub_cmds, next_idx) =
+                parse_shell_segment_inner(src, i + 1, Some(')'), Some(&mut pending_heredocs));
             commands.extend(sub_cmds);
             i = next_idx;
             continue;
@@ -592,6 +1090,20 @@ fn parse_shell_segment(
                 in_token = false;
             } else {
                 flush_token(&mut in_token, &mut token, &mut current);
+            }
+            if ch == '<' && src.get(i + 1) == Some(&'<') && src.get(i + 2) != Some(&'<') {
+                let (strip_tabs, op_len) = if src.get(i + 2) == Some(&'-') {
+                    (true, 3)
+                } else {
+                    (false, 2)
+                };
+                let (hd_opt, next_idx) =
+                    parse_heredoc_delimiter(src, i + op_len, stop_char, strip_tabs);
+                if let Some(hd) = hd_opt {
+                    pending_heredocs.push_back(hd);
+                }
+                i = next_idx;
+                continue;
             }
             let next = src.get(i + 1).copied();
             let op_len = if ch == '>' && matches!(next, Some('>' | '&' | '|')) {
@@ -629,6 +1141,9 @@ fn parse_shell_segment(
     }
 
     flush_command(&mut in_token, &mut token, &mut current, &mut commands);
+    if let Some(parent) = inherited_heredocs {
+        parent.extend(pending_heredocs);
+    }
     (commands, i)
 }
 
@@ -695,8 +1210,15 @@ fn update_tracked_branch_from_git(sub: &str, rest: &[String], state: &mut GuardS
 
     if sub == "checkout" {
         if let Some(dash_idx) = rest.iter().position(|a| a == "--")
-            && dash_idx == 0
+            && (dash_idx == 0 || dash_idx + 1 < rest.len())
         {
+            return;
+        }
+        if rest.iter().any(|a| {
+            matches!(a.as_str(), "-p" | "--patch" | "--ours" | "--theirs")
+                || a == "--pathspec-from-file"
+                || a.starts_with("--pathspec-from-file=")
+        }) {
             return;
         }
         let mut i = 0;
@@ -981,7 +1503,9 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
     idx += 1;
 
     let mut configured_push_specs: Vec<String> = Vec::new();
-    let mut configured_mirror = false;
+    let mut configured_push_default_mirror = false;
+    let mut configured_push_default_matching = false;
+    let mut configured_remote_mirror: BTreeMap<String, bool> = BTreeMap::new();
 
     // Advance past global `git` flags (`-C dir`, `-c k=v`, `--no-pager`, etc.).
     while idx < argv.len() {
@@ -1016,16 +1540,24 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
             }
         }
 
-        if let Some(pair) = cfg_pair
-            && let Some((raw_key, raw_val)) = pair.split_once('=')
-        {
-            let cfg_key = raw_key.trim().to_ascii_lowercase();
-            let cfg_val = raw_val.trim();
-            if !cfg_key.is_empty() {
-                if is_remote_push_config_key(&cfg_key) && !cfg_val.is_empty() {
-                    configured_push_specs.push(cfg_val.to_string());
-                } else if cfg_key == "push.default" && cfg_val.eq_ignore_ascii_case("mirror") {
-                    configured_mirror = true;
+        if let Some(pair) = cfg_pair {
+            if let Some((raw_key, raw_val)) = pair.split_once('=') {
+                let cfg_key = raw_key.trim().to_ascii_lowercase();
+                let cfg_val = raw_val.trim();
+                if !cfg_key.is_empty() {
+                    if is_remote_push_config_key(&cfg_key) && !cfg_val.is_empty() {
+                        configured_push_specs.push(cfg_val.to_string());
+                    } else if cfg_key == "push.default" {
+                        configured_push_default_mirror = cfg_val.eq_ignore_ascii_case("mirror");
+                        configured_push_default_matching = cfg_val.eq_ignore_ascii_case("matching");
+                    } else if is_remote_mirror_config_key(&cfg_key) {
+                        configured_remote_mirror.insert(cfg_key, is_git_config_truthy(cfg_val));
+                    }
+                }
+            } else {
+                let cfg_key = pair.trim().to_ascii_lowercase();
+                if is_remote_mirror_config_key(&cfg_key) {
+                    configured_remote_mirror.insert(cfg_key, true);
                 }
             }
         }
@@ -1097,8 +1629,16 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
         return None;
     }
 
-    if configured_mirror {
+    if configured_push_default_mirror {
         return Some("Riff safety guard: 'git -c push.default=mirror push' is blocked.".into());
+    }
+    if let Some((key, _)) = configured_remote_mirror
+        .iter()
+        .find(|(_, enabled)| **enabled)
+    {
+        return Some(format!(
+            "Riff safety guard: 'git -c {key}=true push' is blocked (mirror push can overwrite or delete protected branches)."
+        ));
     }
 
     let mut positionals: Vec<&str> = Vec::new();
@@ -1180,6 +1720,12 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
     };
 
     if configured_push_specs.is_empty() && explicit_specs.is_empty() {
+        if configured_push_default_matching {
+            return Some(
+                "Riff safety guard: 'git -c push.default=matching push' is blocked because it may push protected branches main/master; push an explicit feature branch instead."
+                    .into(),
+            );
+        }
         if let Some(ref branch) = state.branch
             && is_protected_branch(branch)
         {
@@ -1198,6 +1744,23 @@ fn check_single_argv(argv: &[String], state: &mut GuardState, depth: usize) -> O
         if spec.starts_with('+') {
             return Some(format!(
                 "Riff safety guard: force-push refspec ('{spec}') is blocked."
+            ));
+        }
+        if spec == ":" {
+            return Some(
+                "Riff safety guard: matching push refspec (':') is blocked because it may push protected branches main/master; push an explicit feature branch instead."
+                    .into(),
+            );
+        }
+        let dst = extract_push_destination(spec);
+        if has_dynamic_shell_expansion(dst) {
+            return Some(format!(
+                "Riff safety guard: dynamic push target refspec ('{spec}') is blocked; pass an explicit, statically verifiable target branch name instead."
+            ));
+        }
+        if dst.contains('*') && wildcard_matches_protected_branch(dst) {
+            return Some(format!(
+                "Riff safety guard: wildcard push refspec ('{spec}') is blocked because it may overwrite protected branches main/master; push an explicit feature branch instead."
             ));
         }
         let is_colon_delete = spec.starts_with(':') && spec.len() > 1;
@@ -1400,5 +1963,129 @@ mod tests {
 
         // Comments are ignored.
         assert!(inspect_git_command("# git push --force\ngit status", Some("main")).is_none());
+    }
+
+    #[test]
+    fn handles_heredocs_without_quote_bypass_or_false_blocks() {
+        // Bypass prevented: apostrophe inside quoted heredoc must NOT swallow following unsafe commands.
+        for cmd in [
+            "git commit -m \"$(cat <<'EOF'\nFix user's session timeout\nEOF\n)\" && git push --force origin feat/x",
+            "cat <<'EOF' > NOTES.md\nDon't forget\nEOF\ngit commit --no-verify -m \"wip\"",
+            "git commit -m \"$(cat <<'EOF'\nFix \"broken quote\nEOF\n)\" && git \\\n  push --force origin feat/x",
+            "cat <<-EOF\n\tDon't forget\n\tEOF\ngit commit --no-verify -m \"wip\"",
+            // Unquoted heredoc still scans unescaped command substitutions.
+            "cat <<EOF > NOTES.md\nDon't forget $(git push --force origin feat/x)\nEOF",
+            "cat <<EOF > NOTES.md\nHello `git push --force origin feat/x`\nEOF",
+            "cat <<EOF > NOTES.md\nHello $(git \\\n  push --force origin feat/x)\nEOF",
+            // Here-string `<<<` stays single-word and still inspects command substitutions.
+            "cat <<< \"$(git push --force origin feat/x)\"",
+        ] {
+            let reason = inspect_git_command(cmd, Some("feat/x"));
+            assert!(reason.is_some(), "expected denial for `{cmd}`");
+        }
+
+        // False block prevented: prose inside heredoc mentioning forbidden commands is ALLOWED.
+        for cmd in [
+            "git commit -m \"$(cat <<'EOF'\nNever run:\ngit push --force origin main\nEOF\n)\"",
+            "cat <<'EOF' > docs/CONTRIBUTING.md\nNever run:\ngit push --force\nEOF",
+            "cat <<'EOF' > docs/CONTRIBUTING.md\nExample: $(git push --force origin main)\nEOF",
+            "cat <<EOF > docs/CONTRIBUTING.md\nNever run:\ngit push --force origin main\nEOF",
+            "cat <<EOF > docs/CONTRIBUTING.md\nEscaped: \\$(git push --force) and \\`git push -f\\`\nEOF",
+            "cat <<< 'git push --force origin main'",
+        ] {
+            let reason = inspect_git_command(cmd, Some("main"));
+            assert!(
+                reason.is_none(),
+                "expected allow for `{cmd}`, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_remote_mirror_config_and_wildcard_or_matching_push_refspecs() {
+        for cmd in [
+            "git -c remote.origin.mirror=true push origin",
+            "git -c remote.origin.mirror=1 push origin",
+            "git -c remote.upstream.mirror=yes push upstream",
+            "git -c remote.origin.mirror push origin",
+            "git push origin refs/heads/*:refs/heads/*",
+            "git push origin 'refs/heads/*'",
+            "git push origin 'refs/*:refs/*'",
+            "git push origin '*:*'",
+            "git push origin 'refs/heads/m*:refs/heads/m*'",
+            "git push origin :",
+            "git -c remote.origin.push=refs/heads/*:refs/heads/* push origin",
+            "git -c remote.origin.push=: push origin",
+        ] {
+            let reason = inspect_git_command(cmd, Some("feat/x"));
+            assert!(reason.is_some(), "expected denial for `{cmd}`");
+        }
+
+        // Benign non-mirror config and non-protected wildcard refspecs are allowed.
+        for cmd in [
+            "git -c remote.origin.mirror=false push origin feat/x",
+            "git -c remote.origin.mirror=0 push origin feat/x",
+            "git -c remote.origin.mirror=true status",
+            "git push origin 'refs/heads/feat/*:refs/heads/feat/*'",
+            "git push origin 'refs/tags/*:refs/tags/*'",
+        ] {
+            let reason = inspect_git_command(cmd, Some("feat/x"));
+            assert!(
+                reason.is_none(),
+                "expected allow for `{cmd}`, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_tracked_branch_across_checkout_file_restore_with_treeish() {
+        for cmd in [
+            "git switch main && git checkout HEAD -- README.md && git push origin HEAD",
+            "git checkout HEAD -- README.md && git push origin HEAD",
+            "git checkout feat/x -- README.md && git push origin HEAD",
+            "git checkout -f origin/main -- src/lib.rs && git push",
+        ] {
+            let reason = inspect_git_command(cmd, Some("main"));
+            assert!(reason.is_some(), "expected denial for `{cmd}`");
+        }
+
+        // Switching to a feature branch without `-- <pathspec>` still updates tracked branch.
+        assert!(
+            inspect_git_command("git checkout feat/x && git push origin HEAD", Some("main"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blocks_dynamic_push_target_refspecs_while_allowing_dynamic_source_to_static_feature() {
+        for cmd in [
+            "branch=main; git push origin HEAD:\"$branch\"",
+            "branch=main; git push origin HEAD:$branch",
+            "branch=main; git push origin HEAD:\"${branch}\"",
+            "branch=main; git push origin \"$branch\"",
+            "branch=main; git push origin :\"$branch\"",
+            "branch=main; git push origin --delete \"$branch\"",
+            "git push origin HEAD:$(echo main)",
+            "git push origin \"HEAD:$(echo main)\"",
+            "git push origin HEAD:`echo main`",
+            "git push origin \"refs/heads/$branch\"",
+            "git push origin \"$branch:\"",
+        ] {
+            let reason = inspect_git_command(cmd, Some("feat/x"));
+            assert!(reason.is_some(), "expected denial for `{cmd}`");
+        }
+
+        // Dynamic source pushing to an explicit, statically verifiable feature branch is allowed.
+        for cmd in [
+            "git push origin \"$sha\":feat/x",
+            "git push origin \"$(git rev-parse HEAD):feat/x\"",
+            "git push origin \"$(git rev-parse HEAD):refs/tags/v1.0.0\"",
+        ] {
+            let reason = inspect_git_command(cmd, Some("main"));
+            assert!(
+                reason.is_none(),
+                "expected allow for `{cmd}`, got {reason:?}"
+            );
+        }
     }
 }

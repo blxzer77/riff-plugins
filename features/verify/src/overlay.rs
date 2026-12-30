@@ -14,7 +14,7 @@ use riff_core::workspace::ensure_no_symlink_components;
 use crate::contract::{BoundaryRules, CONTRACT_REL_PATH, ContractSpec, Criterion, parse_contract};
 use crate::trust::{
     check_contract_lock, check_task_contract_lock, is_contract_human_locked,
-    is_task_contract_locked, unlock_task_contract,
+    is_retired_globs_human_approved, is_task_contract_locked, unlock_task_contract,
 };
 
 pub const TASK_CONTRACT_REL_PATH: &str = ".riff/task-contract.toml";
@@ -39,7 +39,7 @@ pub fn parse_task_contract(text: &str) -> Result<ContractSpec, String> {
         .map_err(|err| err.replace(CONTRACT_REL_PATH, TASK_CONTRACT_REL_PATH))?;
     if !spec.boundaries.retired_globs.is_empty() {
         return Err(format!(
-            "`{TASK_CONTRACT_REL_PATH}` cannot specify `retired_globs`: test retirement waivers require a human-locked baseline `{CONTRACT_REL_PATH}` (`riff contract lock`)"
+            "`{TASK_CONTRACT_REL_PATH}` cannot specify `retired_globs`: test retirement waivers require a human-locked baseline `{CONTRACT_REL_PATH}` (`riff contract lock --approve-retirement`)"
         ));
     }
     Ok(spec)
@@ -204,6 +204,7 @@ pub struct EffectiveContractState {
     pub baseline_present: bool,
     pub baseline_sha256: Option<String>,
     pub baseline_human_locked: bool,
+    pub baseline_retired_globs_approved: bool,
     pub task_overlay_present: bool,
     pub task_sha256: Option<String>,
     pub task_locked: bool,
@@ -230,6 +231,7 @@ pub fn load_effective_contract(
     let mut baseline_present = false;
     let mut baseline_sha256: Option<String> = None;
     let mut baseline_human_locked = false;
+    let mut baseline_retired_globs_approved = false;
     let mut baseline_spec: Option<ContractSpec> = None;
 
     match read_confined_optional(workspace_root, CONTRACT_REL_PATH) {
@@ -247,6 +249,8 @@ pub fn load_effective_contract(
                 if let Some(bytes) = raw_bytes {
                     baseline_present = true;
                     baseline_human_locked = is_contract_human_locked(workspace_root, &bytes);
+                    baseline_retired_globs_approved =
+                        is_retired_globs_human_approved(workspace_root, &bytes);
                     match String::from_utf8(bytes) {
                         Err(e) => violations
                             .push(format!("`{CONTRACT_REL_PATH}` is not valid UTF-8: {e}")),
@@ -316,6 +320,7 @@ pub fn load_effective_contract(
         baseline_present,
         baseline_sha256,
         baseline_human_locked,
+        baseline_retired_globs_approved,
         task_overlay_present,
         task_sha256,
         task_locked,

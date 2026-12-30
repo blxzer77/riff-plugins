@@ -13,7 +13,30 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use riff_core::state::{Locked, state_dir, unix_now};
-use riff_core::workspace::{resolve_git_common_dir, resolve_workspace_root, sha256_hex};
+use riff_core::workspace::{
+    resolve_git_common_dir, resolve_git_worktree_rel_path, resolve_workspace_root, sha256_hex,
+};
+
+pub const AGENT_SESSION_ENV_VARS: &[&str] = &[
+    "RIFF_SESSION",
+    "CODEX_SESSION_ID",
+    "CLAUDE_CODE",
+    "CLAUDECODE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "PI_SESSION_ID",
+    "KETTU_SESSION_ID",
+    "RIFF_AGENT",
+];
+
+/// Returns the first non-empty active agent session environment variable name,
+/// or `None` when invoked from a plain human shell outside any agent session.
+pub fn active_agent_session_env() -> Option<&'static str> {
+    AGENT_SESSION_ENV_VARS.iter().copied().find(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
 
 pub fn trust_ledger_path() -> PathBuf {
     state_dir().join("trusted_harnesses.json")
@@ -56,6 +79,10 @@ pub struct WorkspaceTrust {
     pub latest_review_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_common_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_globs_approved_sha256: Option<String>,
 }
 
 pub type WorkspaceTrustEntry = WorkspaceTrust;
@@ -98,28 +125,44 @@ fn prune_stale_entries(ledger: &mut TrustLedger, keep_key: &str) {
         .retain(|path, _| path == keep_key || Path::new(path).exists());
 }
 
-fn entry_matches_git_common_dir(path_key: &str, entry: &WorkspaceTrust, common_dir: &str) -> bool {
-    if let Some(ref recorded) = entry.git_common_dir {
-        return recorded == common_dir;
-    }
-    // Backwards compatibility for entries trusted before `gitCommonDir` was recorded.
-    let path = Path::new(path_key);
-    if !path.exists() {
+fn entry_matches_sibling_worktree(
+    path_key: &str,
+    entry: &WorkspaceTrust,
+    common_dir: &str,
+    rel_path: &str,
+) -> bool {
+    let common_ok = if let Some(ref recorded) = entry.git_common_dir {
+        recorded == common_dir
+    } else {
+        // Backwards compatibility for entries trusted before `gitCommonDir` was recorded.
+        let path = Path::new(path_key);
+        path.exists() && canonical_git_common_dir(path).as_deref() == Some(common_dir)
+    };
+    if !common_ok {
         return false;
     }
-    canonical_git_common_dir(path).as_deref() == Some(common_dir)
+
+    if let Some(ref recorded_rel) = entry.workspace_rel_path {
+        return recorded_rel == rel_path;
+    }
+    // Backwards compatibility for entries trusted before `workspaceRelPath` was recorded:
+    // require the directory to still exist on disk and match the same worktree-relative path.
+    let path = Path::new(path_key);
+    path.exists() && resolve_git_worktree_rel_path(path).as_deref() == Some(rel_path)
 }
 
 pub fn trust_verify_toml(workspace_root: &Path, verify_bytes: &[u8]) -> std::io::Result<String> {
     let digest = sha256_hex(verify_bytes);
     let key = canonical_key(workspace_root);
     let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
     prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.verify_toml_sha256 = Some(digest.clone());
     entry.verify_trusted_at = Some(unix_now());
     entry.git_common_dir = common_dir;
+    entry.workspace_rel_path = rel_path;
     ledger.store()?;
     Ok(digest)
 }
@@ -130,16 +173,19 @@ fn sibling_trusted_hashes<'a>(
     self_key: &'a str,
 ) -> impl Iterator<Item = &'a str> {
     let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
     ledger
         .workspaces
         .iter()
         .filter_map(move |(other_key, other_entry)| {
             let common_dir = common_dir.as_deref()?;
+            let rel_path = rel_path.as_deref()?;
             if other_key == self_key {
                 return None;
             }
             let other_sha = other_entry.verify_toml_sha256.as_deref()?;
-            entry_matches_git_common_dir(other_key, other_entry, common_dir).then_some(other_sha)
+            entry_matches_sibling_worktree(other_key, other_entry, common_dir, rel_path)
+                .then_some(other_sha)
         })
 }
 
@@ -166,9 +212,10 @@ pub fn check_verify_trust(
     }
 
     // Automatic worktree trust inheritance: if another trusted worktree shares
-    // the exact same `git_common_dir` AND byte-identical `.riff/verify.toml`
-    // SHA-256, inherit trust automatically. If a sibling under the same
-    // `git_common_dir` trusted a different hash, reject with `ModifiedHarness`.
+    // the exact same `git_common_dir`, `workspace_rel_path`, AND byte-identical
+    // `.riff/verify.toml` SHA-256, inherit trust automatically. If a sibling at
+    // the same worktree-relative path trusted a different hash, reject with
+    // `ModifiedHarness`.
     let mut sibling_trusted: Option<&str> = None;
     for other_sha in sibling_trusted_hashes(&ledger, workspace_root, &key) {
         if other_sha == actual {
@@ -181,6 +228,22 @@ pub fn check_verify_trust(
     if let Some(trusted) = sibling_trusted {
         return Err(TrustError::ModifiedHarness {
             trusted: trusted.to_string(),
+            actual,
+        });
+    }
+
+    // If this worktree previously verified an inherited harness (recorded via
+    // `latest_receipt_harness_sha256`) and the original sibling worktree was
+    // later removed/pruned, a modified `.riff/verify.toml` must still be
+    // flagged as `ModifiedHarness` rather than falling back to `UntrustedHarness`.
+    if let Some(prior_receipt_sha) = ledger
+        .workspaces
+        .get(&key)
+        .and_then(|w| w.latest_receipt_harness_sha256.as_deref())
+        && prior_receipt_sha != actual
+    {
+        return Err(TrustError::ModifiedHarness {
+            trusted: prior_receipt_sha.to_string(),
             actual,
         });
     }
@@ -265,7 +328,38 @@ pub fn lock_contract_toml(workspace_root: &Path, contract_bytes: &[u8]) -> std::
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.contract_toml_sha256 = Some(digest.clone());
     entry.contract_locked_at = Some(unix_now());
+    // Ordinary `riff contract lock` never grants or widens `retired_globs` approval;
+    // preserve an existing approval ONLY if the locked contract content is unchanged.
+    if entry.retired_globs_approved_sha256.as_deref() != Some(digest.as_str()) {
+        entry.retired_globs_approved_sha256 = None;
+    }
     ledger.store()?;
+    Ok(digest)
+}
+
+/// Locks `.riff/contract.toml` AND records explicit human-only approval for its
+/// `retired_globs` test-retirement waiver.
+///
+/// Fails closed whenever running inside an active agent session (any variable
+/// in [`AGENT_SESSION_ENV_VARS`] is set and non-empty).
+pub fn lock_contract_toml_with_retirement_approval(
+    workspace_root: &Path,
+    contract_bytes: &[u8],
+) -> Result<String, String> {
+    if let Some(env_var) = active_agent_session_env() {
+        return Err(format!(
+            "refusing `--approve-retirement` inside active agent session (`{env_var}` is set); test retirement waivers (`retired_globs`) require direct human approval outside any agent session"
+        ));
+    }
+    let digest = sha256_hex(contract_bytes);
+    let key = canonical_key(workspace_root);
+    let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path()).map_err(|e| e.to_string())?;
+    prune_stale_entries(&mut ledger.value, &key);
+    let entry = ledger.value.workspaces.entry(key).or_default();
+    entry.contract_toml_sha256 = Some(digest.clone());
+    entry.contract_locked_at = Some(unix_now());
+    entry.retired_globs_approved_sha256 = Some(digest.clone());
+    ledger.store().map_err(|e| e.to_string())?;
     Ok(digest)
 }
 
@@ -276,6 +370,7 @@ pub fn unlock_contract_toml(workspace_root: &Path) -> std::io::Result<()> {
     if let Some(entry) = ledger.value.workspaces.get_mut(&key) {
         entry.contract_toml_sha256 = None;
         entry.contract_locked_at = None;
+        entry.retired_globs_approved_sha256 = None;
     }
     ledger.store()
 }
@@ -290,6 +385,22 @@ pub fn is_contract_human_locked(workspace_root: &Path, contract_bytes: &[u8]) ->
         .workspaces
         .get(&key)
         .and_then(|w| w.contract_toml_sha256.as_deref())
+    else {
+        return false;
+    };
+    sha256_hex(contract_bytes) == expected
+}
+
+/// Returns `true` iff `.riff/contract.toml` has explicit human-only
+/// `--approve-retirement` authorization recorded in `$RIFF_HOME` matching
+/// `contract_bytes`'s SHA-256 hash.
+pub fn is_retired_globs_human_approved(workspace_root: &Path, contract_bytes: &[u8]) -> bool {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    let Some(expected) = ledger
+        .workspaces
+        .get(&key)
+        .and_then(|w| w.retired_globs_approved_sha256.as_deref())
     else {
         return false;
     };
@@ -564,6 +675,8 @@ mod tests {
         assert!(val.get("latestReviewDigest").is_none());
         assert!(val.get("latestReviewVerdict").is_none());
         assert!(val.get("gitCommonDir").is_none());
+        assert!(val.get("workspaceRelPath").is_none());
+        assert!(val.get("retiredGlobsApprovedSha256").is_none());
     }
 
     #[test]
@@ -790,5 +903,147 @@ mod tests {
             trusted_harness_sha256(&secondary_wt).as_deref(),
             Some(sha.as_str())
         );
+    }
+
+    #[test]
+    fn nested_subproject_never_inherits_parent_repo_trust_while_matching_worktree_subproject_does()
+    {
+        use std::process::Command;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("trust-subproject-isolation");
+        let repo = scratch_dir("trust-subproj-repo");
+        let sub_a = repo.join("packages/app-a");
+        let sub_b = repo.join("packages/app-b");
+        let wt_parent = scratch_dir("trust-subproj-wt-parent");
+        let wt2 = wt_parent.join("wt2");
+
+        let manifest = b"version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n";
+        let sub_manifest =
+            b"version = 1\n[[probes]]\nid = \"sub\"\nkind = \"command\"\ncmd = \"true\"\n";
+
+        std::fs::create_dir_all(repo.join(".riff")).unwrap();
+        std::fs::create_dir_all(sub_a.join(".riff")).unwrap();
+        std::fs::create_dir_all(sub_b.join(".riff")).unwrap();
+        std::fs::write(repo.join(".riff/verify.toml"), manifest).unwrap();
+        std::fs::write(sub_a.join(".riff/verify.toml"), manifest).unwrap();
+        std::fs::write(sub_b.join(".riff/verify.toml"), sub_manifest).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/subproj-wt",
+                    &wt2.to_string_lossy(),
+                ])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Trust ONLY the parent repo root.
+        let root_sha = trust_verify_toml(&repo, manifest).unwrap();
+
+        // Sibling worktree root shares `git_common_dir` AND `workspace_rel_path == ""` -> inherits!
+        assert_eq!(check_verify_trust(&wt2, manifest).unwrap(), root_sha);
+
+        // Nested subproject with BYTE-IDENTICAL `.riff/verify.toml` MUST NOT inherit parent trust!
+        assert!(matches!(
+            check_verify_trust(&sub_a, manifest),
+            Err(TrustError::UntrustedHarness { .. })
+        ));
+        assert_eq!(sibling_trusted_harness_sha256(&sub_a), None);
+
+        // Nested subproject with DIFFERENT `.riff/verify.toml` is Untrusted (NOT ModifiedHarness against parent).
+        assert!(matches!(
+            check_verify_trust(&sub_b, sub_manifest),
+            Err(TrustError::UntrustedHarness { .. })
+        ));
+
+        // Once `packages/app-a` is explicitly trusted, its corresponding path in `wt2` inherits,
+        // while `packages/app-b` in `wt2` STILL does not!
+        let sub_a_sha = trust_verify_toml(&sub_a, manifest).unwrap();
+        assert_eq!(
+            check_verify_trust(&wt2.join("packages/app-a"), manifest).unwrap(),
+            sub_a_sha
+        );
+        assert!(matches!(
+            check_verify_trust(&wt2.join("packages/app-b"), manifest),
+            Err(TrustError::UntrustedHarness { .. })
+        ));
+    }
+
+    #[test]
+    fn retired_globs_approval_requires_explicit_non_agent_approval_and_clears_on_contract_change() {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("trust-retired-approval");
+        let ws = scratch_dir("trust-retired-ws");
+
+        let _guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
+
+        let c1 =
+            b"version = 1\ngoal = \"v1\"\n[boundaries]\nretired_globs = [\"tests/legacy/**\"]\n";
+        let c2 = b"version = 1\ngoal = \"v1\"\n[boundaries]\nretired_globs = [\"tests/**\"]\n";
+
+        // 1. Ordinary `lock_contract_toml` locks contract but NEVER approves `retired_globs`.
+        lock_contract_toml(&ws, c1).unwrap();
+        assert!(is_contract_human_locked(&ws, c1));
+        assert!(!is_retired_globs_human_approved(&ws, c1));
+
+        // 2. Inside any agent session env var, `--approve-retirement` MUST fail closed!
+        for env_var in AGENT_SESSION_ENV_VARS {
+            let _agent = EnvVarGuard::set(env_var, "active-session");
+            let err = lock_contract_toml_with_retirement_approval(&ws, c1).unwrap_err();
+            assert!(err.contains(env_var), "{err}");
+            assert!(!is_retired_globs_human_approved(&ws, c1));
+        }
+
+        // 3. Outside any agent session, explicit human approval succeeds.
+        let sha1 = lock_contract_toml_with_retirement_approval(&ws, c1).unwrap();
+        assert!(is_contract_human_locked(&ws, c1));
+        assert!(is_retired_globs_human_approved(&ws, c1));
+        assert!(!is_retired_globs_human_approved(&ws, c2));
+
+        // 4. Re-running ordinary `lock_contract_toml` on identical content preserves approval.
+        assert_eq!(lock_contract_toml(&ws, c1).unwrap(), sha1);
+        assert!(is_retired_globs_human_approved(&ws, c1));
+
+        // 5. Expanding `retired_globs` and running ordinary `lock_contract_toml` clears approval!
+        lock_contract_toml(&ws, c2).unwrap();
+        assert!(is_contract_human_locked(&ws, c2));
+        assert!(!is_retired_globs_human_approved(&ws, c2));
+        assert!(!is_retired_globs_human_approved(&ws, c1));
+
+        // 6. Unlocking clears both lock and retirement approval.
+        lock_contract_toml_with_retirement_approval(&ws, c2).unwrap();
+        assert!(is_retired_globs_human_approved(&ws, c2));
+        unlock_contract_toml(&ws).unwrap();
+        assert!(!is_contract_human_locked(&ws, c2));
+        assert!(!is_retired_globs_human_approved(&ws, c2));
     }
 }

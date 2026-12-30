@@ -530,110 +530,531 @@ function normalizeRefToBranch(ref: string | null | undefined): string | null {
   return trimmed;
 }
 
-function foldShellLineContinuations(input: string): string {
-  let out = "";
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  isQuoted: boolean;
+}
+
+function isRemoteMirrorConfigKey(cfgKey: string): boolean {
+  return /^remote\.[^=]+\.mirror$/.test(cfgKey);
+}
+
+function isGitConfigTruthy(val: string): boolean {
+  const lower = val.trim().toLowerCase();
+  if (
+    lower === "" ||
+    lower === "false" ||
+    lower === "no" ||
+    lower === "off" ||
+    lower === "0"
+  ) {
+    return false;
+  }
+  if (lower === "true" || lower === "yes" || lower === "on") {
+    return true;
+  }
+  if (/^[+-]?\d+$/.test(lower)) {
+    return Number.parseInt(lower, 10) !== 0;
+  }
+  return true;
+}
+
+function extractPushDestination(refspec: string): string {
+  const cleaned = refspec.startsWith("+") ? refspec.slice(1) : refspec;
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx < 0) return cleaned;
+  const src = cleaned.slice(0, colonIdx);
+  const dst = cleaned.slice(colonIdx + 1);
+  return dst || src;
+}
+
+function hasDynamicShellExpansion(s: string): boolean {
+  if (
+    s.includes("__SUB__") ||
+    s.includes("${") ||
+    s.includes("$(") ||
+    s.includes("`")
+  ) {
+    return true;
+  }
+  return /\$[A-Za-z0-9_*@#?\-$!]/.test(s);
+}
+
+function wildcardPatternMatches(pattern: string, text: string): boolean {
+  const parts = pattern.split("*");
+  if (parts.length === 1) return pattern === text;
+  let rest = text;
+  const first = parts[0];
+  if (!rest.startsWith(first)) return false;
+  rest = rest.slice(first.length);
+  const last = parts[parts.length - 1];
+  if (!rest.endsWith(last)) return false;
+  rest = rest.slice(0, rest.length - last.length);
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const mid = parts[i];
+    const pos = rest.indexOf(mid);
+    if (pos < 0) return false;
+    rest = rest.slice(pos + mid.length);
+  }
+  return true;
+}
+
+function wildcardMatchesProtectedBranch(dst: string): boolean {
+  return [
+    "main",
+    "master",
+    "refs/heads/main",
+    "refs/heads/master",
+  ].some((candidate) => wildcardPatternMatches(dst, candidate));
+}
+
+function parseHeredocDelimiter(
+  src: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+  stripTabs: boolean,
+): { pending: PendingHeredoc | null; nextIdx: number } {
+  let j = startIdx;
+  while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
+  let delimiter = "";
+  let isQuoted = false;
+  let hasWord = false;
+
+  while (j < src.length) {
+    const c = src[j];
+    if (stopChar !== null && c === stopChar) break;
+    if (
+      c === " " ||
+      c === "\t" ||
+      c === "\r" ||
+      c === "\n" ||
+      c === ";" ||
+      c === "&" ||
+      c === "|" ||
+      c === "(" ||
+      c === ")" ||
+      c === ">" ||
+      c === "<"
+    ) {
+      break;
+    }
+    hasWord = true;
+    if (c === "\\" && j + 1 < src.length) {
+      isQuoted = true;
+      delimiter += src[j + 1];
+      j += 2;
+      continue;
+    }
+    if (c === "$" && src[j + 1] === "'") {
+      isQuoted = true;
+      j += 2;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const esc = src[j + 1];
+          if (esc === "n") delimiter += "\n";
+          else if (esc === "t") delimiter += "\t";
+          else if (esc === "r") delimiter += "\r";
+          else delimiter += esc;
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === "'") break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === "$" && src[j + 1] === '"') {
+      isQuoted = true;
+      j += 2;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const next = src[j + 1];
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            delimiter += next;
+          } else {
+            delimiter += qch + next;
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === '"') break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === "'") {
+      isQuoted = true;
+      j += 1;
+      while (j < src.length) {
+        const qch = src[j];
+        j += 1;
+        if (qch === "'") break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    if (c === '"') {
+      isQuoted = true;
+      j += 1;
+      while (j < src.length) {
+        const qch = src[j];
+        if (qch === "\\" && j + 1 < src.length) {
+          const next = src[j + 1];
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            delimiter += next;
+          } else {
+            delimiter += qch + next;
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+        if (qch === '"') break;
+        delimiter += qch;
+      }
+      continue;
+    }
+    delimiter += c;
+    j += 1;
+  }
+
+  return {
+    pending: hasWord ? { delimiter, stripTabs, isQuoted } : null,
+    nextIdx: j,
+  };
+}
+
+function lineMatchesHeredocDelimiter(line: string, hd: PendingHeredoc): boolean {
+  let trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (hd.stripTabs) {
+    let k = 0;
+    while (k < trimmed.length && trimmed[k] === "\t") k += 1;
+    trimmed = trimmed.slice(k);
+  }
+  return trimmed === hd.delimiter;
+}
+
+function consumeHeredocBodyRange(
+  src: string,
+  startIdx: number,
+  hd: PendingHeredoc,
+): { bodyStart: number; bodyEnd: number; afterDelim: number } {
+  const bodyStart = startIdx;
+  let pos = startIdx;
+  while (pos < src.length) {
+    const lineStart = pos;
+    let lineEnd = pos;
+    while (lineEnd < src.length && src[lineEnd] !== "\n") lineEnd += 1;
+    const nextPos = lineEnd < src.length ? lineEnd + 1 : src.length;
+    if (lineMatchesHeredocDelimiter(src.slice(lineStart, lineEnd), hd)) {
+      return { bodyStart, bodyEnd: lineStart, afterDelim: nextPos };
+    }
+    pos = nextPos;
+  }
+  return { bodyStart, bodyEnd: src.length, afterDelim: src.length };
+}
+
+function foldUnquotedHeredocBody(body: string, out: string[]): void {
+  let k = 0;
+  while (k < body.length) {
+    const ch = body[k];
+    if (ch === "\\" && k + 1 < body.length) {
+      const next = body[k + 1];
+      if (next === "$" || next === "`" || next === "\\" || next === "\n") {
+        out.push(ch + next);
+        k += 2;
+        continue;
+      }
+      out.push(ch);
+      k += 1;
+      continue;
+    }
+    if (ch === "$" && body[k + 1] === "(") {
+      out.push("$(");
+      k = foldShellSegment(body, k + 2, ")", out, null);
+      continue;
+    }
+    if (ch === "`") {
+      out.push("`");
+      k = foldShellSegment(body, k + 1, "`", out, null);
+      continue;
+    }
+    out.push(ch);
+    k += 1;
+  }
+}
+
+function drainFoldedHeredocs(
+  input: string,
+  startIdx: number,
+  pendingHeredocs: PendingHeredoc[],
+  out: string[],
+): number {
+  let i = startIdx;
+  while (pendingHeredocs.length > 0) {
+    const hd = pendingHeredocs.shift()!;
+    const { bodyStart, bodyEnd, afterDelim } = consumeHeredocBodyRange(input, i, hd);
+    if (hd.isQuoted) {
+      out.push(input.slice(bodyStart, afterDelim));
+    } else {
+      foldUnquotedHeredocBody(input.slice(bodyStart, bodyEnd), out);
+      out.push(input.slice(bodyEnd, afterDelim));
+    }
+    i = afterDelim;
+  }
+  return i;
+}
+
+function foldShellSegment(
+  input: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+  out: string[],
+  inheritedHeredocs: PendingHeredoc[] | null,
+): number {
   let inSingle = false;
   let inAnsiSingle = false;
   let inDouble = false;
   let inComment = false;
   let atWordStart = true;
+  const pendingHeredocs: PendingHeredoc[] = [];
+  let i = startIdx;
 
-  for (let i = 0; i < input.length; i += 1) {
+  while (i < input.length) {
     const ch = input[i];
     if (inComment) {
-      out += ch;
+      out.push(ch);
+      i += 1;
       if (ch === "\n") {
         inComment = false;
         atWordStart = true;
+        if (pendingHeredocs.length > 0) {
+          i = drainFoldedHeredocs(input, i, pendingHeredocs, out);
+        }
       }
       continue;
     }
     if (inSingle) {
-      out += ch;
+      out.push(ch);
       if (ch === "'") inSingle = false;
+      i += 1;
       continue;
     }
     if (inAnsiSingle) {
-      out += ch;
+      out.push(ch);
       if (ch === "\\" && i + 1 < input.length) {
-        out += input[i + 1];
-        i += 1;
+        out.push(input[i + 1]);
+        i += 2;
         continue;
       }
       if (ch === "'") inAnsiSingle = false;
+      i += 1;
       continue;
     }
-    if (!inDouble && atWordStart && ch === "#") {
+    if (inDouble) {
+      if (ch === "\\") {
+        if (input[i + 1] === "\n") {
+          i += 2;
+          continue;
+        }
+        if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+          i += 3;
+          continue;
+        }
+        if (i + 1 < input.length) {
+          out.push(ch + input[i + 1]);
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        out.push(ch);
+        inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && input[i + 1] === "(") {
+        out.push("$(");
+        i = foldShellSegment(input, i + 2, ")", out, null);
+        continue;
+      }
+      if (ch === "`") {
+        out.push("`");
+        i = foldShellSegment(input, i + 1, "`", out, null);
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (stopChar !== null && ch === stopChar) {
+      out.push(ch);
+      if (inheritedHeredocs) {
+        inheritedHeredocs.push(...pendingHeredocs);
+      }
+      return i + 1;
+    }
+    if (atWordStart && ch === "#") {
       inComment = true;
-      out += ch;
+      out.push(ch);
+      i += 1;
       continue;
     }
-    if (!inDouble && ch === "$" && input[i + 1] === "'") {
-      out += "$'";
+    if (ch === "$" && input[i + 1] === "'") {
+      out.push("$'");
       inAnsiSingle = true;
+      atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === '"') {
+      out.push('$"');
+      inDouble = true;
+      atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      out.push(ch);
+      inSingle = true;
       atWordStart = false;
       i += 1;
       continue;
     }
-    if (!inDouble && ch === "'") {
-      out += ch;
-      inSingle = true;
-      atWordStart = false;
-      continue;
-    }
     if (ch === '"') {
-      out += ch;
-      inDouble = !inDouble;
+      out.push(ch);
+      inDouble = true;
       atWordStart = false;
+      i += 1;
       continue;
     }
     if (ch === "\\") {
       if (input[i + 1] === "\n") {
-        i += 1;
-        continue;
-      }
-      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
         i += 2;
         continue;
       }
+      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+        i += 3;
+        continue;
+      }
       if (i + 1 < input.length) {
-        out += ch + input[i + 1];
+        out.push(ch + input[i + 1]);
         atWordStart = false;
-        i += 1;
+        i += 2;
         continue;
       }
     }
-    out += ch;
-    if (
-      !inDouble &&
-      (ch === " " ||
+    if (ch === "$" && input[i + 1] === "(") {
+      out.push("$(");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 2, ")", out, null);
+      continue;
+    }
+    if (ch === "`") {
+      out.push("`");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 1, "`", out, null);
+      continue;
+    }
+    if (ch === "(") {
+      out.push("(");
+      atWordStart = false;
+      i = foldShellSegment(input, i + 1, ")", out, pendingHeredocs);
+      continue;
+    }
+    if (ch === "<" && input[i + 1] === "<" && input[i + 2] !== "<") {
+      const stripTabs = input[i + 2] === "-";
+      const opLen = stripTabs ? 3 : 2;
+      const { pending, nextIdx } = parseHeredocDelimiter(
+        input,
+        i + opLen,
+        stopChar,
+        stripTabs,
+      );
+      out.push(input.slice(i, nextIdx));
+      if (pending) pendingHeredocs.push(pending);
+      atWordStart = false;
+      i = nextIdx;
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+    if (ch === "\n") {
+      atWordStart = true;
+      if (pendingHeredocs.length > 0) {
+        i = drainFoldedHeredocs(input, i, pendingHeredocs, out);
+      }
+    } else {
+      atWordStart =
+        ch === " " ||
         ch === "\t" ||
         ch === "\r" ||
-        ch === "\n" ||
         ch === ";" ||
         ch === "&" ||
         ch === "|" ||
         ch === "(" ||
-        ch === ")")
-    ) {
-      atWordStart = true;
-    } else {
-      atWordStart = false;
+        ch === ")";
     }
   }
-  return out;
+  if (inheritedHeredocs) {
+    inheritedHeredocs.push(...pendingHeredocs);
+  }
+  return i;
+}
+
+function foldShellLineContinuations(input: string): string {
+  const out: string[] = [];
+  foldShellSegment(input, 0, null, out, null);
+  return out.join("");
+}
+
+function scanUnquotedHeredocBody(body: string, commands: string[][]): void {
+  let k = 0;
+  while (k < body.length) {
+    const ch = body[k];
+    if (ch === "\\" && k + 1 < body.length) {
+      const next = body[k + 1];
+      if (next === "$" || next === "`" || next === "\\" || next === "\n") {
+        k += 2;
+        continue;
+      }
+      k += 1;
+      continue;
+    }
+    if (ch === "$" && body[k + 1] === "(") {
+      const sub = parseShellSegment(body, k + 2, ")", null);
+      for (const cmd of sub.commands) commands.push(cmd);
+      k = sub.nextIdx;
+      continue;
+    }
+    if (ch === "`") {
+      const sub = parseShellSegment(body, k + 1, "`", null);
+      for (const cmd of sub.commands) commands.push(cmd);
+      k = sub.nextIdx;
+      continue;
+    }
+    k += 1;
+  }
 }
 
 function parseShellSegment(
   src: string,
   startIdx: number,
   stopChar: null | ")" | "`",
+  inheritedHeredocs: PendingHeredoc[] | null = null,
 ): { commands: string[][]; nextIdx: number } {
   const commands: string[][] = [];
   let current: string[] = [];
   let token = "";
   let inToken = false;
   let quote: null | "'" | "$'" | '"' = null;
+  const pendingHeredocs: PendingHeredoc[] = [];
 
   const flushToken = () => {
     if (inToken) {
@@ -823,6 +1244,9 @@ function parseShellSegment(
 
     if (stopChar !== null && ch === stopChar) {
       flushCommand();
+      if (inheritedHeredocs) {
+        inheritedHeredocs.push(...pendingHeredocs);
+      }
       return { commands, nextIdx: i + 1 };
     }
 
@@ -870,9 +1294,23 @@ function parseShellSegment(
       continue;
     }
 
-    if (ch === ";" || ch === "\n") {
+    if (ch === ";") {
       flushCommand();
       i += 1;
+      continue;
+    }
+
+    if (ch === "\n") {
+      flushCommand();
+      i += 1;
+      while (pendingHeredocs.length > 0) {
+        const hd = pendingHeredocs.shift()!;
+        const { bodyStart, bodyEnd, afterDelim } = consumeHeredocBodyRange(src, i, hd);
+        if (!hd.isQuoted) {
+          scanUnquotedHeredocBody(src.slice(bodyStart, bodyEnd), commands);
+        }
+        i = afterDelim;
+      }
       continue;
     }
 
@@ -896,7 +1334,7 @@ function parseShellSegment(
 
     if (ch === "(") {
       flushCommand();
-      const sub = parseShellSegment(src, i + 1, ")");
+      const sub = parseShellSegment(src, i + 1, ")", pendingHeredocs);
       for (const cmd of sub.commands) commands.push(cmd);
       i = sub.nextIdx;
       continue;
@@ -938,6 +1376,19 @@ function parseShellSegment(
       } else {
         flushToken();
       }
+      if (ch === "<" && src[i + 1] === "<" && src[i + 2] !== "<") {
+        const stripTabs = src[i + 2] === "-";
+        const opLen = stripTabs ? 3 : 2;
+        const { pending, nextIdx } = parseHeredocDelimiter(
+          src,
+          i + opLen,
+          stopChar,
+          stripTabs,
+        );
+        if (pending) pendingHeredocs.push(pending);
+        i = nextIdx;
+        continue;
+      }
       let opLen = 1;
       const next = src[i + 1];
       if (ch === ">" && (next === ">" || next === "&" || next === "|")) {
@@ -970,6 +1421,9 @@ function parseShellSegment(
   }
 
   flushCommand();
+  if (inheritedHeredocs) {
+    inheritedHeredocs.push(...pendingHeredocs);
+  }
   return { commands, nextIdx: i };
 }
 
@@ -1029,10 +1483,22 @@ function updateTrackedBranchFromGit(
   }
 
   if (sub === "checkout") {
-    if (rest.includes("--")) {
-      const dashIdx = rest.indexOf("--");
-      const beforeDash = rest.slice(0, dashIdx);
-      if (beforeDash.length === 0) return;
+    const dashIdx = rest.indexOf("--");
+    if (dashIdx >= 0 && (dashIdx === 0 || dashIdx + 1 < rest.length)) {
+      return;
+    }
+    if (
+      rest.some(
+        (a) =>
+          a === "-p" ||
+          a === "--patch" ||
+          a === "--ours" ||
+          a === "--theirs" ||
+          a === "--pathspec-from-file" ||
+          a.startsWith("--pathspec-from-file="),
+      )
+    ) {
+      return;
     }
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
@@ -1057,9 +1523,14 @@ function baseCommandName(bin: string): string {
   return slash >= 0 ? bin.slice(slash + 1) : bin;
 }
 
+interface GuardState {
+  branch: string | null;
+  sawGitPush: boolean;
+}
+
 function checkSingleArgv(
   argv: string[],
-  state: { branch: string | null },
+  state: GuardState,
   depth: number,
 ): string | null {
   if (depth > 6) return null;
@@ -1293,7 +1764,9 @@ function checkSingleArgv(
   idx += 1;
 
   const configuredPushSpecs: string[] = [];
-  let configuredMirror = false;
+  let configuredPushDefaultMirror = false;
+  let configuredPushDefaultMatching = false;
+  const configuredRemoteMirror = new Map<string, boolean>();
 
   while (idx < argv.length) {
     const arg = argv[idx];
@@ -1324,11 +1797,16 @@ function checkSingleArgv(
         const cfgVal = cfgPair.slice(eqIdx + 1).trim();
         if (/^remote\.[^=]+\.push$/.test(cfgKey) && cfgVal) {
           configuredPushSpecs.push(cfgVal);
-        } else if (
-          cfgKey === "push.default" &&
-          cfgVal.toLowerCase() === "mirror"
-        ) {
-          configuredMirror = true;
+        } else if (cfgKey === "push.default") {
+          configuredPushDefaultMirror = cfgVal.toLowerCase() === "mirror";
+          configuredPushDefaultMatching = cfgVal.toLowerCase() === "matching";
+        } else if (isRemoteMirrorConfigKey(cfgKey)) {
+          configuredRemoteMirror.set(cfgKey, isGitConfigTruthy(cfgVal));
+        }
+      } else if (eqIdx < 0) {
+        const cfgKey = cfgPair.trim().toLowerCase();
+        if (isRemoteMirrorConfigKey(cfgKey)) {
+          configuredRemoteMirror.set(cfgKey, true);
         }
       }
     }
@@ -1387,9 +1865,15 @@ function checkSingleArgv(
   }
 
   if (sub !== "push") return null;
+  state.sawGitPush = true;
 
-  if (configuredMirror) {
+  if (configuredPushDefaultMirror) {
     return "Riff safety guard: 'git -c push.default=mirror push' is blocked.";
+  }
+  for (const [key, enabled] of configuredRemoteMirror.entries()) {
+    if (enabled) {
+      return `Riff safety guard: 'git -c ${key}=true push' is blocked (mirror push can overwrite or delete protected branches).`;
+    }
   }
 
   const positionals: string[] = [];
@@ -1446,6 +1930,9 @@ function checkSingleArgv(
   const allSpecs = configuredPushSpecs.concat(explicitSpecs);
 
   if (allSpecs.length === 0) {
+    if (configuredPushDefaultMatching) {
+      return "Riff safety guard: 'git -c push.default=matching push' is blocked because it may push protected branches main/master; push an explicit feature branch instead.";
+    }
     if (state.branch && GIT_PROTECTED_BRANCHES.has(state.branch)) {
       return `Riff safety guard: direct push while checked out on protected branch '${state.branch}' is blocked; switch to and push a feature branch instead.`;
     }
@@ -1455,6 +1942,16 @@ function checkSingleArgv(
   for (const spec of allSpecs) {
     if (spec.startsWith("+")) {
       return `Riff safety guard: force-push refspec ('${spec}') is blocked.`;
+    }
+    if (spec === ":") {
+      return "Riff safety guard: matching push refspec (':') is blocked because it may push protected branches main/master; push an explicit feature branch instead.";
+    }
+    const dst = extractPushDestination(spec);
+    if (hasDynamicShellExpansion(dst)) {
+      return `Riff safety guard: dynamic push target refspec ('${spec}') is blocked; pass an explicit, statically verifiable target branch name instead.`;
+    }
+    if (dst.includes("*") && wildcardMatchesProtectedBranch(dst)) {
+      return `Riff safety guard: wildcard push refspec ('${spec}') is blocked because it may overwrite protected branches main/master; push an explicit feature branch instead.`;
     }
     const colonIdx = spec.indexOf(":");
     const isColonDelete = colonIdx === 0 && spec.length > 1;
@@ -1471,7 +1968,7 @@ function checkSingleArgv(
 
 function inspectShellWithState(
   command: string,
-  state: { branch: string | null },
+  state: GuardState,
   depth: number,
 ): string | null {
   if (!command || typeof command !== "string" || depth > 6) return null;
@@ -1483,6 +1980,21 @@ function inspectShellWithState(
   return null;
 }
 
+export function inspectGitCommandDetailed(
+  command: string | null | undefined,
+  sessionBranch?: string | null,
+): { denial: string | null; sawGitPush: boolean } {
+  if (!command || typeof command !== "string" || !command.trim()) {
+    return { denial: null, sawGitPush: false };
+  }
+  const state: GuardState = {
+    branch: normalizeRefToBranch(sessionBranch),
+    sawGitPush: false,
+  };
+  const denial = inspectShellWithState(command, state, 0);
+  return { denial, sawGitPush: state.sawGitPush };
+}
+
 /**
  * Inspects a shell command string for unsafe Git mutations (parity with
  * `crates/riff-core/src/git_guard.rs` and `plugins/kettu/sh.kettu/main.js`).
@@ -1491,9 +2003,7 @@ export function inspectGitCommand(
   command: string | null | undefined,
   sessionBranch?: string | null,
 ): string | null {
-  if (!command || typeof command !== "string" || !command.trim()) return null;
-  const state = { branch: normalizeRefToBranch(sessionBranch) };
-  return inspectShellWithState(command, state, 0);
+  return inspectGitCommandDetailed(command, sessionBranch).denial;
 }
 
 async function readCurrentGitBranch(
@@ -1781,8 +2291,9 @@ export default function (pi: ExtensionAPI) {
 
     // 1. Universal Git safety guard — enforced unconditionally across all workspaces,
     //    independent of `.riff/verify.toml` or `.riff/contract.toml`.
-    let guardDenial = inspectGitCommand(cmd, null);
-    if (!guardDenial && /\bpush\b/i.test(cmd)) {
+    const firstPass = inspectGitCommandDetailed(cmd, null);
+    let guardDenial = firstPass.denial;
+    if (!guardDenial && firstPass.sawGitPush) {
       const currentBranch = await readCurrentGitBranch(pi, ctx.cwd);
       if (currentBranch) {
         guardDenial = inspectGitCommand(cmd, currentBranch);

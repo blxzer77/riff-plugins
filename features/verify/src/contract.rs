@@ -391,14 +391,15 @@ pub fn evaluate_contract_with_receipt_error(
     let mut unmet_criteria = Vec::new();
     let mut warnings = Vec::new();
 
-    // `retired_globs` MUST come from a human-locked baseline `.riff/contract.toml`.
-    // Never honor `retired_globs` from an unlocked contract file.
+    // `retired_globs` MUST come from a human-locked baseline `.riff/contract.toml`
+    // with explicit `--approve-retirement` authorization outside an agent session.
+    // Never honor `retired_globs` from an unlocked or ordinarily-locked contract file.
     let authorized_retired_globs: &[String] = if !contract.boundaries.retired_globs.is_empty() {
-        if loaded.baseline_human_locked {
+        if loaded.baseline_human_locked && loaded.baseline_retired_globs_approved {
             contract.boundaries.retired_globs.as_slice()
         } else {
             violations.push(
-                "`retired_globs` in `.riff/contract.toml` requires explicit human authorization via `riff contract lock`"
+                "`retired_globs` in `.riff/contract.toml` requires explicit human authorization via `riff contract lock --approve-retirement` outside an agent session"
                     .into(),
             );
             &[]
@@ -499,7 +500,10 @@ pub fn evaluate_contract_with_receipt_error(
                         }
                         if rec.verdict != Verdict::Pass && unmet_criteria.is_empty() {
                             let has_probe_failure = rec.probes.is_empty()
-                                || rec.probes.iter().any(|p| !p.passed || p.blocked);
+                                || rec
+                                    .probes
+                                    .iter()
+                                    .any(|p| !p.skipped && (!p.passed || p.blocked));
                             let msg = format!(
                                 "latest verification verdict is `{}` (must be `PASS`)",
                                 rec.verdict.as_str()
@@ -1461,8 +1465,15 @@ probes = ["unit-tests"]
 
     #[test]
     fn retired_globs_waiver_requires_human_locked_baseline_and_hard_rejects_task_overlay() {
+        use crate::trust::{AGENT_SESSION_ENV_VARS, lock_contract_toml_with_retirement_approval};
+        use riff_core::test_env::EnvVarGuard;
+
         let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = TempHome::new("contract-retired-globs");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
         let ws = scratch_dir("contract-retired-globs-ws");
         init_git_repo(&ws);
 
@@ -1502,7 +1513,7 @@ retired_globs = ["tests/legacy/**"]
             r_unlocked
                 .violations
                 .iter()
-                .any(|v| v.contains("riff contract lock")),
+                .any(|v| v.contains("--approve-retirement")),
             "{:?}",
             r_unlocked.violations
         );
@@ -1515,11 +1526,59 @@ retired_globs = ["tests/legacy/**"]
             r_unlocked.violations
         );
 
-        // 2. Human-locked baseline `.riff/contract.toml` DOES exempt `tests/legacy/**`!
+        // 2. Ordinary `riff contract lock` (callable by agents) MUST NOT grant `retired_globs` waiver!
         lock_contract_toml(&ws, baseline_with_retired.as_bytes()).unwrap();
+        let r_ordinary_lock = evaluate_contract(&snap, None, false);
+        assert!(!r_ordinary_lock.passed);
+        assert!(
+            r_ordinary_lock
+                .violations
+                .iter()
+                .any(|v| v.contains("--approve-retirement")),
+            "{:?}",
+            r_ordinary_lock.violations
+        );
+        assert!(
+            r_ordinary_lock
+                .violations
+                .iter()
+                .any(|v| v.contains("assertion reduction")),
+            "{:?}",
+            r_ordinary_lock.violations
+        );
+
+        // 2b. `--approve-retirement` fails closed inside an agent session.
+        {
+            let _agent = EnvVarGuard::set("CODEX_SESSION_ID", "sess-agent-1");
+            assert!(
+                lock_contract_toml_with_retirement_approval(&ws, baseline_with_retired.as_bytes())
+                    .is_err()
+            );
+        }
+
+        // 2c. Explicit human-only `--approve-retirement` outside any agent session DOES exempt deleted `tests/legacy/**`!
+        lock_contract_toml_with_retirement_approval(&ws, baseline_with_retired.as_bytes()).unwrap();
         let r_locked = evaluate_contract(&snap, None, false);
         assert!(r_locked.passed, "{:?}", r_locked.violations);
         assert!(r_locked.weakening_findings.is_empty());
+
+        // 2d. Editing a still-existing retired file to remove assertions (NOT deleting it) MUST remain flagged!
+        std::fs::write(
+            ws.join("tests/legacy/test_old.py"),
+            "def test_old():\n    pass\n",
+        )
+        .unwrap();
+        let snap_existing_retired = compute_digest(&ws).unwrap();
+        let r_existing_retired = evaluate_contract(&snap_existing_retired, None, false);
+        assert!(!r_existing_retired.passed);
+        assert!(
+            r_existing_retired.violations.iter().any(
+                |v| v.contains("tests/legacy/test_old.py") && v.contains("assertion reduction")
+            ),
+            "{:?}",
+            r_existing_retired.violations
+        );
+        std::fs::remove_file(ws.join("tests/legacy/test_old.py")).unwrap();
 
         // 3. Non-retired test file (`tests/core/test_keep.py`) STILL enforces `forbid_assertion_reduction`!
         std::fs::write(
@@ -1565,6 +1624,59 @@ retired_globs = ["tests/core/**"]
                 .any(|v| v.contains("retired_globs") && v.contains("task-contract.toml")),
             "{:?}",
             r_task.violations
+        );
+    }
+
+    #[test]
+    fn tier_fast_skipped_full_probe_never_satisfies_contract_criteria() {
+        use crate::harness::ProbeTier;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-tier-fast-skip");
+        let ws = scratch_dir("contract-tier-fast-skip-ws");
+        init_git_repo(&ws);
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "v1\n").unwrap();
+        let contract = r#"
+version = 1
+goal = "Require full e2e and route coverage"
+
+[[criteria]]
+id = "C1"
+requirement = "Full e2e and route coverage must pass"
+probes = ["fast-unit", "full-e2e", "route_coverage"]
+"#;
+        std::fs::write(contract_toml_path(&ws), contract).unwrap();
+        git_commit_all(&ws, "init");
+        lock_contract_toml(&ws, contract.as_bytes()).unwrap();
+
+        let snap = compute_digest(&ws).unwrap();
+        let mut fast_rec = make_receipt(
+            &snap.digest,
+            Verdict::Pass,
+            vec![
+                probe("fast-unit", true, false, false),
+                probe("full-e2e", false, false, true),
+                probe("route_coverage", false, false, true),
+            ],
+        );
+        fast_rec.tier = Some(ProbeTier::Fast);
+        fast_rec.incremental = true;
+
+        let report = evaluate_contract(&snap, Some(&fast_rec), true);
+        assert!(!report.passed);
+        assert!(
+            report.unmet_criteria.iter().any(|m| m.contains("full-e2e")),
+            "{:?}",
+            report.unmet_criteria
+        );
+        assert!(
+            report
+                .unmet_criteria
+                .iter()
+                .any(|m| m.contains("route_coverage")),
+            "{:?}",
+            report.unmet_criteria
         );
     }
 

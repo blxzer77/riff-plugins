@@ -635,14 +635,10 @@ fn aggregate_events(
         }
         for vi in verify_indices {
             let v_ev = &events[vi];
-            let target_ti = if sorted_ts.len() == 1 {
-                Some(sorted_ts[0])
-            } else {
-                sorted_ts
-                    .iter()
-                    .copied()
-                    .find(|&ti| events[ti].timestamp_unix.saturating_add(5) >= v_ev.timestamp_unix)
-            };
+            let target_ti = sorted_ts
+                .iter()
+                .copied()
+                .find(|&ti| (events[ti].timestamp_unix, ti) >= (v_ev.timestamp_unix, vi));
             let Some(ti) = target_ti else {
                 continue;
             };
@@ -2244,6 +2240,88 @@ mod tests {
         assert_eq!(hm.tracked_turns, 3);
         assert_eq!(hm.verify_runs, 4);
         assert_eq!(hm.first_pass_verify_turns, 2);
+    }
+
+    #[test]
+    fn shared_turn_id_partitions_by_timestamp_and_same_second_sequence_without_grace_bleed() {
+        use riff_core::telemetry::TurnMetrics;
+
+        // Antigravity reuses `conversationId` as `turn_id` across consecutive turns.
+        // Turn 1 settles at t=1000 (no verify); Turn 2 runs VerifyRun FAIL at t=1002
+        // (within the old 5s grace window!) and settles at t=1004;
+        // Turn 3 and Turn 4 occur in the EXACT same second t=1010:
+        //   vr3 (PASS, idx=4) -> ts3 (idx=5) -> vr4 (FAIL, idx=6) -> ts4 (idx=7).
+        let mk_vr = |ts: u64, verdict: &str| {
+            let mut ev = sample_event(
+                ts,
+                EventKind::VerifyRun,
+                "ws-conv",
+                Some("demo"),
+                verdict,
+                Some(50),
+            );
+            ev.host = Some("antigravity".into());
+            ev.model = Some("gemini-4-neon".into());
+            ev.turn_id = Some("shared-conv-id".into());
+            ev
+        };
+        let mk_ts = |ts: u64, skill: &str, verify_runs: u32, first_pass: Option<bool>| {
+            let mut ev = sample_event(
+                ts,
+                EventKind::TurnSummary,
+                "ws-conv",
+                Some("demo"),
+                "NO_VERIFY",
+                Some(1000),
+            );
+            ev.host = Some("antigravity".into());
+            ev.model = Some("gemini-4-neon".into());
+            ev.turn_id = Some("shared-conv-id".into());
+            ev.skills = vec![skill.into()];
+            ev.metrics = Some(TurnMetrics {
+                mutated_workspace: true,
+                verify_runs,
+                verify_fails: 0,
+                first_pass_verify: first_pass,
+                ..Default::default()
+            });
+            ev
+        };
+
+        let events = vec![
+            mk_ts(1_800_001_000, "turn-one-skill", 0, None), // idx 0: Turn 1 (no verify!)
+            mk_vr(1_800_001_002, "FAIL"),                    // idx 1: Turn 2 (2s after Turn 1)
+            mk_ts(1_800_001_004, "turn-two-skill", 0, None), // idx 2: Turn 2
+            mk_vr(1_800_001_010, "PASS"),                    // idx 3: Turn 3 (same-second)
+            mk_ts(1_800_001_010, "turn-three-skill", 0, None), // idx 4: Turn 3
+            mk_vr(1_800_001_010, "FAIL"),                    // idx 5: Turn 4 (same-second)
+            mk_ts(1_800_001_010, "turn-four-skill", 0, None), // idx 6: Turn 4
+            mk_vr(1_800_001_012, "PASS"), // idx 7: post-turn orphan (no TurnSummary)
+        ];
+
+        let report = aggregate_events(&events, None, None, &BTreeMap::new(), None);
+        assert_eq!(report.turn_health.tracked_turns, 4);
+        assert_eq!(report.turn_health.turns_with_verify, 3);
+        assert_eq!(report.turn_health.first_pass_verify_turns, 1);
+
+        let skill = |name: &str| {
+            report
+                .skill_usage
+                .iter()
+                .find(|s| s.skill == name)
+                .unwrap_or_else(|| panic!("missing skill {name}"))
+        };
+        assert_eq!(
+            skill("turn-one-skill").verify_turns,
+            0,
+            "Turn 2's VerifyRun 2s later must NEVER bleed back into finished Turn 1"
+        );
+        assert_eq!(skill("turn-two-skill").verify_turns, 1);
+        assert_eq!(skill("turn-two-skill").first_pass_verify_turns, 0);
+        assert_eq!(skill("turn-three-skill").verify_turns, 1);
+        assert_eq!(skill("turn-three-skill").first_pass_verify_turns, 1);
+        assert_eq!(skill("turn-four-skill").verify_turns, 1);
+        assert_eq!(skill("turn-four-skill").first_pass_verify_turns, 0);
     }
 
     #[test]
