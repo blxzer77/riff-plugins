@@ -938,6 +938,759 @@ pub fn scan_diff_for_test_weakening_with_retired(
 }
 
 // ════════════════════════════════════════════════════════════
+// Zero-token hollow-test diff scanner
+// ════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HollowTestLang {
+    Python,
+    Rust,
+    JsTs,
+    Go,
+}
+
+fn hollow_test_lang(file: &str) -> Option<HollowTestLang> {
+    let lower = file.to_ascii_lowercase();
+    if lower.ends_with(".py") {
+        Some(HollowTestLang::Python)
+    } else if lower.ends_with(".rs") {
+        Some(HollowTestLang::Rust)
+    } else if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        Some(HollowTestLang::JsTs)
+    } else if lower.ends_with(".go") {
+        Some(HollowTestLang::Go)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct AddedTestBlock {
+    name: String,
+    lang: HollowTestLang,
+    body_lines: Vec<String>,
+    /// True for tests whose attribute itself is a behavioral assertion (`#[should_panic]`).
+    has_behavioral_marker: bool,
+}
+
+/// Scans a unified diff for newly added test functions in test files that are
+/// "hollow":
+/// - `hollow_test_no_assertions`: added test body contains zero assertions;
+/// - `hollow_test_presence_only`: added test body contains ONLY presence checks
+///   (`is not None`, `!= null`, `toBeDefined()`, `toBeTruthy()`, etc.) with no
+///   value or behavior assertions;
+/// - `hollow_test_tautology`: added test body contains a tautological assertion
+///   (`assert True`, `assert!(true)`, `expect(true).toBe(true)`, `assert_eq!(1, 1)`).
+///
+/// Only newly added test blocks (`+` lines with test markers) in test files
+/// (`is_test_path`) are inspected; fixtures, helpers without test markers,
+/// comments, and header-only renames are ignored to minimize false positives.
+pub fn scan_diff_for_hollow_tests(diff_text: &str) -> Vec<WeakeningFinding> {
+    let mut findings = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut hunk_added: Vec<&str> = Vec::new();
+
+    for line in diff_text.lines() {
+        if line.starts_with("--- ") {
+            flush_hollow_hunk(current_file.as_deref(), &hunk_added, &mut findings);
+            hunk_added.clear();
+            current_file = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            flush_hollow_hunk(current_file.as_deref(), &hunk_added, &mut findings);
+            hunk_added.clear();
+            current_file = Some(rest.trim().to_string());
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("@@") {
+            flush_hollow_hunk(current_file.as_deref(), &hunk_added, &mut findings);
+            hunk_added.clear();
+            if line.starts_with("+++ ") {
+                current_file = None;
+            }
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            hunk_added.push(added);
+        } else if line.starts_with(' ') {
+            // Unmodified context line ends any purely-added block so partial edits
+            // to existing tests are never misclassified as newly added empty tests.
+            flush_hollow_hunk(current_file.as_deref(), &hunk_added, &mut findings);
+            hunk_added.clear();
+        }
+    }
+    flush_hollow_hunk(current_file.as_deref(), &hunk_added, &mut findings);
+    findings
+}
+
+fn flush_hollow_hunk(file: Option<&str>, added: &[&str], out: &mut Vec<WeakeningFinding>) {
+    let Some(file) = file else {
+        return;
+    };
+    if added.is_empty() || !is_test_path(file) {
+        return;
+    }
+    let Some(lang) = hollow_test_lang(file) else {
+        return;
+    };
+    let blocks = match lang {
+        HollowTestLang::Python => extract_python_added_tests(added),
+        HollowTestLang::Rust => extract_rust_added_tests(added),
+        HollowTestLang::JsTs => extract_jsts_added_tests(added),
+        HollowTestLang::Go => extract_go_added_tests(added),
+    };
+    for block in blocks {
+        analyze_hollow_test_block(file, &block, out);
+    }
+}
+
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn extract_python_added_tests(added: &[&str]) -> Vec<AddedTestBlock> {
+    static PY_TEST_DEF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let def_re = PY_TEST_DEF.get_or_init(|| {
+        Regex::new(r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(").expect("py test def")
+    });
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < added.len() {
+        let line = added[i];
+        let trimmed = line.trim();
+        let Some(caps) = def_re.captures(line) else {
+            i += 1;
+            continue;
+        };
+        // Skip pytest fixtures even if named `test_*`.
+        let mut is_fixture = false;
+        let mut back = i;
+        while back > 0 {
+            back -= 1;
+            let prev = added[back].trim();
+            if prev.is_empty() || prev.starts_with('#') {
+                continue;
+            }
+            if prev.starts_with('@') {
+                if prev.contains("fixture") {
+                    is_fixture = true;
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if is_fixture {
+            i += 1;
+            continue;
+        }
+
+        let name = caps[1].to_string();
+        let def_indent = indent_width(line);
+
+        // Handle one-liner `def test_x(): pass` or `def test_x(): assert True`.
+        let mut explicit_empty_body = false;
+        let mut body_lines = Vec::new();
+        if let Some((_, after_colon)) = trimmed.split_once("):") {
+            let inline = after_colon.trim();
+            if !inline.is_empty() && !inline.starts_with('#') {
+                if inline != "pass" && inline != "..." {
+                    body_lines.push(inline.to_string());
+                }
+                blocks.push(AddedTestBlock {
+                    name,
+                    lang: HollowTestLang::Python,
+                    body_lines,
+                    has_behavioral_marker: false,
+                });
+                i += 1;
+                continue;
+            }
+        }
+
+        // Advance past multi-line parameter list until the line ending with `:`.
+        let mut j = i + 1;
+        let mut header_closed = trimmed.ends_with(':')
+            || trimmed
+                .split('#')
+                .next()
+                .is_some_and(|c| c.trim_end().ends_with(':'));
+        while !header_closed && j < added.len() {
+            let t = added[j].trim();
+            let code_part = t.split('#').next().unwrap_or(t).trim_end();
+            if code_part.ends_with(':') {
+                header_closed = true;
+            }
+            j += 1;
+        }
+
+        while j < added.len() {
+            let raw = added[j];
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                j += 1;
+                continue;
+            }
+            if indent_width(raw) <= def_indent {
+                break;
+            }
+            if t == "pass" || t == "..." {
+                explicit_empty_body = true;
+            } else {
+                body_lines.push(t.to_string());
+            }
+            j += 1;
+        }
+
+        if !body_lines.is_empty() || explicit_empty_body {
+            blocks.push(AddedTestBlock {
+                name,
+                lang: HollowTestLang::Python,
+                body_lines,
+                has_behavioral_marker: false,
+            });
+        }
+        i = j;
+    }
+    blocks
+}
+
+fn net_brace_delta(line: &str) -> isize {
+    let mut delta = 0isize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => {
+                // Only treat single-quote as a quote when another `'` follows on this line
+                // so Rust lifetimes (`'a`) never eat braces.
+                if bytes[i + 1..].contains(&b'\'') {
+                    in_single = true;
+                }
+            }
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn extract_rust_added_tests(added: &[&str]) -> Vec<AddedTestBlock> {
+    static RS_TEST_ATTR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let attr_re = RS_TEST_ATTR.get_or_init(|| {
+        Regex::new(r"^\s*#\[\s*(?:(?:tokio|async_std|actix_rt|sqlx)::)?test\b|^\s*#\[\s*rstest\b")
+            .expect("rs test attr")
+    });
+    static RS_FN_DEF: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let fn_re = RS_FN_DEF.get_or_init(|| {
+        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\b")
+            .expect("rs fn def")
+    });
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < added.len() {
+        if !attr_re.is_match(added[i]) {
+            i += 1;
+            continue;
+        }
+        let mut has_should_panic = false;
+        let mut j = i + 1;
+        while j < added.len() {
+            let t = added[j].trim();
+            if t.is_empty() || t.starts_with("//") {
+                j += 1;
+                continue;
+            }
+            if t.starts_with("#[") {
+                if t.contains("should_panic") {
+                    has_should_panic = true;
+                }
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if j >= added.len() {
+            break;
+        }
+        let Some(caps) = fn_re.captures(added[j]) else {
+            i = j;
+            continue;
+        };
+        let name = caps[1].to_string();
+        let (body_lines, explicit_empty_body, next_idx) = extract_brace_body(added, j);
+        if !body_lines.is_empty() || explicit_empty_body {
+            blocks.push(AddedTestBlock {
+                name,
+                lang: HollowTestLang::Rust,
+                body_lines,
+                has_behavioral_marker: has_should_panic,
+            });
+        }
+        i = next_idx.max(j + 1);
+    }
+    blocks
+}
+
+fn extract_jsts_added_tests(added: &[&str]) -> Vec<AddedTestBlock> {
+    static JS_TEST_CALL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let call_re = JS_TEST_CALL.get_or_init(|| {
+        Regex::new(r#"^\s*(?:it|test)(?:\.only)?\s*\(\s*(['"`])([^'"`]{1,80})['"`]"#)
+            .expect("js test call")
+    });
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < added.len() {
+        let Some(caps) = call_re.captures(added[i]) else {
+            i += 1;
+            continue;
+        };
+        let name = caps[2].to_string();
+        let (body_lines, explicit_empty_body, next_idx) = extract_brace_body(added, i);
+        if !body_lines.is_empty() || explicit_empty_body {
+            blocks.push(AddedTestBlock {
+                name,
+                lang: HollowTestLang::JsTs,
+                body_lines,
+                has_behavioral_marker: false,
+            });
+        }
+        i = next_idx.max(i + 1);
+    }
+    blocks
+}
+
+fn extract_go_added_tests(added: &[&str]) -> Vec<AddedTestBlock> {
+    static GO_TEST_FN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let fn_re = GO_TEST_FN.get_or_init(|| {
+        Regex::new(r"^\s*func\s+(Test[A-Z0-9_][A-Za-z0-9_]*)\s*\(").expect("go test fn")
+    });
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < added.len() {
+        let Some(caps) = fn_re.captures(added[i]) else {
+            i += 1;
+            continue;
+        };
+        let name = caps[1].to_string();
+        if name == "TestMain" {
+            i += 1;
+            continue;
+        }
+        let (body_lines, explicit_empty_body, next_idx) = extract_brace_body(added, i);
+        if !body_lines.is_empty() || explicit_empty_body {
+            blocks.push(AddedTestBlock {
+                name,
+                lang: HollowTestLang::Go,
+                body_lines,
+                has_behavioral_marker: false,
+            });
+        }
+        i = next_idx.max(i + 1);
+    }
+    blocks
+}
+
+fn extract_brace_body(added: &[&str], header_idx: usize) -> (Vec<String>, bool, usize) {
+    let mut depth = 0isize;
+    let mut opened = false;
+    let mut body_lines = Vec::new();
+    let mut explicit_empty_body = false;
+
+    let mut j = header_idx;
+    while j < added.len() {
+        let line = added[j];
+        let trimmed = line.trim();
+        let before_depth = depth;
+        let delta = net_brace_delta(line);
+
+        if !opened {
+            if let Some(open_pos) = line.find('{') {
+                opened = true;
+                depth += delta;
+                let after_open = &line[open_pos + 1..];
+                if depth <= 0 {
+                    // Single-line `{ ... }` body.
+                    let inner = after_open
+                        .rsplit_once('}')
+                        .map(|(head, _)| head.trim())
+                        .unwrap_or("");
+                    if inner.is_empty() || inner.starts_with("//") {
+                        explicit_empty_body = true;
+                    } else {
+                        body_lines.push(inner.to_string());
+                    }
+                    return (body_lines, explicit_empty_body, j + 1);
+                } else {
+                    let tail = after_open.trim();
+                    if !tail.is_empty() && !tail.starts_with("//") {
+                        body_lines.push(tail.to_string());
+                    }
+                }
+            } else if j > header_idx + 4 {
+                // Signature never opened a `{` in this hunk -> header-only edit.
+                return (Vec::new(), false, header_idx + 1);
+            }
+        } else {
+            depth += delta;
+            if depth <= 0 {
+                if let Some((before_close, _)) = trimmed.rsplit_once('}') {
+                    let content = before_close.trim();
+                    if !content.is_empty() && !content.starts_with("//") {
+                        body_lines.push(content.to_string());
+                    }
+                }
+                if body_lines.is_empty() && before_depth > 0 {
+                    explicit_empty_body = true;
+                }
+                return (body_lines, explicit_empty_body, j + 1);
+            }
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with("/*")
+                && !trimmed.starts_with('*')
+            {
+                body_lines.push(trimmed.to_string());
+            }
+        }
+        j += 1;
+    }
+
+    // Hunk ended before closing `}`: if we collected body statements, still inspect them;
+    // if zero body lines were added (e.g. header-only rename), skip.
+    (body_lines, explicit_empty_body, j)
+}
+
+fn strip_inline_comment(line: &str, lang: HollowTestLang) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => quote = Some(b'"'),
+            b'\'' if lang != HollowTestLang::Rust => quote = Some(b'\''),
+            b'#' if lang == HollowTestLang::Python => return line[..i].trim(),
+            b'/' if lang != HollowTestLang::Python
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'/' =>
+            {
+                return line[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line.trim()
+}
+
+fn is_tautology_assertion(code: &str, lang: HollowTestLang) -> bool {
+    static PY_TAUT_TRUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let py_true = PY_TAUT_TRUE.get_or_init(|| {
+        Regex::new(r"^(?:assert\s+(?:True|not\s+False)\s*(?:,.*)?$|self\.assertTrue\s*\(\s*True\s*(?:,.*)?\)|self\.assertFalse\s*\(\s*False\s*(?:,.*)?\))").expect("py taut true")
+    });
+    static EQ_LIT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let eq_lit = EQ_LIT_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:^|\bassert\s+|\bassert!\s*\(\s*)(-?\d+|True|False|true|false|"[^"]*"|'[^']*')\s*===?\s*(-?\d+|True|False|true|false|"[^"]*"|'[^']*')\s*(?:[,;)\s]|$)"#,
+        )
+        .expect("eq lit")
+    });
+    static RS_TAUT_TRUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rs_true = RS_TAUT_TRUE.get_or_init(|| {
+        Regex::new(r"\b(?:debug_)?assert!\s*\(\s*true\s*(?:,|\))").expect("rs true")
+    });
+    static RS_ASSERT_EQ_LIT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rs_eq_lit = RS_ASSERT_EQ_LIT.get_or_init(|| {
+        Regex::new(
+            r#"\b(?:debug_)?assert_eq!\s*\(\s*(-?\d+|true|false|"[^"]*")\s*,\s*(-?\d+|true|false|"[^"]*")\s*(?:,|\))"#,
+        )
+        .expect("rs eq lit")
+    });
+    static PY_UNITTEST_EQ_LIT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let py_unit_eq = PY_UNITTEST_EQ_LIT.get_or_init(|| {
+        Regex::new(
+            r#"\bself\.assertEqual\s*\(\s*(-?\d+|True|False|"[^"]*"|'[^']*')\s*,\s*(-?\d+|True|False|"[^"]*"|'[^']*')\s*(?:,|\))"#,
+        )
+        .expect("py unit eq")
+    });
+    static JS_EXPECT_LIT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let js_expect_lit = JS_EXPECT_LIT.get_or_init(|| {
+        Regex::new(
+            r#"\bexpect\s*\(\s*(-?\d+|true|false|"[^"]*"|'[^']*')\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(-?\d+|true|false|"[^"]*"|'[^']*')\s*\)"#,
+        )
+        .expect("js expect lit")
+    });
+    static JS_ASSERT_TRUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let js_assert_true = JS_ASSERT_TRUE.get_or_init(|| {
+        Regex::new(r"\bassert(?:\.ok)?\s*\(\s*true\s*(?:,|\))|\bexpect\s*\(\s*true\s*\)\s*\.\s*toBeTruthy\s*\(\s*\)")
+            .expect("js assert true")
+    });
+
+    match lang {
+        HollowTestLang::Python => {
+            if py_true.is_match(code) {
+                return true;
+            }
+            if let Some(c) = eq_lit.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            if let Some(c) = py_unit_eq.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            false
+        }
+        HollowTestLang::Rust => {
+            if rs_true.is_match(code) {
+                return true;
+            }
+            if let Some(c) = rs_eq_lit.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            if let Some(c) = eq_lit.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            false
+        }
+        HollowTestLang::JsTs => {
+            if js_assert_true.is_match(code) {
+                return true;
+            }
+            if let Some(c) = js_expect_lit.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            false
+        }
+        HollowTestLang::Go => {
+            static GO_TAUT_TRUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+            let go_true = GO_TAUT_TRUE.get_or_init(|| {
+                Regex::new(r"\b(?:assert|require)\.True\s*\([^,]+,\s*true\s*(?:,|\))")
+                    .expect("go taut true")
+            });
+            static GO_TAUT_EQ: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+            let go_eq = GO_TAUT_EQ.get_or_init(|| {
+                Regex::new(
+                    r#"\b(?:assert|require)\.Equal\s*\([^,]+,\s*(-?\d+|true|false|"[^"]*")\s*,\s*(-?\d+|true|false|"[^"]*")\s*(?:,|\))"#,
+                )
+                .expect("go taut eq")
+            });
+            if go_true.is_match(code) {
+                return true;
+            }
+            if let Some(c) = go_eq.captures(code)
+                && c[1] == c[2]
+            {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn is_presence_only_assertion(code: &str, lang: HollowTestLang) -> bool {
+    static PY_PRESENCE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let py_presence = PY_PRESENCE.get_or_init(|| {
+        Regex::new(
+            r"^(?:assert\s+[^,]+?\s+(?:is\s+not\s+None|!=\s*None)\s*(?:,.*)?$|self\.assertIsNotNone\s*\()",
+        )
+        .expect("py presence")
+    });
+    static JS_PRESENCE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let js_presence = JS_PRESENCE.get_or_init(|| {
+        Regex::new(
+            r"(?:\bexpect\s*\([^)]+\)\s*\.(?:toBeDefined|toBeTruthy)\s*\(\s*\)|\bexpect\s*\([^)]+\)\s*\.not\.(?:toBeNull|toBeUndefined)\s*\(\s*\)|\b(?:expect|assert)\s*\([^)]*(?:!==?\s*(?:null|undefined))\s*\))",
+        )
+        .expect("js presence")
+    });
+    static RS_PRESENCE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rs_presence = RS_PRESENCE.get_or_init(|| {
+        Regex::new(r"^\s*(?:debug_)?assert!\s*\([^,;&|]+\.is_some\(\)\s*(?:,.*)?\)\s*;?$")
+            .expect("rs presence")
+    });
+    static GO_PRESENCE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let go_presence = GO_PRESENCE
+        .get_or_init(|| Regex::new(r"\b(?:assert|require)\.NotNil\s*\(").expect("go presence"));
+
+    match lang {
+        HollowTestLang::Python => {
+            // Compound assertions (`assert x is not None and x.id == 1`) check real behavior.
+            if code.contains(" and ") || code.contains("==") {
+                return false;
+            }
+            py_presence.is_match(code)
+        }
+        HollowTestLang::JsTs => {
+            if code.contains("&&") || code.contains("==") {
+                return false;
+            }
+            js_presence.is_match(code)
+        }
+        HollowTestLang::Rust => rs_presence.is_match(code),
+        HollowTestLang::Go => go_presence.is_match(code),
+    }
+}
+
+fn is_any_assertion_line(code: &str, lang: HollowTestLang) -> bool {
+    static PY_ASSERT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let py_assert = PY_ASSERT.get_or_init(|| {
+        Regex::new(
+            r"(?:\bassert\b|\bself\.assert\w+\s*\(|\bpytest\.(?:raises|warns|approx|fail)\s*\(|\bassert_called\w*\s*\()",
+        )
+        .expect("py assert")
+    });
+    static RS_ASSERT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rs_assert = RS_ASSERT.get_or_init(|| {
+        Regex::new(
+            r"(?:\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(|\bpanic!\s*\(|\bunwrap_err\s*\(|\bexpect_err\s*\()",
+        )
+        .expect("rs assert")
+    });
+    static JS_ASSERT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let js_assert = JS_ASSERT.get_or_init(|| {
+        Regex::new(r"(?:\bexpect\s*\(|\bassert(?:\.\w+)?\s*\(|\bshould\.)").expect("js assert")
+    });
+    static GO_ASSERT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let go_assert = GO_ASSERT.get_or_init(|| {
+        Regex::new(
+            r"(?:\b[tb]\.(?:Fatal|Fatalf|Error|Errorf|Fail|FailNow)\s*\(|\b(?:assert|require)\.\w+\s*\()",
+        )
+        .expect("go assert")
+    });
+
+    match lang {
+        HollowTestLang::Python => py_assert.is_match(code),
+        HollowTestLang::Rust => rs_assert.is_match(code),
+        HollowTestLang::JsTs => js_assert.is_match(code),
+        HollowTestLang::Go => go_assert.is_match(code),
+    }
+}
+
+fn analyze_hollow_test_block(file: &str, block: &AddedTestBlock, out: &mut Vec<WeakeningFinding>) {
+    let mut total_assertions = 0usize;
+    let mut presence_only_assertions = 0usize;
+    let mut tautologies: Vec<String> = Vec::new();
+
+    for raw in &block.body_lines {
+        let code = strip_inline_comment(raw, block.lang);
+        if code.is_empty() {
+            continue;
+        }
+        if is_tautology_assertion(code, block.lang) {
+            total_assertions += 1;
+            tautologies.push(code.to_string());
+        } else if is_any_assertion_line(code, block.lang) {
+            total_assertions += 1;
+            if is_presence_only_assertion(code, block.lang) {
+                presence_only_assertions += 1;
+            }
+        }
+    }
+
+    if !tautologies.is_empty() {
+        out.push(WeakeningFinding {
+            file: file.to_string(),
+            kind: "hollow_test_tautology".into(),
+            detail: format!(
+                "test `{}` contains tautological assertion `{}`",
+                block.name, tautologies[0]
+            ),
+        });
+    }
+
+    if total_assertions == 0 && !block.has_behavioral_marker {
+        out.push(WeakeningFinding {
+            file: file.to_string(),
+            kind: "hollow_test_no_assertions".into(),
+            detail: format!(
+                "added test `{}` has zero assertions in its body",
+                block.name
+            ),
+        });
+    } else if total_assertions > 0
+        && tautologies.is_empty()
+        && presence_only_assertions == total_assertions
+        && !block.has_behavioral_marker
+    {
+        out.push(WeakeningFinding {
+            file: file.to_string(),
+            kind: "hollow_test_presence_only".into(),
+            detail: format!(
+                "added test `{}` has only presence-only assertion(s) without value/behavior checks",
+                block.name
+            ),
+        });
+    }
+}
+
+// ════════════════════════════════════════════════════════════
 // Deterministic Risk Tier Classification
 // ════════════════════════════════════════════════════════════
 
@@ -1468,5 +2221,157 @@ mod tests {
         let skip_findings = scan_diff_for_test_weakening_with_retired(skip_on_retired, &retired);
         assert_eq!(skip_findings.len(), 1, "{skip_findings:?}");
         assert_eq!(skip_findings[0].kind, "added_test_skip");
+    }
+
+    #[test]
+    fn hollow_test_scanner_catches_no_assertions_presence_only_and_tautologies_across_languages() {
+        let diff = "\
+--- /dev/null
++++ b/tests/test_hollow.py
+@@ -0,0 +1,22 @@
++@pytest.fixture
++def test_user_fixture():
++    return {\"id\": 1}
++
++def helper_build_payload():
++    return {\"ok\": True}
++
++def test_zero_assert():
++    result = compute(42)
++    _ = result
++
++def test_presence_only():
++    result = compute(42)
++    assert result is not None
++
++def test_tautology():
++    assert True
++
++def test_real_value():
++    result = compute(42)
++    assert result is not None
++    assert result.total == 42
+--- /dev/null
++++ b/tests/auth.test.ts
+@@ -0,0 +1,14 @@
++function makeUser() {
++  return { id: 1 };
++}
++it(\"checks nothing\", () => {
++  const x = run();
++});
++it(\"presence only\", () => {
++  const x = run();
++  expect(x).toBeDefined();
++});
++it(\"tautology\", () => {
++  expect(true).toBe(true);
++});
++it(\"real check\", () => {
++  const x = run();
++  expect(x).toBeDefined();
++  expect(x.status).toBe(200);
++});
+--- /dev/null
++++ b/tests/unit_test.rs
+@@ -0,0 +1,18 @@
++fn helper_setup() -> i32 { 1 }
++#[test]
++fn empty_rust_test() {
++    let _ = helper_setup();
++}
++#[test]
++fn tautology_rust_test() {
++    assert!(true);
++    assert_eq!(1, 1);
++}
++#[test]
++#[should_panic(expected = \"boom\")]
++fn panic_behavior_test() {
++    panic_now();
++}
++#[test]
++fn real_rust_test() {
++    assert_eq!(helper_setup(), 1);
++}
+";
+        let findings = scan_diff_for_hollow_tests(diff);
+        let kinds: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.file.as_str(), f.kind.as_str()))
+            .collect();
+
+        assert!(
+            kinds.contains(&("tests/test_hollow.py", "hollow_test_no_assertions")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/test_hollow.py", "hollow_test_presence_only")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/test_hollow.py", "hollow_test_tautology")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/auth.test.ts", "hollow_test_no_assertions")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/auth.test.ts", "hollow_test_presence_only")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/auth.test.ts", "hollow_test_tautology")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/unit_test.rs", "hollow_test_no_assertions")),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&("tests/unit_test.rs", "hollow_test_tautology")),
+            "{findings:?}"
+        );
+        // Fixtures, helpers, should_panic, and tests with real assertions must NOT be flagged!
+        assert_eq!(
+            findings.len(),
+            8,
+            "unexpected extra/missing findings: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.detail.contains("fixture")
+                || f.detail.contains("helper")
+                || f.detail.contains("real")
+                || f.detail.contains("panic_behavior")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn hollow_test_scanner_ignores_header_only_renames_non_tests_and_pytest_raises() {
+        let benign = "\
+--- a/tests/test_existing.py
++++ b/tests/test_existing.py
+@@ -1,1 +1,1 @@
+-def test_old_name():
++def test_new_name():
+@@ -10,0 +11,3 @@
++def test_raises_error():
++    with pytest.raises(ValueError):
++        parse_bad()
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,0 +2,4 @@
++#[test]
++fn prod_path_not_test_file() {
++    assert!(true);
++}
+";
+        let findings = scan_diff_for_hollow_tests(benign);
+        assert!(
+            findings.is_empty(),
+            "benign rename, pytest.raises, and non-test paths must not flag: {findings:?}"
+        );
     }
 }

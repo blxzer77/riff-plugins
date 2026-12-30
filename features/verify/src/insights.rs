@@ -35,6 +35,7 @@ pub const KNOWN_RIFF_SKILLS: &[&str] = &[
     "framing-acceptance-contracts",
     "landing-changes",
     "measuring-performance",
+    "operating-deployments",
     "reviewing-code",
     "reviewing-designs",
     "searching-the-web",
@@ -132,6 +133,35 @@ pub struct HostModelInsights {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReviewInsights {
+    pub review_runs: usize,
+    pub review_passed: usize,
+    pub review_warned: usize,
+    pub review_failed: usize,
+    pub findings_open: usize,
+    pub findings_resolved: usize,
+    pub findings_dismissed: usize,
+    pub findings_wontfix: usize,
+    /// `resolved / (resolved + open + dismissed)` when findings ledger data exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_rate: Option<f64>,
+    /// `review_passed / review_runs` when review runs exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_rate: Option<f64>,
+}
+
+impl ReviewInsights {
+    pub fn is_empty(&self) -> bool {
+        self.review_runs == 0
+            && self.findings_open == 0
+            && self.findings_resolved == 0
+            && self.findings_dismissed == 0
+            && self.findings_wontfix == 0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsightsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +188,8 @@ pub struct InsightsReport {
     pub contract_passed: usize,
     #[serde(default)]
     pub contract_failed: usize,
+    #[serde(default, skip_serializing_if = "ReviewInsights::is_empty")]
+    pub review: ReviewInsights,
     #[serde(default)]
     pub skill_read_events: usize,
     #[serde(default)]
@@ -313,6 +345,7 @@ impl ProjectAccumulator {
                 }
             }
             EventKind::ContractCheck
+            | EventKind::ReviewRun
             | EventKind::DoctorRun
             | EventKind::SkillRead
             | EventKind::Unknown => {}
@@ -753,6 +786,20 @@ fn aggregate_events(
                     report.contract_failed += 1;
                 }
             }
+            EventKind::ReviewRun => {
+                report.review.review_runs += 1;
+                match ev.verdict.as_str() {
+                    "PASS" => report.review.review_passed += 1,
+                    "WARN" => report.review.review_warned += 1,
+                    _ => report.review.review_failed += 1,
+                }
+                if let Some(ref rm) = ev.review_metrics {
+                    report.review.findings_open += rm.open_findings as usize;
+                    report.review.findings_resolved += rm.resolved_findings as usize;
+                    report.review.findings_dismissed += rm.dismissed_findings as usize;
+                    report.review.findings_wontfix += rm.wontfix_findings as usize;
+                }
+            }
             EventKind::SkillRead => {
                 report.skill_read_events += 1;
                 let is_ref = ev.tags.iter().any(|t| t.starts_with("ref:"));
@@ -901,6 +948,20 @@ fn aggregate_events(
         ));
         report.turn_health.avg_verify_attempts_per_turn = Some(round2(
             turn_verify_attempts_sum as f64 / report.turn_health.turns_with_verify as f64,
+        ));
+    }
+
+    if report.review.review_runs > 0 {
+        report.review.pass_rate = Some(round2(
+            report.review.review_passed as f64 / report.review.review_runs as f64,
+        ));
+    }
+    let review_denom = report.review.findings_resolved
+        + report.review.findings_open
+        + report.review.findings_dismissed;
+    if review_denom > 0 {
+        report.review.resolution_rate = Some(round2(
+            report.review.findings_resolved as f64 / review_denom as f64,
         ));
     }
 
@@ -1141,6 +1202,33 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
             "- Contract checks: **{}** (PASS: {}, FAIL: {})\n",
             report.contract_checks, report.contract_passed, report.contract_failed
         ));
+    }
+    if !report.review.is_empty() {
+        let rev = &report.review;
+        let pass_pct = rev
+            .pass_rate
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "-".into());
+        if let Some(res_rate) = rev.resolution_rate {
+            out.push_str(&format!(
+                "- Independent reviews: **{}** (PASS: {}, WARN: {}, FAIL: {}, pass rate: {}; review resolution rate: **{:.0}%** — {} resolved, {} open, {} dismissed, {} wontfix)\n",
+                rev.review_runs,
+                rev.review_passed,
+                rev.review_warned,
+                rev.review_failed,
+                pass_pct,
+                res_rate * 100.0,
+                rev.findings_resolved,
+                rev.findings_open,
+                rev.findings_dismissed,
+                rev.findings_wontfix
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Independent reviews: **{}** (PASS: {}, WARN: {}, FAIL: {}, approval/pass rate: **{}**)\n",
+                rev.review_runs, rev.review_passed, rev.review_warned, rev.review_failed, pass_pct
+            ));
+        }
     }
 
     if report.turn_health.tracked_turns > 0 {
@@ -2156,5 +2244,73 @@ mod tests {
         assert_eq!(hm.tracked_turns, 3);
         assert_eq!(hm.verify_runs, 4);
         assert_eq!(hm.first_pass_verify_turns, 2);
+    }
+
+    #[test]
+    fn insights_computes_review_resolution_rate_and_includes_operating_deployments_sorted() {
+        use riff_core::telemetry::ReviewMetrics;
+
+        // KNOWN_RIFF_SKILLS must remain strictly sorted and contain `operating-deployments`.
+        assert!(KNOWN_RIFF_SKILLS.contains(&"operating-deployments"));
+        for pair in KNOWN_RIFF_SKILLS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "KNOWN_RIFF_SKILLS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut r1 = sample_event(
+            1_800_000_001,
+            EventKind::ReviewRun,
+            "ws-rev",
+            Some("rev-app"),
+            "WARN",
+            Some(120),
+        );
+        r1.review_metrics = Some(ReviewMetrics {
+            open_findings: 1,
+            resolved_findings: 2,
+            dismissed_findings: 1,
+            wontfix_findings: 1,
+            deterministic_findings: 1,
+            external_findings: 0,
+        });
+        let mut r2 = sample_event(
+            1_800_000_002,
+            EventKind::ReviewRun,
+            "ws-rev",
+            Some("rev-app"),
+            "PASS",
+            Some(80),
+        );
+        r2.review_metrics = Some(ReviewMetrics {
+            open_findings: 0,
+            resolved_findings: 1,
+            dismissed_findings: 0,
+            wontfix_findings: 0,
+            deterministic_findings: 0,
+            external_findings: 0,
+        });
+
+        // resolved = 3, open = 1, dismissed = 1 -> 3 / 5 = 0.60; pass_rate = 1 / 2 = 0.50.
+        let report = aggregate_events(&[r1, r2], None, None, &BTreeMap::new(), None);
+        assert_eq!(report.review.review_runs, 2);
+        assert_eq!(report.review.review_passed, 1);
+        assert_eq!(report.review.review_warned, 1);
+        assert_eq!(report.review.findings_resolved, 3);
+        assert_eq!(report.review.findings_open, 1);
+        assert_eq!(report.review.findings_dismissed, 1);
+        assert_eq!(report.review.findings_wontfix, 1);
+        assert_eq!(report.review.resolution_rate, Some(0.6));
+        assert_eq!(report.review.pass_rate, Some(0.5));
+
+        let md = render_insights_markdown(&report);
+        assert!(md.contains("review resolution rate: **60%**"), "{md}");
+        assert!(
+            md.contains("3 resolved, 1 open, 1 dismissed, 1 wontfix"),
+            "{md}"
+        );
     }
 }

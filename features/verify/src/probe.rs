@@ -344,10 +344,30 @@ pub(crate) fn execute_probe_with_raw_output(
                 .map(Duration::from_millis)
                 .unwrap_or(Duration::from_secs(60)),
         ),
+        ProbeSpec::Mutation {
+            cmd,
+            cwd,
+            env,
+            timeout_secs,
+            timeout_ms,
+            min_kill_rate,
+            ..
+        } => exec_mutation(
+            ctx,
+            cmd,
+            cwd.as_deref(),
+            env,
+            *min_kill_rate,
+            timeout_secs
+                .map(Duration::from_secs)
+                .or_else(|| timeout_ms.map(Duration::from_millis))
+                .unwrap_or(ctx.default_timeout),
+            &id,
+        ),
     };
 
     let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    match result {
+    let (mut receipt, raw) = match result {
         ProbeOutcome::Pass { summary } => (
             ProbeReceipt {
                 id,
@@ -360,6 +380,9 @@ pub(crate) fn execute_probe_with_raw_output(
                 summary,
                 stderr_excerpt: None,
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
             None,
         ),
@@ -375,6 +398,9 @@ pub(crate) fn execute_probe_with_raw_output(
                 summary,
                 stderr_excerpt: None,
                 artifacts,
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
             None,
         ),
@@ -390,6 +416,9 @@ pub(crate) fn execute_probe_with_raw_output(
                 summary,
                 stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
             None,
         ),
@@ -413,6 +442,9 @@ pub(crate) fn execute_probe_with_raw_output(
                     summary,
                     stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
                     artifacts: Vec::new(),
+                    remediation: None,
+                    max_duration_ms: None,
+                    latency_budget_exceeded: false,
                 },
                 raw,
             )
@@ -438,6 +470,9 @@ pub(crate) fn execute_probe_with_raw_output(
                     summary,
                     stderr_excerpt: stderr.filter(|s| !s.trim().is_empty()),
                     artifacts,
+                    remediation: None,
+                    max_duration_ms: None,
+                    latency_budget_exceeded: false,
                 },
                 raw,
             )
@@ -454,10 +489,40 @@ pub(crate) fn execute_probe_with_raw_output(
                 summary: reason,
                 stderr_excerpt: None,
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
             None,
         ),
+    };
+
+    if let Some(budget_ms) = spec.max_duration_ms() {
+        receipt.max_duration_ms = Some(budget_ms);
+        if !receipt.skipped && !receipt.blocked && duration_ms > budget_ms {
+            receipt.latency_budget_exceeded = true;
+            if receipt.passed {
+                receipt.passed = false;
+                receipt.summary = format!(
+                    "latency budget exceeded ({duration_ms} ms > max_duration_ms {budget_ms} ms); {}",
+                    receipt.summary
+                );
+            } else {
+                receipt.summary = format!(
+                    "{} [latency budget exceeded: {duration_ms} ms > {budget_ms} ms]",
+                    receipt.summary
+                );
+            }
+        }
     }
+
+    if (!receipt.passed || receipt.blocked)
+        && let Some(rem) = spec.remediation()
+    {
+        receipt.remediation = Some(ctx.scrub(&ctx.interpolate(rem, ctx.vars)));
+    }
+
+    (receipt, raw)
 }
 
 enum ProbeOutcome {
@@ -600,6 +665,234 @@ fn exec_command(
 
     ProbeOutcome::Pass {
         summary: format!("exit {actual_exit} (`{expanded_cmd}`)"),
+    }
+}
+
+fn is_missing_mutation_tool(exit_code: Option<i32>, stderr: &str, stdout: &str) -> bool {
+    if matches!(exit_code, Some(126 | 127)) {
+        return true;
+    }
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    combined.contains("command not found")
+        || combined.contains("no such command:")
+        || combined.contains("no such subcommand")
+        || combined.contains("not recognized as an internal or external command")
+        || combined.contains("no module named 'mutmut'")
+        || combined.contains("no module named \"mutmut\"")
+}
+
+/// Parses a mutation kill rate in `0.0..=1.0` from standard mutation testing tool
+/// output (`cargo-mutants`, `mutmut`, `stryker`, or explicit `kill_rate` / `mutation score`).
+pub fn parse_mutation_kill_rate(output: &str) -> Option<f64> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    let clean = strip_ansi(output);
+
+    static LABELED_RATE_RE: OnceLock<Regex> = OnceLock::new();
+    let labeled_re = LABELED_RATE_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:"?kill[_\s-]*rate"?|mutation\s+score)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(%)?"#,
+        )
+        .expect("labeled kill rate regex")
+    });
+    if let Some(caps) = labeled_re.captures(&clean)
+        && let Ok(val) = caps[1].parse::<f64>()
+    {
+        let is_pct = caps.get(2).is_some() || val > 1.0;
+        let ratio = if is_pct { val / 100.0 } else { val };
+        if (0.0..=1.0).contains(&ratio) {
+            return Some(ratio);
+        }
+    }
+
+    // `cargo-mutants` summary: e.g. `8 caught, 2 missed` (or `10 mutants tested: 8 caught, 2 missed`)
+    static CAUGHT_RE: OnceLock<Regex> = OnceLock::new();
+    static MISSED_RE: OnceLock<Regex> = OnceLock::new();
+    let caught_re = CAUGHT_RE.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+caught\b").unwrap());
+    let missed_re = MISSED_RE.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+missed\b").unwrap());
+    if let (Some(c), Some(m)) = (caught_re.captures(&clean), missed_re.captures(&clean))
+        && let (Ok(caught), Ok(missed)) = (c[1].parse::<u64>(), m[1].parse::<u64>())
+    {
+        let total = caught + missed;
+        return Some(if total == 0 {
+            1.0
+        } else {
+            caught as f64 / total as f64
+        });
+    }
+
+    // `mutmut` / generic summary: `8 killed, 2 survived`
+    static KILLED_RE: OnceLock<Regex> = OnceLock::new();
+    static SURVIVED_RE: OnceLock<Regex> = OnceLock::new();
+    let killed_re = KILLED_RE.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+killed\b").unwrap());
+    let survived_re = SURVIVED_RE.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+survived\b").unwrap());
+    if let (Some(k), Some(s)) = (killed_re.captures(&clean), survived_re.captures(&clean))
+        && let (Ok(killed), Ok(survived)) = (k[1].parse::<u64>(), s[1].parse::<u64>())
+    {
+        let total = killed + survived;
+        return Some(if total == 0 {
+            1.0
+        } else {
+            killed as f64 / total as f64
+        });
+    }
+
+    // Fraction form: `8/10 caught` or `8 / 10 mutants killed`
+    static FRAC_RE: OnceLock<Regex> = OnceLock::new();
+    let frac_re = FRAC_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d+)\s*/\s*(\d+)\s+(?:mutants?\s+)?(?:caught|killed)\b").unwrap()
+    });
+    if let Some(caps) = frac_re.captures(&clean)
+        && let (Ok(num), Ok(den)) = (caps[1].parse::<u64>(), caps[2].parse::<u64>())
+        && den > 0
+        && num <= den
+    {
+        return Some(num as f64 / den as f64);
+    }
+
+    // Stryker summary row: `All files | 84.50 | ...`
+    static STRYKER_RE: OnceLock<Regex> = OnceLock::new();
+    let stryker_re = STRYKER_RE
+        .get_or_init(|| Regex::new(r"(?i)All\s+files\s*\|\s*(\d+(?:\.\d+)?)\s*\|").unwrap());
+    if let Some(caps) = stryker_re.captures(&clean)
+        && let Ok(pct) = caps[1].parse::<f64>()
+        && (0.0..=100.0).contains(&pct)
+    {
+        return Some(pct / 100.0);
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_mutation(
+    ctx: &ProbeContext<'_>,
+    cmd: &str,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    min_kill_rate: Option<f64>,
+    timeout: Duration,
+    label: &str,
+) -> ProbeOutcome {
+    let merged_env = ctx.resolve_env(env);
+    let expanded_cmd = ctx.interpolate(cmd, &merged_env);
+    let run_cwd = match cwd {
+        Some(rel) => {
+            let expanded_rel = ctx.interpolate(rel, &merged_env);
+            match ensure_confined_path(ctx.workspace_root, Path::new(&expanded_rel)) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ProbeOutcome::Fail {
+                        summary: e,
+                        stderr: None,
+                    };
+                }
+            }
+        }
+        None => ctx.workspace_root.to_path_buf(),
+    };
+
+    let outcome = match run_command_bounded(
+        &expanded_cmd,
+        &run_cwd,
+        &merged_env,
+        ctx.scratch_dir,
+        label,
+        timeout,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            return ProbeOutcome::Blocked {
+                reason: format!("mutation probe `{label}` could not start `{expanded_cmd}`: {e}"),
+            };
+        }
+    };
+
+    let scrub_excerpt = |err: &str, out: &str| excerpt(&ctx.scrub(err), &ctx.scrub(out));
+
+    if outcome.timed_out {
+        return ProbeOutcome::FailWithRaw {
+            summary: format!(
+                "mutation probe timed out after {}ms: `{expanded_cmd}`",
+                timeout.as_millis()
+            ),
+            stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
+            raw_stdout: outcome.stdout,
+            raw_stderr: outcome.stderr,
+        };
+    }
+
+    if is_missing_mutation_tool(outcome.exit_code, &outcome.stderr, &outcome.stdout) {
+        let code_str = outcome
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        return ProbeOutcome::Blocked {
+            reason: format!(
+                "mutation tool unavailable for `{expanded_cmd}` (exit {code_str}); install the configured runner (e.g. `cargo-mutants`, `mutmut`, or `stryker`) and re-run"
+            ),
+        };
+    }
+
+    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    let parsed_rate = parse_mutation_kill_rate(&combined);
+    let actual_exit = outcome.exit_code.unwrap_or(-1);
+
+    if let Some(threshold) = min_kill_rate {
+        if let Some(rate) = parsed_rate {
+            let pct = rate * 100.0;
+            let req_pct = threshold * 100.0;
+            if rate + f64::EPSILON >= threshold {
+                return ProbeOutcome::Pass {
+                    summary: format!(
+                        "mutation kill rate {pct:.1}% >= {req_pct:.1}% (`{expanded_cmd}`)"
+                    ),
+                };
+            }
+            return ProbeOutcome::FailWithRaw {
+                summary: format!(
+                    "mutation kill rate {pct:.1}% < required {req_pct:.1}% (`{expanded_cmd}`)"
+                ),
+                stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
+                raw_stdout: outcome.stdout,
+                raw_stderr: outcome.stderr,
+            };
+        }
+        if actual_exit == 0 {
+            return ProbeOutcome::Pass {
+                summary: format!("mutation exit 0 (no kill rate reported; `{expanded_cmd}`)"),
+            };
+        }
+        return ProbeOutcome::FailWithRaw {
+            summary: format!(
+                "mutation probe failed with exit code {actual_exit} (unable to parse kill rate for `{expanded_cmd}`)"
+            ),
+            stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
+            raw_stdout: outcome.stdout,
+            raw_stderr: outcome.stderr,
+        };
+    }
+
+    if actual_exit != 0 {
+        let rate_note = parsed_rate
+            .map(|r| format!("; kill rate {:.1}%", r * 100.0))
+            .unwrap_or_default();
+        return ProbeOutcome::FailWithRaw {
+            summary: format!(
+                "mutation probe exited with code {actual_exit}{rate_note} (`{expanded_cmd}`)"
+            ),
+            stderr: Some(scrub_excerpt(&outcome.stderr, &outcome.stdout)),
+            raw_stdout: outcome.stdout,
+            raw_stderr: outcome.stderr,
+        };
+    }
+
+    let rate_note = parsed_rate
+        .map(|r| format!(" (kill rate {:.1}%)", r * 100.0))
+        .unwrap_or_default();
+    ProbeOutcome::Pass {
+        summary: format!("mutation exit 0{rate_note} (`{expanded_cmd}`)"),
     }
 }
 
@@ -2519,6 +2812,148 @@ timeout_ms = 10000
         assert!(
             ex.contains("FINAL_ASSERTION_ERROR: expected 42 got 0"),
             "tail assertion lost: {ex}"
+        );
+    }
+
+    #[test]
+    fn mutation_probe_parses_kill_rates_blocks_missing_tools_and_enforces_thresholds() {
+        assert!((parse_mutation_kill_rate("Mutation score: 87.5%").unwrap() - 0.875).abs() < 1e-6);
+        assert!((parse_mutation_kill_rate("kill_rate: 0.75").unwrap() - 0.75).abs() < 1e-6);
+        assert!(
+            (parse_mutation_kill_rate("10 mutants tested: 8 caught, 2 missed").unwrap() - 0.8)
+                .abs()
+                < 1e-6
+        );
+        assert!((parse_mutation_kill_rate("3 killed, 1 survived").unwrap() - 0.75).abs() < 1e-6);
+        assert!((parse_mutation_kill_rate("9/10 caught").unwrap() - 0.9).abs() < 1e-6);
+        assert!(
+            (parse_mutation_kill_rate("All files | 91.25 | 100 |").unwrap() - 0.9125).abs() < 1e-6
+        );
+
+        let ws = scratch_dir("probe-mutation-e2e");
+        let scratch = ws.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let manifest = crate::harness::parse_manifest(
+            r#"version = 1
+[[probes]]
+id = "mut-pass"
+kind = "mutation"
+cmd = "printf '10 mutants tested: 9 caught, 1 missed\n'; exit 2"
+min_kill_rate = 0.8
+
+[[probes]]
+id = "mut-fail"
+kind = "mutation"
+cmd = "printf '10 mutants tested: 5 caught, 5 missed\n'; exit 2"
+min_kill_rate = 0.8
+remediation = "Strengthen assertions for missed mutants."
+
+[[probes]]
+id = "mut-missing"
+kind = "mutation"
+cmd = "riff_nonexistent_mutation_tool_xyz --in-diff"
+remediation = "Install cargo-mutants."
+"#,
+        )
+        .unwrap();
+
+        let vars = BTreeMap::new();
+        let mut services = BTreeMap::new();
+        let skipped_services = BTreeSet::new();
+        let mut cookie_jars = BTreeMap::new();
+        let browser_profiles = BTreeMap::new();
+        let mut ctx = ProbeContext {
+            workspace_root: &ws,
+            scratch_dir: &scratch,
+            run_id: "mut-run",
+            vars: &vars,
+            services: &mut services,
+            skipped_services: &skipped_services,
+            cookie_jars: &mut cookie_jars,
+            browser_profiles: &browser_profiles,
+            browser_pool: None,
+            browser_reports: None,
+            extra_secrets: None,
+            contacted_non_loopback: None,
+            default_timeout: Duration::from_secs(10),
+        };
+
+        let r_pass = execute_probe(&manifest.probes[0], &mut ctx);
+        assert!(r_pass.passed, "{r_pass:?}");
+        assert!(r_pass.summary.contains("90.0%"), "{r_pass:?}");
+        assert!(r_pass.remediation.is_none());
+
+        let r_fail = execute_probe(&manifest.probes[1], &mut ctx);
+        assert!(!r_fail.passed && !r_fail.blocked, "{r_fail:?}");
+        assert!(
+            r_fail.summary.contains("50.0% < required 80.0%"),
+            "{r_fail:?}"
+        );
+        assert_eq!(
+            r_fail.remediation.as_deref(),
+            Some("Strengthen assertions for missed mutants.")
+        );
+
+        let r_missing = execute_probe(&manifest.probes[2], &mut ctx);
+        assert!(!r_missing.passed && r_missing.blocked, "{r_missing:?}");
+        assert!(r_missing.summary.contains("unavailable"), "{r_missing:?}");
+        assert_eq!(
+            r_missing.remediation.as_deref(),
+            Some("Install cargo-mutants.")
+        );
+    }
+
+    #[test]
+    fn max_duration_ms_budget_fails_slow_probe_and_attaches_remediation() {
+        let ws = scratch_dir("probe-latency-budget");
+        let scratch = ws.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let manifest = crate::harness::parse_manifest(
+            r#"version = 1
+[[probes]]
+id = "slow-unit"
+kind = "command"
+cmd = "sleep 0.08 && echo ok"
+max_duration_ms = 20
+remediation = "Profile slow-unit and remove blocking sleep."
+"#,
+        )
+        .unwrap();
+
+        let vars = BTreeMap::new();
+        let mut services = BTreeMap::new();
+        let skipped_services = BTreeSet::new();
+        let mut cookie_jars = BTreeMap::new();
+        let browser_profiles = BTreeMap::new();
+        let mut ctx = ProbeContext {
+            workspace_root: &ws,
+            scratch_dir: &scratch,
+            run_id: "lat-run",
+            vars: &vars,
+            services: &mut services,
+            skipped_services: &skipped_services,
+            cookie_jars: &mut cookie_jars,
+            browser_profiles: &browser_profiles,
+            browser_pool: None,
+            browser_reports: None,
+            extra_secrets: None,
+            contacted_non_loopback: None,
+            default_timeout: Duration::from_secs(10),
+        };
+
+        let receipt = execute_probe(&manifest.probes[0], &mut ctx);
+        assert!(!receipt.passed, "{receipt:?}");
+        assert!(receipt.latency_budget_exceeded, "{receipt:?}");
+        assert_eq!(receipt.max_duration_ms, Some(20));
+        assert!(
+            receipt.summary.contains("latency budget exceeded"),
+            "{receipt:?}"
+        );
+        assert_eq!(
+            receipt.remediation.as_deref(),
+            Some("Profile slow-unit and remove blocking sleep.")
         );
     }
 }

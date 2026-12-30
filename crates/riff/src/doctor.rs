@@ -68,6 +68,8 @@ pub fn run(args: &[String]) -> i32 {
                 "ok  "
             } else if c.required {
                 "FAIL"
+            } else if c.name == "provider_health" {
+                "WARN"
             } else {
                 "opt "
             };
@@ -108,6 +110,24 @@ pub fn collect_report() -> DoctorReport {
                     format!("0 configured (add keys under {}/keys/)", home.display())
                 } else {
                     format!("{} active ({})", usable.len(), usable.join(", "))
+                },
+            });
+            let cooldowns = inspect_active_cooldowns(
+                &riff_core::state::state_dir(),
+                riff_core::state::unix_now(),
+            );
+            checks.push(DoctorCheck {
+                category: "web",
+                name: "provider_health".into(),
+                ok: cooldowns.is_empty(),
+                required: false,
+                detail: if cooldowns.is_empty() {
+                    "no active emrank or search provider cooldowns".into()
+                } else {
+                    format!(
+                        "active cooldown(s): {} (check quotas/keys or run `riff web reset`)",
+                        cooldowns.join(", ")
+                    )
                 },
             });
         }
@@ -258,6 +278,89 @@ pub fn collect_report() -> DoctorReport {
         healthy,
         checks,
     }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct HealthFileSnapshot {
+    providers: Vec<HealthProviderEntry>,
+    services: Vec<riff_core::service_health::PersistedService>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HealthProviderEntry {
+    provider: String,
+    capability: String,
+    down_until: Option<u64>,
+    last_reason: Option<String>,
+}
+
+fn format_remaining_secs(secs: u64) -> String {
+    if secs >= 120 {
+        format!("{}m left", secs.div_ceil(60))
+    } else {
+        format!("{secs}s left")
+    }
+}
+
+/// Inspects `$RIFF_HOME/state/health.json` read-only and returns concise
+/// descriptions for every service (`emrank`, `searxng`, `rerank`) or commercial
+/// search/fetch provider currently in active cooldown (`downUntil > now_unix`).
+fn inspect_active_cooldowns(state_dir: &Path, now_unix: u64) -> Vec<String> {
+    let path = state_dir.join("health.json");
+    let health: HealthFileSnapshot = riff_core::state::peek_json(&path);
+    let mut warnings = Vec::new();
+
+    for svc in &health.services {
+        if let Some(until) = svc.down_until
+            && until > now_unix
+        {
+            let reason = svc.last_failure.as_deref().unwrap_or("backend_down");
+            warnings.push(format!(
+                "{} ({reason}, {})",
+                svc.kind,
+                format_remaining_secs(until - now_unix)
+            ));
+        }
+    }
+
+    // Group active provider cooldowns by provider name when search & fetch share a reason.
+    let mut by_provider: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
+    for entry in &health.providers {
+        if let Some(until) = entry.down_until
+            && until > now_unix
+        {
+            let reason = entry
+                .last_reason
+                .as_deref()
+                .unwrap_or("backend_down")
+                .to_string();
+            by_provider
+                .entry(entry.provider.clone())
+                .or_default()
+                .push((entry.capability.clone(), reason, until - now_unix));
+        }
+    }
+    for (provider, caps) in by_provider {
+        if caps.len() > 1 && caps.iter().all(|(_, r, _)| r == &caps[0].1) {
+            let max_rem = caps.iter().map(|(_, _, rem)| *rem).max().unwrap_or(0);
+            warnings.push(format!(
+                "{provider} ({}, {})",
+                caps[0].1,
+                format_remaining_secs(max_rem)
+            ));
+        } else {
+            for (cap, reason, rem) in caps {
+                warnings.push(format!(
+                    "{provider}/{cap} ({reason}, {})",
+                    format_remaining_secs(rem)
+                ));
+            }
+        }
+    }
+
+    warnings
 }
 
 fn inspect_browser_doctor_status(
@@ -1554,5 +1657,75 @@ mod tests {
             "must detect duplicate Antigravity Stop hook: {dup:?}"
         );
         assert!(dup[1].detail.contains("antigravity"), "{dup:?}");
+    }
+
+    #[test]
+    fn doctor_warns_when_emrank_or_search_providers_are_in_active_cooldown() {
+        let state = scratch_dir("doctor-cooldowns");
+        let now = 1_800_000_000u64;
+        std::fs::write(
+            state.join("health.json"),
+            serde_json::json!({
+                "services": [
+                    {
+                        "kind": "emrank",
+                        "downUntil": now + 240,
+                        "consecutiveFailures": 2,
+                        "lastFailure": "budget_exhausted",
+                        "updatedAt": now * 1000
+                    },
+                    {
+                        "kind": "searxng",
+                        "downUntil": now - 10,
+                        "consecutiveFailures": 1,
+                        "lastFailure": "unreachable",
+                        "updatedAt": (now - 60) * 1000
+                    }
+                ],
+                "providers": [
+                    {
+                        "provider": "brave",
+                        "capability": "search",
+                        "softStreak": 0,
+                        "downs": 1,
+                        "downUntil": now + 1800,
+                        "lastReason": "quota_exhausted",
+                        "lastHard": true,
+                        "updatedAt": now * 1000
+                    },
+                    {
+                        "provider": "brave",
+                        "capability": "fetch",
+                        "softStreak": 0,
+                        "downs": 1,
+                        "downUntil": now + 1800,
+                        "lastReason": "quota_exhausted",
+                        "lastHard": true,
+                        "updatedAt": now * 1000
+                    },
+                    {
+                        "provider": "exa",
+                        "capability": "search",
+                        "softStreak": 0,
+                        "downs": 1,
+                        "downUntil": now - 5,
+                        "lastReason": "rate_limited",
+                        "lastHard": false,
+                        "updatedAt": (now - 60) * 1000
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let active = inspect_active_cooldowns(&state, now);
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert!(active[0].contains("emrank") && active[0].contains("budget_exhausted"));
+        assert!(active[1].contains("brave") && active[1].contains("quota_exhausted"));
+
+        // After cooldowns expire, zero warnings remain.
+        let expired = inspect_active_cooldowns(&state, now + 3600);
+        assert!(expired.is_empty(), "{expired:?}");
     }
 }

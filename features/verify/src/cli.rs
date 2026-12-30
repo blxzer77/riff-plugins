@@ -12,13 +12,16 @@ use riff_core::workspace::{compute_digest, ensure_no_symlink_components, resolve
 
 use crate::contract::{
     CONTRACT_REL_PATH, contract_toml_path, evaluate_contract_with_receipt_error, parse_contract,
-    starter_contract,
+    starter_contract, validate_contract_probe_refs,
 };
-use crate::evidence::{EvidenceReceipt, Verdict, VerifiedReceipt, load_verified_latest_receipt};
+use crate::evidence::{
+    EvidenceReceipt, Verdict, VerifiedReceipt, build_verification_bundle,
+    load_verified_latest_receipt, render_bundle_markdown,
+};
 use crate::feedback::render_cli_summary;
 use crate::gate::{
-    GateDecision, GateOptions, GateStage, evaluate_gate_with_attribution,
-    install_git_pre_commit_hook,
+    GateDecision, GateOptions, GateStage, evaluate_continuity_nudge,
+    evaluate_gate_with_attribution, install_git_pre_commit_hook,
 };
 use crate::harness::{
     ProbeTier, VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path,
@@ -29,14 +32,16 @@ use crate::insights::{
 };
 use crate::overlay::{
     TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
-    task_contract_locked_or_present,
+    task_contract_locked_or_present, task_contract_path,
 };
-use crate::review::{ReviewVerdict, render_review_summary, run_independent_review};
+use crate::review::{
+    ReviewRunOptions, ReviewVerdict, render_review_summary, run_independent_review_with_options,
+};
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
 use crate::session_mutations::{read_session_telemetry_context, resolve_telemetry_context};
 use crate::trust::{
-    check_contract_lock, check_verify_trust, lock_contract_toml, lock_task_contract,
-    trust_verify_toml, unlock_contract_toml,
+    check_contract_lock, check_task_contract_lock, check_verify_trust, is_task_contract_locked,
+    lock_contract_toml, lock_task_contract, trust_verify_toml, unlock_contract_toml,
 };
 
 pub const VERIFY_HELP: &str = "\
@@ -46,6 +51,7 @@ Subcommands:
   run                Run `.riff/verify.toml` services & probes and record receipt (default)
   status             Show current workspace digest vs latest verification receipt
   review             Run risk-gated deterministic checklist & optional external reviewer
+  bundle             Render compact proof-of-work summary (receipt, contract, review, artifacts)
   gate               Check delivery gate (`--stage stop|pre-commit|ci`)
   init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
@@ -56,6 +62,7 @@ Options:
   --full             Disable incremental skipping and run all probes & services
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
   --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
+  --findings-json <p> Merge multi-round review findings JSON file (or `-` for stdin) on `review`
   --browser-mode <m> Browser engine mode: `auto`, `headed`, or `headless`
   --headed           Require real headed Chrome (attached CDP or local GUI window)
   --headless         Force spawned desktop-parity headless Chrome
@@ -64,6 +71,8 @@ Options:
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
   --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
+  --continuity-nudge    Opt-in once-per-digest nudge on `gate --stage stop` when task criteria remain unmet
+  --read-only           Signal a read-only turn to `gate --stage stop` (pairs with `--continuity-nudge`)
   --cwd <dir>        Target workspace directory (defaults to current working directory)
   --session <id>     Explicit session identifier
   --host <name>      Explicit host identifier for telemetry attribution (default $RIFF_HOST)
@@ -196,7 +205,8 @@ pub fn run_verify_cli(args: Vec<String>) -> i32 {
     match sub {
         "run" => cmd_verify_run(&cwd, &flags),
         "status" => cmd_verify_status(&cwd, flags.json, flags.verbose),
-        "review" => cmd_verify_review(&cwd, flags.json),
+        "review" => cmd_verify_review(&cwd, &flags),
+        "bundle" => cmd_verify_bundle(&cwd, flags.json),
         "gate" => cmd_verify_gate(&cwd, &flags),
         "init" => cmd_verify_init(&cwd, &flags),
         "trust" => cmd_verify_trust(&cwd, flags.json),
@@ -347,6 +357,12 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                 return 1;
             }
             if flags.lock {
+                if let Ok(spec) = parse_task_contract(&content)
+                    && let Err(e) = validate_contract_probe_refs(&root, &spec)
+                {
+                    eprintln!("riff contract task-init: wrote file, failed to lock: {e}");
+                    return 2;
+                }
                 match lock_task_contract(&root, content.as_bytes()) {
                     Ok(sha) => println!("wrote and locked {} (sha256={sha})", path.display()),
                     Err(e) => {
@@ -388,7 +404,14 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                     return 1;
                 }
             };
-            if let Err(e) = parse_task_contract(&text) {
+            let spec = match parse_task_contract(&text) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("riff contract task-lock: {e}");
+                    return 2;
+                }
+            };
+            if let Err(e) = validate_contract_probe_refs(&root, &spec) {
                 eprintln!("riff contract task-lock: {e}");
                 return 2;
             }
@@ -443,7 +466,14 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             } else if !report.present {
                 println!("contract: none (`.riff/contract.toml` not present)");
             } else if report.passed {
-                println!("contract: PASS");
+                if report.warnings.is_empty() {
+                    println!("contract: PASS");
+                } else {
+                    println!("contract: PASS ({} warning(s))", report.warnings.len());
+                    for w in &report.warnings {
+                        println!("    - {w}");
+                    }
+                }
             } else {
                 println!("contract: FAIL");
                 if !report.violations.is_empty() {
@@ -456,6 +486,12 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
                     println!("  unmet criteria:");
                     for c in &report.unmet_criteria {
                         println!("    - {c}");
+                    }
+                }
+                if !report.warnings.is_empty() {
+                    println!("  warnings:");
+                    for w in &report.warnings {
+                        println!("    - {w}");
                     }
                 }
             }
@@ -965,14 +1001,20 @@ fn cmd_verify_status(cwd: &Path, as_json: bool, verbose: bool) -> i32 {
     }
 }
 
-fn cmd_verify_review(cwd: &Path, as_json: bool) -> i32 {
+fn cmd_verify_review(cwd: &Path, flags: &CommonFlags) -> i32 {
     let root = resolve_workspace_root(cwd);
     let review_settings = riff_core::runtime::config()
         .and_then(|c| c.verify.as_ref().map(|v| v.review()))
         .unwrap_or_default();
-    match run_independent_review(&root, &review_settings) {
+    let opts = ReviewRunOptions {
+        findings_json: flags.findings_json.clone(),
+        session_override: flags.session.clone(),
+        host_override: flags.host.clone(),
+        model_override: flags.model.clone(),
+    };
+    match run_independent_review_with_options(&root, &review_settings, &opts) {
         Ok(receipt) => {
-            if as_json {
+            if flags.json {
                 println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
             } else {
                 print!("{}", render_review_summary(&receipt));
@@ -981,6 +1023,34 @@ fn cmd_verify_review(cwd: &Path, as_json: bool) -> i32 {
                 ReviewVerdict::Fail => 1,
                 ReviewVerdict::Pass | ReviewVerdict::Warn => 0,
             }
+        }
+        Err(e) => {
+            if flags.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": e,
+                        "exitCode": 1,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff verify review: {e}");
+            }
+            1
+        }
+    }
+}
+
+fn cmd_verify_bundle(cwd: &Path, as_json: bool) -> i32 {
+    match build_verification_bundle(cwd) {
+        Ok(bundle) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bundle).unwrap());
+            } else {
+                print!("{}", render_bundle_markdown(&bundle));
+            }
+            0
         }
         Err(e) => {
             if as_json {
@@ -993,7 +1063,7 @@ fn cmd_verify_review(cwd: &Path, as_json: bool) -> i32 {
                     .unwrap()
                 );
             } else {
-                eprintln!("riff verify review: {e}");
+                eprintln!("riff verify bundle: {e}");
             }
             1
         }
@@ -1012,18 +1082,32 @@ fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
         None => GateStage::Stop,
     };
 
-    let decision = evaluate_gate_with_attribution(
+    let mut decision = evaluate_gate_with_attribution(
         cwd,
         stage,
         flags.session.as_deref(),
         GateOptions {
             require_harness: flags.require_harness,
             check_staging: !flags.skip_staging_check,
-            session_mutated: None,
+            session_mutated: if flags.read_only { Some(false) } else { None },
         },
         flags.host.as_deref(),
         flags.model.as_deref(),
     );
+
+    if flags.continuity_nudge
+        && stage == GateStage::Stop
+        && matches!(
+            decision,
+            GateDecision::Allow { .. } | GateDecision::Warn { .. }
+        )
+        && let Some(nudge) = evaluate_continuity_nudge(cwd, flags.session.as_deref(), None)
+    {
+        decision = GateDecision::Block {
+            reason: nudge.clone(),
+            reasons: vec![nudge],
+        };
+    }
 
     if flags.json {
         println!("{}", serde_json::to_string_pretty(&decision).unwrap());
@@ -1169,6 +1253,9 @@ pub fn render_receipt_markdown(receipt: &EvidenceReceipt) -> String {
             "  [{badge}] {} ({}, {} ms): {}\n",
             p.id, p.kind, p.duration_ms, p.summary
         ));
+        if let Some(ref rem) = p.remediation {
+            out.push_str(&format!("         remediation: {rem}\n"));
+        }
         if let Some(ref err) = p.stderr_excerpt {
             for line in err.lines().take(12) {
                 out.push_str(&format!("         | {line}\n"));
@@ -1209,6 +1296,16 @@ pub fn mcp_verify_run_full_options(
     force_full: bool,
     browser_mode: Option<riff_core::settings::BrowserMode>,
 ) -> Result<Value, String> {
+    mcp_verify_run_with_target_url(cwd, probe, force_full, browser_mode, None)
+}
+
+pub fn mcp_verify_run_with_target_url(
+    cwd: &Path,
+    probe: Option<&str>,
+    force_full: bool,
+    browser_mode: Option<riff_core::settings::BrowserMode>,
+    target_url: Option<&str>,
+) -> Result<Value, String> {
     let _ = load_optional_config();
     let receipt = run_verification(
         cwd,
@@ -1219,13 +1316,111 @@ pub fn mcp_verify_run_full_options(
             model_override: None,
             force_full,
             tier: None,
-            target_url: None,
+            target_url: target_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             browser_mode_override: browser_mode,
             cdp_url_override: None,
         },
     )
     .map_err(|e| e.to_string())?;
     serde_json::to_value(receipt).map_err(|e| e.to_string())
+}
+
+pub fn mcp_verify_review(cwd: &Path, findings_json: Option<&str>) -> Result<Value, String> {
+    let _ = load_optional_config();
+    let root = resolve_workspace_root(cwd);
+    let review_settings = riff_core::runtime::config()
+        .and_then(|c| c.verify.as_ref().map(|v| v.review()))
+        .unwrap_or_default();
+    let receipt = run_independent_review_with_options(
+        &root,
+        &review_settings,
+        &ReviewRunOptions {
+            findings_json: findings_json
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            ..Default::default()
+        },
+    )?;
+    serde_json::to_value(receipt).map_err(|e| e.to_string())
+}
+
+pub fn mcp_contract_task(cwd: &Path, action: &str) -> Result<Value, String> {
+    let _ = load_optional_config();
+    let root = resolve_workspace_root(cwd);
+    match action.trim().to_ascii_lowercase().as_str() {
+        "lock" => {
+            let path = ensure_no_symlink_components(&root, Path::new(TASK_CONTRACT_REL_PATH))?;
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("cannot read `{TASK_CONTRACT_REL_PATH}`: {e}"))?;
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|e| format!("`{TASK_CONTRACT_REL_PATH}` is not valid UTF-8: {e}"))?;
+            let spec = parse_task_contract(&text)?;
+            validate_contract_probe_refs(&root, &spec)?;
+            let sha = lock_task_contract(&root, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "action": "lock",
+                "present": true,
+                "locked": true,
+                "path": TASK_CONTRACT_REL_PATH,
+                "sha256": sha,
+                "goal": spec.goal,
+                "criteriaCount": spec.criteria.len(),
+            }))
+        }
+        "clear" => {
+            let removed = clear_task_contract(&root)?;
+            Ok(json!({
+                "action": "clear",
+                "removed": removed,
+                "present": false,
+                "locked": false,
+                "path": TASK_CONTRACT_REL_PATH,
+            }))
+        }
+        "status" => {
+            let path = task_contract_path(&root);
+            let bytes = ensure_no_symlink_components(&root, Path::new(TASK_CONTRACT_REL_PATH))
+                .ok()
+                .and_then(|p| std::fs::read(&p).ok());
+            let present = bytes.is_some();
+            let is_locked = bytes
+                .as_deref()
+                .is_some_and(|b| is_task_contract_locked(&root, b));
+            let (locked_sha256, lock_error) =
+                match check_task_contract_lock(&root, bytes.as_deref()) {
+                    Ok(sha) => (is_locked.then_some(sha).flatten(), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+            let parsed = bytes
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|t| parse_task_contract(t).ok());
+            let mut obj = serde_json::Map::new();
+            obj.insert("action".into(), json!("status"));
+            obj.insert("present".into(), json!(present));
+            obj.insert("locked".into(), json!(is_locked && lock_error.is_none()));
+            obj.insert("path".into(), json!(TASK_CONTRACT_REL_PATH));
+            obj.insert("fileExists".into(), json!(path.is_file()));
+            if let Some(sha) = locked_sha256 {
+                obj.insert("lockedSha256".into(), json!(sha));
+            }
+            if let Some(err) = lock_error {
+                obj.insert("lockError".into(), json!(err));
+            }
+            if let Some(spec) = parsed {
+                obj.insert("goal".into(), json!(spec.goal));
+                obj.insert("criteriaCount".into(), json!(spec.criteria.len()));
+            }
+            Ok(Value::Object(obj))
+        }
+        other => Err(format!(
+            "unknown `contract_task` action `{other}` (expected `lock`, `clear`, or `status`)"
+        )),
+    }
 }
 
 pub fn mcp_verify_status(cwd: &Path) -> Result<Value, String> {
@@ -1275,6 +1470,7 @@ fn parse_days(raw: &str) -> Result<u32, String> {
 struct CommonFlags {
     probe: Option<String>,
     target_url: Option<String>,
+    findings_json: Option<String>,
     cdp_url: Option<String>,
     browser_mode: Option<riff_core::settings::BrowserMode>,
     stage: Option<String>,
@@ -1295,6 +1491,8 @@ struct CommonFlags {
     force: bool,
     require_harness: bool,
     skip_staging_check: bool,
+    continuity_nudge: bool,
+    read_only: bool,
     workspace_only: bool,
 }
 
@@ -1332,7 +1530,19 @@ impl CommonFlags {
                 "--force" | "-f" => self.force = true,
                 "--require-harness" => self.require_harness = true,
                 "--skip-staging-check" => self.skip_staging_check = true,
+                "--continuity-nudge" => self.continuity_nudge = true,
+                "--read-only" => self.read_only = true,
                 "--workspace" => self.workspace_only = true,
+                "--findings-json" => {
+                    i += 1;
+                    self.findings_json = Some(
+                        args.get(i)
+                            .ok_or_else(|| {
+                                "`--findings-json` requires a JSON file path or `-`".to_string()
+                            })?
+                            .clone(),
+                    );
+                }
                 "--probe" => {
                     i += 1;
                     self.probe = Some(
@@ -1434,6 +1644,9 @@ impl CommonFlags {
                 }
                 other if other.starts_with("--target-url=") => {
                     self.target_url = Some(other["--target-url=".len()..].to_string());
+                }
+                other if other.starts_with("--findings-json=") => {
+                    self.findings_json = Some(other["--findings-json=".len()..].to_string());
                 }
                 other if other.starts_with("--cdp-url=") => {
                     let raw = &other["--cdp-url=".len()..];
@@ -1806,5 +2019,109 @@ probes = ["unit-tests"]
             f.parse(&owned).unwrap();
             assert_eq!(f.tier, expected);
         }
+    }
+
+    #[test]
+    fn verify_bundle_and_task_lock_probe_validation_work_end_to_end() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-bundle-tasklock");
+        let ws = scratch_dir("cli-bundle-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "ok\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let cwd_str = ws.to_string_lossy().into_owned();
+
+        // 1. `task-lock` rejects `probe = "missing"` when `.riff/verify.toml` does not exist.
+        std::fs::write(
+            ws.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"test\"\n[[criteria]]\nid = \"T1\"\nrequirement = \"req\"\nprobe = \"missing\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_contract_cli(vec!["task-lock".into(), "--cwd".into(), cwd_str.clone()]),
+            2
+        );
+
+        // 2. Add `.riff/verify.toml` with probe `unit`, trust & run it; `task-lock` still rejects `missing`!
+        let manifest = "version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ncmd = \"echo ok\"\nstdout_contains = [\"ok\"]\n";
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+        assert_eq!(
+            run_contract_cli(vec!["task-lock".into(), "--cwd".into(), cwd_str.clone()]),
+            2
+        );
+
+        // 3. Valid `probe = "unit"` locks cleanly; run verify + review + bundle!
+        std::fs::write(
+            ws.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"test\"\n[[criteria]]\nid = \"T1\"\nrequirement = \"unit passes\"\nprobe = \"unit\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_contract_cli(vec!["task-lock".into(), "--cwd".into(), cwd_str.clone()]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec!["run".into(), "--cwd".into(), cwd_str.clone()]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec!["review".into(), "--cwd".into(), cwd_str.clone()]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec!["bundle".into(), "--cwd".into(), cwd_str.clone()]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec![
+                "bundle".into(),
+                "--cwd".into(),
+                cwd_str.clone(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        let bundle = build_verification_bundle(&ws).unwrap();
+        assert!(bundle.receipt_fresh);
+        assert!(bundle.contract.present && bundle.contract.passed);
+        assert!(bundle.review.present && bundle.review.fresh);
+        assert!(
+            bundle.artifacts.iter().any(|a| a.ends_with("receipt.json")),
+            "{:?}",
+            bundle.artifacts
+        );
+        assert!(
+            bundle
+                .artifacts
+                .iter()
+                .any(|a| a == ".riff/evidence/review.json"),
+            "{:?}",
+            bundle.artifacts
+        );
+        let md = render_bundle_markdown(&bundle);
+        assert!(md.contains("## Verification Proof-of-Work"), "{md}");
+        assert!(md.contains("- **Verification:** `PASS`"), "{md}");
+        assert!(md.contains("- **Contract:** `PASS`"), "{md}");
+        assert!(md.contains("- **Review:** `PASS`"), "{md}");
+        assert!(md.contains("- **Artifacts:**"), "{md}");
     }
 }

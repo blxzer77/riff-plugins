@@ -321,6 +321,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                 summary: err_msg,
                 stderr_excerpt: service_logs_tail.get(&svc_name).cloned(),
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             },
         );
     }
@@ -386,6 +389,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                             ),
                             stderr_excerpt: None,
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         });
                     } else {
                         let missing = cov_rep.uncovered_routes.join(", ");
@@ -411,6 +417,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                             ),
                             stderr_excerpt: Some(detail),
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         });
                     }
                     route_coverage_report = Some(cov_rep);
@@ -428,6 +437,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
                         summary: e.clone(),
                         stderr_excerpt: Some(e),
                         artifacts: Vec::new(),
+                        remediation: None,
+                        max_duration_ms: None,
+                        latency_budget_exceeded: false,
                     });
                 }
             }
@@ -775,6 +787,9 @@ fn execute_plan(
                             summary: format!("skipped: {}", skipped.reason),
                             stderr_excerpt: None,
                             artifacts: Vec::new(),
+                            remediation: None,
+                            max_duration_ms: None,
+                            latency_budget_exceeded: false,
                         },
                         None,
                     ),
@@ -1031,9 +1046,24 @@ const RISK_OPTIONS: [(&str, &str); 4] = [
     ),
 ];
 
+fn is_emrank_cooling_down_on_disk() -> bool {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct PersistedHealthSlice {
+        services: Vec<riff_core::service_health::PersistedService>,
+    }
+    let path = riff_core::state::state_dir().join("health.json");
+    let health: PersistedHealthSlice = riff_core::state::peek_json(&path);
+    let now = unix_now();
+    health
+        .services
+        .iter()
+        .any(|s| s.kind == "emrank" && s.down_until.is_some_and(|u| u > now))
+}
+
 fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
     let deterministic = classify_risk_tier_deterministic(changed_paths);
-    if changed_paths.is_empty() {
+    if changed_paths.is_empty() || is_emrank_cooling_down_on_disk() {
         return deterministic;
     }
     let Some(cfg) = riff_core::runtime::config() else {
@@ -1053,7 +1083,11 @@ fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
         "tier",
         SafeAnswer::Choice(RISK_OPTIONS.iter().map(|(id, _)| id.to_string()).collect()),
     );
-    let state = json!({ "changedPaths": changed_paths });
+    let sample_paths: &[String] = &changed_paths[..changed_paths.len().min(200)];
+    let state = json!({
+        "changedPaths": sample_paths,
+        "totalChangedPaths": changed_paths.len(),
+    });
     let abort = AbortController::default();
     let outcome = riff_core::runtime::block_on(async move {
         provider

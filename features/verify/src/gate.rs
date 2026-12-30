@@ -83,6 +83,10 @@ pub struct GateSessionState {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub degraded_digests: BTreeSet<String>,
+    #[serde(default)]
+    pub continuity_nudges: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub continuity_nudged_digests: BTreeSet<String>,
     pub updated_at: u64,
 }
 
@@ -175,6 +179,8 @@ pub fn clear_gate_blocks_on_pass(session_id: &SessionId, workspace_root: &Path) 
             per_digest_blocks: BTreeMap::new(),
             degraded: false,
             degraded_digests: BTreeSet::new(),
+            continuity_nudges: 0,
+            continuity_nudged_digests: BTreeSet::new(),
             updated_at: unix_now(),
         };
         let _ = locked.store();
@@ -602,6 +608,10 @@ pub fn evaluate_gate_with_attribution(
     if contract_locked_or_present {
         let report =
             evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_tamper_err, true);
+        if !report.warnings.is_empty() {
+            advisory_tags.push("hollow_tests_warn".into());
+            advisory_warnings.extend(report.warnings.iter().cloned());
+        }
         if !report.passed {
             let deduped_violations = compact_contract_violations(
                 report.violations,
@@ -1256,6 +1266,118 @@ fn finalize_failure(
     );
 
     GateDecision::Block { reason, reasons }
+}
+
+/// Returns `true` when either a workspace blocker/escalation marker file
+/// (`.riff/BLOCKED` or `.riff/ESCALATION`) exists or `assistant_text` contains
+/// an explicit `BLOCKED` / escalation marker.
+pub fn has_blocker_or_escalation_marker(
+    workspace_root: &Path,
+    assistant_text: Option<&str>,
+) -> bool {
+    for rel in [".riff/BLOCKED", ".riff/ESCALATION"] {
+        if let Ok(path) = ensure_no_symlink_components(workspace_root, Path::new(rel))
+            && path.is_file()
+        {
+            return true;
+        }
+    }
+    if let Some(text) = assistant_text {
+        static MARKER_RE: OnceLock<Regex> = OnceLock::new();
+        let re = MARKER_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)(?:^|\b)(?:BLOCKED|NEEDS_HUMAN|NEED_HUMAN|ESCALATION\s+PACKET|ESCALATION:)(?:\b|$)",
+            )
+            .expect("blocker marker regex")
+        });
+        if re.is_match(text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opt-in unattended continuity nudge (`RIFF_CONTINUITY_NUDGE=1`):
+///
+/// Only called when explicitly opted in by the caller. If `.riff/task-contract.toml`
+/// exists with unmet criteria and no `BLOCKED` / escalation marker is present,
+/// returns a concise continuation message **at most once per workspace digest**
+/// while strictly respecting the per-session Stop circuit breaker.
+pub fn evaluate_continuity_nudge(
+    cwd: &Path,
+    session_override: Option<&str>,
+    assistant_text: Option<&str>,
+) -> Option<String> {
+    let workspace_root = resolve_workspace_root(cwd);
+    let task_path = crate::overlay::task_contract_path(&workspace_root);
+    if !task_path.is_file() {
+        return None;
+    }
+    if has_blocker_or_escalation_marker(&workspace_root, assistant_text) {
+        return None;
+    }
+
+    let snapshot = compute_digest(&workspace_root).ok()?;
+    let verified = load_verified_latest_receipt(&workspace_root);
+    let (receipt_opt, receipt_err) = match &verified {
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(e) => (None, Some(e.as_str())),
+    };
+    let report = evaluate_contract_with_receipt_error(&snapshot, receipt_opt, receipt_err, true);
+    if report.passed {
+        return None;
+    }
+
+    let unmet_sample: Vec<&str> = report
+        .unmet_criteria
+        .iter()
+        .chain(report.violations.iter().filter(|v| {
+            v.contains("no verified receipt")
+                || v.contains("stale verification receipt")
+                || v.contains("inline `cmd` criteria")
+        }))
+        .map(String::as_str)
+        .take(2)
+        .collect();
+    if unmet_sample.is_empty() {
+        return None;
+    }
+
+    let gate_cfg = riff_core::runtime::config()
+        .and_then(|c| c.gate.clone())
+        .unwrap_or_default();
+    let max_total = gate_cfg.max_total_stop_blocks();
+    let sid = SessionId::resolve(
+        session_override,
+        &workspace_root,
+        std::time::SystemTime::now(),
+    );
+    let state_path = gate_state_path(&sid, &workspace_root);
+    let mut locked = Locked::<GateSessionState>::open(state_path).ok()?;
+    if locked.value.degraded
+        || locked.value.total_stop_blocks >= max_total
+        || locked
+            .value
+            .continuity_nudged_digests
+            .contains(&snapshot.digest)
+    {
+        return None;
+    }
+    locked
+        .value
+        .continuity_nudged_digests
+        .insert(snapshot.digest.clone());
+    locked.value.continuity_nudges = locked.value.continuity_nudges.saturating_add(1);
+    locked.value.total_stop_blocks = locked.value.total_stop_blocks.saturating_add(1);
+    locked.value.updated_at = unix_now();
+    let _ = locked.store();
+
+    let raw = format!(
+        "riff continuity nudge: `.riff/task-contract.toml` still has unmet criteria ({}). Continue working until all task criteria pass, or report `BLOCKED` with the reason if human input is needed.",
+        unmet_sample.join("; ")
+    );
+    Some(truncate_utf8_bytes(&raw, MAX_HOOK_REASON_BYTES))
 }
 
 pub const PRE_COMMIT_MARKER: &str = "# riff-verify-pre-commit:v1";

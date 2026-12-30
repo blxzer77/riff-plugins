@@ -467,8 +467,10 @@ pub fn select_plan_with_options(
     });
 
     let first_scratch_cmd_idx = selected_indices.iter().copied().find(|&idx| {
-        matches!(manifest.probes[idx], ProbeSpec::Command { .. })
-            && probe_transitive_vars[idx].contains("RIFF_VERIFY_SCRATCH")
+        matches!(
+            manifest.probes[idx],
+            ProbeSpec::Command { .. } | ProbeSpec::Mutation { .. }
+        ) && probe_transitive_vars[idx].contains("RIFF_VERIFY_SCRATCH")
     });
 
     let mut phase2_set = BTreeSet::new();
@@ -483,9 +485,11 @@ pub fn select_plan_with_options(
                 && ((matches!(probe, ProbeSpec::File { .. } | ProbeSpec::Sqlite { .. })
                     && (uses_scratch
                         || first_service_probe_idx.is_some_and(|first| idx > first)))
-                    || (matches!(probe, ProbeSpec::Command { .. })
-                        && ((uses_scratch && any_required_service_uses_scratch)
-                            || first_service_probe_idx.is_some_and(|first| idx > first)))))
+                    || (matches!(
+                        probe,
+                        ProbeSpec::Command { .. } | ProbeSpec::Mutation { .. }
+                    ) && ((uses_scratch && any_required_service_uses_scratch)
+                        || first_service_probe_idx.is_some_and(|first| idx > first)))))
             || (required_services.is_empty()
                 && probe.parallel() != Some(true)
                 && probe.depends_on().is_empty()
@@ -1327,6 +1331,9 @@ parallel = true
                 summary: "ok".into(),
                 stderr_excerpt: None,
                 artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
             }
         });
 

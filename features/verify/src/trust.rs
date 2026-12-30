@@ -353,6 +353,22 @@ pub fn unlock_task_contract(workspace_root: &Path) -> std::io::Result<()> {
     ledger.store()
 }
 
+/// Returns `true` iff `.riff/task-contract.toml` has an active lock entry in
+/// `$RIFF_HOME/state/trusted_harnesses.json` AND `task_contract_bytes` matches
+/// the locked SHA-256 hash.
+pub fn is_task_contract_locked(workspace_root: &Path, task_contract_bytes: &[u8]) -> bool {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    let Some(expected) = ledger
+        .workspaces
+        .get(&key)
+        .and_then(|w| w.task_contract_sha256.as_deref())
+    else {
+        return false;
+    };
+    sha256_hex(task_contract_bytes) == expected
+}
+
 pub fn check_task_contract_lock(
     workspace_root: &Path,
     task_contract_bytes: Option<&[u8]>,

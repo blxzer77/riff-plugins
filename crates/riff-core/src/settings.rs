@@ -425,6 +425,10 @@ pub struct DecisionPointConfig {
     pub max_prob: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_at_least: Option<u32>,
+    /// Optional per-point wall-clock timeout in milliseconds, decoupling slow or
+    /// cold-start background classifiers (e.g. `verify.risk_tier`) from shared budgets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +550,37 @@ impl DecisionSettings {
             deadlines.background.unwrap_or(2_000)
         };
         std::time::Duration::from_millis(millis)
+    }
+    /// Resolves the wall-clock deadline for a specific decision point.
+    ///
+    /// Precedence:
+    /// 1. Explicit per-point `decision.points.<name>.timeoutMs`
+    /// 2. Explicit `decision.deadlineMs.{critical|background}`
+    /// 3. Built-in per-point default (`verify.risk_tier` gets 5,000 ms to cover
+    ///    cold CLI TLS handshakes without hitting `timeout`/`budget_exhausted`;
+    ///    critical web points keep 800 ms; other background points keep 2,000 ms).
+    pub fn deadline_for_point(&self, name: &str) -> std::time::Duration {
+        if let Some(ms) = self
+            .points
+            .as_ref()
+            .and_then(|pts| pts.get(name))
+            .and_then(|cfg| cfg.timeout_ms)
+            .filter(|&ms| ms > 0)
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+        let critical = Self::is_critical_point(name);
+        let explicit = self
+            .deadline_ms
+            .as_ref()
+            .and_then(|d| if critical { d.critical } else { d.background });
+        if let Some(ms) = explicit {
+            return std::time::Duration::from_millis(ms);
+        }
+        if name == "verify.risk_tier" {
+            return std::time::Duration::from_millis(5_000);
+        }
+        self.deadline(critical)
     }
     /// Built-in defaults overlaid with the user's per-point config.
     pub fn resolved_point(&self, name: &str) -> Option<ResolvedDecisionPoint> {
@@ -1271,5 +1306,53 @@ mod tests {
         assert!(resolver_hosts.contains(&"2001:db8::1:443".to_string()));
         assert!(resolver_hosts.contains(&"2001:db8::2".to_string()));
         assert!(resolver_hosts.contains(&"2001:db8::3".to_string()));
+    }
+
+    #[test]
+    fn verify_risk_tier_deadline_is_decoupled_and_respects_overrides() {
+        let defaults = DecisionSettings::default();
+        assert_eq!(
+            defaults.deadline_for_point("web.answers"),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(
+            defaults.deadline_for_point("verify.risk_tier"),
+            std::time::Duration::from_millis(5_000)
+        );
+
+        let with_bg = DecisionSettings {
+            deadline_ms: Some(DecisionDeadlineSettings {
+                critical: Some(900),
+                background: Some(3_500),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_bg.deadline_for_point("verify.risk_tier"),
+            std::time::Duration::from_millis(3_500)
+        );
+        assert_eq!(
+            with_bg.deadline_for_point("web.answers"),
+            std::time::Duration::from_millis(900)
+        );
+
+        let with_point = DecisionSettings {
+            deadline_ms: Some(DecisionDeadlineSettings {
+                critical: None,
+                background: Some(3_500),
+            }),
+            points: Some(BTreeMap::from([(
+                "verify.risk_tier".to_string(),
+                DecisionPointConfig {
+                    timeout_ms: Some(7_500),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_point.deadline_for_point("verify.risk_tier"),
+            std::time::Duration::from_millis(7_500)
+        );
     }
 }

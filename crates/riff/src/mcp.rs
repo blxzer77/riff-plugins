@@ -17,12 +17,14 @@ Usage: riff mcp
 
 Starts the riff Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 Supports both legacy (`initialize`, 2024-11-05..2025-11-25) and stateless (`server/discover`, 2026-07-28) MCP handshakes.
-Exposes seven tools to any MCP-compatible coding agent:
+Exposes nine tools to any MCP-compatible coding agent:
   - web_search       Multi-provider web search merged and ranked by riff
   - web_fetch        Verbatim segmented web page reader with SSRF protection
   - verify_run       Execute `.riff/verify.toml` services & probes and write evidence receipt
   - verify_status    Inspect workspace digest vs latest verification receipt
+  - verify_review    Run deterministic high-risk diff checklist & optional external reviewer
   - contract_check   Validate `.riff/contract.toml` boundaries, anti-weakening, and criteria
+  - contract_task    Manage ephemeral `.riff/task-contract.toml` (`lock`, `clear`, `status`)
   - doctor           Inspect riff config, verification toolchains, and host conflict diagnostics
   - insights         Aggregate local verification & delivery-gate telemetry
 ";
@@ -311,6 +313,13 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             let cwd = arg_cwd(args);
             let probe = args.get("probe").and_then(Value::as_str);
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let target_url = match args.get("target_url") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s),
+                    None => return tool_error("`target_url` must be a string URL"),
+                },
+            };
             let browser_mode = match args.get("browser_mode") {
                 None | Some(Value::Null) => None,
                 Some(v) => {
@@ -325,7 +334,13 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                     }
                 }
             };
-            match riff_verify::cli::mcp_verify_run_full_options(&cwd, probe, full, browser_mode) {
+            match riff_verify::cli::mcp_verify_run_with_target_url(
+                &cwd,
+                probe,
+                full,
+                browser_mode,
+                target_url,
+            ) {
                 Ok(receipt_val) => {
                     let is_err = receipt_val
                         .get("verdict")
@@ -369,6 +384,31 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                 Err(err) => tool_error(&err),
             }
         }
+        "verify_review" => {
+            let cwd = arg_cwd(args);
+            let findings_json = match args.get("findings_json") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s),
+                    None => return tool_error("`findings_json` must be a file path string"),
+                },
+            };
+            match riff_verify::cli::mcp_verify_review(&cwd, findings_json) {
+                Ok(val) => {
+                    let is_err = val
+                        .get("verdict")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v == "FAIL");
+                    let text = summarize_verify_review(&val);
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": val,
+                        "isError": is_err,
+                    })
+                }
+                Err(err) => tool_error(&err),
+            }
+        }
         "contract_check" => {
             let cwd = arg_cwd(args);
             match riff_verify::cli::mcp_contract_check(&cwd) {
@@ -379,6 +419,25 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
                         "content": [{ "type": "text", "text": text }],
                         "structuredContent": val,
                         "isError": !passed,
+                    })
+                }
+                Err(err) => tool_error(&err),
+            }
+        }
+        "contract_task" => {
+            let cwd = arg_cwd(args);
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return tool_error(
+                    "`contract_task` requires `action` (`\"lock\"`, `\"clear\"`, or `\"status\"`)",
+                );
+            };
+            match riff_verify::cli::mcp_contract_task(&cwd, action) {
+                Ok(val) => {
+                    let text = summarize_contract_task(&val);
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": val,
+                        "isError": false,
                     })
                 }
                 Err(err) => tool_error(&err),
@@ -746,11 +805,22 @@ fn summarize_contract_check(val: &Value) -> String {
     }
     let passed = val.get("passed").and_then(Value::as_bool).unwrap_or(false);
     let locked = val.get("lockedSha256").is_some_and(|v| !v.is_null());
+    let warnings = val
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     if passed {
-        return format!(
-            "contract_check: PASS (locked={}, 0 violations).",
-            if locked { "yes" } else { "no" }
-        );
+        return if warnings > 0 {
+            format!(
+                "contract_check: PASS (locked={}, 0 violations, {warnings} warning(s)).",
+                if locked { "yes" } else { "no" }
+            )
+        } else {
+            format!(
+                "contract_check: PASS (locked={}, 0 violations).",
+                if locked { "yes" } else { "no" }
+            )
+        };
     }
     let violations: Vec<&str> = val
         .get("violations")
@@ -783,6 +853,89 @@ fn summarize_contract_check(val: &Value) -> String {
         format!("contract_check: FAIL ({counts}).")
     } else {
         format!("contract_check: FAIL ({counts}): {sample}")
+    };
+    truncate_chars(&summary, 400)
+}
+
+fn summarize_verify_review(val: &Value) -> String {
+    let verdict = val
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    let risk = val
+        .get("riskTier")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let det = val
+        .get("deterministicFindings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let ext = val
+        .get("externalFindings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let ledger = val
+        .get("findings")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+    let mut s =
+        format!("verify_review: {verdict} (risk={risk}, {det} det / {ext} ext findings, {dur}ms).");
+    if ledger > 0 {
+        s.push_str(&format!(" Ledger: {ledger} item(s)."));
+    }
+    if let Some(ext_sum) = val.get("externalSummary").and_then(Value::as_str) {
+        s.push_str(&format!(" External: {ext_sum}"));
+    }
+    truncate_chars(&s, 400)
+}
+
+fn summarize_contract_task(val: &Value) -> String {
+    let action = val
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    let summary = match action {
+        "lock" => {
+            let sha = val
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(short_digest)
+                .unwrap_or("unknown");
+            let count = val
+                .get("criteriaCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!(
+                "contract_task lock: locked .riff/task-contract.toml (sha256={sha}, {count} criteria)."
+            )
+        }
+        "clear" => {
+            let removed = val.get("removed").and_then(Value::as_bool).unwrap_or(false);
+            if removed {
+                "contract_task clear: removed .riff/task-contract.toml and cleared lock.".into()
+            } else {
+                "contract_task clear: no .riff/task-contract.toml present; lock cleared.".into()
+            }
+        }
+        _ => {
+            let present = val.get("present").and_then(Value::as_bool).unwrap_or(false);
+            let locked = val.get("locked").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(err) = val.get("lockError").and_then(Value::as_str) {
+                format!("contract_task status: lock error ({err}).")
+            } else if !present {
+                "contract_task status: absent (no .riff/task-contract.toml).".into()
+            } else {
+                let count = val
+                    .get("criteriaCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                format!(
+                    "contract_task status: present (locked={}, {count} criteria).",
+                    if locked { "yes" } else { "no" }
+                )
+            }
+        }
     };
     truncate_chars(&summary, 400)
 }
@@ -901,6 +1054,19 @@ fn summarize_insights(val: &Value) -> String {
             s.push_str(&format!(" Projects: {}{more}.", items.join(", ")));
         }
     }
+    if let Some(rev) = val.get("review")
+        && let Some(rev_runs) = rev.get("reviewRuns").and_then(Value::as_u64)
+        && rev_runs > 0
+    {
+        if let Some(res) = rev.get("resolutionRate").and_then(Value::as_f64) {
+            s.push_str(&format!(
+                " Reviews: {rev_runs} (resolution {:.0}%).",
+                res * 100.0
+            ));
+        } else if let Some(pr) = rev.get("passRate").and_then(Value::as_f64) {
+            s.push_str(&format!(" Reviews: {rev_runs} (pass {:.0}%).", pr * 100.0));
+        }
+    }
     if let Some(top_probes) = val.get("topFailedProbes").and_then(Value::as_array)
         && !top_probes.is_empty()
     {
@@ -971,6 +1137,7 @@ fn tool_definitions() -> Value {
                     "cwd": { "type": "string" },
                     "probe": { "type": "string", "description": "Single probe ID" },
                     "full": { "type": "boolean", "default": false },
+                    "target_url": { "type": "string", "description": "Running app URL (RIFF_TARGET_URL)" },
                     "browser_mode": { "type": "string", "enum": ["auto", "headed", "headless"] }
                 }
             }
@@ -987,6 +1154,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "verify_review",
+            "description": "Run deterministic diff hazard review and optional external reviewer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "findings_json": { "type": "string", "description": "Findings ledger JSON path" }
+                }
+            }
+        },
+        {
             "name": "contract_check",
             "description": "Check .riff/contract.toml scope, anti-weakening, and criteria.",
             "inputSchema": {
@@ -994,6 +1172,18 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "cwd": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "contract_task",
+            "description": "Manage ephemeral .riff/task-contract.toml (lock, clear, status).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["lock", "clear", "status"] },
+                    "cwd": { "type": "string" }
+                },
+                "required": ["action"]
             }
         },
         {
@@ -1056,7 +1246,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "riff");
         assert!(lines[0]["result"].get("resultType").is_none());
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
         assert_eq!(lines[2]["result"]["isError"], false);
         assert_eq!(lines[2]["result"]["structuredContent"]["verdict"], "PASS");
 
@@ -1138,12 +1328,16 @@ mod tests {
         let tools = tool_definitions();
         let compact_json = serde_json::to_string(&tools).unwrap();
         assert!(
-            compact_json.len() <= 1_850,
-            "tools/list definitions exceeded 1,850B budget: {}B",
+            compact_json.len() <= 2_450,
+            "tools/list definitions exceeded 2,450B budget: {}B",
             compact_json.len()
         );
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 7);
+        assert_eq!(
+            arr.len(),
+            9,
+            "slim MCP surface must expose strictly 9 tools"
+        );
         let by_name: std::collections::BTreeMap<&str, &Value> = arr
             .iter()
             .map(|t| (t["name"].as_str().unwrap(), t))
@@ -1154,9 +1348,14 @@ mod tests {
                 &["query", "allowed_domains", "blocked_domains", "max_results"][..],
             ),
             ("web_fetch", &["url", "query", "range"][..]),
-            ("verify_run", &["cwd", "probe", "full", "browser_mode"][..]),
+            (
+                "verify_run",
+                &["cwd", "probe", "full", "target_url", "browser_mode"][..],
+            ),
             ("verify_status", &["cwd", "verbose"][..]),
+            ("verify_review", &["cwd", "findings_json"][..]),
             ("contract_check", &["cwd"][..]),
+            ("contract_task", &["action", "cwd"][..]),
             ("doctor", &[][..]),
             ("insights", &["workspace_only", "cwd", "days"][..]),
         ] {
@@ -1167,6 +1366,14 @@ mod tests {
                 assert!(props.contains_key(*p), "{tool} missing parameter `{p}`");
             }
         }
+        assert_eq!(
+            by_name["contract_task"]["inputSchema"]["required"],
+            json!(["action"])
+        );
+        assert_eq!(
+            by_name["contract_task"]["inputSchema"]["properties"]["action"]["enum"],
+            json!(["lock", "clear", "status"])
+        );
     }
 
     #[test]
@@ -1565,5 +1772,114 @@ cmd = "printf 'AssertionError: full suite boom\n' >&2; exit 1"
             "{s3}"
         );
         assert!(s3.contains("prod.env"), "{s3}");
+    }
+
+    #[test]
+    fn mcp_verify_review_contract_task_and_verify_run_target_url_work_end_to_end() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("mcp-p1-tools");
+        let ws = scratch_dir("mcp-p1-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/app.py"), "def ok(): return 1\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // Write a standalone `.riff/task-contract.toml` with inline `cmd` (no verify.toml yet!).
+        let task_toml = r#"
+version = 1
+goal = "Standalone task contract via MCP"
+[[criteria]]
+id = "T1"
+requirement = "app.py exists"
+cmd = "test -f src/app.py"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+
+        // Add a high-risk diff line to exercise `verify_review`.
+        std::fs::write(
+            ws.join("src/app.py"),
+            "import os\ndef ok():\n    os.chmod('/tmp/x', 0o777)\n    return 1\n",
+        )
+        .unwrap();
+
+        // Create `.riff/verify.toml` using `${RIFF_TARGET_URL}` to verify `verify_run.target_url`.
+        let manifest = r#"
+version = 1
+[[probes]]
+id = "check-url"
+kind = "command"
+cmd = "printf '%s' \"${RIFF_TARGET_URL}\""
+stdout_contains = ["http://127.0.0.1:4321"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), manifest).unwrap();
+        trust_verify_toml(&ws, manifest.as_bytes()).unwrap();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"contract_task","arguments":{"action":"status","cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"contract_task","arguments":{"action":"lock","cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"verify_review","arguments":{"cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_run","arguments":{"cwd": ws,"target_url":"http://127.0.0.1:4321"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"contract_task","arguments":{"action":"clear","cwd": ws}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"contract_task","arguments":{"action":"bogus","cwd": ws}}}),
+        );
+        let mut reader = Cursor::new(reqs.into_bytes());
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+
+        // 1. status (unlocked)
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        assert_eq!(resps[0]["result"]["structuredContent"]["present"], true);
+        assert_eq!(resps[0]["result"]["structuredContent"]["locked"], false);
+
+        // 2. lock
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[1]["result"]["structuredContent"]["locked"], true);
+        assert!(resps[1]["result"]["structuredContent"]["sha256"].is_string());
+
+        // 3. verify_review catches 0o777 -> WARN (non-error)
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        assert_eq!(resps[2]["result"]["structuredContent"]["verdict"], "WARN");
+        assert_eq!(
+            resps[2]["result"]["structuredContent"]["deterministicFindings"][0]["category"],
+            "insecure_permissions"
+        );
+
+        // 4. verify_run with target_url passes and marks externalTarget=true
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        assert_eq!(resps[3]["result"]["structuredContent"]["verdict"], "PASS");
+        assert_eq!(
+            resps[3]["result"]["structuredContent"]["externalTarget"],
+            true
+        );
+
+        // 5. clear removes task contract
+        assert_eq!(resps[4]["result"]["isError"], false);
+        assert_eq!(resps[4]["result"]["structuredContent"]["removed"], true);
+        assert!(!ws.join(".riff/task-contract.toml").exists());
+
+        // 6. invalid action returns tool error
+        assert_eq!(resps[5]["result"]["isError"], true);
     }
 }

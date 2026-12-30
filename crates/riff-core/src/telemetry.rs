@@ -32,6 +32,7 @@ pub enum EventKind {
     VerifyRun,
     GateCheck,
     ContractCheck,
+    ReviewRun,
     DoctorRun,
     SkillRead,
     TurnSummary,
@@ -46,12 +47,25 @@ impl EventKind {
             EventKind::VerifyRun => "verify_run",
             EventKind::GateCheck => "gate_check",
             EventKind::ContractCheck => "contract_check",
+            EventKind::ReviewRun => "review_run",
             EventKind::DoctorRun => "doctor_run",
             EventKind::SkillRead => "skill_read",
             EventKind::TurnSummary => "turn_summary",
             EventKind::Unknown => "unknown",
         }
     }
+}
+
+/// Privacy-safe finding-status counts emitted on `EventKind::ReviewRun`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReviewMetrics {
+    pub open_findings: u32,
+    pub resolved_findings: u32,
+    pub dismissed_findings: u32,
+    pub wontfix_findings: u32,
+    pub deterministic_findings: u32,
+    pub external_findings: u32,
 }
 
 /// Structured numeric and git-anchor summary emitted on `EventKind::TurnSummary`.
@@ -119,6 +133,8 @@ pub struct TelemetryEvent {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<TurnMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_metrics: Option<ReviewMetrics>,
 }
 
 impl TelemetryEvent {

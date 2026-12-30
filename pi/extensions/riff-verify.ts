@@ -1514,6 +1514,52 @@ async function readCurrentGitBranch(
   }
 }
 
+function isContinuityNudgeEnabled(): boolean {
+  const proc = (
+    globalThis as {
+      process?: { env?: Record<string, string | undefined> };
+    }
+  ).process;
+  const raw = proc?.env?.RIFF_CONTINUITY_NUDGE;
+  if (typeof raw !== "string") return false;
+  const norm = raw.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes";
+}
+
+function extractEntryText(entry: unknown): string {
+  if (!entry || typeof entry !== "object") return "";
+  const obj = entry as { role?: unknown; content?: unknown; message?: { role?: unknown; content?: unknown } };
+  const content = obj.content ?? obj.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("\n");
+  }
+  return "";
+}
+
+function hasBlockerOrEscalationInEntries(entries: readonly unknown[]): boolean {
+  const markerRe = /(?:^|\b)(?:BLOCKED|NEEDS_HUMAN|NEED_HUMAN|ESCALATION\s+PACKET|ESCALATION:)(?:\b|$)/m;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i] as { role?: unknown; type?: unknown; message?: { role?: unknown } } | undefined;
+    const role = e?.role ?? e?.message?.role;
+    if (role === "assistant" || e?.type === "assistant" || e?.type === "message") {
+      const text = extractEntryText(e).trim();
+      if (text) {
+        return markerRe.test(text);
+      }
+    }
+  }
+  return false;
+}
+
 async function execRiff(
   pi: ExtensionAPI,
   args: string[],
@@ -1674,6 +1720,9 @@ export default function (pi: ExtensionAPI) {
       cwd: Type.Optional(Type.String({ description: "Target workspace directory (defaults to session cwd)" })),
       probe: Type.Optional(Type.String({ description: "Optional single probe id for inner-loop debugging" })),
       full: Type.Optional(Type.Boolean({ description: "Run full probe suite instead of incremental selection" })),
+      target_url: Type.Optional(
+        Type.String({ description: "Optional running app URL exported as RIFF_TARGET_URL" }),
+      ),
       browser_mode: Type.Optional(
         Type.Union([Type.Literal("auto"), Type.Literal("headed"), Type.Literal("headless")], {
           description: "Browser execution mode (defaults to auto: prefers real headed Chrome)",
@@ -1687,6 +1736,7 @@ export default function (pi: ExtensionAPI) {
       appendHostModelArgs(args, ctx.model);
       if (params.probe) args.push("--probe", params.probe);
       if (params.full) args.push("--full");
+      if (params.target_url) args.push("--target-url", params.target_url);
       if (params.browser_mode) args.push("--browser-mode", params.browser_mode);
       return execRiff(pi, args, 180_000);
     },
@@ -1779,9 +1829,20 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     if (event.outcome !== "completed") return;
-    if (trackedTurn && !turnMutated) return;
+    const nudgeOptIn = isContinuityNudgeEnabled();
+    const isReadOnlyTurn = trackedTurn && !turnMutated;
+    if (isReadOnlyTurn && !nudgeOptIn) return;
+    const hasBlocker = nudgeOptIn && hasBlockerOrEscalationInEntries(event.entries);
+    if (isReadOnlyTurn && hasBlocker) return;
+
     const session = ctx.sessionManager.getSessionId();
     const args = ["verify", "gate", "--stage", "stop", "--cwd", ctx.cwd, "--session", session, "--json"];
+    if (isReadOnlyTurn) {
+      args.push("--read-only");
+    }
+    if (nudgeOptIn && !hasBlocker) {
+      args.push("--continuity-nudge");
+    }
     appendHostModelArgs(args, ctx.model);
     let result: ExecResult;
     try {
@@ -1802,12 +1863,15 @@ export default function (pi: ExtensionAPI) {
     }
     if (parsed?.decision === "block" && parsed.reason) {
       gateBlocks += 1;
+      const customType = parsed.reason.startsWith("riff continuity nudge:")
+        ? "riff-continuity-nudge"
+        : "riff-delivery-gate";
       return {
         entries: [
           ...event.entries,
           {
             type: "custom_message",
-            customType: "riff-delivery-gate",
+            customType,
             content: parsed.reason,
             display: true,
           },

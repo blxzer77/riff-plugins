@@ -13,7 +13,8 @@ use riff_core::workspace::ensure_no_symlink_components;
 
 use crate::contract::{BoundaryRules, CONTRACT_REL_PATH, ContractSpec, Criterion, parse_contract};
 use crate::trust::{
-    check_contract_lock, check_task_contract_lock, is_contract_human_locked, unlock_task_contract,
+    check_contract_lock, check_task_contract_lock, is_contract_human_locked,
+    is_task_contract_locked, unlock_task_contract,
 };
 
 pub const TASK_CONTRACT_REL_PATH: &str = ".riff/task-contract.toml";
@@ -101,6 +102,8 @@ pub fn merge_contracts(baseline: &ContractSpec, task: &ContractSpec) -> Contract
             || task.boundaries.forbid_test_skips,
         forbid_assertion_reduction: baseline.boundaries.forbid_assertion_reduction
             || task.boundaries.forbid_assertion_reduction,
+        forbid_hollow_tests: baseline.boundaries.forbid_hollow_tests
+            || task.boundaries.forbid_hollow_tests,
         docs_fast_path: Some(
             baseline.boundaries.docs_fast_path_enabled()
                 && task.boundaries.docs_fast_path_enabled(),
@@ -113,15 +116,34 @@ pub fn merge_contracts(baseline: &ContractSpec, task: &ContractSpec) -> Contract
         .map(|c| Criterion {
             id: c.id.clone(),
             requirement: c.requirement.clone(),
-            probes: dedup_preserve_order(&c.probes),
+            probes: c.all_probes(),
+            probe: None,
+            cmd: c.cmd.clone(),
+            extra_cmds: c.extra_cmds.clone(),
+            timeout_secs: c.timeout_secs,
         })
         .collect();
 
     for tc in &task.criteria {
         if let Some(existing) = criteria.iter_mut().find(|c| c.id == tc.id) {
-            let mut merged_probes = existing.probes.clone();
-            merged_probes.extend(tc.probes.iter().cloned());
+            let mut merged_probes = existing.all_probes();
+            merged_probes.extend(tc.all_probes());
             existing.probes = dedup_preserve_order(&merged_probes);
+            existing.probe = None;
+
+            for task_cmd in tc.all_cmds() {
+                if existing.cmd.is_none() {
+                    existing.cmd = Some(task_cmd.to_string());
+                } else if existing.cmd.as_deref() != Some(task_cmd)
+                    && !existing.extra_cmds.iter().any(|c| c == task_cmd)
+                {
+                    existing.extra_cmds.push(task_cmd.to_string());
+                }
+            }
+            existing.timeout_secs = match (existing.timeout_secs, tc.timeout_secs) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
 
             let task_req = tc.requirement.trim();
             let base_req = existing.requirement.trim();
@@ -132,7 +154,11 @@ pub fn merge_contracts(baseline: &ContractSpec, task: &ContractSpec) -> Contract
             criteria.push(Criterion {
                 id: tc.id.clone(),
                 requirement: tc.requirement.clone(),
-                probes: dedup_preserve_order(&tc.probes),
+                probes: tc.all_probes(),
+                probe: None,
+                cmd: tc.cmd.clone(),
+                extra_cmds: tc.extra_cmds.clone(),
+                timeout_secs: tc.timeout_secs,
             });
         }
     }
@@ -180,6 +206,7 @@ pub struct EffectiveContractState {
     pub baseline_human_locked: bool,
     pub task_overlay_present: bool,
     pub task_sha256: Option<String>,
+    pub task_locked: bool,
     pub effective: Option<ContractSpec>,
 }
 
@@ -236,6 +263,7 @@ pub fn load_effective_contract(
     // 2. Ephemeral task overlay `.riff/task-contract.toml`
     let mut task_overlay_present = false;
     let mut task_sha256: Option<String> = None;
+    let mut task_locked = false;
     let mut task_spec: Option<ContractSpec> = None;
 
     match read_confined_optional(workspace_root, TASK_CONTRACT_REL_PATH) {
@@ -252,6 +280,7 @@ pub fn load_effective_contract(
                 task_sha256 = sha;
                 if let Some(bytes) = raw_bytes {
                     task_overlay_present = true;
+                    task_locked = is_task_contract_locked(workspace_root, &bytes);
                     match String::from_utf8(bytes) {
                         Err(e) => violations.push(format!(
                             "`{TASK_CONTRACT_REL_PATH}` is not valid UTF-8: {e}"
@@ -289,6 +318,7 @@ pub fn load_effective_contract(
         baseline_human_locked,
         task_overlay_present,
         task_sha256,
+        task_locked,
         effective,
     })
 }

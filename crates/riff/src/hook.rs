@@ -26,7 +26,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use riff_verify::gate::{GateDecision, GateOptions, GateStage, evaluate_gate_with_options};
+use riff_verify::gate::{
+    GateDecision, GateOptions, GateStage, evaluate_continuity_nudge, evaluate_gate_with_options,
+};
 use riff_verify::session_mutations::{
     ExternalTurnSummaryInput, TurnContext, emit_turn_summary_once, query_session_mutated,
     record_external_turn_summary, record_post_tool_use_with_context,
@@ -566,7 +568,7 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
 
     let session_mutated = query_session_mutated(&cwd, session.as_deref());
 
-    let decision = evaluate_gate_with_options(
+    let mut decision = evaluate_gate_with_options(
         &cwd,
         GateStage::Stop,
         session.as_deref(),
@@ -576,6 +578,29 @@ pub fn handle_stop_payload(host: StopHost, input: &Value) -> Option<Value> {
             session_mutated,
         },
     );
+
+    // Opt-in unattended continuity nudge (`RIFF_CONTINUITY_NUDGE=1`):
+    // ONLY when explicitly opted in, if the Stop gate allowed stopping (e.g. a
+    // read-only turn or unmutated stop) while `.riff/task-contract.toml` still
+    // has unmet criteria and no BLOCKED/escalation marker, block premature stop
+    // once (respecting the Stop circuit breaker).
+    if continuity_nudge_enabled()
+        && matches!(
+            decision,
+            GateDecision::Allow { .. } | GateDecision::Warn { .. }
+        )
+    {
+        let assistant_text = extract_assistant_text(input);
+        if let Some(nudge_reason) =
+            evaluate_continuity_nudge(&cwd, session.as_deref(), assistant_text.as_deref())
+        {
+            decision = GateDecision::Block {
+                reason: nudge_reason.clone(),
+                reasons: vec![nudge_reason],
+            };
+        }
+    }
+
     match &decision {
         GateDecision::Allow { .. } | GateDecision::Warn { .. } => {
             emit_turn_summary_once(
@@ -743,6 +768,32 @@ fn extract_session_id(host: StopHost, input: &Value) -> Option<String> {
     };
     for key in keys {
         if let Some(s) = input.get(*key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn continuity_nudge_enabled() -> bool {
+    std::env::var("RIFF_CONTINUITY_NUDGE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn extract_assistant_text(input: &Value) -> Option<String> {
+    for key in [
+        "last_assistant_message",
+        "lastAssistantMessage",
+        "assistantMessage",
+        "assistant_message",
+        "finalResponse",
+        "response",
+        "message",
+        "text",
+    ] {
+        if let Some(s) = input.get(key).and_then(Value::as_str).map(str::trim)
             && !s.is_empty()
         {
             return Some(s.to_string());
@@ -1432,6 +1483,115 @@ mod tests {
             assert_eq!(
                 ag["decision"], "allow",
                 "Antigravity must allow `{safe_cmd}`: {ag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_hook_continuity_nudge_is_opt_in_once_per_digest_and_respects_blocked_markers() {
+        use riff_core::test_env::EnvVarGuard;
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-continuity-nudge");
+        let ws = scratch_dir("hook-continuity-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("app.txt"), "v1\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let task_toml = r#"
+version = 1
+goal = "Create done.txt"
+[[criteria]]
+id = "T1"
+requirement = "done.txt exists"
+cmd = "test -f done.txt"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+        riff_verify::trust::lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+
+        // Mark session read-only so normal Stop gate returns Allow.
+        handle_userpromptsubmit_payload(
+            StopHost::ClaudeCode,
+            &json!({ "session_id": "cc-nudge", "cwd": ws }),
+        );
+
+        // 1. Default (RIFF_CONTINUITY_NUDGE unset): NEVER nags interactive users.
+        {
+            let _off = EnvVarGuard::unset("RIFF_CONTINUITY_NUDGE");
+            assert!(
+                handle_stop_payload(
+                    StopHost::ClaudeCode,
+                    &json!({ "session_id": "cc-nudge", "cwd": ws }),
+                )
+                .is_none()
+            );
+        }
+
+        // 2. Opt-in RIFF_CONTINUITY_NUDGE=1 with BLOCKED marker -> allows stop cleanly!
+        {
+            let _on = EnvVarGuard::set("RIFF_CONTINUITY_NUDGE", "1");
+            handle_userpromptsubmit_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-nudge-blocked", "cwd": ws }),
+            );
+            assert!(
+                handle_stop_payload(
+                    StopHost::ClaudeCode,
+                    &json!({
+                        "session_id": "cc-nudge-blocked",
+                        "cwd": ws,
+                        "last_assistant_message": "BLOCKED: missing prod credentials."
+                    }),
+                )
+                .is_none()
+            );
+        }
+
+        // 3. Opt-in RIFF_CONTINUITY_NUDGE=1 without blocker -> blocks ONCE, then allows on 2nd stop!
+        {
+            let _on = EnvVarGuard::set("RIFF_CONTINUITY_NUDGE", "1");
+            handle_userpromptsubmit_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-nudge-once", "cwd": ws }),
+            );
+            let first = handle_stop_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-nudge-once", "cwd": ws }),
+            )
+            .expect("first premature stop should be nudged");
+            assert_eq!(first["decision"], "block");
+            assert!(
+                first["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("continuity nudge"),
+                "{first:?}"
+            );
+
+            // Second stop on the same digest must NOT loop (blocks at most once!).
+            let second = handle_stop_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-nudge-once", "cwd": ws }),
+            );
+            assert!(
+                second.is_none(),
+                "second stop on same digest must be allowed: {second:?}"
             );
         }
     }
