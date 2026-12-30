@@ -401,13 +401,17 @@ pub fn render_cli_summary(receipt: &EvidenceReceipt, workspace_root: Option<&Pat
     let receipt_path = deterministic_receipt_path(&receipt.run_id);
 
     if receipt.verdict == Verdict::Pass {
+        let tier_suffix = match receipt.tier {
+            Some(t) => format!(" [tier: {}]", t.as_str()),
+            None => String::new(),
+        };
         let ext_suffix = if receipt.external_target {
             " [external-target; local gate unchanged]"
         } else {
             ""
         };
         let mut full = format!(
-            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`){ext_suffix}\nreceipt: `{receipt_path}`\n",
+            "riff verify: PASS ({}/{} passed, {} skipped, {} ms, digest `{}`){tier_suffix}{ext_suffix}\nreceipt: `{receipt_path}`\n",
             packet.passed_count,
             packet.total_count,
             packet.skipped_count,

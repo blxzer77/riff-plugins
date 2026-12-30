@@ -20,7 +20,9 @@ use crate::gate::{
     GateDecision, GateOptions, GateStage, evaluate_gate_with_attribution,
     install_git_pre_commit_hook,
 };
-use crate::harness::{VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path};
+use crate::harness::{
+    ProbeTier, VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path,
+};
 use crate::insights::{
     InsightsOptions, TelemetryBundle, build_insights_with_options, export_telemetry_bundle,
     merge_telemetry_bundles, render_insights_markdown,
@@ -50,6 +52,7 @@ Subcommands:
   install-git-hook   Install `riff verify gate --stage pre-commit` into `.git/hooks/pre-commit`
 
 Options:
+  --tier <fast|full> Select probe tier (`fast`: fast probes + deps; `full`: all probes)
   --full             Disable incremental skipping and run all probes & services
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
   --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
@@ -761,6 +764,7 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
         host_override: flags.host.clone(),
         model_override: flags.model.clone(),
         force_full: flags.full,
+        tier: flags.tier,
         target_url: flags.target_url.clone(),
         browser_mode_override: flags.browser_mode_override(),
         cdp_url_override: flags.cdp_url.clone(),
@@ -843,6 +847,9 @@ fn compact_verify_status_json(st: &VerifyStatusPayload) -> Value {
         if rec.incremental {
             map.insert("incremental".into(), json!(true));
         }
+        if let Some(tier) = rec.tier {
+            map.insert("tier".into(), json!(tier));
+        }
         if !rec.contract_violations.is_empty() {
             map.insert(
                 "contractViolationCount".into(),
@@ -905,8 +912,12 @@ fn cmd_verify_status(cwd: &Path, as_json: bool, verbose: bool) -> i32 {
                             .filter(|p| !p.skipped && (!p.passed || p.blocked))
                             .count();
                         let inc_label = if rec.incremental { ", incremental" } else { "" };
+                        let tier_label = match rec.tier {
+                            Some(t) => format!(", tier={}", t.as_str()),
+                            None => String::new(),
+                        };
                         println!(
-                            "Evidence:  {} ({}{inc_label}, {passed} passed, {failed} failed, {skipped} skipped, run {})",
+                            "Evidence:  {} ({}{inc_label}{tier_label}, {passed} passed, {failed} failed, {skipped} skipped, run {})",
                             rec.verdict.as_str(),
                             if st.receipt_fresh { "FRESH" } else { "STALE" },
                             rec.run_id
@@ -1207,6 +1218,7 @@ pub fn mcp_verify_run_full_options(
             host_override: None,
             model_override: None,
             force_full,
+            tier: None,
             target_url: None,
             browser_mode_override: browser_mode,
             cdp_url_override: None,
@@ -1272,6 +1284,7 @@ struct CommonFlags {
     model: Option<String>,
     goal: Option<String>,
     days: Option<u32>,
+    tier: Option<ProbeTier>,
     json: bool,
     full: bool,
     headed: bool,
@@ -1353,6 +1366,13 @@ impl CommonFlags {
                     })?;
                     self.browser_mode = Some(riff_core::settings::BrowserMode::parse_str(raw)?);
                 }
+                "--tier" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "`--tier` requires `fast` or `full`".to_string())?;
+                    self.tier = Some(ProbeTier::parse_str(raw)?);
+                }
                 "--stage" => {
                     i += 1;
                     self.stage = Some(
@@ -1426,6 +1446,10 @@ impl CommonFlags {
                     let raw = &other["--browser-mode=".len()..];
                     self.browser_mode = Some(riff_core::settings::BrowserMode::parse_str(raw)?);
                 }
+                other if other.starts_with("--tier=") => {
+                    let raw = &other["--tier=".len()..];
+                    self.tier = Some(ProbeTier::parse_str(raw)?);
+                }
                 other if other.starts_with("--stage=") => {
                     self.stage = Some(other["--stage=".len()..].to_string());
                 }
@@ -1458,6 +1482,9 @@ impl CommonFlags {
             return Err(
                 "cannot combine `--browser-mode` with `--headed` or `--headless`".to_string(),
             );
+        }
+        if self.full && self.tier == Some(ProbeTier::Fast) {
+            return Err("cannot combine `--tier fast` with `--full`".to_string());
         }
         Ok(())
     }
@@ -1761,10 +1788,23 @@ probes = ["unit-tests"]
             vec!["--browser-mode=headless", "--headless"],
             vec!["--browser-mode", "invalid"],
             vec!["--cdp-url", ""],
+            vec!["--tier", "invalid"],
+            vec!["--tier", "fast", "--full"],
         ] {
             let mut f = CommonFlags::default();
             let owned: Vec<String> = bad.into_iter().map(str::to_string).collect();
             assert!(f.parse(&owned).is_err(), "expected error for {owned:?}");
+        }
+
+        for (args, expected) in [
+            (vec!["--tier", "fast"], Some(ProbeTier::Fast)),
+            (vec!["--tier=full"], Some(ProbeTier::Full)),
+            (vec!["--tier", "full", "--full"], Some(ProbeTier::Full)),
+        ] {
+            let mut f = CommonFlags::default();
+            let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+            f.parse(&owned).unwrap();
+            assert_eq!(f.tier, expected);
         }
     }
 }

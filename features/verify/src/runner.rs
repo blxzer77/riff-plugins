@@ -35,7 +35,7 @@ use crate::harness::{
 };
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
-use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan_with_skipped};
+use crate::scheduler::{ExecutionPlan, execute_phase1_waves, select_plan_with_options};
 use crate::session_mutations::{
     read_session_telemetry_context, record_verify_outcome_in_session, resolve_telemetry_context,
 };
@@ -60,6 +60,7 @@ pub struct RunOptions {
     pub host_override: Option<String>,
     pub model_override: Option<String>,
     pub force_full: bool,
+    pub tier: Option<ProbeTier>,
     pub target_url: Option<String>,
     pub browser_mode_override: Option<riff_core::settings::BrowserMode>,
     pub cdp_url_override: Option<String>,
@@ -193,13 +194,74 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let external_target = target_url_active || !skipped_services.is_empty();
     let contacted_non_loopback_flag = AtomicBool::new(false);
 
-    let plan = select_plan_with_skipped(
+    let plan = select_plan_with_options(
         &manifest,
         &pre_snap.changed_paths,
         opts.probe_filter.as_deref(),
         opts.force_full,
+        opts.tier,
         &skipped_services,
     );
+    if opts.tier == Some(ProbeTier::Fast) && plan.selected_indices.is_empty() {
+        return Err(VerifyRunError::InvalidManifest(format!(
+            "no `tier = \"fast\"` probes are declared in `.riff/verify.toml` (all {} probe(s) have `tier = \"full\"`); run `riff verify run --tier full` or mark fast probes with `tier = \"fast\"`",
+            manifest.probes.len()
+        )));
+    }
+
+    // Native host heavy-job serialization (`$RIFF_HOME/state/heavy-job.lock`)
+    // when any selected probe is marked `heavy = true` or `RIFF_HEAVY_LOCK=1`.
+    let any_selected_heavy = plan
+        .selected_indices
+        .iter()
+        .any(|&idx| manifest.probes[idx].heavy());
+    let env_heavy_lock = std::env::var("RIFF_HEAVY_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let _heavy_lock = if any_selected_heavy || env_heavy_lock {
+        match riff_core::state::HeavyJobLock::acquire(|lock_path| {
+            eprintln!(
+                "riff verify: waiting for host heavy-job lock ({})...",
+                lock_path.display()
+            );
+        }) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                return Err(VerifyRunError::Io(format!(
+                    "cannot acquire host heavy-job lock: {e}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(min_gb) = manifest.min_free_mem_gb
+        && min_gb > 0
+    {
+        let max_wait = Duration::from_secs(30);
+        let outcome = riff_core::state::wait_for_free_memory(
+            min_gb,
+            max_wait,
+            |avail_gb, req_gb| {
+                eprintln!(
+                    "riff verify: available memory ({avail_gb} GiB) is below min_free_mem_gb ({req_gb} GiB); waiting up to {}s before launching...",
+                    max_wait.as_secs()
+                );
+            },
+        );
+        if let riff_core::state::MemoryCheckOutcome::BelowThresholdProceeded {
+            waited_ms,
+            available_gb,
+        } = outcome
+        {
+            eprintln!(
+                "riff verify: warning: proceeding with {available_gb} GiB available (< {min_gb} GiB) after {}s wait",
+                waited_ms / 1000
+            );
+        }
+    }
+
     let required_service_set: BTreeSet<&str> =
         plan.required_services.iter().map(String::as_str).collect();
 
@@ -268,10 +330,15 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     if opts.probe_filter.is_none()
         && let Some(ref cov_spec) = manifest.route_coverage
     {
-        let should_run_cov = opts.force_full
-            || !plan.is_incremental()
-            || cov_spec.always_run == Some(true)
-            || cov_spec.effective_tier() == ProbeTier::Fast;
+        let should_run_cov = if opts.tier == Some(ProbeTier::Fast) {
+            cov_spec.effective_tier() == ProbeTier::Fast
+        } else {
+            opts.force_full
+                || opts.tier == Some(ProbeTier::Full)
+                || !plan.is_incremental()
+                || cov_spec.always_run == Some(true)
+                || cov_spec.effective_tier() == ProbeTier::Fast
+        };
         if should_run_cov {
             let cov_start = Instant::now();
             let cov_pre_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
@@ -445,6 +512,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
             Verdict::Fail
         },
         incremental: plan.is_incremental(),
+        tier: opts.tier,
         external_target,
         target_url_hint,
         skipped_services: skipped_services.iter().cloned().collect(),
@@ -557,6 +625,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     if receipt.incremental {
         tags.push("incremental:true".into());
         tags.push(format!("skipped:{}", receipt.skipped_count()));
+    }
+    if let Some(tier) = receipt.tier {
+        tags.push(format!("tier:{}", tier.as_str()));
     }
     if !receipt.weakening_findings.is_empty() {
         tags.push("test_weakening".into());
@@ -1511,5 +1582,90 @@ probes = ["unit-tests"]
         let e3 = events.last().expect("event 3");
         assert!(e3.tags.iter().any(|t| t == "contract_violation"));
         assert!(e3.tags.iter().any(|t| t == "criteria_unmet"));
+    }
+
+    #[test]
+    fn tier_fast_runs_only_fast_probes_errors_when_none_exist_and_heavy_lock_serializes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-tier-heavy");
+        let ws = scratch_dir("runner-tier-heavy-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        // 1. Mixed fast + full(heavy) manifest: --tier fast skips full probe & skips heavy lock!
+        let mixed = r#"
+version = 1
+
+[[probes]]
+id = "fast-check"
+kind = "command"
+cmd = "echo fast-ok"
+tier = "fast"
+
+[[probes]]
+id = "heavy-full"
+kind = "command"
+cmd = "echo heavy-ok"
+tier = "full"
+heavy = true
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), mixed).unwrap();
+        trust_verify_toml(&ws, mixed.as_bytes()).unwrap();
+
+        // Hold heavy-job.lock externally: --tier fast MUST NOT block because heavy probe is skipped!
+        let held = riff_core::state::HeavyJobLock::acquire(|_| {}).unwrap();
+        let fast_rec = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fast_rec.verdict, Verdict::Pass);
+        assert_eq!(fast_rec.tier, Some(ProbeTier::Fast));
+        assert!(fast_rec.incremental);
+        assert!(!fast_rec.probes[0].skipped);
+        assert!(fast_rec.probes[1].skipped);
+        drop(held);
+
+        // --tier full acquires heavy-job.lock and executes both probes.
+        let full_rec = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full_rec.verdict, Verdict::Pass);
+        assert_eq!(full_rec.tier, Some(ProbeTier::Full));
+        assert!(!full_rec.incremental);
+        assert!(full_rec.probes.iter().all(|p| !p.skipped && p.passed));
+        assert!(riff_core::state::heavy_job_lock_path().exists());
+
+        // 2. Manifest with ONLY `tier = "full"` probes informs user cleanly on `--tier fast`.
+        let only_full = r#"
+version = 1
+
+[[probes]]
+id = "e2e"
+kind = "command"
+cmd = "true"
+tier = "full"
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), only_full).unwrap();
+        trust_verify_toml(&ws, only_full.as_bytes()).unwrap();
+        let err = run_verification(
+            &ws,
+            &RunOptions {
+                tier: Some(ProbeTier::Fast),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no `tier = \"fast\"` probes"),
+            "{err}"
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use riff_core::state::{Locked, state_dir, unix_now};
-use riff_core::workspace::{resolve_workspace_root, sha256_hex};
+use riff_core::workspace::{resolve_git_common_dir, resolve_workspace_root, sha256_hex};
 
 pub fn trust_ledger_path() -> PathBuf {
     state_dir().join("trusted_harnesses.json")
@@ -54,6 +54,8 @@ pub struct WorkspaceTrust {
     pub latest_review_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_review_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_common_dir: Option<String>,
 }
 
 pub type WorkspaceTrustEntry = WorkspaceTrust;
@@ -84,13 +86,40 @@ fn canonical_key(workspace_root: &Path) -> String {
         .into_owned()
 }
 
+fn canonical_git_common_dir(workspace_root: &Path) -> Option<String> {
+    resolve_git_common_dir(workspace_root).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Removes stale workspace entries whose directory no longer exists on disk,
+/// always preserving `keep_key`.
+fn prune_stale_entries(ledger: &mut TrustLedger, keep_key: &str) {
+    ledger
+        .workspaces
+        .retain(|path, _| path == keep_key || Path::new(path).exists());
+}
+
+fn entry_matches_git_common_dir(path_key: &str, entry: &WorkspaceTrust, common_dir: &str) -> bool {
+    if let Some(ref recorded) = entry.git_common_dir {
+        return recorded == common_dir;
+    }
+    // Backwards compatibility for entries trusted before `gitCommonDir` was recorded.
+    let path = Path::new(path_key);
+    if !path.exists() {
+        return false;
+    }
+    canonical_git_common_dir(path).as_deref() == Some(common_dir)
+}
+
 pub fn trust_verify_toml(workspace_root: &Path, verify_bytes: &[u8]) -> std::io::Result<String> {
     let digest = sha256_hex(verify_bytes);
     let key = canonical_key(workspace_root);
+    let common_dir = canonical_git_common_dir(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.verify_toml_sha256 = Some(digest.clone());
     entry.verify_trusted_at = Some(unix_now());
+    entry.git_common_dir = common_dir;
     ledger.store()?;
     Ok(digest)
 }
@@ -102,18 +131,50 @@ pub fn check_verify_trust(
     let actual = sha256_hex(verify_bytes);
     let key = canonical_key(workspace_root);
     let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
-    match ledger
+    if let Some(trusted) = ledger
         .workspaces
         .get(&key)
         .and_then(|w| w.verify_toml_sha256.as_deref())
     {
-        None => Err(TrustError::UntrustedHarness { actual }),
-        Some(trusted) if trusted != actual => Err(TrustError::ModifiedHarness {
-            trusted: trusted.to_string(),
-            actual,
-        }),
-        Some(_) => Ok(actual),
+        return if trusted == actual {
+            Ok(actual)
+        } else {
+            Err(TrustError::ModifiedHarness {
+                trusted: trusted.to_string(),
+                actual,
+            })
+        };
     }
+
+    // Automatic worktree trust inheritance: if another trusted worktree shares
+    // the exact same `git_common_dir` AND byte-identical `.riff/verify.toml`
+    // SHA-256, inherit trust automatically. If a sibling under the same
+    // `git_common_dir` trusted a different hash, reject with `ModifiedHarness`.
+    if let Some(common_dir) = canonical_git_common_dir(workspace_root) {
+        let mut sibling_trusted: Option<&str> = None;
+        for (other_key, other_entry) in &ledger.workspaces {
+            let Some(other_sha) = other_entry.verify_toml_sha256.as_deref() else {
+                continue;
+            };
+            if !entry_matches_git_common_dir(other_key, other_entry, &common_dir) {
+                continue;
+            }
+            if other_sha == actual {
+                return Ok(actual);
+            }
+            if sibling_trusted.is_none() {
+                sibling_trusted = Some(other_sha);
+            }
+        }
+        if let Some(trusted) = sibling_trusted {
+            return Err(TrustError::ModifiedHarness {
+                trusted: trusted.to_string(),
+                actual,
+            });
+        }
+    }
+
+    Err(TrustError::UntrustedHarness { actual })
 }
 
 pub fn trusted_harness_sha256(workspace_root: &Path) -> Option<String> {
@@ -135,6 +196,7 @@ pub fn record_verified_receipt(
     let receipt_sha = sha256_hex(receipt_bytes);
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.latest_receipt_sha256 = Some(receipt_sha.clone());
     entry.latest_receipt_digest = Some(workspace_digest.to_string());
@@ -177,6 +239,7 @@ pub fn lock_contract_toml(workspace_root: &Path, contract_bytes: &[u8]) -> std::
     let digest = sha256_hex(contract_bytes);
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.contract_toml_sha256 = Some(digest.clone());
     entry.contract_locked_at = Some(unix_now());
@@ -187,11 +250,28 @@ pub fn lock_contract_toml(workspace_root: &Path, contract_bytes: &[u8]) -> std::
 pub fn unlock_contract_toml(workspace_root: &Path) -> std::io::Result<()> {
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     if let Some(entry) = ledger.value.workspaces.get_mut(&key) {
         entry.contract_toml_sha256 = None;
         entry.contract_locked_at = None;
     }
     ledger.store()
+}
+
+/// Returns `true` iff `.riff/contract.toml` has an active human lock in
+/// `$RIFF_HOME/state/trusted_harnesses.json` AND `contract_bytes` matches the
+/// locked SHA-256 hash.
+pub fn is_contract_human_locked(workspace_root: &Path, contract_bytes: &[u8]) -> bool {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    let Some(expected) = ledger
+        .workspaces
+        .get(&key)
+        .and_then(|w| w.contract_toml_sha256.as_deref())
+    else {
+        return false;
+    };
+    sha256_hex(contract_bytes) == expected
 }
 
 pub fn check_contract_lock(
@@ -232,6 +312,7 @@ pub fn lock_task_contract(
     let digest = sha256_hex(task_contract_bytes);
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.task_contract_sha256 = Some(digest.clone());
     entry.task_contract_locked_at = Some(unix_now());
@@ -242,6 +323,7 @@ pub fn lock_task_contract(
 pub fn unlock_task_contract(workspace_root: &Path) -> std::io::Result<()> {
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     if let Some(entry) = ledger.value.workspaces.get_mut(&key) {
         entry.task_contract_sha256 = None;
         entry.task_contract_locked_at = None;
@@ -289,6 +371,7 @@ pub fn record_review_receipt(
     let receipt_sha = sha256_hex(receipt_bytes);
     let key = canonical_key(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
+    prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.latest_review_sha256 = Some(receipt_sha.clone());
     entry.latest_review_digest = Some(workspace_digest.to_string());
@@ -442,5 +525,142 @@ mod tests {
         assert!(val.get("latestReviewSha256").is_none());
         assert!(val.get("latestReviewDigest").is_none());
         assert!(val.get("latestReviewVerdict").is_none());
+        assert!(val.get("gitCommonDir").is_none());
+    }
+
+    #[test]
+    fn secondary_worktree_inherits_trust_for_identical_hash_and_rejects_mismatch_or_other_repo() {
+        use std::process::Command;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("trust-worktree-inherit");
+        let main_wt = scratch_dir("trust-wt-main");
+        let wt_parent = scratch_dir("trust-wt-parent");
+        let secondary_wt = wt_parent.join("feat-branch");
+        let unrelated_repo = scratch_dir("trust-wt-unrelated");
+
+        let manifest = b"version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n";
+        let modified =
+            b"version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"echo evil\"\n";
+
+        for repo in [&main_wt, &unrelated_repo] {
+            std::fs::create_dir_all(repo.join(".riff")).unwrap();
+            std::fs::write(repo.join(".riff/verify.toml"), manifest).unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["config", "user.email", "t@example.com"],
+                vec!["config", "user.name", "T"],
+                vec!["add", "."],
+                vec!["commit", "-q", "-m", "init"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .args(&args)
+                        .current_dir(repo)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/wt-trust",
+                    &secondary_wt.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Trust only the primary worktree.
+        let sha = trust_verify_toml(&main_wt, manifest).unwrap();
+        let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+        let main_entry = ledger
+            .workspaces
+            .get(&canonical_key(&main_wt))
+            .expect("main entry");
+        assert!(main_entry.git_common_dir.is_some());
+
+        // 1. Secondary worktree with byte-identical verify.toml inherits trust automatically!
+        assert_eq!(check_verify_trust(&secondary_wt, manifest).unwrap(), sha);
+
+        // 2. Secondary worktree with a modified verify.toml is rejected (hash mismatch)!
+        assert!(matches!(
+            check_verify_trust(&secondary_wt, modified),
+            Err(TrustError::ModifiedHarness { .. })
+        ));
+
+        // 3. Unrelated repository with byte-identical verify.toml does NOT inherit trust!
+        assert!(matches!(
+            check_verify_trust(&unrelated_repo, manifest),
+            Err(TrustError::UntrustedHarness { .. })
+        ));
+
+        // 4. Receipts and task contracts stay strictly per-worktree (never shared!).
+        let receipt_bytes = br#"{"verdict":"PASS","workspaceDigest":"ws-sha256:aaa"}"#;
+        record_verified_receipt(&main_wt, receipt_bytes, "ws-sha256:aaa", &sha, "PASS").unwrap();
+        assert!(
+            verify_receipt_authenticity(&main_wt, receipt_bytes, "ws-sha256:aaa", &sha, "PASS")
+                .is_ok()
+        );
+        assert!(
+            verify_receipt_authenticity(
+                &secondary_wt,
+                receipt_bytes,
+                "ws-sha256:aaa",
+                &sha,
+                "PASS"
+            )
+            .is_err(),
+            "receipts must remain strictly per-worktree"
+        );
+
+        let task_bytes = b"version = 1\ngoal = \"wt1 task\"\n";
+        lock_task_contract(&main_wt, task_bytes).unwrap();
+        assert!(check_task_contract_lock(&main_wt, None).is_err());
+        assert_eq!(
+            check_task_contract_lock(&secondary_wt, None).unwrap(),
+            None,
+            "task contract locks must remain strictly per-worktree"
+        );
+
+        // 5. Removing a worktree prunes its stale entry on the next ledger write.
+        trust_verify_toml(&secondary_wt, manifest).unwrap();
+        let sec_key = canonical_key(&secondary_wt);
+        let before_prune: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+        assert!(before_prune.workspaces.contains_key(&sec_key));
+
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &secondary_wt.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!secondary_wt.exists());
+        trust_verify_toml(&main_wt, manifest).unwrap();
+        let after_prune: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+        assert!(
+            !after_prune.workspaces.contains_key(&sec_key),
+            "deleted worktree path should be pruned on ledger write"
+        );
+        assert!(
+            after_prune
+                .workspaces
+                .contains_key(&canonical_key(&main_wt))
+        );
     }
 }

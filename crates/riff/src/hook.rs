@@ -1,10 +1,13 @@
 //! Multi-host hook dispatcher (`riff hook <event> --agent <host>`).
 //!
 //! - `pretooluse` (`claude-code`, `codex`, `antigravity`) intercepts built-in web
-//!   tools (delegating to `riff_web::cli::hook`) AND guards shell `git commit`
-//!   calls with the PreCommit Delivery Gate when an active trusted harness or
-//!   acceptance contract exists (skipping staging-state checks because `git add`
-//!   / `-a` has not executed yet; `git push` is not intercepted here).
+//!   tools (delegating to `riff_web::cli::hook`), enforces the universal Git
+//!   safety guard unconditionally across all workspaces (blocking force pushes,
+//!   direct push/delete of `main`/`master`, and `--no-verify`/`-n` bypasses),
+//!   AND guards shell `git commit` calls with the PreCommit Delivery Gate when
+//!   an active trusted harness or acceptance contract exists (skipping staging
+//!   checks because `git add`/`-a` has not executed yet; benign `git push` to a
+//!   feature branch is not gated by `PreCommit`).
 //! - `sessionstart` (`claude-code`) delegates to `riff_web::cli::hook`.
 //! - `userpromptsubmit` / `preinvocation` (`claude-code`, `codex`, `antigravity`)
 //!   silently records the turn baseline workspace digest (never emitting
@@ -40,8 +43,10 @@ Usage: riff hook pretooluse --agent <claude-code|codex|antigravity>
        riff hook turn-summary --agent <pi|claude-code|codex|antigravity> [--cwd <dir>] [--session <id>] [--payload <json>]
 
 Events:
-  pretooluse        Intercepts built-in web tools (`riff web`) and guards `git commit`
-                    with the PreCommit delivery gate when `.riff/verify.toml` or `.riff/contract.toml` is active
+  pretooluse        Intercepts built-in web tools (`riff web`), enforces universal Git safety
+                    guards (blocking force push, `main`/`master` push/delete, and `--no-verify`),
+                    and guards `git commit` with the PreCommit delivery gate when `.riff/verify.toml`
+                    or `.riff/contract.toml` is active
   posttooluse       Records per-turn workspace mutations and skill reads (read tools use a
                     zero-I/O in-memory fast path for non-skill files)
   userpromptsubmit  Silently records the turn baseline digest, host/model, and git base SHA
@@ -175,36 +180,47 @@ pub fn handle_pretooluse_payload(host: StopHost, input: &Value) -> Option<Value>
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    // 1. Shell commit delivery gate (`Bash` on Claude Code/Codex, `run_command` on Antigravity).
-    //    `git push` is intentionally excluded (pushing already-committed history should not
-    //    re-run `PreCommit` after `HEAD^{tree}` advances), and staging checks are skipped here
-    //    because `PreToolUse` runs before `git add && git commit` or `git commit -a` executes.
+    // 1. Shell tool checks (`Bash`/`shell`/`exec_command` on Claude Code/Codex,
+    //    `run_command` on Antigravity):
+    //    (a) Universal Git safety guard — enforced unconditionally across ALL
+    //        workspaces independent of `.riff/verify.toml` or `.riff/contract.toml`.
+    //    (b) PreCommit delivery gate for `git commit` (staging checks skipped because
+    //        `PreToolUse` runs before `git add && git commit` or `git commit -a`;
+    //        benign `git push` to a feature branch is allowed after commit).
     let is_shell_tool = match host {
         StopHost::ClaudeCode | StopHost::Codex => {
-            tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("shell")
+            tool_name.eq_ignore_ascii_case("bash")
+                || tool_name.eq_ignore_ascii_case("shell")
+                || tool_name.eq_ignore_ascii_case("exec_command")
         }
         StopHost::Antigravity => tool_name == "run_command",
     };
     if is_shell_tool {
-        if let Some(cmd) = extract_shell_command(input)
-            && is_git_commit(&cmd)
-        {
+        if let Some(cmd) = extract_shell_command(input) {
             let cwd = extract_cwd(input)
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let session = extract_session_id(host, input);
-            let decision = evaluate_gate_with_options(
-                &cwd,
-                GateStage::PreCommit,
-                session.as_deref(),
-                GateOptions {
-                    require_harness: false,
-                    check_staging: false,
-                    session_mutated: None,
-                },
-            );
-            if let GateDecision::Block { reason, .. } = decision {
+            let current_branch = riff_core::workspace::read_git_branch(&cwd);
+            if let Some(reason) =
+                riff_core::git_guard::inspect_git_command(&cmd, current_branch.as_deref())
+            {
                 return Some(format_pretooluse_deny(host, &reason));
+            }
+            if is_git_commit(&cmd) {
+                let session = extract_session_id(host, input);
+                let decision = evaluate_gate_with_options(
+                    &cwd,
+                    GateStage::PreCommit,
+                    session.as_deref(),
+                    GateOptions {
+                        require_harness: false,
+                        check_staging: false,
+                        session_mutated: None,
+                    },
+                );
+                if let GateDecision::Block { reason, .. } = decision {
+                    return Some(format_pretooluse_deny(host, &reason));
+                }
             }
         }
         return format_pretooluse_allow(host);
@@ -1313,5 +1329,110 @@ mod tests {
                 && e.model.as_deref() == Some("claude-sonnet")
                 && e.skills == vec!["reviewing-code"]
         }));
+    }
+
+    #[test]
+    fn pretooluse_universal_git_safety_guard_blocks_dangerous_git_even_without_verify_toml() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("hook-git-guard");
+        let ws = scratch_dir("hook-git-guard-ws");
+        std::fs::write(ws.join("README.md"), "# demo\n").unwrap();
+        // Deliberately NO `.riff/verify.toml` or `.riff/contract.toml`!
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // Unsafe git commands must be blocked across all 3 hosts even without `.riff/verify.toml`.
+        for unsafe_cmd in [
+            "git push --force origin feat/x",
+            "git push -f origin feat/x",
+            "git push --force-with-lease origin feat/x",
+            "git push origin +feat/x",
+            "git push origin main",
+            "git push origin :main",
+            "git push origin --delete master",
+            "git push --all",
+            "git push", // checked out on `main`!
+            "git -c push.default=mirror push origin",
+            "git commit --no-verify -m 'bypass'",
+            "git commit -anm 'bypass'",
+            "git rebase --no-verify origin/main",
+            "sh -c 'git push --force origin feat/x'",
+        ] {
+            let cc = handle_pretooluse_payload(
+                StopHost::ClaudeCode,
+                &json!({ "session_id": "cc-g", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": unsafe_cmd } }),
+            )
+            .unwrap_or_else(|| panic!("ClaudeCode must deny `{unsafe_cmd}`"));
+            assert_eq!(cc["hookSpecificOutput"]["permissionDecision"], "deny");
+
+            let cx = handle_pretooluse_payload(
+                StopHost::Codex,
+                &json!({ "session_id": "cx-g", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": unsafe_cmd } }),
+            )
+            .unwrap_or_else(|| panic!("Codex must block `{unsafe_cmd}`"));
+            assert_eq!(cx["decision"], "block");
+
+            let ag = handle_pretooluse_payload(
+                StopHost::Antigravity,
+                &json!({
+                    "conversationId": "ag-g",
+                    "cwd": ws,
+                    "workspacePaths": [ws],
+                    "toolCall": { "name": "run_command", "args": { "CommandLine": unsafe_cmd } }
+                }),
+            )
+            .expect("Antigravity response");
+            assert_eq!(
+                ag["decision"], "deny",
+                "Antigravity must deny `{unsafe_cmd}`: {ag:?}"
+            );
+        }
+
+        // Benign feature-branch push, branch switch + push, and regular commit are allowed.
+        for safe_cmd in [
+            "git push origin feat/safe",
+            "git checkout -b feat/safe && git push -u origin HEAD",
+            "git commit -m 'normal commit mentioning --no-verify in text'",
+            "git status",
+        ] {
+            assert!(
+                handle_pretooluse_payload(
+                    StopHost::ClaudeCode,
+                    &json!({ "session_id": "cc-g", "cwd": ws, "tool_name": "Bash", "tool_input": { "command": safe_cmd } }),
+                )
+                .is_none(),
+                "ClaudeCode must allow `{safe_cmd}`"
+            );
+            let ag = handle_pretooluse_payload(
+                StopHost::Antigravity,
+                &json!({
+                    "conversationId": "ag-g",
+                    "cwd": ws,
+                    "workspacePaths": [ws],
+                    "toolCall": { "name": "run_command", "args": { "CommandLine": safe_cmd } }
+                }),
+            )
+            .expect("Antigravity allow");
+            assert_eq!(
+                ag["decision"], "allow",
+                "Antigravity must allow `{safe_cmd}`: {ag:?}"
+            );
+        }
     }
 }

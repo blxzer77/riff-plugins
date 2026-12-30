@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use riff_core::state::set_private;
 use riff_core::workspace::{RiskTier, WeakeningFinding, ensure_no_symlink_components};
 
+use crate::harness::ProbeTier;
 use crate::trust::{record_verified_receipt, verify_receipt_authenticity};
 
 pub const EVIDENCE_DIR_REL: &str = ".riff/evidence";
@@ -92,6 +93,8 @@ pub struct EvidenceReceipt {
     pub verdict: Verdict,
     #[serde(default, skip_serializing_if = "is_false")]
     pub incremental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ProbeTier>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub external_target: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +259,7 @@ mod tests {
             risk_tier: RiskTier::StandardCode,
             verdict: Verdict::Pass,
             incremental: false,
+            tier: None,
             external_target: false,
             target_url_hint: None,
             skipped_services: Vec::new(),
@@ -390,6 +394,7 @@ mod tests {
         }"#;
         let parsed: EvidenceReceipt = serde_json::from_str(legacy).unwrap();
         assert!(!parsed.incremental);
+        assert_eq!(parsed.tier, None);
         assert!(!parsed.probes[0].skipped);
         assert_eq!(parsed.probes[0].skip_reason, None);
         assert_eq!(parsed.skipped_count(), 0);

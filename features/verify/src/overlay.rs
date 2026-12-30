@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use riff_core::workspace::ensure_no_symlink_components;
 
 use crate::contract::{BoundaryRules, CONTRACT_REL_PATH, ContractSpec, Criterion, parse_contract};
-use crate::trust::{check_contract_lock, check_task_contract_lock, unlock_task_contract};
+use crate::trust::{
+    check_contract_lock, check_task_contract_lock, is_contract_human_locked, unlock_task_contract,
+};
 
 pub const TASK_CONTRACT_REL_PATH: &str = ".riff/task-contract.toml";
 
@@ -28,9 +30,18 @@ pub fn task_contract_locked_or_present(workspace_root: &Path) -> bool {
 }
 
 /// Parses `.riff/task-contract.toml` using the shared [`parse_contract`]
-/// validator, rewriting error file references to `.riff/task-contract.toml`.
+/// validator, rewriting error file references to `.riff/task-contract.toml`,
+/// and hard-rejecting any `retired_globs` waiver (which requires a human-locked
+/// baseline `.riff/contract.toml`).
 pub fn parse_task_contract(text: &str) -> Result<ContractSpec, String> {
-    parse_contract(text).map_err(|err| err.replace(CONTRACT_REL_PATH, TASK_CONTRACT_REL_PATH))
+    let spec = parse_contract(text)
+        .map_err(|err| err.replace(CONTRACT_REL_PATH, TASK_CONTRACT_REL_PATH))?;
+    if !spec.boundaries.retired_globs.is_empty() {
+        return Err(format!(
+            "`{TASK_CONTRACT_REL_PATH}` cannot specify `retired_globs`: test retirement waivers require a human-locked baseline `{CONTRACT_REL_PATH}` (`riff contract lock`)"
+        ));
+    }
+    Ok(spec)
 }
 
 /// Monotonic tightening merge algebra: overlays an ephemeral `task` contract
@@ -82,6 +93,8 @@ pub fn merge_contracts(baseline: &ContractSpec, task: &ContractSpec) -> Contract
         allowed_globs,
         extra_allowed_globs,
         forbidden_globs,
+        // `retired_globs` is strictly baseline-only; never merge or widen from task overlay.
+        retired_globs: baseline.boundaries.retired_globs.clone(),
         allow_test_modifications: baseline.boundaries.allow_test_modifications
             && task.boundaries.allow_test_modifications,
         forbid_test_skips: baseline.boundaries.forbid_test_skips
@@ -164,6 +177,7 @@ fn push_unique_layer(
 pub struct EffectiveContractState {
     pub baseline_present: bool,
     pub baseline_sha256: Option<String>,
+    pub baseline_human_locked: bool,
     pub task_overlay_present: bool,
     pub task_sha256: Option<String>,
     pub effective: Option<ContractSpec>,
@@ -188,6 +202,7 @@ pub fn load_effective_contract(
     // 1. Baseline `.riff/contract.toml`
     let mut baseline_present = false;
     let mut baseline_sha256: Option<String> = None;
+    let mut baseline_human_locked = false;
     let mut baseline_spec: Option<ContractSpec> = None;
 
     match read_confined_optional(workspace_root, CONTRACT_REL_PATH) {
@@ -204,6 +219,7 @@ pub fn load_effective_contract(
                 baseline_sha256 = sha;
                 if let Some(bytes) = raw_bytes {
                     baseline_present = true;
+                    baseline_human_locked = is_contract_human_locked(workspace_root, &bytes);
                     match String::from_utf8(bytes) {
                         Err(e) => violations
                             .push(format!("`{CONTRACT_REL_PATH}` is not valid UTF-8: {e}")),
@@ -270,6 +286,7 @@ pub fn load_effective_contract(
     Ok(EffectiveContractState {
         baseline_present,
         baseline_sha256,
+        baseline_human_locked,
         task_overlay_present,
         task_sha256,
         effective,
@@ -563,5 +580,33 @@ goal = "Open base"
             check_task_contract_lock(&ws, None).is_err(),
             "rejected symlink clear must not unlock ledger"
         );
+    }
+
+    #[test]
+    fn parse_task_contract_rejects_retired_globs_and_merge_never_inherits_task_retired_globs() {
+        let bad = r#"
+version = 1
+goal = "Try to waive test deletions"
+
+[boundaries]
+retired_globs = ["tests/**"]
+"#;
+        let err = parse_task_contract(bad).unwrap_err();
+        assert!(err.contains("retired_globs"), "{err}");
+        assert!(err.contains("task-contract.toml"), "{err}");
+
+        // Even if merge_contracts is invoked directly with a forged task spec,
+        // task `retired_globs` is ignored and baseline `retired_globs` is preserved.
+        let base = parse(
+            r#"
+version = 1
+goal = "Base"
+[boundaries]
+retired_globs = ["tests/legacy/**"]
+"#,
+        );
+        let forged_task = parse(bad);
+        let merged = merge_contracts(&base, &forged_task);
+        assert_eq!(merged.boundaries.retired_globs, vec!["tests/legacy/**"]);
     }
 }

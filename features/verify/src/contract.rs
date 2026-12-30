@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use riff_core::workspace::{
     RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
-    diff_against_base, glob_matches, is_test_path, scan_diff_for_test_weakening, validate_git_ref,
+    diff_against_base, glob_matches, is_test_path, scan_diff_for_test_weakening_with_retired,
+    validate_git_ref,
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
@@ -49,6 +50,12 @@ pub struct BoundaryRules {
     pub extra_allowed_globs: Vec<Vec<String>>,
     #[serde(default)]
     pub forbidden_globs: Vec<String>,
+    /// Human-locked waiver globs exempting deleted/retired tests from
+    /// `forbid_assertion_reduction`. Honored ONLY from a verified human-locked
+    /// baseline `.riff/contract.toml` (`riff contract lock`) and hard-rejected
+    /// in `.riff/task-contract.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_globs: Vec<String>,
     #[serde(default = "default_true")]
     pub allow_test_modifications: bool,
     #[serde(default = "default_true")]
@@ -93,6 +100,7 @@ impl Default for BoundaryRules {
             allowed_globs: Vec::new(),
             extra_allowed_globs: Vec::new(),
             forbidden_globs: Vec::new(),
+            retired_globs: Vec::new(),
             allow_test_modifications: true,
             forbid_test_skips: true,
             forbid_assertion_reduction: true,
@@ -243,6 +251,22 @@ pub fn evaluate_contract_with_receipt_error(
     let mut violations = Vec::new();
     let mut unmet_criteria = Vec::new();
 
+    // `retired_globs` MUST come from a human-locked baseline `.riff/contract.toml`.
+    // Never honor `retired_globs` from an unlocked contract file.
+    let authorized_retired_globs: &[String] = if !contract.boundaries.retired_globs.is_empty() {
+        if loaded.baseline_human_locked {
+            contract.boundaries.retired_globs.as_slice()
+        } else {
+            violations.push(
+                "`retired_globs` in `.riff/contract.toml` requires explicit human authorization via `riff contract lock`"
+                    .into(),
+            );
+            &[]
+        }
+    } else {
+        &[]
+    };
+
     for rel in &changed_paths {
         // `.riff/contract.toml` itself may reside in the working tree on initial creation;
         // lock integrity is enforced above. `.riff/task-contract.toml` is excluded from
@@ -273,7 +297,7 @@ pub fn evaluate_contract_with_receipt_error(
         }
     }
 
-    let weakening = scan_diff_for_test_weakening(&diff_text);
+    let weakening = scan_diff_for_test_weakening_with_retired(&diff_text, authorized_retired_globs);
     for finding in &weakening {
         if finding.kind == "added_test_skip" && contract.boundaries.forbid_test_skips {
             violations.push(format!(
@@ -489,6 +513,7 @@ mod tests {
             risk_tier: RiskTier::StandardCode,
             verdict,
             incremental: true,
+            tier: None,
             external_target: false,
             target_url_hint: None,
             skipped_services: Vec::new(),
@@ -1132,6 +1157,115 @@ probes = ["unit-tests"]
                 .any(|v| v.contains("modified") || v.contains("tamper") || v.contains("locked")),
             "{:?}",
             r_tamper.violations
+        );
+    }
+
+    #[test]
+    fn retired_globs_waiver_requires_human_locked_baseline_and_hard_rejects_task_overlay() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("contract-retired-globs");
+        let ws = scratch_dir("contract-retired-globs-ws");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join("tests/legacy")).unwrap();
+        std::fs::create_dir_all(ws.join("tests/core")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(
+            ws.join("tests/legacy/test_old.py"),
+            "def test_old():\n    assert 1 == 1\n    assert 2 == 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    assert 10 == 10\n    assert 20 == 20\n",
+        )
+        .unwrap();
+        let baseline_with_retired = r#"
+version = 1
+goal = "Retire legacy module"
+
+[boundaries]
+forbid_test_skips = true
+forbid_assertion_reduction = true
+retired_globs = ["tests/legacy/**"]
+"#;
+        std::fs::write(contract_toml_path(&ws), baseline_with_retired).unwrap();
+        git_commit_all(&ws, "init");
+
+        // Delete the retired legacy test file.
+        std::fs::remove_file(ws.join("tests/legacy/test_old.py")).unwrap();
+        let snap = compute_digest(&ws).unwrap();
+
+        // 1. Unlocked baseline `.riff/contract.toml` with `retired_globs` MUST NOT waive!
+        let r_unlocked = evaluate_contract(&snap, None, false);
+        assert!(!r_unlocked.passed);
+        assert!(
+            r_unlocked
+                .violations
+                .iter()
+                .any(|v| v.contains("riff contract lock")),
+            "{:?}",
+            r_unlocked.violations
+        );
+        assert!(
+            r_unlocked
+                .violations
+                .iter()
+                .any(|v| v.contains("assertion reduction")),
+            "{:?}",
+            r_unlocked.violations
+        );
+
+        // 2. Human-locked baseline `.riff/contract.toml` DOES exempt `tests/legacy/**`!
+        lock_contract_toml(&ws, baseline_with_retired.as_bytes()).unwrap();
+        let r_locked = evaluate_contract(&snap, None, false);
+        assert!(r_locked.passed, "{:?}", r_locked.violations);
+        assert!(r_locked.weakening_findings.is_empty());
+
+        // 3. Non-retired test file (`tests/core/test_keep.py`) STILL enforces `forbid_assertion_reduction`!
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    pass\n",
+        )
+        .unwrap();
+        let snap_core_drop = compute_digest(&ws).unwrap();
+        let r_core_drop = evaluate_contract(&snap_core_drop, None, false);
+        assert!(!r_core_drop.passed);
+        assert!(
+            r_core_drop
+                .violations
+                .iter()
+                .any(|v| v.contains("tests/core/test_keep.py") && v.contains("assertion reduction")),
+            "{:?}",
+            r_core_drop.violations
+        );
+
+        // Restore `tests/core/test_keep.py`.
+        std::fs::write(
+            ws.join("tests/core/test_keep.py"),
+            "def test_keep():\n    assert 10 == 10\n    assert 20 == 20\n",
+        )
+        .unwrap();
+
+        // 4. Agent attempting to self-waive via `.riff/task-contract.toml` is HARD-REJECTED!
+        let bad_task = r#"
+version = 1
+goal = "Agent tries to self-waive tests"
+
+[boundaries]
+retired_globs = ["tests/core/**"]
+"#;
+        std::fs::write(task_contract_path(&ws), bad_task).unwrap();
+        let snap_task = compute_digest(&ws).unwrap();
+        let r_task = evaluate_contract(&snap_task, None, false);
+        assert!(!r_task.passed);
+        assert!(
+            r_task
+                .violations
+                .iter()
+                .any(|v| v.contains("retired_globs") && v.contains("task-contract.toml")),
+            "{:?}",
+            r_task.violations
         );
     }
 }

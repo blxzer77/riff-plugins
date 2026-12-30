@@ -425,6 +425,1095 @@ function appendHostModelArgs(args: string[], model: unknown): void {
   }
 }
 
+const GIT_PROTECTED_BRANCHES = new Set(["main", "master"]);
+const GIT_FORCE_PUSH_LONG_FLAGS = new Set([
+  "--force",
+  "--force-with-lease",
+  "--force-if-includes",
+  "--mirror",
+]);
+const GIT_GLOBAL_OPTS_WITH_VALUE = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--exec-path",
+]);
+const GIT_PUSH_LONG_OPTS_WITH_VALUE = new Set([
+  "--repo",
+  "--receive-pack",
+  "--exec",
+  "--push-option",
+]);
+const GIT_COMMIT_LONG_OPTS_WITH_VALUE = new Set([
+  "--message",
+  "--file",
+  "--reuse-message",
+  "--reedit-message",
+  "--fixup",
+  "--squash",
+  "--author",
+  "--date",
+  "--cleanup",
+  "--template",
+  "--pathspec-from-file",
+]);
+const GIT_SUDO_OPTS_WITH_VALUE = new Set([
+  "-C",
+  "-D",
+  "-g",
+  "-h",
+  "-p",
+  "-R",
+  "-r",
+  "-T",
+  "-t",
+  "-U",
+  "-u",
+  "--user",
+  "--group",
+  "--chdir",
+  "--chroot",
+  "--host",
+  "--prompt",
+  "--role",
+  "--type",
+  "--other-user",
+  "--command-timeout",
+  "--close-from",
+]);
+const GIT_ENV_OPTS_WITH_VALUE = new Set([
+  "-u",
+  "-C",
+  "-P",
+  "-S",
+  "--unset",
+  "--chdir",
+  "--alt-path",
+  "--split-string",
+]);
+const GIT_SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+const GIT_SHELL_CLAUSE_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "while",
+  "until",
+  "do",
+  "done",
+  "{",
+  "}",
+  "!",
+  "coproc",
+]);
+
+function normalizeRefToBranch(ref: string | null | undefined): string | null {
+  if (!ref || typeof ref !== "string") return null;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed === "HEAD" || trimmed === "@") return null;
+  if (
+    trimmed.startsWith("refs/tags/") ||
+    trimmed.startsWith("refs/remotes/") ||
+    trimmed.startsWith("refs/notes/")
+  ) {
+    return null;
+  }
+  if (trimmed.startsWith("refs/heads/")) {
+    const rest = trimmed.slice("refs/heads/".length);
+    return rest || null;
+  }
+  return trimmed;
+}
+
+function foldShellLineContinuations(input: string): string {
+  let out = "";
+  let inSingle = false;
+  let inAnsiSingle = false;
+  let inDouble = false;
+  let inComment = false;
+  let atWordStart = true;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inComment) {
+      out += ch;
+      if (ch === "\n") {
+        inComment = false;
+        atWordStart = true;
+      }
+      continue;
+    }
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inAnsiSingle) {
+      out += ch;
+      if (ch === "\\" && i + 1 < input.length) {
+        out += input[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === "'") inAnsiSingle = false;
+      continue;
+    }
+    if (!inDouble && atWordStart && ch === "#") {
+      inComment = true;
+      out += ch;
+      continue;
+    }
+    if (!inDouble && ch === "$" && input[i + 1] === "'") {
+      out += "$'";
+      inAnsiSingle = true;
+      atWordStart = false;
+      i += 1;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      out += ch;
+      inSingle = true;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      inDouble = !inDouble;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (input[i + 1] === "\n") {
+        i += 1;
+        continue;
+      }
+      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (i + 1 < input.length) {
+        out += ch + input[i + 1];
+        atWordStart = false;
+        i += 1;
+        continue;
+      }
+    }
+    out += ch;
+    if (
+      !inDouble &&
+      (ch === " " ||
+        ch === "\t" ||
+        ch === "\r" ||
+        ch === "\n" ||
+        ch === ";" ||
+        ch === "&" ||
+        ch === "|" ||
+        ch === "(" ||
+        ch === ")")
+    ) {
+      atWordStart = true;
+    } else {
+      atWordStart = false;
+    }
+  }
+  return out;
+}
+
+function parseShellSegment(
+  src: string,
+  startIdx: number,
+  stopChar: null | ")" | "`",
+): { commands: string[][]; nextIdx: number } {
+  const commands: string[][] = [];
+  let current: string[] = [];
+  let token = "";
+  let inToken = false;
+  let quote: null | "'" | "$'" | '"' = null;
+
+  const flushToken = () => {
+    if (inToken) {
+      current.push(token);
+      token = "";
+      inToken = false;
+    }
+  };
+  const flushCommand = () => {
+    flushToken();
+    if (current.length > 0) {
+      commands.push(current);
+      current = [];
+    }
+  };
+
+  const consumeRedirectionTarget = (idx: number): number => {
+    let j = idx;
+    while (j < src.length && (src[j] === " " || src[j] === "\t")) j += 1;
+    let rq: null | "'" | "$'" | '"' = null;
+    while (j < src.length) {
+      const c = src[j];
+      if (rq === "'") {
+        if (c === "'") rq = null;
+        j += 1;
+        continue;
+      }
+      if (rq === "$'") {
+        if (c === "\\" && j + 1 < src.length) {
+          j += 2;
+          continue;
+        }
+        if (c === "'") rq = null;
+        j += 1;
+        continue;
+      }
+      if (rq === '"') {
+        if (c === "\\" && j + 1 < src.length) {
+          j += 2;
+          continue;
+        }
+        if (c === '"') {
+          rq = null;
+          j += 1;
+          continue;
+        }
+        if (c === "$" && src[j + 1] === "(") {
+          const sub = parseShellSegment(src, j + 2, ")");
+          for (const cmd of sub.commands) commands.push(cmd);
+          j = sub.nextIdx;
+          continue;
+        }
+        if (c === "`") {
+          const sub = parseShellSegment(src, j + 1, "`");
+          for (const cmd of sub.commands) commands.push(cmd);
+          j = sub.nextIdx;
+          continue;
+        }
+        j += 1;
+        continue;
+      }
+
+      if (stopChar !== null && c === stopChar) break;
+      if (
+        c === " " ||
+        c === "\t" ||
+        c === "\r" ||
+        c === "\n" ||
+        c === ";" ||
+        c === "&" ||
+        c === "|" ||
+        c === "(" ||
+        c === ")" ||
+        c === ">" ||
+        c === "<"
+      ) {
+        break;
+      }
+      if (c === "\\" && j + 1 < src.length) {
+        j += 2;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === "'") {
+        rq = "$'";
+        j += 2;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === '"') {
+        rq = '"';
+        j += 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        rq = c;
+        j += 1;
+        continue;
+      }
+      if (c === "$" && src[j + 1] === "(") {
+        const sub = parseShellSegment(src, j + 2, ")");
+        for (const cmd of sub.commands) commands.push(cmd);
+        j = sub.nextIdx;
+        continue;
+      }
+      if (c === "`") {
+        const sub = parseShellSegment(src, j + 1, "`");
+        for (const cmd of sub.commands) commands.push(cmd);
+        j = sub.nextIdx;
+        continue;
+      }
+      j += 1;
+    }
+    return j;
+  };
+
+  let i = startIdx;
+  while (i < src.length) {
+    const ch = src[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        token += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === "$'") {
+      if (ch === "\\" && i + 1 < src.length) {
+        const esc = src[i + 1];
+        if (esc === "n") token += "\n";
+        else if (esc === "t") token += "\t";
+        else if (esc === "r") token += "\r";
+        else token += esc;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        quote = null;
+      } else {
+        token += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (stopChar === "`" && ch === "\\" && src[i + 1] === "`") {
+        token += "`";
+        i += 2;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < src.length) {
+        const next = src[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          token += next;
+        } else {
+          token += ch + next;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && src[i + 1] === "(") {
+        const sub = parseShellSegment(src, i + 2, ")");
+        for (const cmd of sub.commands) commands.push(cmd);
+        token += "__SUB__";
+        i = sub.nextIdx;
+        continue;
+      }
+      if (ch === "`") {
+        const sub = parseShellSegment(src, i + 1, "`");
+        for (const cmd of sub.commands) commands.push(cmd);
+        token += "__SUB__";
+        i = sub.nextIdx;
+        continue;
+      }
+      token += ch;
+      i += 1;
+      continue;
+    }
+
+    if (stopChar !== null && ch === stopChar) {
+      flushCommand();
+      return { commands, nextIdx: i + 1 };
+    }
+
+    if (!inToken && ch === "#") {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < src.length) {
+      if (
+        stopChar === "`" &&
+        (src[i + 1] === "`" || src[i + 1] === "$" || src[i + 1] === "\\")
+      ) {
+        i += 1;
+        continue;
+      }
+      inToken = true;
+      token += src[i + 1];
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && src[i + 1] === "'") {
+      inToken = true;
+      quote = "$'";
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && src[i + 1] === '"') {
+      inToken = true;
+      quote = '"';
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inToken = true;
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushToken();
+      i += 1;
+      continue;
+    }
+
+    if (ch === ";" || ch === "\n") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+
+    if (ch === "$" && src[i + 1] === "(") {
+      inToken = true;
+      const sub = parseShellSegment(src, i + 2, ")");
+      for (const cmd of sub.commands) commands.push(cmd);
+      token += "__SUB__";
+      i = sub.nextIdx;
+      continue;
+    }
+
+    if (ch === "`") {
+      inToken = true;
+      const sub = parseShellSegment(src, i + 1, "`");
+      for (const cmd of sub.commands) commands.push(cmd);
+      token += "__SUB__";
+      i = sub.nextIdx;
+      continue;
+    }
+
+    if (ch === "(") {
+      flushCommand();
+      const sub = parseShellSegment(src, i + 1, ")");
+      for (const cmd of sub.commands) commands.push(cmd);
+      i = sub.nextIdx;
+      continue;
+    }
+    if (ch === ")") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+    if (!inToken && (ch === "{" || ch === "}")) {
+      const nxt = src[i + 1];
+      if (
+        nxt === undefined ||
+        nxt === " " ||
+        nxt === "\t" ||
+        nxt === "\r" ||
+        nxt === "\n" ||
+        nxt === ";" ||
+        nxt === "&" ||
+        nxt === "|" ||
+        nxt === ")"
+      ) {
+        flushCommand();
+        i += 1;
+        continue;
+      }
+    }
+
+    if (ch === "&" && src[i + 1] === ">") {
+      flushToken();
+      const opLen = src[i + 2] === ">" ? 3 : 2;
+      i = consumeRedirectionTarget(i + opLen);
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      if (inToken && /^\d+$/.test(token)) {
+        token = "";
+        inToken = false;
+      } else {
+        flushToken();
+      }
+      let opLen = 1;
+      const next = src[i + 1];
+      if (ch === ">" && (next === ">" || next === "&" || next === "|")) {
+        opLen = 2;
+      } else if (ch === "<" && (next === "<" || next === "&" || next === ">")) {
+        opLen = src[i + 2] === "<" || src[i + 2] === "-" ? 3 : 2;
+      }
+      i = consumeRedirectionTarget(i + opLen);
+      continue;
+    }
+
+    if (
+      (ch === "&" && src[i + 1] === "&") ||
+      (ch === "|" && src[i + 1] === "|") ||
+      (ch === "|" && src[i + 1] === "&")
+    ) {
+      flushCommand();
+      i += 2;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      flushCommand();
+      i += 1;
+      continue;
+    }
+
+    inToken = true;
+    token += ch;
+    i += 1;
+  }
+
+  flushCommand();
+  return { commands, nextIdx: i };
+}
+
+function tokenizeShellCommands(input: string): string[][] {
+  const folded = foldShellLineContinuations(input);
+  return parseShellSegment(folded, 0, null).commands;
+}
+
+function extractPushTargetBranch(
+  refspec: string,
+  activeBranch: string | null,
+): string | null {
+  const cleaned = refspec.startsWith("+") ? refspec.slice(1) : refspec;
+  if (!cleaned) return null;
+  const colonIdx = cleaned.indexOf(":");
+  if (colonIdx < 0) {
+    if (cleaned === "HEAD" || cleaned === "@") return activeBranch;
+    return normalizeRefToBranch(cleaned);
+  }
+  const src = cleaned.slice(0, colonIdx);
+  const dst = cleaned.slice(colonIdx + 1);
+  if (!dst) {
+    if (!src || src === "HEAD" || src === "@") return activeBranch;
+    return normalizeRefToBranch(src);
+  }
+  if (dst === "HEAD" || dst === "@") return activeBranch;
+  return normalizeRefToBranch(dst);
+}
+
+function updateTrackedBranchFromGit(
+  sub: string,
+  rest: string[],
+  state: { branch: string | null },
+): void {
+  if (sub === "switch") {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "-d" || arg === "--detach") {
+        state.branch = null;
+        return;
+      }
+      if (
+        arg === "-c" ||
+        arg === "-C" ||
+        arg === "--create" ||
+        arg === "--force-create"
+      ) {
+        state.branch = normalizeRefToBranch(rest[i + 1]);
+        return;
+      }
+      if (arg.startsWith("-")) continue;
+      if (arg !== "-") state.branch = normalizeRefToBranch(arg);
+      return;
+    }
+    return;
+  }
+
+  if (sub === "checkout") {
+    if (rest.includes("--")) {
+      const dashIdx = rest.indexOf("--");
+      const beforeDash = rest.slice(0, dashIdx);
+      if (beforeDash.length === 0) return;
+    }
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") return;
+      if (arg === "--detach") {
+        state.branch = null;
+        return;
+      }
+      if (arg === "-b" || arg === "-B" || arg === "--orphan") {
+        state.branch = normalizeRefToBranch(rest[i + 1]);
+        return;
+      }
+      if (arg.startsWith("-")) continue;
+      if (arg !== "-") state.branch = normalizeRefToBranch(arg);
+      return;
+    }
+  }
+}
+
+function baseCommandName(bin: string): string {
+  const slash = bin.lastIndexOf("/");
+  return slash >= 0 ? bin.slice(slash + 1) : bin;
+}
+
+function checkSingleArgv(
+  argv: string[],
+  state: { branch: string | null },
+  depth: number,
+): string | null {
+  if (depth > 6) return null;
+  let idx = 0;
+
+  while (idx < argv.length) {
+    const head = argv[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+      idx += 1;
+      continue;
+    }
+    const base = baseCommandName(head);
+    if (GIT_SHELL_CLAUSE_KEYWORDS.has(head)) {
+      idx += 1;
+      continue;
+    }
+    if (base === "builtin") {
+      idx += 1;
+      if (argv[idx] === "--") idx += 1;
+      continue;
+    }
+    if (base === "exec") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (opt === "-a") {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "command") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        idx += 1;
+        if (opt === "--") break;
+        if (/^-[A-Za-z]*[vV]/.test(opt)) return null;
+      }
+      continue;
+    }
+    if (base === "env") {
+      idx += 1;
+      while (idx < argv.length) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+          idx += 1;
+          continue;
+        }
+        if (!opt.startsWith("-")) break;
+        const eq = opt.indexOf("=");
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt;
+        if (optName === "-S" || optName === "--split-string") {
+          const splitCmd = eq >= 0 ? opt.slice(eq + 1) : argv[idx + 1];
+          if (splitCmd) {
+            const inner = inspectShellWithState(splitCmd, state, depth + 1);
+            if (inner) return inner;
+          }
+          idx += eq >= 0 ? 1 : 2;
+          continue;
+        }
+        if (opt.startsWith("-S") && opt.length > 2) {
+          const inner = inspectShellWithState(opt.slice(2), state, depth + 1);
+          if (inner) return inner;
+          idx += 1;
+          continue;
+        }
+        if (eq < 0 && GIT_ENV_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "sudo") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        const eq = opt.indexOf("=");
+        const optName = eq >= 0 ? opt.slice(0, eq) : opt;
+        if (eq < 0 && GIT_SUDO_OPTS_WITH_VALUE.has(optName)) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "nohup" || base === "time") {
+      idx += 1;
+      continue;
+    }
+    if (base === "nice") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (opt === "-n" || opt === "--adjustment") {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "stdbuf") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (
+          opt === "-i" ||
+          opt === "-o" ||
+          opt === "-e" ||
+          opt === "--input" ||
+          opt === "--output" ||
+          opt === "--error"
+        ) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      idx += 1;
+      while (idx < argv.length && argv[idx].startsWith("-")) {
+        const opt = argv[idx];
+        if (opt === "--") {
+          idx += 1;
+          break;
+        }
+        if (
+          opt === "-k" ||
+          opt === "-s" ||
+          opt === "--kill-after" ||
+          opt === "--signal"
+        ) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      if (idx < argv.length) idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= argv.length) return null;
+  const bin = argv[idx];
+  const base = baseCommandName(bin);
+
+  if (base === "eval") {
+    const script = argv.slice(idx + 1).join(" ");
+    return inspectShellWithState(script, state, depth + 1);
+  }
+  if (GIT_SHELL_NAMES.has(base)) {
+    let j = idx + 1;
+    let hasCommandFlag = false;
+    while (j < argv.length) {
+      const opt = argv[j];
+      if (opt === "--") {
+        j += 1;
+        break;
+      }
+      if (opt === "--command") {
+        hasCommandFlag = true;
+        j += 1;
+        break;
+      }
+      if (opt.startsWith("--command=")) {
+        return inspectShellWithState(
+          opt.slice("--command=".length),
+          state,
+          depth + 1,
+        );
+      }
+      if (opt === "-o" || opt === "+o") {
+        j += 2;
+        continue;
+      }
+      if (
+        (opt.startsWith("-") || opt.startsWith("+")) &&
+        !opt.startsWith("--") &&
+        opt.length > 1
+      ) {
+        if (opt.slice(1).includes("c")) {
+          hasCommandFlag = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+        continue;
+      }
+      if (opt.startsWith("--")) {
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    if (hasCommandFlag && j < argv.length) {
+      return inspectShellWithState(argv[j], state, depth + 1);
+    }
+    return null;
+  }
+
+  if (base !== "git") return null;
+  idx += 1;
+
+  const configuredPushSpecs: string[] = [];
+  let configuredMirror = false;
+
+  while (idx < argv.length) {
+    const arg = argv[idx];
+    if (arg === "--") return null;
+    if (!arg.startsWith("-")) break;
+
+    let cfgPair: string | null = null;
+    if (arg === "-c" && idx + 1 < argv.length) {
+      cfgPair = argv[idx + 1];
+      idx += 2;
+    } else if (arg.startsWith("-c") && arg.length > 2 && !arg.startsWith("--")) {
+      cfgPair = arg.slice(2);
+      idx += 1;
+    } else {
+      const eq = arg.indexOf("=");
+      const flagName = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (eq < 0 && GIT_GLOBAL_OPTS_WITH_VALUE.has(flagName)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+    }
+
+    if (cfgPair) {
+      const eqIdx = cfgPair.indexOf("=");
+      if (eqIdx > 0) {
+        const cfgKey = cfgPair.slice(0, eqIdx).trim().toLowerCase();
+        const cfgVal = cfgPair.slice(eqIdx + 1).trim();
+        if (/^remote\.[^=]+\.push$/.test(cfgKey) && cfgVal) {
+          configuredPushSpecs.push(cfgVal);
+        } else if (
+          cfgKey === "push.default" &&
+          cfgVal.toLowerCase() === "mirror"
+        ) {
+          configuredMirror = true;
+        }
+      }
+    }
+  }
+
+  if (idx >= argv.length) return null;
+  const sub = argv[idx];
+  const rest = argv.slice(idx + 1);
+
+  if (sub === "checkout" || sub === "switch") {
+    updateTrackedBranchFromGit(sub, rest, state);
+    return null;
+  }
+
+  if (
+    sub === "commit" ||
+    sub === "merge" ||
+    sub === "cherry-pick" ||
+    sub === "am" ||
+    sub === "rebase"
+  ) {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "--no-verify") {
+        return `Riff safety guard: '${bin} ${sub} --no-verify' is blocked (never bypass verification hooks).`;
+      }
+      if (sub === "commit") {
+        if (arg.startsWith("--")) {
+          const eq = arg.indexOf("=");
+          const flagName = eq >= 0 ? arg.slice(0, eq) : arg;
+          if (eq < 0 && GIT_COMMIT_LONG_OPTS_WITH_VALUE.has(flagName)) i += 1;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length >= 2) {
+          for (let k = 1; k < arg.length; k += 1) {
+            const ch = arg[k];
+            if (ch === "n") {
+              return `Riff safety guard: '${bin} commit ${arg}' is blocked (never bypass verification hooks with -n/--no-verify).`;
+            }
+            if (
+              ch === "m" ||
+              ch === "c" ||
+              ch === "C" ||
+              ch === "F" ||
+              ch === "t"
+            ) {
+              if (k === arg.length - 1) i += 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  if (sub !== "push") return null;
+
+  if (configuredMirror) {
+    return "Riff safety guard: 'git -c push.default=mirror push' is blocked.";
+  }
+
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+  let hasDeleteFlag = false;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("--")) {
+      const eqPos = arg.indexOf("=");
+      const flagName = eqPos >= 0 ? arg.slice(0, eqPos) : arg;
+      if (GIT_FORCE_PUSH_LONG_FLAGS.has(flagName)) {
+        return `Riff safety guard: force push ('${arg}') is blocked.`;
+      }
+      if (flagName === "--no-verify") {
+        return "Riff safety guard: 'git push --no-verify' is blocked (never bypass pre-push hooks).";
+      }
+      if (flagName === "--all" || flagName === "--branches") {
+        return `Riff safety guard: 'git push ${flagName}' is blocked because it may push protected branches main/master; push an explicit feature branch instead.`;
+      }
+      if (flagName === "--delete") {
+        hasDeleteFlag = true;
+      }
+      if (eqPos < 0 && GIT_PUSH_LONG_OPTS_WITH_VALUE.has(flagName)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg.length >= 2) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k];
+        if (ch === "f") {
+          return `Riff safety guard: force push ('${arg}') is blocked.`;
+        }
+        if (ch === "d") {
+          hasDeleteFlag = true;
+          continue;
+        }
+        if (ch === "o") {
+          if (k === arg.length - 1) i += 1;
+          break;
+        }
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  const explicitSpecs = positionals.length >= 2 ? positionals.slice(1) : [];
+  const allSpecs = configuredPushSpecs.concat(explicitSpecs);
+
+  if (allSpecs.length === 0) {
+    if (state.branch && GIT_PROTECTED_BRANCHES.has(state.branch)) {
+      return `Riff safety guard: direct push while checked out on protected branch '${state.branch}' is blocked; switch to and push a feature branch instead.`;
+    }
+    return null;
+  }
+
+  for (const spec of allSpecs) {
+    if (spec.startsWith("+")) {
+      return `Riff safety guard: force-push refspec ('${spec}') is blocked.`;
+    }
+    const colonIdx = spec.indexOf(":");
+    const isColonDelete = colonIdx === 0 && spec.length > 1;
+    const branch = extractPushTargetBranch(spec, state.branch);
+    if (branch && GIT_PROTECTED_BRANCHES.has(branch)) {
+      return hasDeleteFlag || isColonDelete
+        ? `Riff safety guard: deleting protected branch '${branch}' is blocked.`
+        : `Riff safety guard: direct push to protected branch '${branch}' is blocked; push a feature branch instead.`;
+    }
+  }
+
+  return null;
+}
+
+function inspectShellWithState(
+  command: string,
+  state: { branch: string | null },
+  depth: number,
+): string | null {
+  if (!command || typeof command !== "string" || depth > 6) return null;
+  const commands = tokenizeShellCommands(command);
+  for (const argv of commands) {
+    const denial = checkSingleArgv(argv, state, depth);
+    if (denial) return denial;
+  }
+  return null;
+}
+
+/**
+ * Inspects a shell command string for unsafe Git mutations (parity with
+ * `crates/riff-core/src/git_guard.rs` and `plugins/kettu/sh.kettu/main.js`).
+ */
+export function inspectGitCommand(
+  command: string | null | undefined,
+  sessionBranch?: string | null,
+): string | null {
+  if (!command || typeof command !== "string" || !command.trim()) return null;
+  const state = { branch: normalizeRefToBranch(sessionBranch) };
+  return inspectShellWithState(command, state, 0);
+}
+
+async function readCurrentGitBranch(
+  pi: ExtensionAPI,
+  cwd: string,
+): Promise<string | null> {
+  try {
+    const result = await pi.exec(
+      "git",
+      ["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"],
+      { timeout: 2_000, signal: undefined },
+    );
+    if (result.code !== 0) return null;
+    const branch = result.stdout.trim();
+    return branch || null;
+  } catch {
+    return null;
+  }
+}
+
 async function execRiff(
   pi: ExtensionAPI,
   args: string[],
@@ -635,9 +1724,25 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash" && event.toolName !== "nu") return;
+    if (event.toolName !== "bash" && event.toolName !== "shell" && event.toolName !== "nu") return;
     const rawCmd = (event.input as { command?: unknown } | undefined)?.command;
     const cmd = typeof rawCmd === "string" ? rawCmd : "";
+    if (!cmd.trim()) return;
+
+    // 1. Universal Git safety guard — enforced unconditionally across all workspaces,
+    //    independent of `.riff/verify.toml` or `.riff/contract.toml`.
+    let guardDenial = inspectGitCommand(cmd, null);
+    if (!guardDenial && /\bpush\b/i.test(cmd)) {
+      const currentBranch = await readCurrentGitBranch(pi, ctx.cwd);
+      if (currentBranch) {
+        guardDenial = inspectGitCommand(cmd, currentBranch);
+      }
+    }
+    if (guardDenial) {
+      return { block: true, reason: guardDenial };
+    }
+
+    // 2. PreCommit delivery gate (only for `git commit` when harness/contract is active).
     if (!/(?:^|[;&|]\s*|\n\s*)git\s+(?:-[A-Za-z]\s+\S+\s+|--\S+\s+)*commit\b/i.test(cmd)) {
       return;
     }

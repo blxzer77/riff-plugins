@@ -91,6 +91,100 @@ pub fn resolve_workspace_root(start: &Path) -> PathBuf {
     canonical_start
 }
 
+/// Resolves the `.git` metadata directory for a Git repository or linked worktree
+/// containing `start`, returning `None` for non-git workspaces (including nested
+/// gitignored directories such as `target/` or `.workspace/`).
+pub fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
+    let root = resolve_workspace_root(start);
+    let direct_dot_git = root.join(".git");
+    if direct_dot_git.exists() {
+        return parse_dot_git_entry(&root, &direct_dot_git);
+    }
+
+    // For a nested monorepo subproject owning `.riff/` without its own `.git`,
+    // walk up only if the workspace is not gitignored by an enclosing repository.
+    let mut cursor = root.parent();
+    while let Some(dir) = cursor {
+        let dot_git = dir.join(".git");
+        if dot_git.exists() {
+            if git_cmd(&root, &["check-ignore", "-q", "."])
+                .ok()
+                .is_some_and(|o| o.status.success())
+            {
+                return None;
+            }
+            return parse_dot_git_entry(dir, &dot_git);
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn parse_dot_git_entry(repo_dir: &Path, dot_git: &Path) -> Option<PathBuf> {
+    if dot_git.is_dir() {
+        return Some(std::fs::canonicalize(dot_git).unwrap_or_else(|_| dot_git.to_path_buf()));
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(dot_git).ok()?;
+        let line = raw
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if line.is_empty() {
+            return None;
+        }
+        let target = Path::new(line);
+        let joined = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            repo_dir.join(target)
+        };
+        return Some(std::fs::canonicalize(&joined).unwrap_or(joined));
+    }
+    None
+}
+
+/// Resolves Git's shared common directory (`commondir`) for `workspace_root`.
+///
+/// For a primary repository this is `<repo>/.git`. For a secondary linked worktree
+/// (`.git` file pointing to `.../.git/worktrees/<name>` with `<gitdir>/commondir`),
+/// this resolves to the shared `<repo>/.git` directory so sibling worktrees can
+/// recognize they belong to the same repository. Returns `None` outside Git.
+pub fn resolve_git_common_dir(workspace_root: &Path) -> Option<PathBuf> {
+    let git_dir = resolve_git_dir(workspace_root)?;
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&commondir_file)
+    {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let candidate = Path::new(rel);
+            let resolved = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                git_dir.join(candidate)
+            };
+            return Some(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+    }
+    Some(git_dir)
+}
+
+/// Reads the current checked-out Git branch name directly from `<gitdir>/HEAD`
+/// (`<0.1ms`, zero subprocesses). Returns `None` outside Git or on detached HEAD.
+pub fn read_git_branch(start: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir(start)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    let ref_target = trimmed.strip_prefix("ref:")?.trim();
+    let branch = ref_target.strip_prefix("refs/heads/")?.trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_string())
+    }
+}
+
 /// Validates that no path component of `rel_path` (neither intermediate directories
 /// nor the leaf file, including dangling symlinks) under `root` is a symlink, and
 /// that `rel_path` contains no `..` or absolute components.
@@ -716,6 +810,18 @@ pub fn is_test_path(path: &str) -> bool {
 /// when the net assertion count across the diff drops, each test file with a
 /// net removal is reported.
 pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
+    scan_diff_for_test_weakening_with_retired(diff_text, &[])
+}
+
+/// Variant of [`scan_diff_for_test_weakening`] that exempts `assertion_reduction`
+/// (never `added_test_skip`) for test files matching human-authorized `retired_globs`.
+///
+/// Retired files are excluded from the cross-file net assertion totals so
+/// retiring a module's tests does not distort net counts for unrelated test files.
+pub fn scan_diff_for_test_weakening_with_retired(
+    diff_text: &str,
+    retired_globs: &[String],
+) -> Vec<WeakeningFinding> {
     let skip_re = Regex::new(
         r"(?x)
         \#\s*\[\s*ignore\b |
@@ -777,6 +883,7 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
         if !is_test_path(file) {
             continue;
         }
+        let is_retired = retired_globs.iter().any(|pat| glob_matches(pat, file));
         if let Some(added) = line.strip_prefix('+') {
             let trimmed = added.trim();
             if skip_re.is_match(trimmed) {
@@ -786,7 +893,8 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
                     detail: format!("added skip/ignore marker: `{trimmed}`"),
                 });
             }
-            if !trimmed.starts_with("//")
+            if !is_retired
+                && !trimmed.starts_with("//")
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
             {
@@ -794,7 +902,8 @@ pub fn scan_diff_for_test_weakening(diff_text: &str) -> Vec<WeakeningFinding> {
             }
         } else if let Some(removed) = line.strip_prefix('-') {
             let trimmed = removed.trim();
-            if !trimmed.starts_with("//")
+            if !is_retired
+                && !trimmed.starts_with("//")
                 && !trimmed.starts_with('#')
                 && assert_re.is_match(trimmed)
             {
@@ -1267,5 +1376,97 @@ mod tests {
                 .changed_paths
                 .contains(&".riff/task-contract.toml".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_git_common_dir_and_branch_handle_primary_worktrees_and_nongit() {
+        let primary = crate::test_env::scratch_dir("ws-common-main");
+        let secondary_parent = crate::test_env::scratch_dir("ws-common-wt-parent");
+        let secondary = secondary_parent.join("wt-feat");
+        let separate = crate::test_env::scratch_dir("ws-common-separate");
+        let nongit = crate::test_env::scratch_dir("ws-common-nongit");
+        std::fs::create_dir_all(nongit.join(".riff")).unwrap();
+
+        init_git_repo(&primary);
+        std::fs::write(primary.join("a.txt"), "v1\n").unwrap();
+        Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&primary)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&primary)
+            .status()
+            .unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/wt-test",
+                    &secondary.to_string_lossy(),
+                ])
+                .current_dir(&primary)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        init_git_repo(&separate);
+        std::fs::write(separate.join("b.txt"), "v1\n").unwrap();
+
+        let main_common = resolve_git_common_dir(&primary).expect("primary common dir");
+        let wt_common = resolve_git_common_dir(&secondary).expect("worktree common dir");
+        let sep_common = resolve_git_common_dir(&separate).expect("separate common dir");
+
+        assert_eq!(main_common, wt_common);
+        assert_ne!(main_common, sep_common);
+        assert_eq!(
+            resolve_git_common_dir(&nongit),
+            None,
+            "gitignored non-git workspace under target/ must return None"
+        );
+        assert_eq!(read_git_branch(&secondary).as_deref(), Some("feat/wt-test"));
+        assert_eq!(read_git_branch(&nongit), None);
+    }
+
+    #[test]
+    fn anti_weakening_with_retired_globs_exempts_only_retired_assertion_deletions() {
+        let diff = "\
+--- a/tests/legacy/test_old.py
++++ /dev/null
+@@ -1,3 +0,0 @@
+-def test_old():
+-    assert old_api() == 1
+-    assert old_api() == 2
+--- a/tests/test_active.py
++++ b/tests/test_active.py
+@@ -1,3 +1,1 @@
+ def test_active():
+-    assert active() == 1
+-    assert active() == 2
++    pass
+";
+        let retired = vec!["tests/legacy/**".to_string()];
+        let findings = scan_diff_for_test_weakening_with_retired(diff, &retired);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].file, "tests/test_active.py");
+        assert_eq!(findings[0].kind, "assertion_reduction");
+
+        // Adding skip markers is NEVER exempted even for retired globs.
+        let skip_on_retired = "\
+--- a/tests/legacy/test_old.py
++++ b/tests/legacy/test_old.py
+@@ -1,2 +1,3 @@
++@pytest.mark.skip(reason=\"later\")
+ def test_old():
+     assert old_api() == 1
+";
+        let skip_findings = scan_diff_for_test_weakening_with_retired(skip_on_retired, &retired);
+        assert_eq!(skip_findings.len(), 1, "{skip_findings:?}");
+        assert_eq!(skip_findings[0].kind, "added_test_skip");
     }
 }

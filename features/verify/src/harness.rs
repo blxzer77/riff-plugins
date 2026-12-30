@@ -48,6 +48,10 @@ pub struct VerifyManifest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_parallel_probes: Option<usize>,
+    /// Optional minimum available host memory in GiB (checked via Linux
+    /// `/proc/meminfo` `MemAvailable`) before launching probes.
+    #[serde(default)]
+    pub min_free_mem_gb: Option<u64>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -73,6 +77,11 @@ pub struct ServiceSpec {
     /// (e.g. `"PORT"`), making `${PORT}` available in service and probe fields.
     #[serde(default)]
     pub auto_port_var: Option<String>,
+    /// Optional fixed loopback port declared for this service. If already
+    /// occupied before launch, `riff verify` fails fast non-destructively
+    /// rather than killing an external process.
+    #[serde(default)]
+    pub port: Option<u16>,
     /// Loopback HTTP URL polled for 2xx/3xx readiness.
     #[serde(default)]
     pub ready_url: Option<String>,
@@ -119,6 +128,25 @@ pub enum ProbeTier {
     Full,
 }
 
+impl ProbeTier {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(ProbeTier::Fast),
+            "full" => Ok(ProbeTier::Full),
+            other => Err(format!(
+                "unknown tier `{other}` (expected `fast` or `full`)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeTier::Fast => "fast",
+            ProbeTier::Full => "full",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProbeSpec {
@@ -151,6 +179,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     Http {
         id: String,
@@ -189,6 +219,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     Tcp {
         id: String,
@@ -211,6 +243,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     File {
         id: String,
@@ -237,6 +271,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     Sqlite {
         id: String,
@@ -258,6 +294,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     RestartService {
         id: String,
@@ -274,6 +312,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     BrowserDom {
         id: String,
@@ -310,6 +350,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     BrowserSweep {
         id: String,
@@ -367,6 +409,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     BrowserFlow {
         id: String,
@@ -408,6 +452,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
     Tla {
         id: String,
@@ -429,6 +475,8 @@ pub enum ProbeSpec {
         uses_services: Vec<String>,
         #[serde(default)]
         tier: Option<ProbeTier>,
+        #[serde(default)]
+        heavy: bool,
     },
 }
 
@@ -539,6 +587,10 @@ impl ProbeSpec {
     }
 
     pub fn tier(&self) -> ProbeTier {
+        self.explicit_tier().unwrap_or_default()
+    }
+
+    pub fn explicit_tier(&self) -> Option<ProbeTier> {
         match self {
             ProbeSpec::Command { tier, .. }
             | ProbeSpec::Http { tier, .. }
@@ -549,7 +601,22 @@ impl ProbeSpec {
             | ProbeSpec::BrowserDom { tier, .. }
             | ProbeSpec::BrowserSweep { tier, .. }
             | ProbeSpec::BrowserFlow { tier, .. }
-            | ProbeSpec::Tla { tier, .. } => tier.unwrap_or_default(),
+            | ProbeSpec::Tla { tier, .. } => *tier,
+        }
+    }
+
+    pub fn heavy(&self) -> bool {
+        match self {
+            ProbeSpec::Command { heavy, .. }
+            | ProbeSpec::Http { heavy, .. }
+            | ProbeSpec::Tcp { heavy, .. }
+            | ProbeSpec::File { heavy, .. }
+            | ProbeSpec::Sqlite { heavy, .. }
+            | ProbeSpec::RestartService { heavy, .. }
+            | ProbeSpec::BrowserDom { heavy, .. }
+            | ProbeSpec::BrowserSweep { heavy, .. }
+            | ProbeSpec::BrowserFlow { heavy, .. }
+            | ProbeSpec::Tla { heavy, .. } => *heavy,
         }
     }
 
@@ -910,6 +977,9 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
             if !auto_port_vars.insert(port_var.to_ascii_uppercase()) {
                 return Err(format!("duplicate auto_port_var `{port_var}`"));
             }
+        }
+        if svc.port == Some(0) {
+            return Err(format!("service `{}` `port` must be >= 1", svc.name));
         }
         for key in svc.env.keys() {
             validate_env_key(key, &format!("service `{}` env", svc.name))?;
@@ -1539,6 +1609,7 @@ service = "api"
         let toml_src = r#"
 version = 1
 max_parallel_probes = 3
+min_free_mem_gb = 4
 
 [[services]]
 name = "api"
@@ -1562,18 +1633,22 @@ url = "http://127.0.0.1:${PORT}/health"
 depends_on = ["lint"]
 uses_services = ["api"]
 tier = "full"
+heavy = true
 always_run = true
 "#;
         let parsed = parse_manifest(toml_src).unwrap();
         assert_eq!(parsed.max_parallel_probes, Some(3));
+        assert_eq!(parsed.min_free_mem_gb, Some(4));
         assert_eq!(parsed.services[0].when_changed, vec!["backend/**"]);
         assert_eq!(parsed.probes[0].when_changed(), &["backend/**/*.py"]);
         assert_eq!(parsed.probes[0].always_run(), Some(false));
         assert_eq!(parsed.probes[0].parallel(), Some(true));
         assert_eq!(parsed.probes[0].tier(), ProbeTier::Fast);
+        assert!(!parsed.probes[0].heavy());
         assert_eq!(parsed.probes[1].depends_on(), &["lint"]);
         assert_eq!(parsed.probes[1].uses_services(), &["api"]);
         assert_eq!(parsed.probes[1].tier(), ProbeTier::Full);
+        assert!(parsed.probes[1].heavy());
         assert_eq!(parsed.probes[1].always_run(), Some(true));
     }
 

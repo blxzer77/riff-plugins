@@ -22,6 +22,7 @@ const FULL_TRIGGER_PATHS: &[&str] = &[
 pub enum ExecutionMode {
     Full { reason: String },
     Incremental,
+    TierFast,
     SingleProbe { probe_id: String },
 }
 
@@ -51,9 +52,13 @@ pub struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
-    /// Returns `true` when incremental selection actually skipped at least one probe.
+    /// Returns `true` when incremental or fast-tier selection actually skipped
+    /// at least one probe.
     pub fn is_incremental(&self) -> bool {
-        matches!(self.mode, ExecutionMode::Incremental) && !self.skipped.is_empty()
+        matches!(
+            self.mode,
+            ExecutionMode::Incremental | ExecutionMode::TierFast
+        ) && !self.skipped.is_empty()
     }
 }
 
@@ -82,6 +87,27 @@ pub fn select_plan_with_skipped(
     changed_paths: &[String],
     probe_filter: Option<&str>,
     force_full: bool,
+    skipped_services: &BTreeSet<String>,
+) -> ExecutionPlan {
+    select_plan_with_options(
+        manifest,
+        changed_paths,
+        probe_filter,
+        force_full,
+        None,
+        skipped_services,
+    )
+}
+
+/// Computes a deterministic execution plan honoring explicit `tier_override`
+/// (`--tier fast` / `--tier full`), `--probe`, `--full`, incremental
+/// `when_changed` matching, and `skipped_services`.
+pub fn select_plan_with_options(
+    manifest: &VerifyManifest,
+    changed_paths: &[String],
+    probe_filter: Option<&str>,
+    force_full: bool,
+    tier_override: Option<ProbeTier>,
     skipped_services: &BTreeSet<String>,
 ) -> ExecutionPlan {
     let normalized_changed: Vec<String> = changed_paths.iter().map(|p| normalize_rel(p)).collect();
@@ -187,14 +213,51 @@ pub fn select_plan_with_skipped(
             selected,
             Vec::new(),
         )
-    } else if force_full {
+    } else if force_full || tier_override == Some(ProbeTier::Full) {
         (
             ExecutionMode::Full {
-                reason: "forced full run".into(),
+                reason: if tier_override == Some(ProbeTier::Full) {
+                    "requested --tier full".into()
+                } else {
+                    "forced full run".into()
+                },
             },
             (0..manifest.probes.len()).collect(),
             Vec::new(),
         )
+    } else if tier_override == Some(ProbeTier::Fast) {
+        let mut selected_set = BTreeSet::new();
+        for (i, probe) in manifest.probes.iter().enumerate() {
+            if probe.tier() == ProbeTier::Fast {
+                selected_set.insert(i);
+            }
+        }
+        // Propagate `depends_on` transitively so fast probes never run without prerequisites.
+        let mut queue: VecDeque<usize> = selected_set.iter().copied().collect();
+        while let Some(u) = queue.pop_front() {
+            for dep in manifest.probes[u].depends_on() {
+                if let Some(&dep_idx) = id_to_idx.get(dep.as_str())
+                    && selected_set.insert(dep_idx)
+                {
+                    queue.push_back(dep_idx);
+                }
+            }
+        }
+        let mut selected = Vec::with_capacity(selected_set.len());
+        let mut skipped = Vec::new();
+        for (i, probe) in manifest.probes.iter().enumerate() {
+            if selected_set.contains(&i) {
+                selected.push(i);
+            } else {
+                skipped.push(SkippedUnaffected {
+                    id: probe.id().to_string(),
+                    kind: probe.kind_name().to_string(),
+                    reason: "tier=full (skipped by --tier fast; run with --tier full or --full)"
+                        .into(),
+                });
+            }
+        }
+        (ExecutionMode::TierFast, selected, skipped)
     } else if normalized_changed.is_empty() {
         (
             ExecutionMode::Full {
@@ -1277,5 +1340,88 @@ parallel = true
             receipts.keys().copied().collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5]
         );
+    }
+
+    #[test]
+    fn tier_fast_selects_fast_probes_with_dependencies_and_skips_full_probes_even_when_clean() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${API_PORT}"
+auto_port_var = "API_PORT"
+
+[[services]]
+name = "heavy-ui"
+command = "python3 -m http.server ${UI_PORT}"
+auto_port_var = "UI_PORT"
+
+[[probes]]
+id = "setup-fixture"
+kind = "command"
+cmd = "true"
+tier = "full"
+
+[[probes]]
+id = "fast-unit"
+kind = "command"
+cmd = "true"
+tier = "fast"
+depends_on = ["setup-fixture"]
+
+[[probes]]
+id = "fast-api"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/health"
+tier = "fast"
+uses_services = ["api"]
+
+[[probes]]
+id = "slow-e2e"
+kind = "http"
+url = "http://127.0.0.1:${UI_PORT}/"
+tier = "full"
+heavy = true
+uses_services = ["heavy-ui"]
+"#,
+        )
+        .unwrap();
+
+        // Even with empty changed_paths (which normally forces Full), --tier fast stays in fast tier!
+        let fast_plan = select_plan_with_options(
+            &m,
+            &[],
+            None,
+            false,
+            Some(ProbeTier::Fast),
+            &BTreeSet::new(),
+        );
+        assert_eq!(fast_plan.mode, ExecutionMode::TierFast);
+        assert!(fast_plan.is_incremental());
+        let selected_ids: Vec<&str> = fast_plan
+            .selected_indices
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(selected_ids, vec!["setup-fixture", "fast-unit", "fast-api"]);
+        assert_eq!(fast_plan.required_services, vec!["api"]);
+        assert_eq!(fast_plan.skipped.len(), 1);
+        assert_eq!(fast_plan.skipped[0].id, "slow-e2e");
+
+        // --tier full runs every probe and service.
+        let full_plan = select_plan_with_options(
+            &m,
+            &["src/a.rs".into()],
+            None,
+            false,
+            Some(ProbeTier::Full),
+            &BTreeSet::new(),
+        );
+        assert!(matches!(full_plan.mode, ExecutionMode::Full { .. }));
+        assert_eq!(full_plan.selected_indices.len(), 4);
+        assert!(full_plan.skipped.is_empty());
+        assert_eq!(full_plan.required_services, vec!["api", "heavy-ui"]);
     }
 }
