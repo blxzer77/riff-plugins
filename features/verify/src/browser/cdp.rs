@@ -42,25 +42,62 @@ impl CdpConn {
         path: &str,
         timeout: Duration,
     ) -> Result<Self, String> {
-        tokio::time::timeout(timeout, Self::connect_inner(port, path))
-            .await
-            .map_err(|_| {
-                format!(
-                    "CDP WebSocket connect/handshake to 127.0.0.1:{port}{path} timed out after {}ms",
-                    timeout.as_millis()
-                )
-            })?
+        Self::connect_host_with_timeout("127.0.0.1", port, path, timeout).await
     }
 
-    async fn connect_inner(port: u16, path: &str) -> Result<Self, String> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?;
+    pub async fn connect_host_with_timeout(
+        host: &str,
+        port: u16,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let clean_host = host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.trim());
+        let host_hdr = if clean_host.contains(':') {
+            format!("[{clean_host}]:{port}")
+        } else {
+            format!("{clean_host}:{port}")
+        };
+        tokio::time::timeout(
+            timeout,
+            Self::connect_inner(clean_host, port, &host_hdr, path),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "CDP WebSocket connect/handshake to {host_hdr}{path} timed out after {}ms",
+                timeout.as_millis()
+            )
+        })?
+    }
 
-        // RFC 6455 §1.3 standard handshake key/accept vector over 127.0.0.1 loopback.
+    async fn connect_inner(
+        connect_host: &str,
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Self, String> {
+        let mut stream = if connect_host.eq_ignore_ascii_case("localhost") {
+            match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(s) => s,
+                Err(_) => TcpStream::connect(("::1", port))
+                    .await
+                    .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?,
+            }
+        } else {
+            TcpStream::connect((connect_host, port))
+                .await
+                .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?
+        };
+        let _ = stream.set_nodelay(true);
+
+        // RFC 6455 §1.3 standard handshake key/accept vector over loopback.
         let req = format!(
             "GET {path} HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
+             Host: {host_hdr}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\

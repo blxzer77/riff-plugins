@@ -84,6 +84,7 @@ pub fn collect_report() -> DoctorReport {
     let cfg_path = riff_core::home::config_path();
 
     // 1. Core config & web providers
+    let mut browser_settings = riff_core::settings::BrowserSettings::default();
     match riff_core::home::load_config(None) {
         Ok(cfg) => {
             checks.push(DoctorCheck {
@@ -93,6 +94,9 @@ pub fn collect_report() -> DoctorReport {
                 required: false,
                 detail: cfg_path.display().to_string(),
             });
+            if let Some(ref ver) = cfg.verify {
+                browser_settings = ver.browser();
+            }
             let web = cfg.web.unwrap_or_default();
             let usable = riff_web::web::usable_search_providers(&web);
             checks.push(DoctorCheck {
@@ -150,17 +154,13 @@ pub fn collect_report() -> DoctorReport {
         detail: sqlite_detail.unwrap_or_else(|| "unavailable".into()),
     });
 
-    let chrome = riff_verify::browser::find_chrome_binary();
+    let (browser_ok, browser_detail) = inspect_browser_doctor_status(&browser_settings);
     checks.push(DoctorCheck {
         category: "verify",
         name: "browser_cdp".into(),
-        ok: chrome.is_some(),
+        ok: browser_ok,
         required: false,
-        detail: chrome
-            .map(|p| format!("Headless CDP ready ({})", p.display()))
-            .unwrap_or_else(|| {
-                "Chrome/Chromium not found (`browser_dom` probes will report BLOCKED)".into()
-            }),
+        detail: browser_detail,
     });
 
     let tla_jar = std::env::var("TLA2TOOLS")
@@ -258,6 +258,168 @@ pub fn collect_report() -> DoctorReport {
         healthy,
         checks,
     }
+}
+
+fn inspect_browser_doctor_status(
+    settings: &riff_core::settings::BrowserSettings,
+) -> (bool, String) {
+    use riff_core::settings::BrowserMode;
+    use riff_verify::browser::socks_bridge::{
+        DEFAULT_HEADED_DOCKER_BRIDGE_IP, has_default_headed_docker_bridge,
+    };
+    use riff_verify::browser::{find_chrome_binary, has_local_gui_display, parse_loopback_cdp_url};
+    use std::time::Duration;
+
+    if let Err(e) = settings.headed_proxy_bind_ip() {
+        return (false, e);
+    }
+    let mode = settings.mode();
+    let chrome = find_chrome_binary();
+
+    let candidate_cdp = match settings.headed_cdp_url() {
+        Some(raw) => match parse_loopback_cdp_url(raw) {
+            Ok((h, p)) => Some((raw.to_string(), h, p, true)),
+            Err(e) => return (false, e),
+        },
+        None if mode != BrowserMode::Headless
+            && !has_local_gui_display()
+            && has_default_headed_docker_bridge() =>
+        {
+            Some((
+                "http://127.0.0.1:9222".to_string(),
+                "127.0.0.1".to_string(),
+                9222,
+                false,
+            ))
+        }
+        None => None,
+    };
+
+    if mode != BrowserMode::Headless
+        && let Some((ref raw_url, ref host, port, explicit)) = candidate_cdp
+    {
+        let require_headed_ua = mode == BrowserMode::Headed || !explicit;
+        let probe = probe_cdp_endpoint_sync(host, port, Duration::from_millis(500));
+        match probe {
+            Ok((ver, ua)) if !(require_headed_ua && ua.contains("HeadlessChrome/")) => {
+                let kind_label = if ua.contains("HeadlessChrome/") {
+                    "attached CDP"
+                } else {
+                    "attached headed"
+                };
+                let bridge_note = if let Ok(Some(ip)) = settings.headed_proxy_bind_ip() {
+                    format!(", bridge {ip}")
+                } else if has_default_headed_docker_bridge() {
+                    format!(", bridge {DEFAULT_HEADED_DOCKER_BRIDGE_IP}")
+                } else {
+                    String::new()
+                };
+                let fallback_note = chrome
+                    .as_ref()
+                    .map(|p| format!("; local binary {}", p.display()))
+                    .unwrap_or_default();
+                return (
+                    true,
+                    format!(
+                        "mode={}; {kind_label} {} ready at {raw_url}{bridge_note}{fallback_note}",
+                        mode.as_str(),
+                        ver
+                    ),
+                );
+            }
+            Ok((ver, _)) if mode == BrowserMode::Headed => {
+                return (
+                    false,
+                    format!(
+                        "mode=headed; `{raw_url}` reports HeadlessChrome (`{ver}`) instead of headed Chrome"
+                    ),
+                );
+            }
+            Err(err) if mode == BrowserMode::Headed && explicit => {
+                return (
+                    false,
+                    format!("mode=headed; configured `{raw_url}` unreachable: {err}"),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if mode == BrowserMode::Headed {
+        return match (has_local_gui_display(), chrome) {
+            (true, Some(bin)) => (
+                true,
+                format!("mode=headed; local GUI headed Chrome ready ({})", bin.display()),
+            ),
+            (false, _) => (
+                false,
+                "mode=headed; no reachable headedCdpUrl and neither DISPLAY nor WAYLAND_DISPLAY is set".into(),
+            ),
+            (true, None) => (
+                false,
+                "mode=headed; Chrome/Chromium binary not found".into(),
+            ),
+        };
+    }
+
+    match chrome {
+        Some(bin) if mode == BrowserMode::Auto && has_local_gui_display() => (
+            true,
+            format!(
+                "mode=auto; local GUI headed Chrome ready ({})",
+                bin.display()
+            ),
+        ),
+        Some(bin) => (
+            true,
+            format!(
+                "mode={}; desktop-parity headless CDP ready ({})",
+                mode.as_str(),
+                bin.display()
+            ),
+        ),
+        None => (
+            false,
+            "Chrome/Chromium not found (`browser_*` probes will report BLOCKED)".into(),
+        ),
+    }
+}
+
+fn probe_cdp_endpoint_sync(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<(String, String), String> {
+    let client = riff_verify::process::build_loopback_http_client(timeout)?;
+    let clean_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let host_hdr = if clean_host.contains(':') {
+        format!("[{clean_host}]:{port}")
+    } else {
+        format!("{clean_host}:{port}")
+    };
+    let url = format!("http://{host_hdr}/json/version");
+    riff_core::runtime::block_on(async move {
+        let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let info: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let ver = info
+            .get("Browser")
+            .and_then(Value::as_str)
+            .unwrap_or("Chrome")
+            .to_string();
+        let ua = info
+            .get("User-Agent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((ver, ua))
+    })
 }
 
 fn collect_global_wiring_checks(

@@ -3,7 +3,7 @@ name: creating-verification-harnesses
 description: Builds a project-local skill to launch and verify apps end to end. Use when a repo lacks scripted verification or a verify skill/runbook broke/drifted. Not for unit tests or CI.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-28"
+  verified-on: "2026-12-30"
 ---
 
 # Creating verification harnesses

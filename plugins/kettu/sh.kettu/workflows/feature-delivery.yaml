@@ -1,7 +1,7 @@
 format: 2
 name: Feature Delivery
 short_name: Feature
-description: Lock a task acceptance contract and file boundaries, implement full-stack code and regression tests, verify in a fresh session via real entry points or headless browser, and pass a read-only code audit.
+description: Lock a task acceptance contract and file boundaries, implement full-stack code and regression tests, verify in a fresh session via real entry points and live headed browser inspection, and pass a read-only code audit.
 when: Use when building a new feature or enhancement across backend, web UI, SDK, or CLI modules with unattended end-to-end verification and independent review.
 limits:
   send_back: 3
@@ -82,9 +82,9 @@ steps:
     mode: auto
     prompt: |
       Verify in this fresh session that every acceptance criterion holds at the real user-facing entry point—without editing product code, weakening any check, or creating `.agents/skills/` files:
-      - When `.riff/verify.toml` exists, run `verify_run` (`riff verify`, or `riff verify --full` when routes, auth, or shared UI layouts changed) FIRST; otherwise rebuild/start the real service or CLI on an ephemeral loopback port against throwaway isolated data and execute every acceptance command from step 1.
-      - Run `contract_check` (`riff contract check`) SECOND to enforce file boundaries, anti-weakening rules, and fresh probe receipts.
-      - When a browser UI is affected, verify rendered DOM, zero console/page/network errors, non-blank Canvas/WebGL rendering where present, reload persistence after mutations, and separate-context role boundaries; inspect `browser-report.md` and any failure screenshots.
+      - When a browser UI is affected, do NOT rely solely on static pre-written selectors: boot or attach to the isolated local build and inspect the live rendered page in an interactive real browser (using session browser snapshot tools or CDP against the headed browser), dynamically exercising the actual rendered buttons, forms, hover/dropdown menus, modals, empty/validation states, Canvas/WebGL views, reload persistence after mutations, and separate-context role boundaries while confirming zero console/page/network errors.
+      - When `.riff/verify.toml` exists, run `verify_run` (`riff verify`, which runs auto-headed Chrome by default; pass `full: true` / `--full` when routes, auth, or shared UI layouts changed) FIRST; otherwise rebuild/start the real service or CLI on an ephemeral loopback port against throwaway isolated data and execute every acceptance command from step 1.
+      - Run `contract_check` (`riff contract check`) SECOND to enforce file boundaries, anti-weakening rules, and fresh probe receipts; inspect `browser-report.md` and any failure screenshots.
       - Stop every process you started and leave checked-in data untouched.
       Return `Verification failed` with exact repro commands and observed outputs if any criterion fails or lacks real execution proof.
     branches:

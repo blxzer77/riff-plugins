@@ -53,6 +53,10 @@ Options:
   --full             Disable incremental skipping and run all probes & services
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
   --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
+  --browser-mode <m> Browser engine mode: `auto`, `headed`, or `headless`
+  --headed           Require real headed Chrome (attached CDP or local GUI window)
+  --headless         Force spawned desktop-parity headless Chrome
+  --cdp-url <url>    Attach browser probes to an existing loopback Chrome CDP URL
   --verbose          Include full probe details & changed paths in `status` output
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
@@ -758,6 +762,8 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
         model_override: flags.model.clone(),
         force_full: flags.full,
         target_url: flags.target_url.clone(),
+        browser_mode_override: flags.browser_mode_override(),
+        cdp_url_override: flags.cdp_url.clone(),
     };
     match run_verification(cwd, &opts) {
         Ok(receipt) => {
@@ -1183,6 +1189,15 @@ pub fn mcp_verify_run_with_options(
     probe: Option<&str>,
     force_full: bool,
 ) -> Result<Value, String> {
+    mcp_verify_run_full_options(cwd, probe, force_full, None)
+}
+
+pub fn mcp_verify_run_full_options(
+    cwd: &Path,
+    probe: Option<&str>,
+    force_full: bool,
+    browser_mode: Option<riff_core::settings::BrowserMode>,
+) -> Result<Value, String> {
     let _ = load_optional_config();
     let receipt = run_verification(
         cwd,
@@ -1193,6 +1208,8 @@ pub fn mcp_verify_run_with_options(
             model_override: None,
             force_full,
             target_url: None,
+            browser_mode_override: browser_mode,
+            cdp_url_override: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -1246,6 +1263,8 @@ fn parse_days(raw: &str) -> Result<u32, String> {
 struct CommonFlags {
     probe: Option<String>,
     target_url: Option<String>,
+    cdp_url: Option<String>,
+    browser_mode: Option<riff_core::settings::BrowserMode>,
     stage: Option<String>,
     cwd: Option<PathBuf>,
     session: Option<String>,
@@ -1255,6 +1274,8 @@ struct CommonFlags {
     days: Option<u32>,
     json: bool,
     full: bool,
+    headed: bool,
+    headless: bool,
     verbose: bool,
     trust: bool,
     lock: bool,
@@ -1265,6 +1286,17 @@ struct CommonFlags {
 }
 
 impl CommonFlags {
+    fn browser_mode_override(&self) -> Option<riff_core::settings::BrowserMode> {
+        if let Some(m) = self.browser_mode {
+            Some(m)
+        } else if self.headed {
+            Some(riff_core::settings::BrowserMode::Headed)
+        } else if self.headless {
+            Some(riff_core::settings::BrowserMode::Headless)
+        } else {
+            None
+        }
+    }
     fn cwd_or_current(&self) -> PathBuf {
         self.cwd
             .clone()
@@ -1279,6 +1311,8 @@ impl CommonFlags {
             match a {
                 "--json" => self.json = true,
                 "--full" => self.full = true,
+                "--headed" => self.headed = true,
+                "--headless" => self.headless = true,
                 "--verbose" => self.verbose = true,
                 "--trust" => self.trust = true,
                 "--lock" => self.lock = true,
@@ -1301,6 +1335,23 @@ impl CommonFlags {
                             .ok_or_else(|| "`--target-url` requires a URL".to_string())?
                             .clone(),
                     );
+                }
+                "--cdp-url" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "`--cdp-url` requires a loopback HTTP URL".to_string())?;
+                    if raw.trim().is_empty() {
+                        return Err("`--cdp-url` cannot be empty".to_string());
+                    }
+                    self.cdp_url = Some(raw.clone());
+                }
+                "--browser-mode" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or_else(|| {
+                        "`--browser-mode` requires `auto`, `headed`, or `headless`".to_string()
+                    })?;
+                    self.browser_mode = Some(riff_core::settings::BrowserMode::parse_str(raw)?);
                 }
                 "--stage" => {
                     i += 1;
@@ -1364,6 +1415,17 @@ impl CommonFlags {
                 other if other.starts_with("--target-url=") => {
                     self.target_url = Some(other["--target-url=".len()..].to_string());
                 }
+                other if other.starts_with("--cdp-url=") => {
+                    let raw = &other["--cdp-url=".len()..];
+                    if raw.trim().is_empty() {
+                        return Err("`--cdp-url` cannot be empty".to_string());
+                    }
+                    self.cdp_url = Some(raw.to_string());
+                }
+                other if other.starts_with("--browser-mode=") => {
+                    let raw = &other["--browser-mode=".len()..];
+                    self.browser_mode = Some(riff_core::settings::BrowserMode::parse_str(raw)?);
+                }
                 other if other.starts_with("--stage=") => {
                     self.stage = Some(other["--stage=".len()..].to_string());
                 }
@@ -1388,6 +1450,14 @@ impl CommonFlags {
                 other => return Err(format!("unknown option `{other}`")),
             }
             i += 1;
+        }
+        if self.headed && self.headless {
+            return Err("cannot combine `--headed` and `--headless`".to_string());
+        }
+        if self.browser_mode.is_some() && (self.headed || self.headless) {
+            return Err(
+                "cannot combine `--browser-mode` with `--headed` or `--headless`".to_string(),
+            );
         }
         Ok(())
     }
@@ -1665,5 +1735,36 @@ probes = ["unit-tests"]
         assert_eq!(ev_probe.kind, EventKind::ContractCheck);
         assert!(ev_probe.tags.iter().any(|t| t == "criteria_unmet"));
         assert!(!ev_probe.tags.iter().any(|t| t == "contract_violation"));
+    }
+
+    #[test]
+    fn verify_cli_parses_browser_mode_flags_and_rejects_conflicting_combinations() {
+        use riff_core::settings::BrowserMode;
+
+        for (args, expected) in [
+            (vec!["--browser-mode", "auto"], Some(BrowserMode::Auto)),
+            (vec!["--browser-mode=headed"], Some(BrowserMode::Headed)),
+            (vec!["--browser-mode=headless"], Some(BrowserMode::Headless)),
+            (vec!["--headed"], Some(BrowserMode::Headed)),
+            (vec!["--headless"], Some(BrowserMode::Headless)),
+            (vec![], None),
+        ] {
+            let mut f = CommonFlags::default();
+            let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+            f.parse(&owned).unwrap();
+            assert_eq!(f.browser_mode_override(), expected);
+        }
+
+        for bad in [
+            vec!["--headed", "--headless"],
+            vec!["--browser-mode", "auto", "--headed"],
+            vec!["--browser-mode=headless", "--headless"],
+            vec!["--browser-mode", "invalid"],
+            vec!["--cdp-url", ""],
+        ] {
+            let mut f = CommonFlags::default();
+            let owned: Vec<String> = bad.into_iter().map(str::to_string).collect();
+            assert!(f.parse(&owned).is_err(), "expected error for {owned:?}");
+        }
     }
 }

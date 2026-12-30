@@ -19,7 +19,7 @@ use crate::browser::cdp::{CdpConn, decode_base64};
 use crate::browser::observer::{
     PageObserver, inspect_page_health_with_assertions, verify_canvas_non_blank,
 };
-use crate::browser::pool::{BrowserTab, validate_browser_url};
+use crate::browser::pool::{BrowserTab, validate_browser_url_not_cdp};
 use crate::browser::report::write_private_file_atomic;
 use crate::evidence::EVIDENCE_DIR_REL;
 use crate::process::sanitize_filename_token;
@@ -415,7 +415,13 @@ pub async fn pump_paused_requests(tab: &mut BrowserTab, budget: Duration) -> Res
         {
             Ok(None)
         } else {
-            validate_browser_url(&req.url, &tab.settings, tab.is_mutating_flow && is_doc).map(Some)
+            validate_browser_url_not_cdp(
+                &req.url,
+                &tab.settings,
+                tab.is_mutating_flow && is_doc,
+                Some(tab.debug_port),
+            )
+            .map(Some)
         };
 
         match allowed {
@@ -536,7 +542,12 @@ pub async fn navigate_and_settle_tab(
     timeout: Duration,
 ) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    validate_browser_url(url, &tab.settings, tab.is_mutating_flow)?;
+    validate_browser_url_not_cdp(
+        url,
+        &tab.settings,
+        tab.is_mutating_flow,
+        Some(tab.debug_port),
+    )?;
 
     tab.observer.reset_load_flag();
     let rem = remaining_budget(deadline, "Page.navigate")?;
@@ -595,8 +606,13 @@ pub async fn navigate_and_settle_tab(
         .evaluate_js_string_with_timeout("window.location.href || ''", rem_loc, &mut tab.observer)
         .await?;
     if !final_url.is_empty() && final_url != "about:blank" {
-        validate_browser_url(&final_url, &tab.settings, tab.is_mutating_flow)
-            .map_err(|e| format!("post-redirect URL rejected (`{url}` -> `{final_url}`): {e}"))?;
+        validate_browser_url_not_cdp(
+            &final_url,
+            &tab.settings,
+            tab.is_mutating_flow,
+            Some(tab.debug_port),
+        )
+        .map_err(|e| format!("post-redirect URL rejected (`{url}` -> `{final_url}`): {e}"))?;
     }
     Ok(final_url)
 }
@@ -657,7 +673,12 @@ pub async fn reload_and_settle_tab(
         .evaluate_js_string_with_timeout("window.location.href || ''", rem_loc, &mut tab.observer)
         .await?;
     if !final_url.is_empty() && final_url != "about:blank" {
-        validate_browser_url(&final_url, &tab.settings, tab.is_mutating_flow)?;
+        validate_browser_url_not_cdp(
+            &final_url,
+            &tab.settings,
+            tab.is_mutating_flow,
+            Some(tab.debug_port),
+        )?;
     }
     Ok(final_url)
 }

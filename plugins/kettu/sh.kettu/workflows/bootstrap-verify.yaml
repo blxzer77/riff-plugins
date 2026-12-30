@@ -59,7 +59,7 @@ steps:
       Write or update `.riff/verify.toml` and `.gitignore` ONLY (`allowed_paths` restricts edits strictly to `.riff/**` and `.gitignore`: express the entire harness in `.riff/verify.toml`; do NOT create `.agents/skills/verify-*/SKILL.md`, `AGENTS.md`, or any file outside `.riff/**` and `.gitignore`, and never edit product code):
       - Add `.riff/evidence/`, `.riff/tmp/`, and any untracked local build/cache output directories to `.gitignore` first, and pass `--locked` / `--frozen-lockfile` to build commands so running verification never modifies tracked lockfiles or generated sources outside `.riff/**`.
       - Declare ephemeral loopback ports (`auto_port_var`), `${RIFF_VERIFY_SCRATCH}` throwaway state, readiness checks, and `skip_if_env_set = "RIFF_TARGET_URL"` on local services.
-      - For browser UIs, configure separate `[[browser_profiles]]` per role, fast diff-scoped regression checks + `--full` multi-tab `browser_sweep` / `browser_flow` probes (zero console/page/network errors, reload persistence after mutations, non-blank Canvas/WebGL checks where used), and `[route_coverage]` bound to real route definitions.
+      - For browser UIs, first inspect the live rendered app in an interactive real browser snapshot to map actual rendered controls, hover/popover triggers, auth redirects, and Canvas/WebGL views; then configure separate `[[browser_profiles]]` per role, fast diff-scoped regression checks + `--full` multi-tab `browser_sweep` / `browser_flow` probes (zero console/page/network errors, reload persistence after mutations, non-blank Canvas/WebGL checks where used), and `[route_coverage]` bound to real route definitions.
       - Run `riff verify trust` and execute `riff verify run --full` live after your final edit; if a probe exposes a genuine product bug, keep the assertion intact and record the bug rather than weakening the probe; confirm zero leftover processes and zero modified files outside `.riff/**` and `.gitignore`.
     next: audit-harness
     options:
@@ -79,7 +79,7 @@ steps:
     prompt: |
       Audit `.riff/verify.toml` and `.riff/evidence/` receipts strictly read-only:
       - Confirm checked-in data and product code were untouched, zero `.agents/` or `AGENTS.md` meta-files were created, and no orphan server/browser processes remain.
-      - Confirm browser probes drive real headless Chrome rather than `curl` 200 proxies, isolate roles in separate browser contexts, enforce console/network/blank-screen/canvas health without blanket error suppression, verify reload persistence on mutations, and enforce `[route_coverage]`.
+      - Confirm browser probes drive real Chrome (`auto` headed-first or desktop-parity headless) rather than `curl` 200 proxies, isolate roles in separate browser contexts, enforce console/network/blank-screen/canvas health without blanket error suppression, verify reload persistence on mutations, and enforce `[route_coverage]`.
       Send back `Gaps found` with exact line-level fixes if any check is vacuous or leaky; choose `Approved` and emit the verification readiness summary artifact when solid.
     branches:
       - label: Approved

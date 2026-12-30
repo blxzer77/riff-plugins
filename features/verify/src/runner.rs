@@ -61,6 +61,8 @@ pub struct RunOptions {
     pub model_override: Option<String>,
     pub force_full: bool,
     pub target_url: Option<String>,
+    pub browser_mode_override: Option<riff_core::settings::BrowserMode>,
+    pub cdp_url_override: Option<String>,
 }
 
 struct ScratchCleanup(std::path::PathBuf);
@@ -225,6 +227,8 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         service_logs_tail,
         startup_failure,
         browser_reports,
+        browser_backend,
+        browser_version,
     } = execute_plan(
         &manifest,
         &plan,
@@ -237,6 +241,8 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         &contacted_non_loopback_flag,
         default_timeout,
         max_parallel,
+        opts.browser_mode_override,
+        opts.cdp_url_override.as_deref(),
     );
 
     if let Some((svc_name, err_msg)) = startup_failure {
@@ -396,6 +402,8 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // Persist structured browser audit report when any browser probe or route coverage check ran.
     let audit_report = BrowserAuditReport {
         run_id: run_id.clone(),
+        browser_backend: browser_backend.clone(),
+        browser_version,
         probes: browser_reports,
         route_coverage: route_coverage_report,
     };
@@ -537,6 +545,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
 
     // Record local privacy-safe telemetry.
     let mut tags = vec![format!("risk:{}", risk_tier.as_str())];
+    if let Some(ref backend) = browser_backend {
+        tags.push(format!("browser:{backend}"));
+    }
     if !is_full_suite {
         tags.push("partial_probe_run".into());
     }
@@ -606,6 +617,8 @@ struct ProbeRunOutput {
     service_logs_tail: BTreeMap<String, String>,
     startup_failure: Option<(String, String)>,
     browser_reports: Vec<BrowserProbeReport>,
+    browser_backend: Option<String>,
+    browser_version: Option<String>,
 }
 
 fn collect_probe_outputs(
@@ -635,6 +648,8 @@ fn execute_plan(
     contacted_non_loopback: &AtomicBool,
     default_timeout: Duration,
     max_parallel: usize,
+    browser_mode_override: Option<riff_core::settings::BrowserMode>,
+    cdp_url_override: Option<&str>,
 ) -> ProbeRunOutput {
     let browser_profiles: BTreeMap<String, BrowserProfileSpec> = manifest
         .browser_profiles
@@ -726,6 +741,8 @@ fn execute_plan(
                         service_logs_tail: tails,
                         startup_failure: Some((svc_spec.name.clone(), e.to_string())),
                         browser_reports: Vec::new(),
+                        browser_backend: None,
+                        browser_version: None,
                     };
                 }
             };
@@ -752,6 +769,8 @@ fn execute_plan(
                     service_logs_tail: tails,
                     startup_failure: Some((svc_spec.name.clone(), err)),
                     browser_reports: Vec::new(),
+                    browser_backend: None,
+                    browser_version: None,
                 };
             }
             services.insert(svc_spec.name.clone(), svc);
@@ -759,7 +778,19 @@ fn execute_plan(
     }
 
     let mut cookie_jars = BTreeMap::new();
-    let mut browser_pool = BrowserPool::new(scratch_dir.to_path_buf(), active_browser_settings());
+    let mut browser_settings = active_browser_settings();
+    if let Some(mode) = browser_mode_override {
+        browser_settings.mode = Some(mode);
+    }
+    let explicit_cdp = match cdp_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            browser_settings.headed_cdp_url = Some(url.to_string());
+            true
+        }
+        None => false,
+    };
+    let mut browser_pool = BrowserPool::new(scratch_dir.to_path_buf(), browser_settings)
+        .with_explicit_cdp_required(explicit_cdp);
     let mut browser_reports = Vec::new();
     {
         let mut ctx = ProbeContext {
@@ -784,6 +815,11 @@ fn execute_plan(
             );
         }
     }
+    if browser_pool.contacted_non_loopback() {
+        contacted_non_loopback.store(true, Ordering::SeqCst);
+    }
+    let browser_backend = browser_pool.backend_kind().map(|k| k.as_str().to_string());
+    let browser_version = browser_pool.browser_version().map(str::to_string);
     drop(browser_pool);
 
     let tails = collect_service_tails(&mut services);
@@ -794,6 +830,8 @@ fn execute_plan(
         service_logs_tail: tails,
         startup_failure: None,
         browser_reports,
+        browser_backend,
+        browser_version,
     }
 }
 

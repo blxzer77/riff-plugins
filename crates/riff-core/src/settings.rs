@@ -684,10 +684,59 @@ impl ReviewSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserMode {
+    /// Automatically prefer a warm attached headed CDP browser (`headedCdpUrl` or
+    /// local `br-headed0` stack), then a local GUI headed Chrome (`DISPLAY` /
+    /// `WAYLAND_DISPLAY` on Linux, native macOS/Windows), falling back to
+    /// desktop-parity headless Chrome (`--headless=new`) when no GUI/CDP target is available.
+    #[default]
+    Auto,
+    /// Require a real headed Chrome (attached headed CDP or local desktop GUI Chrome);
+    /// report `BLOCKED` if neither is available instead of silently downgrading to headless.
+    Headed,
+    /// Force spawned desktop-parity headless Chrome (`--headless=new`).
+    Headless,
+}
+
+impl BrowserMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Headed => "headed",
+            Self::Headless => "headless",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "headed" => Ok(Self::Headed),
+            "headless" => Ok(Self::Headless),
+            other => Err(format!(
+                "invalid browser mode `{other}` (expected `auto`, `headed`, or `headless`)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(default)]
 pub struct BrowserSettings {
+    /// Preferred browser execution mode (`auto` default, `headed`, or `headless`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<BrowserMode>,
+    /// Optional loopback HTTP CDP endpoint of a persistent headed Chrome instance
+    /// (for example `"http://127.0.0.1:9222"`). Strictly restricted to loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headed_cdp_url: Option<String>,
+    /// Optional local host interface IP literal (for example `"172.24.40.1"` for a
+    /// Docker bridge container or `"127.0.0.1"` for same-namespace Chrome) where
+    /// `riff` binds its ephemeral per-run SOCKS5 loopback/egress bridge when attaching via CDP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headed_proxy_bind_ip: Option<String>,
     /// Additional non-loopback hostnames (or `host:port`) explicitly trusted on
     /// this machine for `browser_dom`/`browser_sweep`/`browser_flow` targets.
     /// Never read from workspace files.
@@ -709,6 +758,38 @@ pub struct BrowserSettings {
 }
 
 impl BrowserSettings {
+    pub fn mode(&self) -> BrowserMode {
+        self.mode.unwrap_or_default()
+    }
+
+    pub fn headed_cdp_url(&self) -> Option<&str> {
+        self.headed_cdp_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn headed_proxy_bind_ip(&self) -> Result<Option<IpAddr>, String> {
+        let Some(raw) = self
+            .headed_proxy_bind_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ip: IpAddr = raw.parse().map_err(|_| {
+            format!(
+                "invalid `verify.browser.headedProxyBindIp` `{raw}` (must be a local IPv4/IPv6 literal, not a hostname)"
+            )
+        })?;
+        if ip.is_unspecified() || ip.is_multicast() {
+            return Err(format!(
+                "`verify.browser.headedProxyBindIp` `{raw}` must be a specific unicast interface IP, not unspecified (`0.0.0.0`/`::`) or multicast"
+            ));
+        }
+        Ok(Some(ip))
+    }
     pub fn allowed_hosts(&self) -> Vec<String> {
         self.allowed_hosts
             .as_ref()

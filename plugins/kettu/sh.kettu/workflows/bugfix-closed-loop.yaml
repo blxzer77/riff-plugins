@@ -40,7 +40,7 @@ steps:
     mode: auto
     prompt: |
       Reproduce the reported symptom without modifying any repository source files (`allowed_paths` restricts repo edits to `.riff/**` only):
-      - Run the reporter's exact input, route, CLI invocation, or failing test against isolated throwaway data in `/tmp` or `.riff/tmp` (for web UI bugs, reproduce in a real headless browser checking console/page/network errors and reload persistence, not `curl` 200 alone).
+      - Run the reporter's exact input, route, CLI invocation, or failing test against isolated throwaway data in `/tmp` or `.riff/tmp` (for web UI bugs, reproduce in a real headed/desktop-parity browser by inspecting the live rendered page snapshot, hover/focus interactions, console/page/network errors, and reload persistence—never `curl` 200 alone).
       - Trace the execution path to prove the exact root-cause `file:line` and explain why the failure occurs.
       - Stop any temporary servers or browser processes and remove scratch copies before finishing this step.
       If the symptom cannot be reproduced locally after testing realistic inputs and environment settings, choose `Cannot reproduce` with exact commands and what external state would be needed—never invent a speculative fix.
@@ -80,7 +80,7 @@ steps:
     prompt: |
       Independently confirm the fix at the real entry point without editing product code or creating `.agents/` files:
       - Run the exact reproduction check from step 1 (and confirm the new regression test actually fails against the pre-fix behavior if questionable) plus preserved neighbor/edge cases.
-      - For web UI fixes, rebuild/restart the real bundle on throwaway data and verify in a real headless browser (including reload persistence and zero console/network errors).
+      - For web UI fixes, rebuild/restart the real bundle on throwaway data and verify in a real headed/desktop-parity browser—inspecting the live rendered page snapshot and dynamically testing neighbor UI controls, hover/dialog states, reload persistence, and zero console/network errors.
       - Run `verify_run` (`riff verify`) FIRST when `.riff/verify.toml` is present, then `contract_check` when a contract is active; stop all spawned processes and leave checked-in data untouched.
       Send back `Still failing or regressed` with concrete evidence if the original symptom or any neighbor path fails.
     branches:

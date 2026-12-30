@@ -311,7 +311,21 @@ fn dispatch_tool_call(name: &str, args: &Value) -> Value {
             let cwd = arg_cwd(args);
             let probe = args.get("probe").and_then(Value::as_str);
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
-            match riff_verify::cli::mcp_verify_run_with_options(&cwd, probe, full) {
+            let browser_mode = match args.get("browser_mode") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(raw) = v.as_str() else {
+                        return tool_error(
+                            "`browser_mode` must be `\"auto\"`, `\"headed\"`, or `\"headless\"`",
+                        );
+                    };
+                    match riff_core::settings::BrowserMode::parse_str(raw) {
+                        Ok(m) => Some(m),
+                        Err(e) => return tool_error(&e),
+                    }
+                }
+            };
+            match riff_verify::cli::mcp_verify_run_full_options(&cwd, probe, full, browser_mode) {
                 Ok(receipt_val) => {
                     let is_err = receipt_val
                         .get("verdict")
@@ -950,13 +964,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verify_run",
-            "description": "Run .riff/verify.toml probes and contract check; write receipt.",
+            "description": "Run .riff/verify.toml probes; write receipt.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "cwd": { "type": "string" },
                     "probe": { "type": "string", "description": "Single probe ID" },
-                    "full": { "type": "boolean", "default": false, "description": "Run all probes" }
+                    "full": { "type": "boolean", "default": false },
+                    "browser_mode": { "type": "string", "enum": ["auto", "headed", "headless"] }
                 }
             }
         },
@@ -1139,7 +1154,7 @@ mod tests {
                 &["query", "allowed_domains", "blocked_domains", "max_results"][..],
             ),
             ("web_fetch", &["url", "query", "range"][..]),
-            ("verify_run", &["cwd", "probe", "full"][..]),
+            ("verify_run", &["cwd", "probe", "full", "browser_mode"][..]),
             ("verify_status", &["cwd", "verbose"][..]),
             ("contract_check", &["cwd"][..]),
             ("doctor", &[][..]),

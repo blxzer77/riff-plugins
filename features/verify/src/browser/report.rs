@@ -81,6 +81,10 @@ pub struct RouteCoverageReport {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserAuditReport {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_version: Option<String>,
     pub probes: Vec<BrowserProbeReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_coverage: Option<RouteCoverageReport>,
@@ -95,6 +99,8 @@ impl BrowserAuditReport {
         let scrub = |s: &str| scrub_text(s, extra_secrets);
         let scrub_cap =
             |s: &str, max_chars: usize| cap_chars(scrub_text(s, extra_secrets), max_chars);
+        self.browser_backend = self.browser_backend.as_deref().map(scrub);
+        self.browser_version = self.browser_version.as_deref().map(scrub);
         for p in &mut self.probes {
             p.flow_error = p.flow_error.as_deref().map(scrub);
             p.cleanup_error = p.cleanup_error.as_deref().map(scrub);
@@ -135,6 +141,16 @@ impl BrowserAuditReport {
             "# Browser Verification Audit Report (`{}`)\n",
             self.run_id
         );
+        if let Some(ref backend) = self.browser_backend {
+            match self.browser_version.as_deref() {
+                Some(ver) if !ver.is_empty() => {
+                    let _ = writeln!(md, "- Browser engine: **`{backend}`** (`{ver}`)");
+                }
+                _ => {
+                    let _ = writeln!(md, "- Browser engine: **`{backend}`**");
+                }
+            }
+        }
         let _ = writeln!(
             md,
             "- Probes: **{passed_probes}/{total_probes} passed**\n\

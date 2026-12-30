@@ -3,7 +3,7 @@
 Read this when verifying a long-running service or HTTP server, a browser UI, a
 schema or data migration, a compiled or packaged artifact, or a fix on another git
 branch. Skip it for straightforward local CLI or single-function checks. Verified
-on 2026-12-28.
+on 2026-12-30.
 
 ## Long-running services and HTTP servers
 
@@ -70,11 +70,19 @@ on 2026-12-28.
 
 ## Web UIs and browser-rendered pages
 
+- **Explore the live rendered page before trusting static scripts alone.** Load
+  the served bundle in an interactive real browser (preferring headed desktop
+  Chrome so `@media (hover: hover)`, `(pointer: fine)`, window focus, and WebGL
+  match end-user browsers), read the live accessibility/DOM snapshot, and test
+  the controls, hover/popover menus, modals, empty/error states, and form
+  validations actually rendered on screen instead of only replaying static
+  selectors.
 - **Check real browser execution, reload persistence, and role isolation.** HTTP
   200 from `curl` hides client `TypeError`s, failed fetches, blank Canvas/WebGL
   renders, and optimistic DOM updates that vanish on reload; verify in a real
   browser with console/network checks, a full reload after mutations, and separate
-  browser contexts per role.
+  browser contexts per role, then lock recurring paths into `.riff/verify.toml`
+  when `riff` is present.
 - **Inspect failure screenshots and keep external targets distinct.** Read the
   captured screenshot and `browser-report.md` on failure instead of guessing from
   status codes. A `--target-url` check proves that deployed instance, not local

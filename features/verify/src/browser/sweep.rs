@@ -20,13 +20,13 @@ use crate::browser::actions::{
     capture_screenshot_artifact, execute_wait_for, navigate_and_settle_tab,
     wait_for_network_idle_strict,
 };
-use crate::browser::cdp::CdpConn;
 use crate::browser::observer::{
     ObserverConfig, inspect_page_health_with_assertions, verify_canvas_non_blank,
 };
 use crate::browser::pool::{
-    BrowserPool, PreparedProfile, ResolvedProfileSpec, ScreenshotPolicy, TabTracker, Viewport,
+    BrowserPool, PoolEndpoint, PreparedProfile, ResolvedProfileSpec, ScreenshotPolicy, Viewport,
     close_tab_async, open_tab_async, resolve_target_url, validate_browser_url,
+    validate_browser_url_not_cdp,
 };
 use crate::browser::report::{BrowserProbeReport, RouteAuditEntry};
 
@@ -68,8 +68,7 @@ pub enum SweepOutcome {
 
 #[derive(Clone)]
 struct SweepWorkerConfig {
-    control: Arc<Mutex<CdpConn>>,
-    debug_port: u16,
+    endpoint: PoolEndpoint,
     context_id: String,
     viewport: Viewport,
     settings: BrowserSettings,
@@ -88,7 +87,6 @@ struct SweepWorkerConfig {
     check_canvas: bool,
     screenshot_on: ScreenshotPolicy,
     per_route_timeout: Duration,
-    tracker: TabTracker,
 }
 
 pub fn run_browser_sweep(
@@ -126,8 +124,12 @@ pub fn run_browser_sweep(
 
     if !pool.ensure_started(Duration::from_secs(30))? {
         return Ok(SweepOutcome::Blocked {
-            reason: "Headless Chrome/Chromium not found (install google-chrome/chromium or set RIFF_CHROME_BIN)".into(),
+            reason: pool.block_reason().to_string(),
         });
+    }
+    let cdp_port = pool.debug_port().ok();
+    for (_, _, full_url) in &resolved_targets {
+        validate_browser_url_not_cdp(full_url, &settings, false, cdp_port)?;
     }
 
     let prepared: Option<PreparedProfile> = match req.profile {
@@ -140,8 +142,7 @@ pub fn run_browser_sweep(
         None => (pool.create_context()?, true, BTreeMap::new(), None),
     };
 
-    let control = pool.control_handle()?;
-    let debug_port = pool.debug_port()?;
+    let endpoint = pool.endpoint()?;
     let worker_count = req
         .concurrency
         .clamp(1, settings.max_parallel_tabs())
@@ -153,8 +154,7 @@ pub fn run_browser_sweep(
         .unwrap_or_else(|| "anonymous".into());
 
     let cfg = Arc::new(SweepWorkerConfig {
-        control,
-        debug_port,
+        endpoint,
         context_id: context_id.clone(),
         viewport: req.viewport.clone(),
         settings: settings.clone(),
@@ -178,7 +178,6 @@ pub fn run_browser_sweep(
         check_canvas: req.check_canvas_non_blank,
         screenshot_on: req.screenshot_on,
         per_route_timeout: req.per_route_timeout,
-        tracker: pool.tab_tracker(),
     });
 
     let queue = Arc::new(Mutex::new(resolved_targets));
@@ -380,8 +379,7 @@ async fn sweep_single_route_supervised(
         .min(Duration::from_secs(10));
 
     let mut tab = match open_tab_async(
-        Arc::clone(&cfg.control),
-        cfg.debug_port,
+        &cfg.endpoint,
         Some(&cfg.context_id),
         &cfg.viewport,
         &cfg.settings,
@@ -389,7 +387,6 @@ async fn sweep_single_route_supervised(
         cfg.profile_origin.as_deref(),
         &cfg.headers,
         cfg.observer_cfg.clone(),
-        &cfg.tracker,
         open_budget,
     )
     .await
@@ -549,7 +546,7 @@ async fn sweep_single_route_supervised(
     let http_errors = tab.observer.http_errors.clone();
     let failed_requests = tab.observer.failed_requests.clone();
 
-    let closed = close_tab_async(Arc::clone(&cfg.control), &target_id, &cfg.tracker).await;
+    let closed = close_tab_async(&cfg.endpoint, &target_id).await;
     if !closed {
         pool_poisoned.store(true, Ordering::SeqCst);
     }

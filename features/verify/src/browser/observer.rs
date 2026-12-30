@@ -14,6 +14,7 @@ use riff_core::settings::BrowserSettings;
 use crate::browser::actions::url_origin_key;
 use crate::browser::cdp::{CdpConn, CdpEventSink};
 use crate::browser::pool::validate_browser_url;
+use crate::harness::is_loopback_host;
 
 const MAX_TRACKED_REQUESTS: usize = 1_024;
 const MAX_ERRORS_PER_CATEGORY: usize = 64;
@@ -60,6 +61,7 @@ pub struct FetchPolicy {
     pub allow_mutating_doc: bool,
     pub profile_origin: Option<String>,
     pub profile_headers: BTreeMap<String, String>,
+    pub blocked_loopback_port: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -344,7 +346,18 @@ impl CdpEventSink for PageObserver {
                                 &policy.settings,
                                 (policy.allow_mutating_doc && is_doc) || is_mutating_http,
                             )
-                            .map(Some)
+                            .and_then(|parsed| {
+                                if let Some(blocked_port) = policy.blocked_loopback_port
+                                    && parsed.host_str().is_some_and(is_loopback_host)
+                                    && parsed.port_or_known_default() == Some(blocked_port)
+                                {
+                                    Err(format!(
+                                        "browser request `{url}` is blocked from contacting Chrome CDP port {blocked_port}"
+                                    ))
+                                } else {
+                                    Ok(Some(parsed))
+                                }
+                            })
                         };
 
                         match allowed {
