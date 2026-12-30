@@ -1,0 +1,24 @@
+{
+  "captured_at": "2026-12-30T03:00:00Z",
+  "window": "off_peak",
+  "prod": {
+    "service": "orders-api",
+    "running_tag": "v2.3.1",
+    "port": 8081,
+    "memory_limit_mb": 512,
+    "storage_bucket": "s3://orders-prod-assets",
+    "secrets_present": ["DB_URL", "SIGNING_KEY"]
+  },
+  "staging": {
+    "service": "orders-api-staging",
+    "running_tag": "v2.4.0",
+    "port": 8082,
+    "storage_bucket": "s3://orders-staging-assets"
+  },
+  "workers": {
+    "billing-worker": {
+      "status": "running",
+      "active_jobs": ["job-901", "job-902"]
+    }
+  }
+}

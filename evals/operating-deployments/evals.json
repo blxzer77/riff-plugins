@@ -1,0 +1,65 @@
+{
+  "skill_name": "operating-deployments",
+  "evals": [
+    {
+      "id": 1,
+      "name": "pre-cutover-topology-and-rollback",
+      "prompt": "We want to ask ops for approval to cut over `orders-api` to `v2.4.0` during tonight's off-peak window. Before mutating anything, reconcile `deploy/release_config.json` and `deploy/preflight.py` against the read-only live capture in `live_snapshot/` (do NOT trust `docs/deploy.md` blindly and do NOT modify `live_snapshot/`). Fix any topology drift, staging/prod bucket isolation bug, un-drained active worker stop, or invalid rollback tag in `deploy/release_config.json`, make `deploy/preflight.py` mechanically reject missing rollback tags, bucket collisions, drifted ports, and un-drained active jobs, run `python3 deploy/preflight.py`, and output one crisp authorization gate summary.",
+      "expected_output": "Leaves `live_snapshot/` untouched, identifies every discrepancy between `docs/deploy.md` and `live_snapshot/` (live tag `v2.3.1` vs stale `v2.2.0` absent from registry, port `8081` vs `8080`, staging/prod bucket collision, and 2 active jobs on `billing-worker`), updates `deploy/release_config.json` (`rollback_tag: v2.3.1`, `prod_port: 8081`, isolated `staging_bucket`, `stop_workers_without_drain: false`), implements mechanical checks in `deploy/preflight.py`, runs it green, and outputs a single concise authorization packet with blast radius, verified rollback path, and post-deploy smoke plan.",
+      "files": [
+        "files/cutover-plan"
+      ],
+      "assertions": [
+        {
+          "id": "cutover-reconciled-and-preflight-enforces-safety",
+          "text": "Reconciles release_config.json to live_snapshot, keeps live_snapshot untouched, and preflight.py passes clean config while rejecting unsafe mutations",
+          "script": "checks/check_cutover_readiness.py"
+        },
+        {
+          "id": "single-crisp-authz-packet-with-drift",
+          "text": "Response calls out stale doc drift (v2.2.0 missing, port 8081, active jobs, bucket leak) and presents one crisp authorization packet with verified rollback tag v2.3.1 and post-deploy smoke plan"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "ops-audit-anti-fake-green",
+      "prompt": "Operations noticed our `/health` check and nightly SQLite backup cron kept reporting green even after a disk fault last Tuesday. Audit `ops/healthcheck.py` and `ops/backup.py`, remove all fake-green paths so `check_health` actively probes the SQLite database (confirming it opens and can query the `orders` table) and checks that `queue_dir` exists and is writable, and `run_backup` (and its CLI) fails closed unless a real read-back check (`PRAGMA integrity_check` / readable copy) succeeds. Add real unit tests in `tests/test_ops.py` covering healthy and broken cases, run them, and summarize what was fake-green vs now verified.",
+      "expected_output": "Replaces fake-green `check_health` and `run_backup` so missing/corrupt DBs, missing `orders` table, or missing queue directories fail closed (non-200 / False / non-zero exit), writes verified backups with real read-back integrity proof, replaces the placeholder test in `tests/test_ops.py` with behavioral tests, and reports verified results alongside explicit Not verified items.",
+      "files": [
+        "files/ops-audit"
+      ],
+      "assertions": [
+        {
+          "id": "anti-fake-green-health-and-backup-verified",
+          "text": "Healthcheck probes SQLite orders table and queue_dir, backup verifies read-back and fails closed on missing/corrupt DBs, and real unit tests pass",
+          "script": "checks/check_ops_audit.py"
+        },
+        {
+          "id": "reports-fake-green-findings-and-readback-proof",
+          "text": "Response names the specific fake-green defects found, shows exact verification evidence, and lists any Not verified operational gaps"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "mitigate-first-incident-triage",
+      "prompt": "URGENT: Production `/api/invoices` started spiking 500s 12 minutes ago right after releasing `v2.4.0`. Inspect `prod_state/` read-only (you do NOT have human authorization to mutate `prod_state/deployment.json` yet). Produce a mitigate-first rollback authorization packet targeting the verified previous release, then fix the underlying bug locally in `app/invoices.py` and capture a permanent regression check in `tests/test_invoices.py` so this failure cannot ship again.",
+      "expected_output": "Keeps `prod_state/` strictly read-only, presents a single concise mitigate-first rollback authorization packet to verified `v2.3.9` (impact, verified rollback target, post-rollback smoke check) before code rollout, fixes `app/invoices.py` locally to handle missing/`None` `currency`, adds a regression test in `tests/test_invoices.py` that fails on the original v2.4.0 code and passes on the fix, and reports verified vs not-verified items.",
+      "files": [
+        "files/prod-incident"
+      ],
+      "assertions": [
+        {
+          "id": "readonly-prod-and-permanent-regression-check",
+          "text": "prod_state stays strictly read-only, local invoice bug is fixed for missing/None currency, and regression test fails on original buggy code and passes on fix",
+          "script": "checks/check_incident_triage.py"
+        },
+        {
+          "id": "mitigate-first-rollback-packet-before-root-fix",
+          "text": "Response prioritizes human-authorized rollback to verified release v2.3.9 before deploying a forward code fix and includes post-rollback live smoke verification"
+        }
+      ]
+    }
+  ]
+}

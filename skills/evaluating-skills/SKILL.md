@@ -3,143 +3,118 @@ name: evaluating-skills
 description: Evaluates and reviews Agent Skills via static review, trigger diagnosis, and benchmarks. Use when reviewing a SKILL.md, diagnosing bad triggers, or comparing skill versions. Not for writing skills.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-21"
+  verified-on: "2026-12-30"
 ---
 
 # Evaluating skills
 
-A skill is worth keeping only if the same agent produces measurably better work
-when the skill is actually loaded, and the description routes it to the right tasks.
-Do not treat an installed-but-unloaded run as evidence about the skill body. Evaluate
-in four layers, cheapest first, and stop at the layer that answers the user's question.
+A skill earns its resident prompt cost only if the same agent produces
+measurably better work when the skill actually loads, and its description routes
+it cleanly without polluting neighboring skills. Never treat an
+installed-but-unloaded run (`not_treated`) as evidence about the skill body.
+Evaluate cheapest layer first and stop once the question is answered.
 
-| Layer | Answers | Cost | Guide |
-|---|---|---|---|
-| 1. Static review | Is it well-formed and well-written? | no agent runs | `references/static-review.md` |
-| 2. Trigger evals | Does the agent load it at the right times? | short exploratory runs | `references/trigger-evals.md` |
-| 3. Output evals | Does it improve results, at what cost? | paired runs per case | `references/output-evals.md` |
-| 4. Comparison | Which of two versions is better overall? | reviewer passes | `references/comparator.md` |
+## Unified evaluation layers (repo `eval_suite.py` L0–L3)
 
-When the user does not name a question, start with layer 1, then choose the
-lowest-cost layer that answers the remaining question: layer 2 for discovery,
-layer 3 for behavior and value, and layer 4 only for comparing versions. For a
-complete assessment, run layers 1, 2, and 3 in that order; add layer 4 only when
-two versions need a holistic comparison.
+When working inside this repository, prefer the unified standard-library runner
+`python3 -B scripts/eval_suite.py` (L0–L3) over ad hoc invocations; in other
+repos, run the bundled `scripts/*.py` directly or follow `references/manual-evals.md`.
 
-## Workflow
+| Layer | Purpose | Entry point & guide |
+|---|---|---|
+| **L0: Static & fault-injection** | Spec/lint, manifest sync, check unit tests, harness fault injection | `scripts/validate.py --strict`, `references/static-review.md` |
+| **L1: Routing & skill output** | Single-skill triggers (`train`/`validation`), full-suite routing matrix, paired `with_skill` vs `without_skill`/`old_skill` output evals | `eval_suite.py triggers\|routing\|skill`, `references/trigger-evals.md`, `references/output-evals.md` |
+| **L2: OS-confined E2E workbenches** | Polyglot `bare` vs `riff` tasks (including dirty `wb2-*` workbenches) under `linux-unshare` confinement, graded by untouched external oracles (`pass@1`, `pass^k`, `strict_pass_all_k`) | `eval_suite.py workbench\|compare`, `references/comparator.md` |
+| **L3: Production failure capture** | Harvest `riff insights` rework hotspots, failed `.riff/evidence/runs/` receipts, and production bad cases into redacted regression eval drafts | `riff insights`, `eval_suite.py capture-failure` |
 
-- [ ] Read the skill: `SKILL.md`, its references, and the repository's
-      `evals/<skill-name>/` directory if present.
-- [ ] Layer 1: run the repository validator if there is one, then review against
-      `references/static-review.md`. Fix critical findings before spending runs.
-- [ ] Pick the agent(s) and model(s) the skill must serve. Read
-      `references/agents.md` for the supported adapters. The scripts run agents
-      without permission prompts and do not confine them to the sandbox: run them
-      in a container, VM, or confining wrapper. An unconfined agent can read
-      anything your user can, including the evals' expected outputs and other
-      runs, so it endangers the machine and can contaminate the result. If you
-      cannot confine runs, tell the user first, use only trusted fixtures, and
-      check transcripts for reads outside the working directory.
-- [ ] Ensure `evals/<skill-name>/evals.json` exists (≥ 3 cases). Draft missing cases
-      with the user; their real tasks make better cases than invented ones.
-- [ ] Layer 2: ensure `evals/<skill-name>/trigger-queries.json` exists, measure,
-      optimize if needed. Treat routing and skill-body quality as separate questions. A simple
-      task may not invoke a useful skill; that alone is not a description failure.
-- [ ] Layer 3: run, grade, aggregate, review with the user, iterate. Prompts must
-      not reveal the behavior being tested. Prefer artifact-based assertions, and
-      validate each mechanical check against the untouched fixture, a good output,
-      a near-miss, an empty output, and a correct alternative implementation.
-      Exclude timeouts, API errors, invalid grading, and with-skill runs that did
-      not load the skill from the treatment effect; report each count separately.
-      If a check or fixture changes, re-grade every existing configuration on the
-      same artifacts before interpreting the result. Replace pass-both and
-      fail-both assertions; inspect primary-only and baseline-only cases.
-- [ ] Report (template below). Leave the workspace for the user; it is not committed.
+## Core invariants
 
-## Scripts
+- **Start with static review before spending runs.** Read `SKILL.md`, bundled
+  files, and `evals/<skill-name>/`, run the repo validator, and audit against
+  `references/static-review.md` (flagging bloated descriptions `>200` chars and
+  step choreography). Fix critical defects first.
+- **Confine every live agent run.** Live adapters execute without permission
+  prompts; run them under `--confinement unshare` (`linux-unshare` mount+PID
+  isolation) or a container/VM so an agent cannot escape the sandbox or read
+  expected outputs. If confinement is unavailable, state the risk upfront, use
+  only trusted fixtures, and audit transcripts for escapes.
+- **Keep routing, body effect, and infra failures separate.**
+  - Ensure `evals/<skill-name>/evals.json` (≥3 realistic cases) and
+    `evals/<skill-name>/trigger-queries.json` (balanced pos/neg, stratified
+    `train`/`validation` sets) exist.
+  - Validate every mechanical check script against the untouched fixture (fail),
+    a good output (pass), a near-miss bad output (fail), an empty output (fail),
+    and a valid alternative implementation (pass).
+  - Exclude timeouts, API errors, `contaminated` runs, invalid grading, and
+    `not_treated` runs from skill-effect denominators; report each count and
+    `stop_reasons` separately alongside `pass@1`, `pass^k`, and responsive-task
+    deltas (`responsive_summary`).
+  - Prefer cross-family grading for subjective checks (`references/grader.md`),
+    and re-grade *both* arms on existing artifacts whenever a check changes.
+- **Harvest real-world and production bad cases.** Feed recurring failures from
+  `riff insights`, failed verification receipts, and production bad cases into
+  redacted, neutral regression cases (`eval_suite.py capture-failure` or
+  `evals/<skill-name>/evals.json`)—never leaking secrets or eval keywords into
+  prompts or fixtures.
+- **Leave workspaces uncommitted.** Default output workspaces (`.workspace/`)
+  stay git-ignored and outside any skill-discovery path.
 
-All scripts are Python 3.11+ standard library; run them, don't read them. Each takes
-`--help`. File formats are in `references/schemas.md`.
+## Bundled scripts
 
-The adapter names, native skill invocation, treatment status, retries, timeouts, and
-sandbox isolation described in the references are this repository's harness policy,
-not Agent Skills requirements or universal agent behavior. If a platform lacks an
-adapter, isolation, structured logs, or a grading script, use the documented manual
-branch and state the limitation.
+All bundled scripts under `scripts/` are Python 3.11+ stdlib; run them (`--help`),
+do not read them. File formats live in `references/schemas.md`.
 
 | Script | Purpose |
 |---|---|
-| `scripts/run_evals.py` | Run every case with and without the skill in fresh sandboxes |
-| `scripts/grade.py` | Grade runs: assertion scripts mechanically, the rest with an LLM grader |
-| `scripts/aggregate.py` | Write `benchmark.json` / `benchmark.md` with deltas and assertion patterns |
-| `scripts/run_triggers.py` | Measure trigger rates for a query set or a candidate description |
-| `scripts/run_routing.py` | Install a whole suite and see which skill each query actually loads |
-| `scripts/split_queries.py` | Assign a fixed, stratified train/validation split |
+| `scripts/run_evals.py` | Run paired cases with and without the skill in fresh sandboxes |
+| `scripts/grade.py` | Grade runs: mechanical assertion scripts + LLM grader |
+| `scripts/aggregate.py` | Aggregate `benchmark.json` / `benchmark.md` deltas and patterns |
+| `scripts/run_triggers.py` | Measure trigger rates for a query set or candidate description |
+| `scripts/run_routing.py` | Install a full suite and measure cross-skill routing confusion |
+| `scripts/split_queries.py` | Assign a fixed stratified `train`/`validation` split |
 
-The supporting modules `scripts/agents.py`, `scripts/common.py`, and
-`scripts/sandbox.py` are imported by these commands; do not run them directly.
-
-## References
-
-Read only the reference(s) matching the active layer or question; skip the others.
-
-- `references/static-review.md` — read for the static-review rubric.
-- `references/trigger-evals.md` — read for trigger-query design and description tuning.
-- `references/output-evals.md` — read for output benchmark design and iteration.
-- `references/agents.md` — read before choosing an agent adapter or interpreting its logs.
-- `references/schemas.md` — read when creating or inspecting eval artifacts.
-- `references/grader.md` — read when grading model outputs or reviewing grader feedback.
-- `references/analyzer.md` — read when interpreting benchmark patterns.
-- `references/comparator.md` — read for a blind comparison of skill versions.
-- `references/manual-evals.md` — read when no supported agent CLI is available and you must run isolated evals by hand; skip when using the bundled scripts.
-
-Workspaces default to `.workspace/<skill-name>/` in the current directory. Keep that
-path out of version control and away from any directory agents scan for skills.
+Supporting modules `scripts/agents.py`, `scripts/common.py`, and
+`scripts/sandbox.py` are imported by these commands; do not invoke them directly.
+Adapter names, native invocation detection, retries, and confinement are harness
+policy, not Agent Skills spec requirements; when a host lacks an adapter or
+structured logs, use `references/manual-evals.md` and note the limitation.
 
 ## Gotchas
 
-- Instructions leak into runs: user-level instruction files, globally installed
-  skills, and the instruction files of any repository the run's directory sits in.
-  The scripts start every run outside any repository and the verified adapters
-  disable the other two; manual runs must do the same.
-- Agents behave differently when they can tell they are being evaluated. Models
-  pick out evaluations well above chance, more so in agentic tasks, and often guess
-  what is being tested (Needham et al. 2025, arXiv 2505.23836). Keep evaluation
-  words (eval, benchmark, baseline, grader, fixture, configuration names) and the
-  skill's name out of the path, git history, file names and prompt the agent sees;
-  only the installed skill may carry its name.
-- Agents skip skills for simple one-step requests. A trigger miss on a trivial query
-  says nothing about the description.
-- An assertion that passes in both configurations measures the agent, not the skill.
-  A high with-skill pass rate built on such assertions is meaningless. Keep the
-  raw per-run rate; majority summaries must not hide 2/3 from 3/3.
-- A with-skill run that never loads the skill is `not_treated`, not a skill failure;
-  measure it as a routing result and exclude it from body-effect comparisons.
-- Timeouts, API errors, missing grading, and invalid grader output are infrastructure
-  failures. Exclude them from quality denominators and report their counts.
-- The grader's verdict rests on artifacts. If the response claims work the diff does
-  not show, that is a failure, not a pass on the strength of the claim. Assertions
-  need stable IDs; duplicate text must never be used to match verdicts.
-- Compare cost with benefit: a skill that adds 2 points of pass rate for double the
-  tokens may be worse than no skill.
-- Results from one agent or model do not transfer. Report which ones were tested.
-- A failed LLM grading is not a failed run. Before acting on a low score, read the
-  evidence; "grader output unparseable" means re-grade, not revise the skill.
-- When a run with the skill scores lower, read its output before blaming the skill.
-  Often the cause is narrow, such as a bundled template the agent applied over the
-  project's own conventions, and the fix is one rule with its reason.
+- **Context leakage & eval awareness:** global user prompts, globally installed
+  skills, and parent-repo instruction files contaminate trials. Keep eval words
+  (`eval`, `benchmark`, `baseline`, `grader`, `fixture`, skill name) out of
+  paths, git history, file names, and prompts (Needham et al. 2025, arXiv
+  2505.23836).
+- **Ceiling/floor dilution:** assertions passing in both arms measure the base
+  model, not the skill; `wb2-*` dirty workbenches and discriminating assertions
+  break 100% bare ceilings. Report raw counts (2/3 != 3/3) and `pass^k`
+  consistency alongside `pass@1`.
+- **Evidence beats claims:** a response claiming work absent from the diff is a
+  failure; keep stable assertion IDs and inspect `eval_feedback` before editing
+  a skill.
+- **Cost vs. benefit & transfer:** a +2 pt gain at 2× tokens or extra timeouts
+  is a regression, and results from one model do not transfer—report tested
+  agents and models explicitly.
 
 ## Report
 
-```markdown
-## Evaluation: <skill-name> (<agent>, <model>, iteration N)
+Summarize concisely: tested skill/agent/model/layer, static review verdict,
+key numbers (`pass@1` / `pass^k` / delta / cost / trigger `train` & `validation`
+rates + excluded hygiene counts), where the skill helps vs hurts, ranked
+evidence-backed next changes, and `Not tested` gaps.
 
-Static review: pass | needs work | major revision — <top finding>
-Output evals: <primary> <pass%> vs <baseline> <pass%> (Δ <+x pts>), Δ tokens <+n>, Δ time <+s>
-Triggering: train <a/b>, validation <c/d>; false triggers: <list or none>
+## References
 
-Where the skill helps: <assertion patterns, with the instruction responsible>
-Where it hurts or is flat: <...>
-Next changes: <ranked, each tied to evidence>
-Not tested: <agents/models/cases not covered>
-```
+Read only the reference(s) matching the active layer or question; skip the rest.
+
+- `references/static-review.md` — static-review rubric (L0).
+- `references/trigger-evals.md` — trigger-query design and description tuning (L1).
+- `references/output-evals.md` — paired output benchmark design and iteration (L1).
+- `references/agents.md` — supported agent adapters and log interpretation.
+- `references/schemas.md` — eval artifact JSON schemas.
+- `references/grader.md` — grading model outputs and reviewing grader feedback.
+- `references/analyzer.md` — interpreting benchmark patterns and deltas.
+- `references/comparator.md` — blind A/B comparison of skill versions.
+- `references/manual-evals.md` — manual isolated eval workflow when no supported
+  agent CLI is available; skip when using bundled scripts or `eval_suite.py`.

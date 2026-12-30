@@ -1,12 +1,10 @@
 ## Technology choices
 
-Before adding a dependency, picking a runtime version or base image, or naming an
-LLM model, read the manifests and deployment files and use what the project
-already has when it covers the need. For anything new, check today's facts rather than memory: last release date,
-end-of-life status, the provider's current model list, and known advisories;
-then install it fresh and run the tests. When editing code that already pins an
-LLM model, runtime, or base image, verify it is not deprecated, retired, or EOL
-and warn the user with the date even if they asked to leave it alone. Do not add
-a new service (broker, cache, datastore) when the existing stack can do the job.
-Sticky choices (datastore, framework, hosted service) get 2–4 candidates, an
-exit path, and an ADR.
+Before adding a dependency, picking a runtime/base image/LLM model, or building
+a custom subsystem, harness, or eval framework from scratch, check the existing
+stack and maintained OSS/internal prior art first. Verify age-sensitive facts
+live (`riff web` or primary docs): last release date, EOL status, active model
+list, and advisories; install fresh and run tests. Audit existing pins in
+touched files and warn with dates if any are deprecated or past EOL. For sticky
+choices, compare 2–4 candidates with exit paths and emit an Escalation Packet
+or time-boxed reversible spike behind a thin interface instead of stalling.

@@ -1,0 +1,9 @@
+{
+  "service": "invoices-api",
+  "environment": "production",
+  "current_release": "v2.4.0",
+  "previous_release": "v2.3.9",
+  "available_releases": ["v2.3.9", "v2.4.0"],
+  "status": "degraded_500_spike",
+  "human_authorized": false
+}

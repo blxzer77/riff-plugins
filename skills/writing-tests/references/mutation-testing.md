@@ -27,6 +27,16 @@ mutant **survived**: there is behavior no test checks. It is the honest answer t
 3. Report the score with scope, e.g. "pricing.py: 41/45 killed; 4 survivors were
    equivalent".
 
+## Wiring into `.riff/` verification gates
+
+- Add a diff-scoped `kind = "mutation"` probe in `.riff/verify.toml` when a
+  critical module needs automated mutation checks on touched code (for example
+  `cargo-mutants --in-diff`, `mutmut`, or `stryker --incremental`).
+- Pair with `.riff/contract.toml` anti-weakening rules (`forbid_hollow_tests`,
+  `forbid_assertion_reduction`, `forbid_test_skips`) and run `riff contract check`
+  so zero-assertion or presence-only tests cannot inflate coverage while killing
+  zero mutants.
+
 ## Rules
 
 - Do not chase 100%; equivalent mutants make it unreachable and the last points cost

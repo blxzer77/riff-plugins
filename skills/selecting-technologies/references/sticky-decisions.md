@@ -29,11 +29,15 @@ that fails a must-have; do not rescue it with weights.
 Write one sentence of evidence per judgment, or "unknown". Keep fit (how well it
 solves today's problem) apart from confidence (how strong the evidence is).
 
-## When evidence is missing
+## When evidence is missing or unattended
 
-If the decision depends on an unmeasured workload or an unknown exit path,
-recommend a time-boxed spike behind a small interface and the result that would
-change the decision. Do not migrate on a promise.
+- If the decision depends on an unmeasured workload or unknown exit path, build
+  a time-boxed reversible spike behind a thin interface and state the result
+  that would flip the decision. Do not migrate the codebase on a promise.
+- In unattended runs, when a sticky choice requires human sign-off before
+  committing, emit a 5-line Escalation Packet (`Decision`, `Options/Trade-offs`,
+  `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) rather than
+  stalling or guessing an irreversible lock-in.
 
 ## Record it
 

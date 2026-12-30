@@ -12,12 +12,21 @@ and needs Java 11+. Use the bundled helper script from `<skill-dir>` or invoke
 TLC directly in CI:
 
 ```sh
-python3 <skill-dir>/scripts/tlc.py check                    # check Java 11+ and tla2tools.jar
-python3 <skill-dir>/scripts/tlc.py install                  # download & SHA-256 verify v1.7.4
+python3 <skill-dir>/scripts/tlc.py check                    # non-interactive check for Java 11+ and tla2tools.jar
+python3 <skill-dir>/scripts/tlc.py install                  # only when downloads are allowed; otherwise fall back to state enumeration
 python3 <skill-dir>/scripts/tlc.py run path/to/Spec.tla     # temp -metadir (no stray states/)
 TLA2TOOLS="$(python3 <skill-dir>/scripts/tlc.py path)" ...  # feed existing repo check scripts
 
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -cleanup -config Spec.cfg Spec
+```
+
+To wire a TLA+ spec into `.riff/verify.toml` so `riff verify run` enforces it automatically:
+
+```toml
+[[probes]]
+id = "tla-check"
+kind = "tla"
+spec = "specs/Withdraw.tla"
 ```
 
 - TLC stops at the first broken invariant; remove it from the config and rerun to

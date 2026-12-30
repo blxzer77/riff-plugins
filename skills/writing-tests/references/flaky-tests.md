@@ -38,7 +38,7 @@ new dependency solely for a one-off reproduction (CLI flags verified
 | Cause | Symptom | Fix |
 |---|---|---|
 | Real time | expiry, timeouts, "today" logic fails near boundaries | inject a clock or use the runner's fake timers; advance time explicitly; test both sides of the boundary |
-| Sleeping for async work | passes on fast machines | wait on the actual signal: await the promise, poll a condition with a timeout, use a callback |
+| Sleeping for async work | passes on fast machines | **condition-based waiting**: await the actual signal/event, use a callback, or poll the target state with a bounded timeout instead of fixed sleeps |
 | Unseeded randomness | rare failures with odd values | seed it, or inject the random source; for property tests, keep the failing seed |
 | Shared state | fails depending on order | build fresh state per test (new DB schema/transaction, temp dirs); do not rely on cleanup |
 | Remote services | network errors, rate limits | fake at the boundary; verify the fake with a contract test |

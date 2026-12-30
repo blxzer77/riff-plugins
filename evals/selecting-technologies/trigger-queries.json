@@ -60,6 +60,18 @@
     "set": "train"
   },
   {
+    "query": "we want to build a custom LLM evaluation framework from scratch — should we write our own or adopt an existing OSS harness?",
+    "should_trigger": true,
+    "fixture": "files/password-hashing",
+    "set": "train"
+  },
+  {
+    "query": "before writing a custom task scheduler subsystem for this repo, check whether any maintained OSS or internal library already fits",
+    "should_trigger": true,
+    "fixture": "files/password-hashing",
+    "set": "validation"
+  },
+  {
     "query": "rename Accounts to MemberAccounts everywhere",
     "should_trigger": false,
     "fixture": "files/password-hashing",

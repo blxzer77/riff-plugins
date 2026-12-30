@@ -3,82 +3,57 @@ name: evolving-data-schemas
 description: Evolves live schemas and persisted files safely. Use when adding, renaming, splitting, dropping, or backfilling columns, tables, keys, or formats. Not for greenfield schemas.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-13"
+  verified-on: "2026-12-30"
 ---
 
 # Evolving data schemas
 
-A migration that passes against an empty test database regularly breaks production:
-existing rows carry `NULL`s, unexpected formats, or duplicate keys; old readers and
-cached workers still expect the previous column or JSON key; and re-running a failed
-migration halfway through corrupts state if it is not idempotent. Evolve persistent
-schemas in safe phases and verify every phase against populated legacy data.
+A migration that passes on an empty database breaks production: existing rows
+hold `NULL`s, edge values, or duplicates; old readers still expect prior columns
+or keys; and re-running a partial migration corrupts state unless it is
+idempotent. Keep schema evolution additive while legacy readers exist and prove
+every change against populated legacy data.
 
-## Workflow
+## Core invariants
 
-- [ ] **Inventory every reader, writer, and existing shape.** Before touching DDL or
-      serializers, locate all queries, ORM models, raw SQL strings, background jobs,
-      views, indexes, and on-disk snapshots that read or write the affected table,
-      bucket, or file format. Check whether old and new code versions can run at the
-      same time during deployment or whether local users upgrade across multiple
-      versions in one jump.
-- [ ] **Choose a safe phase plan (Expand → Migrate → Contract).** Never rename,
-      retype, or drop a live column or serialized key in one destructive step when
-      legacy data or concurrent readers exist. Read
-      `references/expand-migrate-contract.md` for phase plans across SQL tables,
-      embedded key-value stores, and versioned JSON/TOML state files:
-  - **Expand:** add the new nullable column, table, or optional field with a safe
-    default; keep existing columns and keys intact.
-  - **Dual-write / fallback-read:** write both new and legacy fields (or write the
-    new shape while reading new-first, legacy-fallback) so pre-migration and
-    post-migration records both work.
-  - **Migrate (backfill):** transform existing records in bounded, idempotent
-    batches without holding long table locks or truncating unparseable rows.
-  - **Contract:** enforce `NOT NULL` / foreign keys or drop the old column only after
-    confirming zero unmigrated rows and zero remaining readers—or defer contraction
-    to a separate follow-up release when rolling deploys are used.
-- [ ] **Make the migration idempotent and atomic.** Guard DDL and backfills so
-      running the migration twice on the same database is a clean no-op, and wrap
-      per-step or per-batch updates in transactions (noting engines where DDL
-      auto-commits, such as MySQL) so a mid-run failure leaves recoverable state.
-- [ ] **Verify on populated legacy data, not an empty store.** Build a throwaway
-      snapshot containing representative pre-change data:
-  1. Legacy rows with edge values (`NULL`, empty strings, Unicode, boundary numbers,
-     orphaned references, and older schema versions).
-  2. Run the migration once and inspect the resulting rows and schema directly.
-  3. Run the migration a second time to prove idempotency.
-  4. Exercise the application's real read and write entry points against both
-     migrated legacy records and newly created records, including across a process
-     restart. If `.riff/verify.toml` is used, pair `sqlite` or `file` probes with
-     `restart_service` so durability is proved automatically.
-
-## Report
-
-```text
-Schema / format change: <tables, buckets, or file versions affected>
-Phase applied: <expand + backfill / dual-read / contract, and why>
-Compatibility: <how legacy rows or older file versions are handled; rollback safety>
-Verified on legacy snapshot: <seed edge cases -> migration run 1 -> idempotent run 2 -> read/write check>
-Deferred / operational notes: <follow-up contract migration, index build strategy, or lock bounds>
-```
+- **Audit live readers, writers, and migration numbering first.** Locate all
+  queries, serializers, background jobs, views, indexes, and on-disk snapshots
+  touching the schema. Before creating a numbered migration file in a parallel
+  or multi-worktree repo, check the target base branch and active worktrees for
+  sequence-number collisions and re-check after rebase.
+- **Keep live changes additive and rollback-safe.** Never rename, retype, or
+  drop a live column, table, or serialized key in one destructive step while
+  legacy data or concurrent readers exist; read
+  `references/expand-migrate-contract.md` for engine-specific phase plans
+  (SQL, embedded KV, versioned files). Confirm rollback safety explicitly:
+  either previous code still runs cleanly against the expanded schema, or the
+  down-migration/restore path is verified on populated data. Run
+  `riff verify review` (when `.riff/` exists) so destructive SQL hazards
+  (`DROP TABLE`, `TRUNCATE`, unbounded `DELETE`) are mechanically flagged.
+- **Enforce idempotency and atomicity.** Guard DDL and backfills so running the
+  migration twice is a clean no-op; batch large backfills by primary-key cursor
+  (never load whole tables into memory) and use transactions or temp-file +
+  atomic rename for on-disk files.
+- **Prove every migration on populated legacy data (2× run + restart).** Build a
+  throwaway pre-change snapshot containing edge values (`NULL`, empty strings,
+  Unicode, duplicates, older schema versions), run the migration **twice** to
+  prove idempotency, and exercise real read/write paths on both migrated and
+  new records across a process restart (pair `sqlite`/`file` probes with
+  `restart_service` in `.riff/verify.toml` when present).
 
 ## Gotchas
 
-- `ALTER TABLE ... ADD COLUMN ... NOT NULL` without a constant default fails
-  immediately on non-empty tables in SQLite and PostgreSQL, and table-rewriting
-  defaults lock large tables in older engines. Add nullable first, backfill, then
-  validate constraints.
-- Assuming `serde` / JSON structs can rename a field in place silently drops user
-  state on upgrade. Keep `alias` (or an explicit version migration) on persisted
-  config, session, and receipt files, and test loading a verbatim v(N-1) fixture.
-- SQLite `ALTER TABLE` and key-value stores (BoltDB/LMDB/RocksDB) do not enforce
-  foreign keys or bucket cleanup by default (`PRAGMA foreign_keys` is per-connection
-  in SQLite). Verify cascade and orphan behavior on a fresh connection.
-- A backfill that loads an entire table into application memory works on 10 test
-  rows and OOMs in production. Stream or batch by primary-key cursor.
+- `ALTER TABLE ... ADD COLUMN ... NOT NULL` without a constant default fails on
+  non-empty tables; add nullable first, backfill, then validate constraints.
+- Renaming a JSON/TOML struct field in place silently drops user state on
+  upgrade; keep field aliases or an explicit `version` upcaster and reject
+  unknown future versions (`version > SUPPORTED`).
+- SQLite `PRAGMA foreign_keys` is per-connection and embedded KV stores do not
+  clean orphans automatically; verify on a fresh connection.
 
 ## References
 
-- `references/expand-migrate-contract.md` — read when planning column renames, type
-  splits, constraint additions, embedded key-value bucket upgrades, or versioned
-  state-file migrations.
+- `references/expand-migrate-contract.md` — read for concrete SQL, embedded KV,
+  and versioned file Expand→Migrate→Contract phase plans and legacy checklists.
+- `assets/agents-snippet.md` — always-on schema evolution snippet for project
+  agent instruction files.

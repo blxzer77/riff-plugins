@@ -1,6 +1,6 @@
 # riff-plugins
 
-Extensions for coding agents, written once and adapted to each agent: 21 Agent Skills
+Extensions for coding agents, written once and adapted to each agent: 22 Agent Skills
 for software engineering work, `riff web` (multi-provider web search and verbatim page
 reads), `riff verify` & `riff contract` (deterministic end-to-end verification harnesses,
 acceptance contracts, and completion-time delivery gates), and `riff mcp` — packaged so
@@ -53,6 +53,7 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | [evolving-data-schemas](skills/evolving-data-schemas) | Evolve SQL, key-value, and versioned file schemas safely with expand-migrate-contract phases and legacy-data checks |
 | [explaining-codebases](skills/explaining-codebases) | Explain how code works, module ownership, and git rationale from source and history |
 | [landing-changes](skills/landing-changes) | Triage incoming PR review comments, heal CI safely, rebase, retire features, and land clean branches |
+| [operating-deployments](skills/operating-deployments) | Operate releases, cutovers, rollbacks, anti-fake-green ops audits, and mitigate-first live incidents |
 
 ### Close calls
 
@@ -75,6 +76,7 @@ This repository was previously named `riff-skills`; GitHub redirects the old nam
 | "Split `full_name` or upgrade `state.json` v1 -> v2 without losing existing user data" | evolving-data-schemas | designing-modules, which restructures code boundaries rather than persistent stored state |
 | "How does this subsystem work and why was this threshold chosen?" | explaining-codebases | reviewing-code, which checks a diff for defects, or debugging-failures, which fixes a broken path |
 | "Address PR review comments, fix failing CI, rebase, and clean up the branch to merge" | landing-changes | reviewing-code, which reviews a diff without editing, or verifying-changes, which checks local behavior |
+| "Cut over production to v2.4.0, audit our `/health` & backup cron, or roll back a live 500 spike" | operating-deployments | verifying-changes, which checks local/branch behavior, or debugging-failures, which debugs offline code bugs |
 
 ## riff web
 

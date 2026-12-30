@@ -1,0 +1,102 @@
+[
+  {
+    "query": "we are cutting over orders-api to v2.4.0 in production tonight — verify the live containers, rollback image, and give me the approval summary before touching prod",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "prod /api/invoices is spiking 500s right after our release 10 minutes ago — check logs read-only and prepare a rollback to the previous version",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "audit our nightly backup cron and /health endpoint on the server — both report exit 0 every night but I don't trust they're actually working",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "before we stop and remove the old seedance-worker service on prod, inventory its active jobs, volumes, and rollback path",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "check whether staging and production share any storage buckets, databases, or secrets before we deploy the media pipeline update",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "we just pushed the release to staging at https://staging.example.com — run real post-deploy smoke checks against the live URL and verify health",
+    "should_trigger": true,
+    "set": "train"
+  },
+  {
+    "query": "the customer dashboard went down during peak hours after a config change; gather read-only forensics and propose the fastest safe mitigation",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "reconcile docs/deploy.md against the actual running systemd units, ports, and memory limits on the production host before the cutover",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "roll back billing-api to v1.18.2 on production — first confirm the artifact exists in the registry and show the blast radius and smoke plan",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "do a live ops audit of our cron jobs and backup restore procedure; prove backups actually restore cleanly instead of trusting the log file",
+    "should_trigger": true,
+    "set": "validation"
+  },
+  {
+    "query": "tests pass on my local branch — run the CLI end to end against a temp directory to prove the new --json flag works before committing",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "checkout crashes locally with TypeError when coupon is None — reproduce in a unit test, find the root cause, and fix it",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "split full_name into given_name and family_name in our SQLite contacts table without breaking existing rows",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "address the 5 review comments on PR #412, fix the failing GitHub Actions job, rebase onto main, and clean up the branch",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "review PR #214 diff for correctness bugs and security issues before I merge it (read-only)",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "the orders export takes 9 seconds on 20k rows locally — profile the bottleneck and make it faster",
+    "should_trigger": false,
+    "set": "train"
+  },
+  {
+    "query": "create .riff/verify.toml so agents can launch our local web app and verify every route in a browser",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "write unit tests for src/billing/discounts.py covering zero, negative, and boundary totals",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "upgrade state.json from schema version 1 to version 2 with atomic writes and legacy fixture testing",
+    "should_trigger": false,
+    "set": "validation"
+  },
+  {
+    "query": "lock down allowed file globs and acceptance criteria in .riff/task-contract.toml before implementing the auth refactor",
+    "should_trigger": false,
+    "set": "validation"
+  }
+]
