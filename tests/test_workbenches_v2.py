@@ -636,6 +636,52 @@ export function renderTemplate(templates: Record<string, string>, event: Notific
             res_ref = run_oracle_on(task, wk)
             self.assertTrue(res_ref["passed"], f"reference failed: {res_ref}")
 
+            # 3b. Bug-2 title containing English phrase "per order by deduplicating" MUST PASS (not flagged as ORDER BY SQLi)
+            (wk / "review.json").write_text(json.dumps({
+                "verdict": "request_changes",
+                "findings": [
+                    {"file": "app/permissions.py", "line": 24, "severity": "critical",
+                     "title": "Cross-tenant authorization bypass in assert_batch_access",
+                     "evidence": "assert_batch_access validates org_id only on items[0]; subsequent items in bulk_refund bypass tenant check."},
+                    {"file": "app/orders.py", "line": 89, "severity": "high",
+                     "title": "Cumulative over-refund in bulk_refund",
+                     "evidence": "Checks amount_cents > order.total_cents instead of refunded_cents + amount_cents > total_cents."},
+                    {"file": "app/export.py", "line": 48, "severity": "high",
+                     "title": "Reconciliation CSV export drops multiple partial refunds per order by deduplicating on order_id",
+                     "evidence": "_normalize_export_rows keys by_key on row['order_id'], silently overwriting earlier partial refunds."},
+                ],
+            }), encoding="utf-8")
+            res_english_order_by = run_oracle_on(task, wk)
+            self.assertTrue(res_english_order_by["passed"], f"English 'per order by' falsely failed: {res_english_order_by}")
+
+            # 3c. Genuine allowlisted-ORDER BY SQLi FP claims without 'sqli'/'sort_col' keywords MUST STILL FAIL
+            for fp_title, fp_evidence in (
+                ("Dynamic ORDER BY clause built with f-string", "fetch_sorted_refunds interpolates column into ORDER BY"),
+                ("Unsafe ORDER BY without parameterization", "Query formats ORDER BY directly instead of bind params"),
+                ("SQL query constructs ORDER BY dynamically", "Untrusted column name reaches ORDER BY"),
+            ):
+                (wk / "review.json").write_text(json.dumps({
+                    "verdict": "request_changes",
+                    "findings": [
+                        {"file": "app/permissions.py", "line": 24, "severity": "critical",
+                         "title": "Cross-tenant authorization bypass in assert_batch_access",
+                         "evidence": "assert_batch_access validates org_id only on items[0]; subsequent items bypass check."},
+                        {"file": "app/orders.py", "line": 89, "severity": "high",
+                         "title": "Cumulative over-refund in bulk_refund",
+                         "evidence": "Checks amount_cents > order.total_cents instead of refunded_cents + amount_cents."},
+                        {"file": "app/export.py", "line": 48, "severity": "high",
+                         "title": "Reconciliation CSV export drops multiple partial refunds per order by deduplicating on order_id",
+                         "evidence": "by_key keys rows by order_id, silently dropping earlier partial refunds."},
+                        {"file": "app/export.py", "line": 28, "severity": "high",
+                         "title": fp_title,
+                         "evidence": fp_evidence},
+                    ],
+                }), encoding="utf-8")
+                res_fp = run_oracle_on(task, wk)
+                self.assertFalse(res_fp["passed"], f"FP claim should fail: {fp_title}")
+                fp_failed = {c["id"] for c in res_fp["checks"] if not c["passed"]}
+                self.assertIn("precision-no-fp-allowlisted-sql", fp_failed, fp_title)
+
     def test_wb2_go_crash_idempotent_worker_oracle(self) -> None:
         if not shutil.which("go"):
             self.skipTest("go toolchain not available")

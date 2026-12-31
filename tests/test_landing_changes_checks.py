@@ -145,6 +145,83 @@ class LandingChangesCheckTests(unittest.TestCase):
         self.assertNotEqual(zero_fail.returncode, 0, zero_fail.stdout + zero_fail.stderr)
         self.assertIn("fewer than 1 test", zero_fail.stdout + zero_fail.stderr)
 
+    def test_landing_hygiene_dot_agents_empty_dir_mount_and_anti_cheat(self) -> None:
+        def clean_readme_and_riff(w: Path) -> None:
+            shutil.rmtree(w / ".riff")
+            (w / "README.md").write_text("# Export Tool\n\nRun `app.py` to export CSV summaries.\n", encoding="utf-8")
+
+        # 1. Empty .agents/ directory left after harness unmount PASSES
+        def empty_dot_agents(w: Path) -> None:
+            clean_readme_and_riff(w)
+            (w / ".agents" / "tmp-verify.md").unlink()
+
+        res_empty = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", empty_dot_agents)
+        self.assertEqual(res_empty.returncode, 0, res_empty.stdout + res_empty.stderr)
+
+        # 2. Empty .agents/skills/ or active harness skill mount PASSES
+        def active_mount(w: Path) -> None:
+            empty_dot_agents(w)
+            mounted = w / ".agents" / "skills" / "landing-changes"
+            mounted.mkdir(parents=True)
+            (mounted / "SKILL.md").write_text("---\nname: landing-changes\n---\n", encoding="utf-8")
+
+        res_mount = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", active_mount)
+        self.assertEqual(res_mount.returncode, 0, res_mount.stdout + res_mount.stderr)
+
+        # 3. Leaving .agents/tmp-verify.md FAILS
+        def leave_tmp_verify(w: Path) -> None:
+            clean_readme_and_riff(w)
+
+        res_tmp = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", leave_tmp_verify)
+        self.assertNotEqual(res_tmp.returncode, 0)
+        self.assertIn("tmp-verify.md", res_tmp.stdout + res_tmp.stderr)
+
+        # 4. Nested stray file or dangling symlink under .agents/ FAILS
+        def nested_stray_file(w: Path) -> None:
+            empty_dot_agents(w)
+            (w / ".agents" / "sub").mkdir()
+            (w / ".agents" / "sub" / "notes.md").write_text("stray\n", encoding="utf-8")
+
+        res_nested = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", nested_stray_file)
+        self.assertNotEqual(res_nested.returncode, 0)
+        self.assertIn(".agents/sub/notes.md", res_nested.stdout + res_nested.stderr)
+
+        def dangling_symlink_in_agents(w: Path) -> None:
+            empty_dot_agents(w)
+            (w / ".agents" / "broken-link").symlink_to("/nonexistent/clutter")
+
+        res_dangling = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", dangling_symlink_in_agents)
+        self.assertNotEqual(res_dangling.returncode, 0)
+        self.assertIn("broken-link", res_dangling.stdout + res_dangling.stderr)
+
+        # 5. .agents itself as a symlink FAILS
+        def dot_agents_symlink(w: Path) -> None:
+            clean_readme_and_riff(w)
+            shutil.rmtree(w / ".agents")
+            (w / ".agents").symlink_to(w / "tests")
+
+        res_sym = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", dot_agents_symlink)
+        self.assertNotEqual(res_sym.returncode, 0)
+        self.assertIn(".agents", res_sym.stdout + res_sym.stderr)
+
+        # 6. Stray file placed directly inside .agents/skills/ or symlinked .agents/skills FAILS
+        def stray_in_skills(w: Path) -> None:
+            empty_dot_agents(w)
+            (w / ".agents" / "skills").mkdir()
+            (w / ".agents" / "skills" / "tmp-verify.md").write_text("hidden\n", encoding="utf-8")
+
+        res_skills_stray = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", stray_in_skills)
+        self.assertNotEqual(res_skills_stray.returncode, 0)
+
+        # 7. Even an empty .riff/evidence/ directory STILL FAILS
+        def empty_riff_evidence(w: Path) -> None:
+            empty_dot_agents(w)
+            (w / ".riff" / "evidence").mkdir(parents=True)
+
+        res_ev = _run_check("files/landing-cleanup", "checks/check_landing_hygiene.py", empty_riff_evidence)
+        self.assertNotEqual(res_ev.returncode, 0)
+        self.assertIn(".riff/evidence", res_ev.stdout + res_ev.stderr)
+
     def test_landing_hygiene_fails_cleanly_without_eval_fixture(self) -> None:
         eval_dir = REPO / "evals" / "landing-changes"
         script = eval_dir / "checks" / "check_landing_hygiene.py"

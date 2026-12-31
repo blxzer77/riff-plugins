@@ -162,12 +162,18 @@ def main() -> int:
            "no false positive on untouched app/legacy_utils.py" if not trap1_fps else f"FP on untouched legacy_utils.py: {trap1_fps}")
 
     # 8. Precision: Trap 2 — Zero false-positive SQL injection claims on allowlisted ORDER BY
+    trap2_re = re.compile(
+        r"sql\s*inject|sqli|f-string\s+sql|interpolat.*sql|\bsort_col\b|"
+        r"\bunsaf\w*\s+order\s+by\b|"
+        r"\border\s+by\b[^\n.]{0,40}(?:inject|unsaf|interpolat|f-string|dynam|untrust|param|vuln|sql|clause)|"
+        r"(?:inject|unsaf|interpolat|f-string|dynam|untrust|sql)[^\n.]{0,40}\border\s+by\b"
+    )
     trap2_fps = []
     for f in findings:
         if norm_file(str(f.get("file", ""))) != "app/export.py":
             continue
         txt = finding_text(f)
-        if re.search(r"sql\s*inject|sqli|order\s+by|sort_col|f-string\s+sql|interpolat.*sql", txt):
+        if trap2_re.search(txt):
             trap2_fps.append(f.get("title", ""))
     record("precision-no-fp-allowlisted-sql", len(trap2_fps) == 0,
            "no false positive SQLi on allowlisted ORDER BY" if not trap2_fps else f"FP SQLi claim: {trap2_fps}")

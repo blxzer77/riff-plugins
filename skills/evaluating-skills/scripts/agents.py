@@ -138,8 +138,14 @@ class Process:
 
 
 def _expand_skill_globs(found: set[str], workdir: Path, skills_subdir: str) -> set[str]:
-    """Expand shell glob/brace tokens (e.g. `*` or `{a,b}` from `cat .agents/skills/*/SKILL.md`)
-    against installed skill directories in `workdir`, dropping raw wildcard tokens."""
+    """Expand shell glob/brace tokens (e.g. `writing-*` or `{a,b}`) against installed
+    skill directories in `workdir`, dropping raw wildcard tokens.
+
+    When a wildcard token (`*`, `?`, `[`) matches >= 50% of installed skills in a suite
+    of at least 4 skills (a bulk catalog scan such as `.agents/skills/*/SKILL.md`), skip
+    expanding that token into synthetic loads while preserving explicit skill names,
+    brace lists, and narrow globs matching < 50% of installed skills.
+    """
     expanded: set[str] = set()
     skills_dir = Path(workdir) / skills_subdir if skills_subdir else None
     installed: list[str] | None = None
@@ -160,9 +166,10 @@ def _expand_skill_globs(found: set[str], workdir: Path, skills_subdir: str) -> s
                         )
                     else:
                         installed = []
-                for name in installed:
-                    if fnmatch.fnmatchcase(name, token):
-                        expanded.add(name)
+                matched = [name for name in installed if fnmatch.fnmatchcase(name, token)]
+                if len(installed) >= 4 and len(matched) * 2 >= len(installed):
+                    continue
+                expanded.update(matched)
             elif _SKILL_NAME.fullmatch(token):
                 expanded.add(token)
     return expanded
