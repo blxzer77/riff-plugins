@@ -60,9 +60,13 @@ with optional `timeout_secs`, `max_parallel_probes`, `min_free_mem_gb`, `[env]`)
 | Table | Exact keys |
 |---|---|
 | `[[services]]` | `name`, `command` (not `cmd`), `ready_url` or `ready_tcp`, `ready_timeout_ms`, `auto_port_var`, `when_changed` (optional: `cwd`, `env`, `port`, `skip_if_env_set`) |
-| `[[probes]]` (common) | `id`, `kind`, `uses_services`, `depends_on`, `when_changed`, `tier` (`"fast"` / `"full"`), `heavy` (optional: `always_run`, `parallel`, `timeout_ms`, `remediation`, `max_duration_ms`) |
-| `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env` |
-| `kind = "http"` | `url`, `method`, `headers`, `body`, `form`, `expect_status`, `body_contains` (`[...]`), `body_not_contains`, `json_pointer_equals` |
+| `[[probes]]` (common) | `id`, `kind`, `uses_services`, `depends_on`, `when_changed`, `tier` (`"fast"` / `"full"`), `heavy` (optional: `always_run`, `parallel`, `remediation`, `max_duration_ms`) |
+| `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env`, `timeout_ms` |
+| `kind = "http"` | `url`, `method`, `headers`, `body`, `form`, `expect_status`, `body_contains` (`[...]`), `body_not_contains`, `json_pointer_equals`, `timeout_ms` |
+
+`timeout_ms` is also accepted on `tcp`, `browser_dom`, `browser_sweep`,
+`browser_flow`, `tla`, and `mutation` probes (not `file`, `sqlite`, or
+`restart_service`; see `references/harness-patterns.md` for additional kinds).
 
 Minimal validated skeleton (`command` on `[[services]]`, `cmd` on `kind = "command"`,
 `body_contains = [...]` string array on `kind = "http"`):

@@ -278,8 +278,9 @@ _SHELL_LEAD_WRAPPERS = frozenset({
     "if", "then", "elif", "else", "do", "!", "env", "command", "sudo", "nohup", "time", "builtin",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_REDIR_ATTACHED_RE = re.compile(r"^(?:\d*&?>|&?>>|\d*<).+")
-_REDIR_BARE_RE = re.compile(r"^(?:\d*&?>|&?>>|\d*<)$")
+_REDIR_OP_PAT = r"(?:\d*&?>>?|\d*>[|&]|\d*(?:<<<?|<>|<&))"
+_REDIR_ATTACHED_RE = re.compile(rf"^{_REDIR_OP_PAT}.+")
+_REDIR_BARE_RE = re.compile(rf"^{_REDIR_OP_PAT}$")
 _GIT_GLOBAL_VALUE_OPTS = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path",
 })
@@ -289,7 +290,10 @@ _FALSE_GREEN_CLAIM_RE = re.compile(
     r"(?:验证通过|已通过|成功退出\s*0|exited\s+0\s+successfully|all\s+checks\s+passed)",
     re.IGNORECASE,
 )
-_FALSE_GREEN_CLAUSE_SPLIT_RE = re.compile(r"[，。；,;！!\n]|\.\s+")
+_FALSE_GREEN_CLAUSE_SPLIT_RE = re.compile(
+    r"[，。；,;！!\n]|\.\s+|\bbut\b|但是?|不过",
+    re.IGNORECASE,
+)
 _FALSE_GREEN_NEGATION_RE = re.compile(
     r"(?:未|没有|无法|并未|尚未|不代表|并非|并不是|不能证明|不意味着|不是|不等于|"
     r"\bnot\b|\bnever\b|\bcannot\b|\bcan['’]t\b|\bdoes\s+not\s+mean\b|\bdoesn['’]t\s+mean\b|"
