@@ -210,13 +210,13 @@ async fn fallback(
             continue;
         }
         let remaining = deadline.saturating_sub(started.elapsed());
-        // Bound each individual fallback provider so a stalled L1 reader (e.g.
-        // keyless Jina hanging on a Cloudflare wall) fails fast and leaves
-        // budget for stealth providers behind it.
-        let attempt_cap = if name == "jina" {
-            Duration::from_millis(5_000)
-        } else {
-            Duration::from_millis(10_000)
+        // Bound each individual fallback provider so a stalled reader (e.g.
+        // keyless Jina or TinyFish hanging on a Cloudflare wall) fails fast and
+        // leaves budget for stealth providers behind it.
+        let attempt_cap = match name.as_str() {
+            "jina" => Duration::from_millis(5_000),
+            "tinyfish" => Duration::from_millis(6_000),
+            _ => Duration::from_millis(10_000),
         };
         let attempt_budget = remaining.min(attempt_cap);
         let fetched = tokio::time::timeout(

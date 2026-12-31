@@ -315,12 +315,12 @@ impl WebSettings {
                 .cloned()
                 .collect(),
             None => [
-                "jina",
-                "tinyfish",
-                "firecrawl",
                 "parallel",
+                "firecrawl",
+                "jina",
                 "exa",
                 "tavily",
+                "tinyfish",
                 "anysearch",
                 "deepseek",
             ]
@@ -383,10 +383,10 @@ impl WebSearchSettings {
         self.deadline_ms.unwrap_or(10_000)
     }
     pub fn quorum_deadline_ms(&self) -> u64 {
-        self.quorum_deadline_ms.unwrap_or(1_500)
+        self.quorum_deadline_ms.unwrap_or(1_100)
     }
     pub fn straggler_grace_ms(&self) -> u64 {
-        self.straggler_grace_ms.unwrap_or(600)
+        self.straggler_grace_ms.unwrap_or(350)
     }
     pub fn max_per_session(&self) -> u32 {
         self.max_per_session.unwrap_or(40)
@@ -1139,5 +1139,25 @@ mod tests {
             "http://127.0.0.1:8091"
         );
         assert_eq!(flat.effective_service(), nested.effective_service());
+    }
+
+    #[test]
+    fn web_v2_defaults_prioritize_parallel_fallback_and_tight_quorum() {
+        let web = WebSettings::default();
+        assert_eq!(
+            web.fallback_order(),
+            vec![
+                "parallel",
+                "firecrawl",
+                "jina",
+                "exa",
+                "tavily",
+                "tinyfish",
+                "anysearch",
+                "deepseek",
+            ]
+        );
+        assert_eq!(web.search().quorum_deadline_ms(), 1_100);
+        assert_eq!(web.search().straggler_grace_ms(), 350);
     }
 }
