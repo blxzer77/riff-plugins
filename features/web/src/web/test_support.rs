@@ -5,24 +5,15 @@
 //! Absolute-form request targets (what an HTTP proxy receives) are routed by
 //! their path, so the same server can stand in for a proxy.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::decision::{
-    Answer, BackendFuture, DecisionBackend, DecisionOutcome, DecisionProvider, DecisionRequest,
-    FallbackReason, Receipt,
-};
-use crate::runtime::AbortController;
-use crate::settings::DecisionSettings;
-
 /// Installs a `web` configuration for one test, in a fresh `$RIFF_HOME`.
 /// Holds the env lock so nothing resets the configuration underneath it;
-/// dropping it clears both. Decision points are disabled unless the test
-/// installs a scripted provider, so no test can reach a real backend.
+/// dropping it clears both.
 pub(crate) struct WebSettingsGuard {
     _home: crate::test_env::TempHome,
     _lock: crate::test_env::TestEnvGuard<'static>,
@@ -48,7 +39,6 @@ impl WebSettingsGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::runtime::set_config(Some(crate::settings::Config {
             web: Some(web),
-            decision: Some(disabled_decisions()),
             ..Default::default()
         }));
         Self {
@@ -64,35 +54,8 @@ impl Drop for WebSettingsGuard {
     }
 }
 
-/// Routes `decision::provider()` to a scripted backend for one test, so tool
-/// paths exercise the real seam without a key or a network.
-#[allow(dead_code)]
-pub(crate) struct DecisionOverrideGuard;
-
-impl DecisionOverrideGuard {
-    #[allow(dead_code)]
-    pub fn install(provider: DecisionProvider) -> Self {
-        super::decision::test_override::set(std::sync::Arc::new(provider));
-        Self
-    }
-}
-
-impl Drop for DecisionOverrideGuard {
-    fn drop(&mut self) {
-        super::decision::test_override::clear();
-    }
-}
-
-fn disabled_decisions() -> crate::settings::DecisionSettings {
-    crate::settings::DecisionSettings {
-        enabled: Some(false),
-        ..Default::default()
-    }
-}
-
 /// Tests name the providers they mock. Every other builtin starts disabled so
-/// it is not built against the real endpoint: production loads a builtin the
-/// user did not mention, and the only opt-out is `enabled: false`.
+/// it is not built against the real endpoint.
 pub(crate) fn only_mocked_providers(partial: Value) -> Value {
     let mut providers = serde_json::Map::new();
     for name in crate::settings::provider_names() {
@@ -120,92 +83,6 @@ pub(crate) fn key_file() -> String {
     })
     .to_string_lossy()
     .into_owned()
-}
-
-type ScriptFn = Box<dyn Fn(&DecisionRequest) -> BTreeMap<String, Answer> + Send + Sync>;
-
-/// A Decision backend that answers from a closure and records every request.
-pub(crate) struct ScriptedBackend {
-    script: ScriptFn,
-    failure: Option<FallbackReason>,
-    requests: Mutex<Vec<DecisionRequest>>,
-}
-
-impl ScriptedBackend {
-    pub fn provider(
-        script: impl Fn(&DecisionRequest) -> BTreeMap<String, Answer> + Send + Sync + 'static,
-    ) -> (DecisionProvider, Arc<Self>) {
-        Self::provider_with(|_| {}, script)
-    }
-
-    pub fn provider_with(
-        configure: impl FnOnce(&mut DecisionSettings),
-        script: impl Fn(&DecisionRequest) -> BTreeMap<String, Answer> + Send + Sync + 'static,
-    ) -> (DecisionProvider, Arc<Self>) {
-        let backend = Arc::new(Self {
-            script: Box::new(script),
-            failure: None,
-            requests: Mutex::new(Vec::new()),
-        });
-        (Self::wrap(configure, &backend), backend)
-    }
-
-    /// A backend that always reports `reason` (timeout, rate limit, ...).
-    pub fn failing(reason: FallbackReason) -> (DecisionProvider, Arc<Self>) {
-        let backend = Arc::new(Self {
-            script: Box::new(|_| BTreeMap::new()),
-            failure: Some(reason),
-            requests: Mutex::new(Vec::new()),
-        });
-        (Self::wrap(|_| {}, &backend), backend)
-    }
-
-    fn wrap(
-        configure: impl FnOnce(&mut DecisionSettings),
-        backend: &Arc<Self>,
-    ) -> DecisionProvider {
-        let mut settings = DecisionSettings::default();
-        configure(&mut settings);
-        DecisionProvider::with_backend(settings, Arc::clone(backend) as Arc<dyn DecisionBackend>)
-    }
-
-    pub fn requests(&self) -> Vec<DecisionRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-impl DecisionBackend for ScriptedBackend {
-    fn decide<'a>(
-        &'a self,
-        req: &'a DecisionRequest,
-        _deadline: Duration,
-        _abort: &'a AbortController,
-    ) -> BackendFuture<'a> {
-        self.requests.lock().unwrap().push(req.clone());
-        let outcome = match self.failure {
-            Some(reason) => DecisionOutcome::Fallback {
-                reason,
-                receipt: Receipt::default(),
-            },
-            None => {
-                let answers = (self.script)(req);
-                DecisionOutcome::Answered {
-                    receipt: Receipt {
-                        backend: "scripted".to_string(),
-                        model: req.model.clone(),
-                        answers: answers.clone(),
-                        ..Default::default()
-                    },
-                    answers,
-                }
-            }
-        };
-        Box::pin(async move { outcome })
-    }
-
-    fn name(&self) -> &'static str {
-        "scripted"
-    }
 }
 
 #[derive(Clone, Debug)]

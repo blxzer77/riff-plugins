@@ -23,9 +23,12 @@ async function run(
   args: string[],
 ): Promise<{ content: { type: "text"; text: string }[]; details: Record<string, never>; isError: boolean }> {
   const session = ctx.sessionManager.getSessionId();
+  // Place `--session` and `--agent` right after `web <subcommand>`, BEFORE any
+  // `--` option terminator so they are never swallowed into the query or URL.
+  const fullArgs = [args[0], args[1], "--session", session, "--agent", "pi", ...args.slice(2)];
   let result: ExecResult;
   try {
-    result = await pi.exec("riff", [...args, "--session", session, "--agent", "pi"], {
+    result = await pi.exec("riff", fullArgs, {
       timeout: 120_000,
       signal: undefined,
     });
@@ -67,6 +70,17 @@ export default function (pi: ExtensionAPI) {
         Type.Array(Type.String(), { description: "Never results from these domains" }),
       ),
       max_results: Type.Optional(Type.Number({ description: "How many results, 1-20 (default 8)" })),
+      freshness: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal("day"),
+            Type.Literal("week"),
+            Type.Literal("month"),
+            Type.Literal("year"),
+          ],
+          { description: "Recency filter: day, week, month, or year" },
+        ),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const args = ["web", "search"];
@@ -74,6 +88,9 @@ export default function (pi: ExtensionAPI) {
       for (const domain of params.blocked_domains ?? []) args.push("--block-domain", domain);
       if (typeof params.max_results === "number") {
         args.push("--limit", String(Math.trunc(params.max_results)));
+      }
+      if (params.freshness) {
+        args.push("--freshness", params.freshness);
       }
       // `--` last, so a query that starts with `-` stays a query.
       args.push("--", params.query);
@@ -95,9 +112,10 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const args = ["web", "fetch", params.url];
+      const args = ["web", "fetch"];
       if (params.range) args.push("--range", params.range);
       if (params.query) args.push("--query", params.query);
+      args.push("--", params.url);
       return run(pi, ctx, args);
     },
   });

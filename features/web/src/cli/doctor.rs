@@ -29,7 +29,23 @@ pub fn doctor() -> i32 {
     let path = crate::home::config_path();
     let config = match crate::home::load_config(None) {
         Ok(config) => {
-            checks.push(Check::new(true, "config", path.display().to_string()));
+            let mut detail = path.display().to_string();
+            let mut retired = Vec::new();
+            if config.has_retired_decision() {
+                retired.push("decision");
+            }
+            if config
+                .web
+                .as_ref()
+                .and_then(|w| w.providers.as_ref())
+                .is_some_and(|m| m.contains_key("searxng"))
+            {
+                retired.push("web.providers.searxng");
+            }
+            if !retired.is_empty() {
+                detail.push_str(&format!(" (ignoring retired: {})", retired.join(", ")));
+            }
+            checks.push(Check::new(true, "config", detail));
             config
         }
         Err(error) => {
@@ -41,29 +57,42 @@ pub fn doctor() -> i32 {
     let web = config.web.clone().unwrap_or_default();
 
     let usable = crate::web::usable_search_providers(&web);
+    let configured_map = web.providers.as_ref();
     for name in crate::settings::provider_names() {
         let resolved = web.provider(name);
-        let detail = if !resolved.enabled {
-            "disabled".to_string()
-        } else if name == "searxng" {
-            match &resolved.url {
-                Some(url) => format!("{url} ({})", reachable(url)),
-                None => "no url".to_string(),
-            }
+        let explicit_entry = configured_map.and_then(|m| m.get(name));
+        let explicit = explicit_entry.is_some();
+        let explicit_api_key_file = explicit_entry
+            .and_then(|c| c.api_key_file.as_ref())
+            .is_some();
+        let key_hint = format!(
+            "{} or {}",
+            resolved
+                .api_key_file
+                .as_deref()
+                .map(|p| crate::home::expand_path(p).display().to_string())
+                .unwrap_or_default(),
+            crate::web::providers::key_env_var(name)
+        );
+        let (ok, detail) = if !resolved.enabled {
+            (true, "disabled".to_string())
         } else if usable.contains(&name) {
-            "key found".to_string()
-        } else {
-            format!(
-                "no key: put it in {} or set {}",
-                resolved
-                    .api_key_file
-                    .as_deref()
-                    .map(|path| crate::home::expand_path(path).display().to_string())
-                    .unwrap_or_default(),
-                crate::web::providers::key_env_var(name)
+            (true, "key found".to_string())
+        } else if name == "jina" && !explicit_api_key_file {
+            (
+                true,
+                format!(
+                    "keyless fetch fallback ready (add key in {key_hint} for search + 500 RPM)"
+                ),
             )
+        } else if !explicit && !usable.is_empty() {
+            (
+                true,
+                format!("optional (not configured; add key in {key_hint})"),
+            )
+        } else {
+            (false, format!("no key: put it in {key_hint}"))
         };
-        let ok = !resolved.enabled || usable.contains(&name);
         checks.push(Check::new(ok, format!("provider {name}"), detail));
     }
     checks.push(Check::new(
@@ -104,38 +133,16 @@ pub fn doctor() -> i32 {
     ));
 
     let rerank = web.search().rerank();
+    let effective_rerank = rerank.effective_service();
     checks.push(Check::new(
         true,
         "rerank",
-        match (&rerank.service, rerank.enabled()) {
+        match (&effective_rerank, rerank.enabled()) {
             (_, false) => "disabled".to_string(),
-            (Some(service), true) if service.url.is_some() => {
+            (Some(service), true) => {
                 format!("{} ({})", service.url(), reachable(service.url()))
             }
             _ => "not configured (results keep the fused order)".to_string(),
-        },
-    ));
-    let decision = config.decision.clone().unwrap_or_default();
-    let emrank = decision.emrank();
-    let key = crate::home::expand_path(emrank.api_key_file());
-    checks.push(Check::new(
-        true,
-        "decision",
-        if !decision.enabled() {
-            "disabled".to_string()
-        } else if !key.is_file() {
-            format!(
-                "no EMRank key at {} (every point uses its rule)",
-                key.display()
-            )
-        } else {
-            format!(
-                "EMRank {}, fast={}, accurate={}, critical deadline {} ms",
-                emrank.url(),
-                emrank.model_id(crate::settings::DecisionModel::Fast),
-                emrank.model_id(crate::settings::DecisionModel::Accurate),
-                decision.deadline(true).as_millis()
-            )
         },
     ));
 
@@ -148,6 +155,7 @@ pub fn doctor() -> i32 {
     let cooling = health
         .providers
         .iter()
+        .filter(|entry| crate::web::provider_health::is_commercial_provider(&entry.provider))
         .filter_map(|entry| {
             let until = entry.down_until.filter(|until| *until > now)?;
             Some(format!(
@@ -158,15 +166,21 @@ pub fn doctor() -> i32 {
                 until - now
             ))
         })
-        .chain(health.services.iter().filter_map(|entry| {
-            let until = entry.down_until.filter(|until| *until > now)?;
-            Some(format!(
-                "{} {} ({}s left)",
-                entry.kind,
-                entry.last_failure.as_deref().unwrap_or("down"),
-                until - now
-            ))
-        }))
+        .chain(
+            health
+                .services
+                .iter()
+                .filter(|entry| entry.kind == "rerank")
+                .filter_map(|entry| {
+                    let until = entry.down_until.filter(|until| *until > now)?;
+                    Some(format!(
+                        "{} {} ({}s left)",
+                        entry.kind,
+                        entry.last_failure.as_deref().unwrap_or("down"),
+                        until - now
+                    ))
+                }),
+        )
         .collect::<Vec<_>>();
     checks.push(Check::new(
         true,
@@ -212,7 +226,6 @@ fn print(checks: &[Check]) {
     }
 }
 
-/// `http://user:pass@host:port` → `http://host:port` for display.
 fn redact_userinfo(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
@@ -224,7 +237,6 @@ fn redact_userinfo(url: &str) -> String {
     }
 }
 
-/// A 2-second TCP connect to the URL's host and port.
 fn reachable(url: &str) -> &'static str {
     let Ok(parsed) = url::Url::parse(url) else {
         return "invalid url";

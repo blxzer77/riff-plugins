@@ -652,6 +652,7 @@ mod tests {
             super::super::web::Command::Search {
                 query: "-it's \"quoted\" $HOME".into(),
                 limit: 8,
+                freshness: None,
                 allowed_domains: vec!["docs.rs".into()],
                 blocked_domains: vec!["x.com".into()],
             }
@@ -718,7 +719,8 @@ mod tests {
 
     const ONLY_EXA: &str = r#"{"web": {"providers": {
         "anysearch": {"enabled": false}, "brave": {"enabled": false}, "deepseek": {"enabled": false},
-        "firecrawl": {"enabled": false}, "tavily": {"enabled": false}, "searxng": {"enabled": false}}}}"#;
+        "firecrawl": {"enabled": false}, "jina": {"enabled": false}, "parallel": {"enabled": false},
+        "serper": {"enabled": false}, "tavily": {"enabled": false}, "tinyfish": {"enabled": false}}}}"#;
 
     fn note(output: &Value) -> &str {
         output["hookSpecificOutput"]["additionalContext"]
@@ -825,9 +827,12 @@ mod tests {
         let mut session_2 = cc("WebSearch", json!({"query": "q"}));
         session_2["session_id"] = json!("sess-2");
 
-        // exa's 30 calls spent in sess-1 only.
+        let exa_cap = crate::settings::WebSettings::default()
+            .provider("exa")
+            .max_calls_per_session
+            .unwrap();
         let mut state = crate::state::SessionState::default();
-        state.budget.provider_calls.insert("exa".into(), 30);
+        state.budget.provider_calls.insert("exa".into(), exa_cap);
         crate::state::write_session_for_tests(&id, &state);
         let output =
             pretooluse(Agent::ClaudeCode, &cc("WebSearch", json!({"query": "q"}))).unwrap();

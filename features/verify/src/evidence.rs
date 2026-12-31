@@ -3,7 +3,7 @@
 //! Each `riff verify` run writes an immutable receipt at
 //! `.riff/evidence/runs/<run_id>/receipt.json` and atomically updates
 //! `.riff/evidence/latest.json`. Every text excerpt passes through
-//! [`riff_core::decision::egress::redact_text`] before reaching disk.
+//! [`riff_core::redact::redact_text`] before reaching disk.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

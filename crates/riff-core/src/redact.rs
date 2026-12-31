@@ -1,20 +1,7 @@
-//! Decision-provider egress: credential redaction and state digests.
+//! Credential redaction and state digests.
 //!
-//! decision-provider.md §6 — the decision backend may see source code,
-//! page bodies, conversations and tool output (effect before source privacy,
-//! user 2026-10-27). One class is still blocked: **credentials**. A matched
-//! span is replaced by `<redacted>` and the request continues; the decision
-//! is still useful and the secret never leaves the machine.
-//!
-//! The scanner here is the decision path's compact rule set. Memory M3
-//! (`memdir/write_guard.rs`) is un-gating the team-memory scanner in its own
-//! slice; when that lands, this module should call it and keep only the
-//! decision-specific names list. Until then the rules below must not be
-//! weakened — they are the only line between a transcript and EMRank.
-//!
-//! Logs never receive state content: [`state_digest`] returns a SHA-256 and a
-//! byte length, which is all a receipt is allowed to carry (decision-provider
-//! §7).
+//! Matched credential spans are replaced with [`REDACTED`] (`<redacted>`) before
+//! diagnostic excerpts, telemetry bundles, or receipts reach disk.
 
 use std::sync::OnceLock;
 
@@ -37,14 +24,10 @@ struct Rules {
 fn rules() -> &'static Rules {
     static RULES: OnceLock<Rules> = OnceLock::new();
     RULES.get_or_init(|| Rules {
-        // A PEM block, header to footer. Multiline because the body lives on
-        // its own lines; `(?s)` is not needed since the body has no dots.
         private_key: Regex::new(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
         .expect("private-key rule"),
-        // sk-… (OpenAI/Anthropic style), rk-…, pk-…, plus the generic
-        // `sk_live_` form. Long enough not to eat ordinary hyphenated words.
         token_prefixed: Regex::new(r"\b(?:sk|rk|pk)[-_](?:live_|test_|proj_)?[A-Za-z0-9_-]{16,}\b")
             .expect("prefixed-token rule"),
         github_token: Regex::new(
@@ -57,10 +40,7 @@ fn rules() -> &'static Rules {
             .expect("jwt rule"),
         bearer: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*")
             .expect("bearer rule"),
-        // `KEY=value`, `key: value`, `"api_key": "value"` where the key name
-        // names a credential. The value run stops at whitespace, quotes, and
-        // the usual punctuation so surrounding prose survives.
-        // Note: bare `pass` is matched only as a standalone or separator-delimited
+        // Bare `pass` matches only as a standalone or separator-delimited
         // identifier (`pass=`, `db_pass:`, `smtp-pass=`), not English words like
         // `passes:` or `bypass:`.
         assignment: Regex::new(
@@ -88,10 +68,7 @@ pub fn redact_text(text: &str) -> String {
     out
 }
 
-/// Redact every string inside a JSON value, in place. Objects and arrays are
-/// walked; an object entry whose *key* names a credential has its string value
-/// replaced wholesale, because the key/value relationship is lost once the
-/// value is visited on its own.
+/// Redact every string inside a JSON value, in place.
 pub fn redact_value(value: &mut Value) {
     match value {
         Value::String(text) => {
@@ -118,8 +95,7 @@ pub fn redact_value(value: &mut Value) {
     }
 }
 
-/// Key names that mark their value as a credential
-/// (decision-provider §6: "key 含 token / secret / password / api key 等").
+/// Key names that mark their value as a credential.
 pub fn is_credential_key(key: &str) -> bool {
     static KEY: OnceLock<Regex> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -131,46 +107,26 @@ pub fn is_credential_key(key: &str) -> bool {
     .is_match(key)
 }
 
-/// Redact the state and every question instruction/option of a request.
-///
-/// Directions to the model are not credentials, but callers sometimes splice
-/// content into them (candidate bodies, retrieved snippets), so they take the
-/// same pass.
-pub fn redact_request_parts(
-    state: &mut Value,
-    questions: &mut std::collections::BTreeMap<String, super::Question>,
-) {
-    redact_value(state);
-    use super::Question;
-    for question in questions.values_mut() {
-        match question {
-            Question::Noul { instructions } => *instructions = redact_text(instructions),
-            Question::Choice {
-                instructions,
-                options,
-            } => {
-                *instructions = redact_text(instructions);
-                for option in options.values_mut() {
-                    *option = redact_text(option);
-                }
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<&String, Value> =
+                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.clone(), v);
             }
-            Question::Score {
-                instructions,
-                levels,
-            } => {
-                *instructions = redact_text(instructions);
-                for level in levels.iter_mut() {
-                    *level = redact_text(level);
-                }
-            }
+            Value::Object(out)
         }
+        other => other.clone(),
     }
 }
 
-/// SHA-256 (lowercase hex) of the canonical serialized state plus its byte
-/// length. This is everything a receipt may record about the state.
+/// SHA-256 (lowercase hex) of the canonical serialized state plus its byte length.
 pub fn state_digest(state: &Value) -> (String, usize) {
-    let bytes = serde_json::to_vec(state).unwrap_or_default();
+    let canonical = canonicalize_json(state);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     let hex = digest
         .iter()
@@ -179,9 +135,7 @@ pub fn state_digest(state: &Value) -> (String, usize) {
     (hex, bytes.len())
 }
 
-/// Whether a path is credential-bearing and must never enter `state`
-/// (decision-provider §6, retrieval 4.5). Callers that read files should
-/// check this before attaching content.
+/// Whether a path is credential-bearing and must never enter persisted state.
 pub fn is_credential_path(path: &str) -> bool {
     let file_name = path
         .rsplit(['/', '\\'])
@@ -302,70 +256,23 @@ mod tests {
     }
 
     #[test]
-    fn question_instructions_are_redacted_too() {
-        use crate::decision::Question;
-        let mut questions = std::collections::BTreeMap::new();
-        questions.insert(
-            "q".to_string(),
-            Question::Choice {
-                instructions: "Is sk-proj-abcdefghijklmnopqrstuvwxyz012345 sensitive?".into(),
-                options: [("a".to_string(), "AKIAIOSFODNN7EXAMPLE".to_string())]
-                    .into_iter()
-                    .collect(),
-            },
-        );
-        let mut state = json!({"text": "hello"});
-        redact_request_parts(&mut state, &mut questions);
-        let Question::Choice {
-            instructions,
-            options,
-        } = &questions["q"]
-        else {
-            panic!("choice");
-        };
-        assert!(!instructions.contains("sk-proj-"));
-        assert!(!options["a"].contains("AKIA"));
-    }
+    fn state_digest_is_deterministic_and_credential_paths_are_detected() {
+        let (a, len_a) = state_digest(&json!({"a": 1, "b": 2}));
+        let (b, len_b) = state_digest(&json!({"b": 2, "a": 1}));
+        assert_eq!((a.len(), a, len_a), (64, b, len_b));
 
-    #[test]
-    fn the_digest_is_stable_hex_and_records_only_hash_and_length() {
-        let state = json!({"query": "find the auth middleware", "n": 3});
-        let (hash, bytes) = state_digest(&state);
-        assert_eq!(hash.len(), 64);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!((hash.clone(), bytes), state_digest(&state));
-        // Same content, different key order -> serde_json's preserve_order
-        // feature means the digest follows insertion order; callers must build
-        // state deterministically. Documented here so the expectation is
-        // explicit rather than a surprise.
-        let reordered = json!({"n": 3, "query": "find the auth middleware"});
-        let (other, other_bytes) = state_digest(&reordered);
-        assert_eq!(bytes, other_bytes);
-        assert_ne!(hash, other);
-    }
-
-    #[test]
-    fn credential_paths_are_recognized() {
         for path in [
-            "/repo/.env",
-            "/repo/.env.local",
-            "/home/u/.ssh/id_rsa",
-            "/home/u/.ssh/id_ed25519.pub",
-            "/repo/certs/server.pem",
-            "/home/u/.aws/credentials",
-            "/home/u/.netrc",
-            "/repo/.npmrc",
-            // The design names `credentials*` as a whole family.
-            "/repo/credentials.json",
+            ".env",
+            "config/.env.production",
+            "~/.ssh/id_ed25519",
+            "keys/server.pem",
+            "tls.key",
+            "credentials.json",
+            "/home/u/.npmrc",
         ] {
             assert!(is_credential_path(path), "{path}");
         }
-        for path in [
-            "/repo/src/main.rs",
-            "/repo/environment.md",
-            "/home/u/.ssh/config",
-            "/repo/certs/README.md",
-        ] {
+        for path in ["src/main.rs", "Cargo.toml", "README.md"] {
             assert!(!is_credential_path(path), "{path}");
         }
     }

@@ -5,7 +5,6 @@
 //! between the two commands.
 
 pub mod budget;
-pub mod decision;
 pub mod fallback;
 pub mod fetcher;
 pub mod host_guard;
@@ -28,41 +27,36 @@ pub fn is_configured() -> bool {
     settings().is_some()
 }
 
-/// Providers that can actually be asked: enabled (a builtin the user did not
-/// mention is enabled, external-search 5) and either holding a key or not
-/// needing one (SearXNG). The hook uses this to decide whether intercepting
-/// the host's built-in search would leave the agent without search (design 7.1).
+/// Providers that can actually be asked for search: enabled and holding a key.
+/// The hook uses this to decide whether intercepting the host's built-in search
+/// would leave the agent without search (design 7.1).
 pub fn usable_search_providers(web: &crate::settings::WebSettings) -> Vec<&'static str> {
     crate::settings::provider_names()
         .into_iter()
         .filter(|name| {
             let resolved = web.provider(name);
-            resolved.enabled
-                && (resolved.api_key_file.is_none() || providers::has_key(name, &resolved))
+            resolved.enabled && providers::has_key(name, &resolved)
         })
         .collect()
 }
 
 /// The rerank client, or `None` when the service is not configured
-/// (`web.search.rerank.service`) or web rerank is switched off.
+/// (`web.search.rerank.url` or `web.search.rerank.service.url`) or web rerank
+/// is switched off.
 pub fn rerank_client(web: &crate::settings::WebSettings) -> Option<crate::rerank::RerankClient> {
     let rerank = web.search().rerank();
     if !rerank.enabled() {
         return None;
     }
-    let service = rerank.service.as_ref()?;
-    service.url.as_ref()?;
-    crate::rerank::RerankClient::from_settings(service, rerank.timeout_ms()).ok()
+    let service = rerank.effective_service()?;
+    crate::rerank::RerankClient::from_settings(&service, rerank.timeout_ms()).ok()
 }
 
-/// `riff web reset`: what nyan's `/clear` reset for web (design 2.4) — the
-/// session budgets, provider cooldowns, the URL index, the last search's
-/// candidates, and the Decision Provider's session budget and probes.
+/// `riff web reset`: resets the session budgets, provider cooldowns, the URL
+/// index, and the last search's candidates.
 pub fn reset_session() {
     budget::reset();
     provider_health::reset();
     snapshot::clear_index();
     search::clear_candidates();
-    crate::decision::reset_session_budget();
-    crate::decision::probe::clear();
 }

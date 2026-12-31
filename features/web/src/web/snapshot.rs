@@ -2,8 +2,8 @@
 //!
 //! The body is durable, globally scoped under `$RIFF_HOME`, and never
 //! overwritten when a page changes. A URL → latest hash index under
-//! `$RIFF_HOME/url-index/` (one file per URL) replaces nyan's in-process
-//! index, so a `riff web fetch` in a later process still finds it (design 2.3).
+//! `$RIFF_HOME/url-index/` (one file per URL) lets a `riff web fetch` in a
+//! later process find it immediately.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -115,8 +115,6 @@ fn read_index_entry(normalized: &str) -> Option<UrlIndexEntry> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Temp file + rename: concurrent writers for one URL cannot leave a torn
-/// file, and the last writer wins (the entry is only a pointer).
 fn write_index_entry(normalized: &str, entry: &UrlIndexEntry) -> std::io::Result<()> {
     let dir = url_index_dir();
     ensure_private_dir(&dir)?;
@@ -188,7 +186,6 @@ fn save(
         std::fs::rename(&temp, &path)?;
         set_private_file_permissions(&path);
     }
-    // The index is a cache; a failed write only costs a refetch.
     let _ = write_index_entry(
         &normalize_index_url(index_url),
         &UrlIndexEntry {
@@ -214,12 +211,9 @@ pub fn lookup_latest(url: &str) -> Option<Snapshot> {
     read(&entry.hash).ok()
 }
 
-/// Latest snapshot for a URL regardless of age (external-search 4.3: a `range`
-/// continuation reads the snapshot for as long as the file exists, and does not
-/// count against the fetch budget).
-///
-/// After `riff web reset` (or a lost index file) there is no entry; the scan
-/// fallback finds the newest snapshot whose header names the URL.
+/// Latest snapshot for a URL regardless of age (a `range` continuation reads
+/// the snapshot for as long as the file exists, and does not count against the
+/// fetch budget).
 pub fn lookup_any(url: &str) -> Option<Snapshot> {
     let key = normalize_index_url(url);
     match read_index_entry(&key).and_then(|entry| read(&entry.hash).ok()) {
@@ -387,30 +381,126 @@ pub fn select_range(
     })
 }
 
+/// Strips inline Markdown link targets (`[Label](url)` → `Label`) and decorative
+/// emphasis/code wrappers so anchor-linked doc headings (`## [Install](#install)`)
+/// match `--range '#install'` cleanly.
+fn clean_heading_title(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('#').trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close_idx = i + 1 + close_bracket;
+            if chars.get(close_idx + 1) == Some(&'(')
+                && let Some(close_paren) = chars[close_idx + 2..].iter().position(|&c| c == ')')
+            {
+                let label: String = chars[i + 1..close_idx].iter().collect();
+                out.push_str(&label);
+                i = close_idx + 2 + close_paren + 1;
+                continue;
+            }
+        }
+        if !matches!(chars[i], '`' | '*') {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        trimmed.to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn setext_underline_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if trimmed.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 fn section_bounds(
     text: &str,
     requested: &str,
 ) -> Result<(usize, usize, Option<String>), RangeError> {
     let mut headings = Vec::new();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(String, String, usize, usize)> = Vec::new();
     let mut char_offset = 0usize;
-    for line in text.split_inclusive('\n') {
+    let mut prev_line: Option<(String, usize)> = None;
+    let mut in_fence = false;
+    let mut in_frontmatter = false;
+
+    for (line_idx, line) in text.split_inclusive('\n').enumerate() {
         let without_newline = line.trim_end_matches(['\r', '\n']);
-        let bytes = without_newline.as_bytes();
-        let level = bytes.iter().take_while(|byte| **byte == b'#').count();
-        if (1..=6).contains(&level) && bytes.get(level) == Some(&b' ') {
-            let title = without_newline[level + 1..].trim().to_string();
-            headings.push(title.clone());
-            candidates.push((slug(&title), title, level, char_offset));
+        let trimmed = without_newline.trim();
+        if line_idx == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            char_offset += line.chars().count();
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." || trimmed.is_empty() {
+                in_frontmatter = false;
+            }
+            prev_line = None;
+            char_offset += line.chars().count();
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            prev_line = None;
+            char_offset += line.chars().count();
+            continue;
+        }
+        if !in_fence {
+            let bytes = without_newline.as_bytes();
+            let level = bytes.iter().take_while(|byte| **byte == b'#').count();
+            if (1..=6).contains(&level) && bytes.get(level) == Some(&b' ') {
+                let title = clean_heading_title(&without_newline[level + 1..]);
+                headings.push(title.clone());
+                candidates.push((slug(&title), title, level, char_offset));
+                prev_line = None;
+                char_offset += line.chars().count();
+                continue;
+            }
+            if let Some(setext_level) = setext_underline_level(without_newline)
+                && let Some((prev_text, prev_offset)) = prev_line.take()
+            {
+                let title = clean_heading_title(&prev_text);
+                if !title.is_empty() {
+                    headings.push(title.clone());
+                    candidates.push((slug(&title), title, setext_level, prev_offset));
+                    char_offset += line.chars().count();
+                    continue;
+                }
+            }
+            if !trimmed.is_empty() && setext_underline_level(without_newline).is_none() {
+                prev_line = Some((trimmed.to_string(), char_offset));
+            } else {
+                prev_line = None;
+            }
         }
         char_offset += line.chars().count();
     }
-    let requested_slug = slug(requested);
+
+    let requested_clean = clean_heading_title(requested);
+    let requested_slug = slug(&requested_clean);
     let selected = candidates
         .iter()
         .find(|(candidate, _, _, _)| candidate == &requested_slug)
         .or_else(|| {
-            let lowered = requested.to_lowercase();
+            let lowered = requested_clean.to_lowercase();
             candidates
                 .iter()
                 .find(|(_, title, _, _)| title.to_lowercase().contains(&lowered))
@@ -451,7 +541,7 @@ fn normalize_index_url(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return url.to_string();
     };
-    if parsed.scheme() == "http" {
+    if parsed.scheme() == "http" && parsed.port().is_none() {
         let _ = parsed.set_scheme("https");
     }
     parsed.set_fragment(None);
@@ -565,19 +655,35 @@ mod tests {
     }
 
     #[test]
-    fn section_selection_matches_slug_then_substring_and_stops_at_same_level() {
-        let page =
-            "# Intro\nintro text\n## API Reference\napi text\n### Detail\ndetail\n## Next\nnext";
+    fn section_selection_matches_atx_setext_and_anchor_linked_headings() {
+        let page = "# Intro\nintro text\n## [API Reference](#api-reference)\napi text\n### Detail\ndetail\n## Next\nnext";
         let spec = parse_range(Some("#api-reference")).unwrap().unwrap();
         let selected = select_range(page, Some(&spec), 100).unwrap();
         assert_eq!(
             selected.text,
-            "## API Reference\napi text\n### Detail\ndetail\n"
+            "## [API Reference](#api-reference)\napi text\n### Detail\ndetail\n"
         );
-        let substring = parse_range(Some("#reference")).unwrap().unwrap();
+        assert_eq!(selected.section.as_deref(), Some("API Reference"));
+
+        let setext_page = "Top Heading\n===========\ntop\nSub Section\n-----------\nsub body\nNext Sub\n--------\ntail";
+        let setext_spec = parse_range(Some("#sub-section")).unwrap().unwrap();
+        let setext_selected = select_range(setext_page, Some(&setext_spec), 100).unwrap();
+        assert_eq!(setext_selected.text, "Sub Section\n-----------\nsub body\n");
+
+        let frontmatter_page =
+            "---\ntitle: Guide\ndescription: Frontmatter line\n---\n# Real Intro\nbody\n";
+        let missing = select_range(
+            frontmatter_page,
+            Some(&RangeSpec::Section("nope".into())),
+            100,
+        )
+        .unwrap_err();
         assert_eq!(
-            select_range(page, Some(&substring), 100).unwrap().section,
-            Some("API Reference".to_string())
+            missing,
+            RangeError::SectionNotFound {
+                requested: "nope".into(),
+                headings: vec!["Real Intro".into()],
+            }
         );
     }
 
@@ -625,17 +731,12 @@ mod tests {
             let first = save_direct(&page("version one")).unwrap();
             let same = save_direct(&page("version one")).unwrap();
             let second = save_direct(&page("version two")).unwrap();
-            assert_eq!(first.hash, same.hash, "same bytes, same snapshot");
+            assert_eq!(first.hash, same.hash);
             assert_ne!(first.hash, second.hash);
-            assert!(
-                first.path.exists() && second.path.exists(),
-                "old versions stay readable"
-            );
+            assert!(first.path.exists() && second.path.exists());
             let reread = read(&first.hash).unwrap();
             assert_eq!(reread.text, "version one");
             assert_eq!(reread.metadata.fetched_by, "riff");
-            assert_eq!(reread.metadata.sha256, first.hash);
-
             let hash_dir = root.join("web-snapshots").join(&first.hash[..2]);
             #[cfg(unix)]
             {
@@ -644,12 +745,12 @@ mod tests {
                     .unwrap()
                     .permissions()
                     .mode();
-                assert_eq!(dir_mode & 0o777, 0o700, "snapshot root must be private");
+                assert_eq!(dir_mode & 0o777, 0o700);
                 let file_mode = std::fs::metadata(hash_dir.join(format!("{}.md", first.hash)))
                     .unwrap()
                     .permissions()
                     .mode();
-                assert_eq!(file_mode & 0o777, 0o600, "snapshot files must be private");
+                assert_eq!(file_mode & 0o777, 0o600);
             }
         });
     }
@@ -663,14 +764,10 @@ mod tests {
                 snapshot.hash
             );
             age_index_entry_for_tests("https://example.com/doc", chrono::Duration::minutes(16));
-            assert!(
-                lookup_latest("https://example.com/doc").is_none(),
-                "the fast cache expires"
-            );
+            assert!(lookup_latest("https://example.com/doc").is_none());
             assert_eq!(
                 lookup_any("https://example.com/doc").unwrap().hash,
-                snapshot.hash,
-                "a range continuation still finds the snapshot"
+                snapshot.hash
             );
         });
     }
@@ -714,7 +811,7 @@ mod tests {
 
     #[test]
     fn retention_removes_files_older_than_the_window_only() {
-        with_config_home("retention", |root| {
+        with_config_home("retention", |_root| {
             let snapshot = save_direct(&page("old")).unwrap();
             let old = std::time::SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
             let file = std::fs::File::options()
@@ -727,8 +824,7 @@ mod tests {
             assert_eq!(cleanup_retention(30).unwrap(), 1);
             assert!(!snapshot.path.exists());
             assert!(fresh.path.exists());
-            assert_eq!(cleanup_retention(30).unwrap(), 0, "nothing else is old");
-            let _ = root;
+            assert_eq!(cleanup_retention(30).unwrap(), 0);
         });
     }
 

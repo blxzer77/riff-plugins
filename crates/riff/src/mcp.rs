@@ -518,11 +518,33 @@ fn call_web_search(args: &Value) -> Value {
         cli_args.push("--limit".into());
         cli_args.push(n.to_string());
     }
+    if let Some(v) = args.get("freshness")
+        && !v.is_null()
+    {
+        let Some(f) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return tool_error(
+                "`freshness` must be `\"day\"`, `\"week\"`, `\"month\"`, or `\"year\"`",
+            );
+        };
+        cli_args.push("--freshness".into());
+        cli_args.push(f.to_string());
+    }
+    if let Some(s) = args.get("session").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        cli_args.push("--session".into());
+        cli_args.push(s.trim().to_string());
+    }
     cli_args.push("--".into());
     cli_args.push(query.to_string());
 
-    match riff_web::cli::web::run_capture(&cli_args) {
-        Ok(text) => json!({
+    match riff_web::cli::web::run_capture_with_structured(&cli_args) {
+        Ok((text, Some(structured))) => json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": structured,
+            "isError": false,
+        }),
+        Ok((text, None)) => json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false,
         }),
@@ -554,11 +576,22 @@ fn call_web_fetch(args: &Value) -> Value {
         cli_args.push("--query".into());
         cli_args.push(q.to_string());
     }
+    if let Some(s) = args.get("session").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        cli_args.push("--session".into());
+        cli_args.push(s.trim().to_string());
+    }
     cli_args.push("--".into());
     cli_args.push(url.to_string());
 
-    match riff_web::cli::web::run_capture(&cli_args) {
-        Ok(text) => json!({
+    match riff_web::cli::web::run_capture_with_structured(&cli_args) {
+        Ok((text, Some(structured))) => json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": structured,
+            "isError": false,
+        }),
+        Ok((text, None)) => json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false,
         }),
@@ -1108,27 +1141,30 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "web_search",
-            "description": "Search enabled web providers; fetch pages before citing.",
+            "description": "Search web providers; fetch before citing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "allowed_domains": { "type": "array", "items": { "type": "string" } },
                     "blocked_domains": { "type": "array", "items": { "type": "string" } },
-                    "max_results": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 },
+                    "freshness": { "type": "string", "enum": ["day", "week", "month", "year"] },
+                    "session": { "type": "string" }
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "web_fetch",
-            "description": "Fetch a web page verbatim in segments (SSRF-safe).",
+            "description": "Fetch web page verbatim in segments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
                     "query": { "type": "string" },
-                    "range": { "type": "string", "description": "chars:START-END or #heading" }
+                    "range": { "type": "string", "description": "chars:START-END or #heading" },
+                    "session": { "type": "string" }
                 },
                 "required": ["url"]
             }
@@ -1160,7 +1196,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verify_review",
-            "description": "Run deterministic diff hazard review and optional external reviewer.",
+            "description": "Run diff hazard review and external reviewer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1171,7 +1207,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "contract_check",
-            "description": "Check .riff/contract.toml scope, anti-weakening, and criteria.",
+            "description": "Check .riff/contract.toml scope and criteria.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1181,7 +1217,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "contract_task",
-            "description": "Manage ephemeral .riff/task-contract.toml (lock, clear, status).",
+            "description": "Manage .riff/task-contract.toml (lock/clear/status).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1193,7 +1229,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "doctor",
-            "description": "Inspect riff config, toolchains, and host conflicts (read-only).",
+            "description": "Inspect riff config, toolchains, and hosts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1350,9 +1386,16 @@ mod tests {
         for (tool, expected_props) in [
             (
                 "web_search",
-                &["query", "allowed_domains", "blocked_domains", "max_results"][..],
+                &[
+                    "query",
+                    "allowed_domains",
+                    "blocked_domains",
+                    "max_results",
+                    "freshness",
+                    "session",
+                ][..],
             ),
-            ("web_fetch", &["url", "query", "range"][..]),
+            ("web_fetch", &["url", "query", "range", "session"][..]),
             (
                 "verify_run",
                 &["cwd", "probe", "full", "target_url", "browser_mode"][..],

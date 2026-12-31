@@ -39,28 +39,35 @@ fn mock(body: &'static str) -> Mock {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut request_body = vec![0; length];
-            let _ = reader.read_exact(&mut request_body);
-            counter.fetch_add(1, Ordering::SeqCst);
-            let wait = *pause.lock().unwrap();
-            std::thread::sleep(wait);
-            let (status, body) = *current.lock().unwrap();
-            let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
+            let (counter, current, pause) = (
+                Arc::clone(&counter),
+                Arc::clone(&current),
+                Arc::clone(&pause),
             );
-            let _ = stream.write_all(response.as_bytes());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut request_body = vec![0; length];
+                let _ = reader.read_exact(&mut request_body);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let wait = *pause.lock().unwrap();
+                std::thread::sleep(wait);
+                let (status, body) = *current.lock().unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
         }
     });
     Mock {
@@ -85,8 +92,9 @@ fn home(name: &str) -> PathBuf {
     dir
 }
 
-/// Only exa is enabled, pointed at the mock; decisions are off so no test
-/// can reach EMRank.
+/// Only exa is enabled, pointed at the mock. Other builtin providers are
+/// disabled so outer developer environment variables (`RIFF_KEY_*`) cannot
+/// trigger external calls.
 fn configure(home: &Path, mock: &Mock, extra: &str) {
     let mut providers = String::new();
     for name in [
@@ -94,15 +102,17 @@ fn configure(home: &Path, mock: &Mock, extra: &str) {
         "brave",
         "deepseek",
         "firecrawl",
+        "jina",
+        "parallel",
+        "serper",
         "tavily",
-        "searxng",
+        "tinyfish",
     ] {
         providers.push_str(&format!(r#""{name}": {{"enabled": false}},"#));
     }
     let config = format!(
         r#"{{"web": {{"providers": {{ {providers}
-              "exa": {{"baseUrl": "{}", "maxCallsPerSession": 2}} }}{extra} }},
-            "decision": {{"enabled": false}} }}"#,
+              "exa": {{"baseUrl": "{}", "maxCallsPerSession": 2}} }}{extra} }} }}"#,
         mock.origin
     );
     std::fs::write(home.join("config.json"), config).unwrap();
@@ -566,4 +576,100 @@ fn antigravity_env_caps_stdout_and_shares_conversation_session() {
         stderr(&third)
     );
     assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn legacy_config_with_retired_searxng_and_decision_sections_still_succeeds() {
+    let mock = mock(RESULTS);
+    let home = home("legacy-compat");
+    let legacy = format!(
+        r#"{{
+            "web": {{
+                "providers": {{
+                    "searxng": {{"enabled": true, "url": "http://10.144.0.3:8454"}},
+                    "anysearch": {{"enabled": false}},
+                    "brave": {{"enabled": false}},
+                    "deepseek": {{"enabled": false}},
+                    "firecrawl": {{"enabled": false}},
+                    "jina": {{"enabled": false}},
+                    "parallel": {{"enabled": false}},
+                    "serper": {{"enabled": false}},
+                    "tavily": {{"enabled": false}},
+                    "tinyfish": {{"enabled": false}},
+                    "exa": {{"baseUrl": "{}"}}
+                }},
+                "fetchFallback": ["searxng", "exa"]
+            }},
+            "decision": {{"enabled": true, "emrank": {{"url": "https://api.emrank.example/v1"}}}}
+        }}"#,
+        mock.origin
+    );
+    std::fs::write(home.join("config.json"), legacy).unwrap();
+    let out = riff(&home, &home, &["web", "search", "q", "--session", "leg"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("**B result**"));
+    assert!(!stdout(&out).contains("searxng"));
+}
+
+#[test]
+fn concurrent_searches_in_one_session_run_in_parallel_without_overspending() {
+    let mock = mock(RESULTS);
+    mock.delay(Duration::from_millis(450));
+    let home = home("parallel-short-lock");
+    let mut providers = String::new();
+    for name in [
+        "anysearch",
+        "brave",
+        "deepseek",
+        "firecrawl",
+        "jina",
+        "parallel",
+        "serper",
+        "tavily",
+        "tinyfish",
+    ] {
+        providers.push_str(&format!(r#""{name}": {{"enabled": false}},"#));
+    }
+    let config = format!(
+        r#"{{"web": {{"providers": {{ {providers}
+              "exa": {{"baseUrl": "{}", "maxCallsPerSession": 3}} }} }} }}"#,
+        mock.origin
+    );
+    std::fs::write(home.join("config.json"), config).unwrap();
+
+    let started = std::time::Instant::now();
+    let children = (0..4)
+        .map(|_| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_riff"));
+            command
+                .args(["web", "search", "q", "--session", "p-sess"])
+                .current_dir(&home)
+                .env("RIFF_HOME", &home)
+                .env_remove("RIFF_SESSION")
+                .env_remove("CODEX_SESSION_ID")
+                .env_remove("ANTIGRAVITY_AGENT")
+                .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+                .env_remove("CLAUDECODE")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let ok = children
+        .into_iter()
+        .map(|mut child| child.wait().unwrap().success())
+        .filter(|ok| *ok)
+        .count();
+    let elapsed = started.elapsed();
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
+    assert_eq!(ok, 3);
+    assert!(
+        elapsed < Duration::from_millis(1_250),
+        "expected parallel execution (< 1250ms for 3 x 450ms calls), got {elapsed:?}"
+    );
 }

@@ -1,11 +1,14 @@
 //! Session-scoped web search/fetch budgets.
 //!
-//! The counters live in process memory while a command runs and are loaded
-//! from and stored to the session file around it (`crate::state`), so every
-//! call in one host session spends the same limits. `riff web reset` calls
-//! [`reset`].
+//! When bound to an active session file ([`bind_session_file`]), every budget
+//! check-and-increment opens a sub-millisecond exclusive file lock on
+//! `state/sessions/<id>.json.lock`, atomically checks and commits the updated
+//! counter on disk, and releases the file lock immediately before any network
+//! I/O begins. Concurrent processes in one host session therefore run in full
+//! parallel while never overspending per-session or per-provider caps.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -55,6 +58,33 @@ struct State {
     fetch_bytes: u64,
     provider_calls: HashMap<String, u32>,
     active_searches: u32,
+    session_file: Option<PathBuf>,
+}
+
+impl State {
+    fn to_persisted(&self) -> Persisted {
+        Persisted {
+            search_calls: self.search_calls,
+            fetch_calls: self.fetch_calls,
+            fetch_bytes: self.fetch_bytes,
+            provider_calls: self
+                .provider_calls
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        }
+    }
+
+    fn apply_persisted(&mut self, persisted: &Persisted) {
+        self.search_calls = persisted.search_calls;
+        self.fetch_calls = persisted.fetch_calls;
+        self.fetch_bytes = persisted.fetch_bytes;
+        self.provider_calls = persisted
+            .provider_calls
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+    }
 }
 
 struct SessionBudget {
@@ -70,6 +100,35 @@ fn shared() -> &'static Arc<SessionBudget> {
             wake: tokio::sync::Notify::new(),
         })
     })
+}
+
+pub(crate) fn bind_session_file(path: Option<PathBuf>) {
+    let budget = shared();
+    let mut state = budget
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.session_file = path;
+}
+
+fn mutate_budget<T>(
+    state: &mut State,
+    mutate: impl FnOnce(&mut Persisted) -> Result<T, BudgetError>,
+) -> Result<T, BudgetError> {
+    if let Some(path) = state.session_file.clone()
+        && let Ok(mut locked) = crate::state::Locked::<crate::state::SessionState>::open(path)
+    {
+        let result = mutate(&mut locked.value.budget);
+        state.apply_persisted(&locked.value.budget);
+        if result.is_ok() {
+            let _ = locked.store();
+        }
+        return result;
+    }
+    let mut persisted = state.to_persisted();
+    let result = mutate(&mut persisted)?;
+    state.apply_persisted(&persisted);
+    Ok(result)
 }
 
 pub struct SearchPermit {
@@ -93,13 +152,14 @@ pub fn begin_fetch(settings: &WebFetchSettings) -> Result<FetchPermit, BudgetErr
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.fetch_calls >= settings.max_per_session() {
-        return Err(BudgetError::FetchCalls {
-            limit: settings.max_per_session(),
-        });
-    }
-    state.fetch_calls += 1;
-    Ok(FetchPermit)
+    let limit = settings.max_per_session();
+    mutate_budget(&mut state, |persisted| {
+        if persisted.fetch_calls >= limit {
+            return Err(BudgetError::FetchCalls { limit });
+        }
+        persisted.fetch_calls += 1;
+        Ok(FetchPermit)
+    })
 }
 
 pub fn add_fetch_bytes(settings: &WebFetchSettings, bytes: u64) -> Result<(), BudgetError> {
@@ -108,14 +168,15 @@ pub fn add_fetch_bytes(settings: &WebFetchSettings, bytes: u64) -> Result<(), Bu
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let total = state.fetch_bytes.saturating_add(bytes);
-    if total > settings.max_bytes_per_session() {
-        return Err(BudgetError::FetchBytes {
-            limit: settings.max_bytes_per_session(),
-        });
-    }
-    state.fetch_bytes = total;
-    Ok(())
+    let limit = settings.max_bytes_per_session();
+    mutate_budget(&mut state, |persisted| {
+        let total = persisted.fetch_bytes.saturating_add(bytes);
+        if total > limit {
+            return Err(BudgetError::FetchBytes { limit });
+        }
+        persisted.fetch_bytes = total;
+        Ok(())
+    })
 }
 
 pub async fn begin_search(
@@ -123,18 +184,8 @@ pub async fn begin_search(
     deadline: Duration,
 ) -> Result<SearchPermit, BudgetError> {
     let budget = Arc::clone(shared());
-    {
-        let mut state = budget
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.search_calls >= settings.max_per_session() {
-            return Err(BudgetError::SearchCalls {
-                limit: settings.max_per_session(),
-            });
-        }
-        state.search_calls += 1;
-    }
+    let max_per_session = settings.max_per_session();
+    let max_concurrent = settings.max_concurrent_searches();
 
     let acquire = async {
         loop {
@@ -144,7 +195,16 @@ pub async fn begin_search(
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.active_searches < settings.max_concurrent_searches() {
+                if state.active_searches < max_concurrent {
+                    mutate_budget(&mut state, |persisted| {
+                        if persisted.search_calls >= max_per_session {
+                            return Err(BudgetError::SearchCalls {
+                                limit: max_per_session,
+                            });
+                        }
+                        persisted.search_calls += 1;
+                        Ok(())
+                    })?;
                     state.active_searches += 1;
                     true
                 } else {
@@ -173,18 +233,20 @@ pub fn reserve_provider(provider: &str, max_calls: Option<u32>) -> Result<(), Bu
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let calls = state
-        .provider_calls
-        .entry(provider.to_string())
-        .or_default();
-    if *calls >= limit {
-        return Err(BudgetError::ProviderCalls {
-            provider: provider.to_string(),
-            limit,
-        });
-    }
-    *calls += 1;
-    Ok(())
+    mutate_budget(&mut state, |persisted| {
+        let calls = persisted
+            .provider_calls
+            .entry(provider.to_string())
+            .or_default();
+        if *calls >= limit {
+            return Err(BudgetError::ProviderCalls {
+                provider: provider.to_string(),
+                limit,
+            });
+        }
+        *calls += 1;
+        Ok(())
+    })
 }
 
 pub fn snapshot() -> (u32, u32, u64, HashMap<String, u32>) {
@@ -208,17 +270,15 @@ pub struct Persisted {
     pub search_calls: u32,
     pub fetch_calls: u32,
     pub fetch_bytes: u64,
-    pub provider_calls: std::collections::BTreeMap<String, u32>,
+    pub provider_calls: BTreeMap<String, u32>,
 }
 
 pub fn persist() -> Persisted {
-    let (search_calls, fetch_calls, fetch_bytes, provider_calls) = snapshot();
-    Persisted {
-        search_calls,
-        fetch_calls,
-        fetch_bytes,
-        provider_calls: provider_calls.into_iter().collect(),
-    }
+    let state = shared()
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.to_persisted()
 }
 
 pub fn restore(persisted: &Persisted) {
@@ -227,10 +287,7 @@ pub fn restore(persisted: &Persisted) {
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.search_calls = persisted.search_calls;
-    state.fetch_calls = persisted.fetch_calls;
-    state.fetch_bytes = persisted.fetch_bytes;
-    state.provider_calls = persisted.provider_calls.clone().into_iter().collect();
+    state.apply_persisted(persisted);
 }
 
 pub fn reset() {
@@ -250,9 +307,6 @@ pub fn reset() {
 mod tests {
     use super::*;
 
-    /// The session budget is process-wide, and the `search` / `fallback`
-    /// suites drive real searches that charge it. Hold the same lock they do
-    /// so a parallel search cannot move the counters underneath these asserts.
     fn test_lock() -> crate::test_env::TestEnvGuard<'static> {
         let guard = crate::test_env::TEST_ENV_LOCK
             .lock()

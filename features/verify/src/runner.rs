@@ -7,17 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde_json::json;
 
-use riff_core::decision::{
-    Answer, DecisionPoint, DecisionProvider, DeterministicAnswer, Question, SafeAnswer, SafeSet,
-};
-use riff_core::runtime::AbortController;
 use riff_core::settings::VerifySettings;
 use riff_core::state::{SessionId, unix_now};
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
-    RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
+    classify_risk_tier_deterministic, compute_digest, diff_against_base,
     ensure_no_symlink_components, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
@@ -108,7 +103,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     }
 
     let pre_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
-    let risk_tier = classify_risk_with_decision(&pre_snap.changed_paths);
+    let risk_tier = classify_risk_tier_deterministic(&pre_snap.changed_paths);
 
     let run_id = format!(
         "{}-{}",
@@ -1037,94 +1032,6 @@ fn tail_utf8_max_bytes(s: &str, max_bytes: usize) -> String {
         start += 1;
     }
     s[start..].to_string()
-}
-
-const RISK_OPTIONS: [(&str, &str); 4] = [
-    (
-        "trivial_docs",
-        "Only documentation or plain-text files changed",
-    ),
-    (
-        "standard_code",
-        "General application or library source code changed",
-    ),
-    (
-        "stateful_or_migration",
-        "Database schema, migrations, storage, or persistent state changed",
-    ),
-    (
-        "security_or_concurrency",
-        "Authentication, permissions, cryptography, locks, hooks, or process management changed",
-    ),
-];
-
-fn is_emrank_cooling_down_on_disk() -> bool {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct PersistedHealthSlice {
-        services: Vec<riff_core::service_health::PersistedService>,
-    }
-    let path = riff_core::state::state_dir().join("health.json");
-    let health: PersistedHealthSlice = riff_core::state::peek_json(&path);
-    let now = unix_now();
-    health
-        .services
-        .iter()
-        .any(|s| s.kind == "emrank" && s.down_until.is_some_and(|u| u > now))
-}
-
-fn classify_risk_with_decision(changed_paths: &[String]) -> RiskTier {
-    let deterministic = classify_risk_tier_deterministic(changed_paths);
-    if changed_paths.is_empty() || is_emrank_cooling_down_on_disk() {
-        return deterministic;
-    }
-    let Some(cfg) = riff_core::runtime::config() else {
-        return deterministic;
-    };
-    let provider = DecisionProvider::from_config(cfg.decision.clone());
-    let question = Question::choice(
-        "Classify the highest verification risk tier of state.changedPaths.",
-        &RISK_OPTIONS,
-    );
-    let questions = BTreeMap::from([("tier".to_string(), question)]);
-    let det_map = BTreeMap::from([(
-        "tier".to_string(),
-        DeterministicAnswer::Choice(deterministic.as_str().to_string()),
-    )]);
-    let safe = SafeSet::any().with(
-        "tier",
-        SafeAnswer::Choice(RISK_OPTIONS.iter().map(|(id, _)| id.to_string()).collect()),
-    );
-    let sample_paths: &[String] = &changed_paths[..changed_paths.len().min(200)];
-    let state = json!({
-        "changedPaths": sample_paths,
-        "totalChangedPaths": changed_paths.len(),
-    });
-    let abort = AbortController::default();
-    let outcome = riff_core::runtime::block_on(async move {
-        provider
-            .decide(
-                DecisionPoint::VerifyRiskTier,
-                state,
-                questions,
-                &det_map,
-                &safe,
-                &abort,
-            )
-            .await
-    });
-    riff_core::decision::log::log_outcome(DecisionPoint::VerifyRiskTier, &outcome);
-
-    if let Some(Answer::Choice { choice, .. }) = outcome.answers().and_then(|a| a.get("tier")) {
-        match choice.as_str() {
-            "trivial_docs" => return RiskTier::TrivialDocs,
-            "standard_code" => return RiskTier::StandardCode,
-            "stateful_or_migration" => return RiskTier::StatefulOrMigration,
-            "security_or_concurrency" => return RiskTier::SecurityOrConcurrency,
-            _ => {}
-        }
-    }
-    deterministic
 }
 
 #[cfg(test)]

@@ -1,30 +1,27 @@
 //! `riff init`: writes a starting `$RIFF_HOME/config.json` (never overwrites).
 
-/// The template `riff init` writes. Every builtin provider is enabled by
-/// default and reads `$RIFF_HOME/keys/<name>`; only what has no default is
-/// spelled out.
+/// The template `riff init` writes. Every builtin provider auto-enables when
+/// its key is present under `$RIFF_HOME/keys/<name>` (or `RIFF_KEY_<NAME>`),
+/// and `jina` provides keyless fetch fallback out of the box.
 pub const TEMPLATE: &str = r#"{
   "web": {
-    "providers": {
-      "searxng": { "enabled": false, "url": "http://127.0.0.1:8092" }
-    },
     "fetchVia": "proxy"
-  },
-  "decision": {
-    "enabled": true
   }
 }
 "#;
 
 /// Keys riff can use, as files under `$RIFF_HOME/keys/`.
-const KEY_NAMES: [&str; 7] = [
+const KEY_NAMES: [&str; 10] = [
     "anysearch",
     "brave",
     "deepseek",
     "exa",
     "firecrawl",
+    "jina",
+    "parallel",
+    "serper",
     "tavily",
-    "emrank",
+    "tinyfish",
 ];
 
 const EXIT_OTHER: i32 = 1;

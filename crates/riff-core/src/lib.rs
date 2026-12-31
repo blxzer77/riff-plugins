@@ -1,12 +1,11 @@
 //! Shared platform kernel for `riff`: `$RIFF_HOME`, configuration, locked state,
-//! workspace snapshotting, privacy-safe telemetry, HTTP transport, and the
-//! closed-set Decision Provider.
+//! workspace snapshotting, privacy-safe telemetry, credential redaction, and HTTP transport.
 
-pub mod decision;
 pub mod git_guard;
 pub mod home;
 pub mod net;
 pub mod policy;
+pub mod redact;
 pub mod runtime;
 pub mod service_health;
 pub mod settings;

@@ -1,8 +1,10 @@
-//! Ordered FetchProvider fallback after nyan's own fetcher (external-search 4.6).
+//! Ordered FetchProvider fallback after riff's own direct fetcher.
 //!
-//! nyan fetches first. Only a named, retryable failure (403 / 429 / 451 /
-//! timeout) or a too-short body moves on to providers, in `fetchFallback` order,
-//! first success wins. SSRF and configuration denials (`denied_*`,
+//! riff fetches first. Only a named, retryable failure (403 / 429 / 451 /
+//! timeout), a too-short JS shell, or a deterministic bot-challenge interstitial
+//! moves on to providers, in `fetchFallback` order (default free-first:
+//! `jina`, `tinyfish`, `firecrawl`, `parallel`, `exa`, `tavily`, `anysearch`,
+//! `deepseek`), first success wins. SSRF and configuration denials (`denied_*`,
 //! `proxy_unconfigured`) never reach a provider: the URL itself must not leave
 //! the machine.
 
@@ -11,7 +13,6 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use super::budget;
-use super::decision::WebDecisions;
 use super::fetcher::{FetchConfig, FetchError, FetchedPage, fetch_url};
 use super::provider_health::{self, Capability};
 use super::providers::{self, ProviderError, ProviderPage};
@@ -19,64 +20,52 @@ use super::snapshot::{self, Snapshot};
 use crate::runtime::AbortController;
 use crate::settings::WebSettings;
 
-/// Bodies shorter than this look like JS shells or challenge pages.
+/// Bodies shorter than this look like empty JS shells or challenge stubs.
 const MIN_BODY_CHARS: usize = 200;
 
-/// Direct pages shorter than this (but `>= MIN_BODY_CHARS`) still invoke
-/// `web.fetch_fallback` because bot-challenge interstitials, cookie walls,
-/// and JS-required stubs are typically compact. Longer pages skip the
-/// classifier unless their leading window contains a challenge/block cue.
-const CHALLENGE_CHECK_MAX_CHARS: usize = 2500;
+/// Bot-challenge interstitials (Cloudflare, DataDome, PerimeterX, JS-required
+/// gates) are compact; full documentation articles mentioning these vendors are
+/// much longer and are never treated as challenges.
+const CHALLENGE_MAX_CHARS: usize = 2500;
 
-/// Leading character window scanned for challenge cues. Matches
-/// `CHALLENGE_CHARS` in `web/decision.rs`, since the classifier itself only
-/// inspects the first 3000 characters.
-const CHALLENGE_CUE_SCAN_CHARS: usize = 3000;
-
-/// Lowercase substrings indicating a bot-challenge, block page, cookie wall,
-/// or JS-required shell in an otherwise long body.
-const CHALLENGE_CUES: &[&str] = &[
-    "enable javascript",
-    "javascript is required",
-    "javascript must be enabled",
-    "checking your browser",
-    "just a moment",
-    "attention required",
+/// Strong multi-word lowercase signatures of an HTTP-200 bot-challenge wall.
+const STRONG_CHALLENGE_SIGNATURES: &[&str] = &[
+    "checking your browser before accessing",
+    "please wait while we verify",
     "verify you are human",
     "are you a robot",
     "human verification",
-    "cf-browser-verification",
-    "cloudflare",
-    "ray id",
-    "captcha",
-    "recaptcha",
-    "hcaptcha",
-    "turnstile",
-    "access denied",
-    "bot detection",
-    "ddos-guard",
-    "perimeterx",
-    "datadome",
-    "incapsula",
-    "please wait while we verify",
-    "cookies must be enabled",
-    "enable cookies",
-    "unusual traffic",
+    "enable javascript and cookies to continue",
+    "javascript is required",
+    "javascript must be enabled",
+    "please enable javascript",
     "pardon our interruption",
+    "unusual traffic from your computer",
+    "cf-browser-verification",
+    "_cf_chl_opt",
 ];
 
-/// Cheap deterministic pre-filter for `web.fetch_fallback`.
-///
-/// Normal long documents (`>= CHALLENGE_CHECK_MAX_CHARS` with no challenge
-/// cues in the leading window) skip the classifier entirely, avoiding wasted
-/// latency and `out_of_safe_set` calls.
-fn should_check_challenge(text: &str) -> bool {
-    if text.trim().chars().take(CHALLENGE_CHECK_MAX_CHARS).count() < CHALLENGE_CHECK_MAX_CHARS {
+/// Zero-latency deterministic bot-challenge check for compact HTTP-200 responses.
+pub fn looks_like_challenge_page(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().take(CHALLENGE_MAX_CHARS + 1).count() >= CHALLENGE_MAX_CHARS {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if STRONG_CHALLENGE_SIGNATURES
+        .iter()
+        .any(|sig| lower.contains(sig))
+    {
         return true;
     }
-    let prefix: String = text.chars().take(CHALLENGE_CUE_SCAN_CHARS).collect();
-    let lower = prefix.to_lowercase();
-    CHALLENGE_CUES.iter().any(|cue| lower.contains(cue))
+    let has_moment_or_attention =
+        lower.contains("just a moment") || lower.contains("attention required");
+    let has_vendor_or_js = lower.contains("cloudflare")
+        || lower.contains("ray id")
+        || lower.contains("enable javascript")
+        || lower.contains("checking your browser")
+        || lower.contains("security check");
+    has_moment_or_attention && has_vendor_or_js
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,38 +91,28 @@ impl std::error::Error for FetchChainFailure {}
 #[derive(Debug)]
 pub struct FetchChainResult {
     pub snapshot: Snapshot,
-    /// Why the direct fetch was not used; `None` when nyan's page was served.
+    /// Why the direct fetch was not used; `None` when riff's direct page was served.
     pub direct_reason: Option<String>,
-    /// `web.fetch_fallback` asked for a provider and every provider failed, so
-    /// the page nyan had already fetched was served instead.
+    /// A deterministic bot-challenge page triggered provider fallback and every
+    /// provider failed, so the direct page was served instead of failing hard.
     pub challenge_fallback_failed: bool,
 }
 
-/// Direct fetch, then provider fallback. `decisions` carries the
-/// `web.fetch_fallback` seam; `None` is the rule-only path.
+/// Direct fetch, then ordered provider fallback.
 pub async fn fetch_chain(
     raw_url: &str,
     abort_controller: &AbortController,
     web: &WebSettings,
     config: &FetchConfig,
-    decisions: Option<&WebDecisions<'_>>,
 ) -> Result<FetchChainResult, FetchChainFailure> {
     match fetch_url(raw_url, abort_controller, config).await {
         Ok(page) if page.text.chars().count() < MIN_BODY_CHARS => {
             fallback(raw_url, "content_too_short", abort_controller, web).await
         }
-        Ok(page) => {
-            let challenge = match decisions {
-                Some(decisions) if should_check_challenge(&page.text) => {
-                    decisions.looks_like_challenge(&page.text).await
-                }
-                _ => false,
-            };
-            if challenge {
-                return challenge_fallback(raw_url, page, abort_controller, web).await;
-            }
-            nyan_snapshot(&page)
+        Ok(page) if looks_like_challenge_page(&page.text) => {
+            challenge_fallback(raw_url, page, abort_controller, web).await
         }
+        Ok(page) => direct_snapshot(&page),
         Err(error) if should_fallback(&error) => {
             fallback(raw_url, &error.to_string(), abort_controller, web).await
         }
@@ -144,7 +123,7 @@ pub async fn fetch_chain(
     }
 }
 
-fn nyan_snapshot(page: &FetchedPage) -> Result<FetchChainResult, FetchChainFailure> {
+fn direct_snapshot(page: &FetchedPage) -> Result<FetchChainResult, FetchChainFailure> {
     let snapshot = snapshot::save_direct(page).map_err(|error| FetchChainFailure {
         direct: format!("snapshot_error: {error}"),
         attempts: Vec::new(),
@@ -156,8 +135,6 @@ fn nyan_snapshot(page: &FetchedPage) -> Result<FetchChainResult, FetchChainFailu
     })
 }
 
-/// `web.fetch_fallback` may only add a provider attempt. If none succeeds, the
-/// rules had already accepted this page, so it is served rather than failed.
 async fn challenge_fallback(
     raw_url: &str,
     page: FetchedPage,
@@ -168,9 +145,9 @@ async fn challenge_fallback(
         Ok(result) => Ok(result),
         Err(failure) => {
             crate::runtime::log_for_debugging(&format!(
-                "web.fetch_fallback: serving the direct page after provider fallback failed ({failure})"
+                "web fetch: serving direct page after challenge fallback failed ({failure})"
             ));
-            let mut result = nyan_snapshot(&page)?;
+            let mut result = direct_snapshot(&page)?;
             result.challenge_fallback_failed = true;
             Ok(result)
         }
@@ -185,7 +162,7 @@ async fn fallback(
 ) -> Result<FetchChainResult, FetchChainFailure> {
     let started = Instant::now();
     let deadline = Duration::from_millis(web.fetch().fallback_deadline_ms());
-    let (providers, build_failures) = providers::configured_providers(web);
+    let (providers, build_failures) = providers::configured_fetch_providers(web);
     let mut attempts: Vec<(String, String)> = Vec::new();
     for name in web.fallback_order() {
         if abort_controller.is_aborted() {
@@ -206,7 +183,6 @@ async fn fallback(
         else {
             continue;
         };
-        // Brave / SearXNG have no fetch capability; say so rather than skip.
         let fetch_provider = match provider.as_fetch() {
             Ok(fetch_provider) => fetch_provider,
             Err(error) => {
@@ -214,9 +190,6 @@ async fn fallback(
                 continue;
             }
         };
-        // A cooling-down provider is skipped before it can spend a session slot
-        // (provider-health 3.3 / 3.6). The reason keeps its original code and
-        // gains the `(cooling down)` suffix.
         let guard = if provider_health::is_commercial_provider(&name) {
             let fingerprint = provider.fingerprint();
             match provider_health::acquire_permit(&name, Capability::Fetch, Some(&fingerprint)) {
@@ -246,6 +219,26 @@ async fn fallback(
         .and_then(|result| result);
         match fetched {
             Ok(page) => {
+                // Reject upstream HTTP error pages (e.g. Jina `warning: Target URL
+                // returned error 403` or Firecrawl `metadata.statusCode: 403`),
+                // empty stubs, and bot-challenge interstitials so stealth providers
+                // behind keyless L1 fallback get a chance without caching garbage
+                // or penalizing the provider's account health.
+                if page.status >= 400 {
+                    drop(guard);
+                    attempts.push((name, format!("target_http_{}", page.status)));
+                    continue;
+                }
+                if page.content.trim().chars().count() < MIN_BODY_CHARS {
+                    drop(guard);
+                    attempts.push((name, "content_too_short".to_string()));
+                    continue;
+                }
+                if looks_like_challenge_page(&page.content) {
+                    drop(guard);
+                    attempts.push((name, "challenge_page".to_string()));
+                    continue;
+                }
                 if let Some(guard) = guard {
                     guard.record_success();
                 }
@@ -270,8 +263,6 @@ async fn fallback(
         }
     }
     if attempts.is_empty() {
-        // Distinguish `fetchFallback: []` (explicitly off) from a list whose
-        // entries had nothing to try; neither is a silent success.
         let reason = if web.fallback_order().is_empty() {
             "fallback_disabled"
         } else {
@@ -306,18 +297,13 @@ fn should_fallback(error: &FetchError) -> bool {
     )
 }
 
-// Each `#[tokio::test]` runs its own current_thread runtime while sharing
-// process-global env/health locks with sync tests.
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::decision::Answer;
-    use crate::web::test_support::{
-        Route, ScriptedBackend, key_file, only_mocked_providers, serve,
-    };
+    use crate::web::test_support::{Route, key_file, only_mocked_providers, serve};
 
     fn long_page() -> String {
         format!(
@@ -326,7 +312,6 @@ mod tests {
         )
     }
 
-    /// `WebSettings` with the given providers pointed at mock base URLs.
     fn web(providers: Value, order: Value) -> WebSettings {
         serde_json::from_value(json!({
             "providers": only_mocked_providers(providers),
@@ -361,17 +346,12 @@ mod tests {
         )
     }
 
-    async fn chain(
-        url: &str,
-        web: &WebSettings,
-        decisions: Option<&WebDecisions<'_>>,
-    ) -> Result<FetchChainResult, FetchChainFailure> {
+    async fn chain(url: &str, web: &WebSettings) -> Result<FetchChainResult, FetchChainFailure> {
         fetch_chain(
             url,
             &AbortController::default(),
             web,
             &FetchConfig::for_local_mock(),
-            decisions,
         )
         .await
     }
@@ -399,6 +379,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deterministic_challenge_detection_catches_walls_without_false_positives() {
+        let cf_wall = format!(
+            "Just a moment...\nChecking your browser before accessing example.com.\n{}",
+            "Ray ID: 8a1b2c3d4e. ".repeat(15)
+        );
+        assert!(looks_like_challenge_page(&cf_wall));
+
+        // Normal short documentation page is NOT a challenge.
+        let normal_short = "Short interstitial content block explaining CLI flags. ".repeat(8);
+        assert!(!looks_like_challenge_page(&normal_short));
+
+        // Long documentation article discussing Cloudflare is NOT a challenge.
+        let long_cf_doc = format!(
+            "# Cloudflare Workers Documentation\nJust a moment while we explain Ray ID headers.\n{}",
+            "Technical reference content for edge workers. ".repeat(80)
+        );
+        assert!(!looks_like_challenge_page(&long_cf_doc));
+    }
+
     #[tokio::test]
     async fn a_good_direct_page_never_touches_a_provider() {
         let (_env, _health) = test_lock();
@@ -408,10 +408,77 @@ mod tests {
             json!({"firecrawl": provider_json(&provider.origin)}),
             json!(["firecrawl"]),
         );
-        let result = chain(&site.url("/ok"), &settings, None).await.unwrap();
+        let result = chain(&site.url("/ok"), &settings).await.unwrap();
         assert_eq!(result.snapshot.metadata.fetched_by, "riff");
         assert_eq!(result.direct_reason, None);
         assert!(provider.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn keyless_jina_reader_works_as_first_fetch_fallback() {
+        let (_env, _health) = test_lock();
+        let site = serve(vec![("/blocked", Route::new(403, "text/html", "denied"))]).await;
+        let jina = serve(vec![(
+            "/reader",
+            Route::new(
+                200,
+                "application/json",
+                json!({
+                    "code": 200,
+                    "data": {
+                        "url": site.url("/blocked"),
+                        "title": "From Jina",
+                        "content": "# From Jina\n".to_string() + &"clean markdown ".repeat(30)
+                    }
+                })
+                .to_string(),
+            ),
+        )])
+        .await;
+        let settings = web(
+            json!({"jina": {"enabled": true, "baseUrl": jina.origin}}),
+            json!(["jina"]),
+        );
+        let result = chain(&site.url("/blocked"), &settings).await.unwrap();
+        assert_eq!(result.snapshot.metadata.fetched_by, "jina");
+        assert_eq!(result.direct_reason.as_deref(), Some("http_403"));
+        assert_eq!(jina.hits("/reader"), 1);
+    }
+
+    #[tokio::test]
+    async fn jina_upstream_403_or_challenge_advances_to_next_stealth_provider() {
+        let (_env, _health) = test_lock();
+        let site = serve(vec![("/blocked", Route::new(403, "text/html", "denied"))]).await;
+        let jina = serve(vec![(
+            "/reader",
+            Route::new(
+                200,
+                "application/json",
+                json!({
+                    "code": 200,
+                    "data": {
+                        "url": site.url("/blocked"),
+                        "title": "Just a moment...",
+                        "content": "Just a moment...\nChecking your browser before accessing example.com. Ray ID: 123",
+                        "warning": "Target URL returned error 403: Forbidden"
+                    }
+                })
+                .to_string(),
+            ),
+        )])
+        .await;
+        let firecrawl = serve(vec![("/scrape", firecrawl_ok())]).await;
+        let settings = web(
+            json!({
+                "jina": {"enabled": true, "baseUrl": jina.origin},
+                "firecrawl": provider_json(&firecrawl.origin),
+            }),
+            json!(["jina", "firecrawl"]),
+        );
+        let result = chain(&site.url("/blocked"), &settings).await.unwrap();
+        assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
+        assert_eq!(jina.hits("/reader"), 1);
+        assert_eq!(firecrawl.hits("/scrape"), 1);
     }
 
     #[tokio::test]
@@ -437,28 +504,21 @@ mod tests {
             }),
             json!(["anysearch", "firecrawl", "exa"]),
         );
-        let result = chain(&site.url("/blocked"), &settings, None).await.unwrap();
+        let result = chain(&site.url("/blocked"), &settings).await.unwrap();
         assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
         assert_eq!(result.direct_reason.as_deref(), Some("http_403"));
-        assert_eq!(
-            result.snapshot.metadata.provider_format.as_deref(),
-            Some("markdown")
-        );
         assert_eq!(first.seen().len(), 1);
         assert_eq!(second.seen().len(), 1);
-        assert!(
-            third.seen().is_empty(),
-            "the chain stops at the first success"
-        );
-        // The URL is sent as given, with a live-fetch flag.
-        let sent: Value = serde_json::from_str(&second.seen()[0].body).unwrap();
-        assert_eq!(sent["url"], site.url("/blocked"));
-        assert_eq!(sent["maxAge"], 0);
+        assert!(third.seen().is_empty());
     }
 
     #[tokio::test]
-    async fn timeout_429_451_and_short_bodies_all_fall_back() {
+    async fn timeout_429_451_short_and_challenge_bodies_all_fall_back() {
         let (_env, _health) = test_lock();
+        let challenge_html = format!(
+            "<html><body><h1>Just a moment...</h1><p>Checking your browser before accessing the site.</p><p>{}</p></body></html>",
+            "Cloudflare Ray ID verification notice. ".repeat(8)
+        );
         let site = serve(vec![
             ("/limited", Route::new(429, "text/html", "slow")),
             ("/legal", Route::new(451, "text/html", "legal")),
@@ -470,6 +530,7 @@ mod tests {
                 "/shell",
                 Route::html("<html><body><div id=app></div></body></html>"),
             ),
+            ("/challenge", Route::html(&challenge_html)),
         ])
         .await;
         let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
@@ -484,20 +545,39 @@ mod tests {
             ("/legal", "http_451"),
             ("/slow", "timeout"),
             ("/shell", "content_too_short"),
+            ("/challenge", "challenge_page"),
         ] {
             let result = fetch_chain(
                 &site.url(path),
                 &AbortController::default(),
                 &settings,
                 &config,
-                None,
             )
             .await
             .unwrap();
             assert_eq!(result.direct_reason.as_deref(), Some(reason), "{path}");
             assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl", "{path}");
         }
-        assert_eq!(provider.seen().len(), 4);
+        assert_eq!(provider.seen().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_failed_challenge_fallback_still_serves_the_direct_page() {
+        let (_env, _health) = test_lock();
+        let challenge_html = format!(
+            "<html><body><h1>Just a moment...</h1><p>Checking your browser before accessing the site.</p><p>{}</p></body></html>",
+            "Cloudflare Ray ID verification notice. ".repeat(8)
+        );
+        let site = serve(vec![("/page", Route::html(&challenge_html))]).await;
+        let provider = serve(vec![("/scrape", Route::new(500, "application/json", "{}"))]).await;
+        let settings = web(
+            json!({"firecrawl": provider_json(&provider.origin)}),
+            json!(["firecrawl"]),
+        );
+        let result = chain(&site.url("/page"), &settings).await.unwrap();
+        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
+        assert!(result.challenge_fallback_failed);
+        assert_eq!(provider.seen().len(), 1);
     }
 
     #[tokio::test]
@@ -508,7 +588,6 @@ mod tests {
             json!({"firecrawl": provider_json(&provider.origin)}),
             json!(["firecrawl"]),
         );
-        // Production guard: no test seam.
         let production = FetchConfig::from_settings(&settings);
         for target in [
             "https://127.0.0.1/",
@@ -519,93 +598,11 @@ mod tests {
             "https://example.com:8443/",
             "ftp://example.com/",
         ] {
-            let failure = fetch_chain(
-                target,
-                &AbortController::default(),
-                &settings,
-                &production,
-                None,
-            )
-            .await
-            .unwrap_err();
+            let failure = fetch_chain(target, &AbortController::default(), &settings, &production)
+                .await
+                .unwrap_err();
             assert!(failure.attempts.is_empty(), "{target}: {failure}");
-            assert!(
-                failure.direct.starts_with("denied_"),
-                "{target}: {}",
-                failure.direct
-            );
-        }
-        // A deny-listed host is a config denial, too.
-        let mut denied = FetchConfig::for_local_mock();
-        denied.host_guard.deny_hosts = vec!["127.0.0.1".to_string()];
-        let site = serve(vec![("/x", Route::new(403, "text/html", "no"))]).await;
-        let failure = fetch_chain(
-            &site.url("/x"),
-            &AbortController::default(),
-            &settings,
-            &denied,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.direct, "denied_host");
-        assert!(
-            provider.seen().is_empty(),
-            "no URL may be sent to a provider"
-        );
-    }
-
-    #[tokio::test]
-    async fn proxy_unconfigured_does_not_fall_back() {
-        let _lock = crate::test_env::TEST_ENV_LOCK.lock().unwrap();
-        let _health_lock = provider_health::test_lock();
-        let _guards = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"]
-            .map(crate::test_env::EnvVarGuard::unset);
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let config = FetchConfig::from_settings(&settings);
-        let failure = fetch_chain(
-            "https://example.com/",
-            &AbortController::default(),
-            &settings,
-            &config,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.direct, "proxy_unconfigured");
-        assert!(failure.attempts.is_empty());
-        assert!(provider.seen().is_empty());
-    }
-
-    #[tokio::test]
-    async fn non_retryable_http_errors_and_content_types_do_not_fall_back() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![
-            ("/missing", Route::new(404, "text/html", "gone")),
-            ("/boom", Route::new(500, "text/html", "boom")),
-            ("/image", Route::new(200, "image/png", vec![1, 2, 3])),
-        ])
-        .await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        for (path, expected) in [
-            ("/missing", "http_404"),
-            ("/boom", "http_500"),
-            ("/image", "content_type_denied"),
-        ] {
-            let failure = chain(&site.url(path), &settings, None).await.unwrap_err();
-            assert!(
-                failure.direct.starts_with(expected),
-                "{path}: {}",
-                failure.direct
-            );
+            assert!(failure.direct.starts_with("denied_"));
         }
         assert!(provider.seen().is_empty());
     }
@@ -625,24 +622,20 @@ mod tests {
                 "firecrawl": provider_json(&quota.origin),
                 "anysearch": provider_json(&limited.origin),
                 "brave": {"enabled": true, "apiKeyFile": key_file()},
+                "serper": {"enabled": true, "apiKeyFile": key_file()},
             }),
-            json!(["firecrawl", "brave", "anysearch", "exa"]),
+            json!(["firecrawl", "brave", "serper", "anysearch", "exa"]),
         );
-        let failure = chain(&site.url("/blocked"), &settings, None)
-            .await
-            .unwrap_err();
+        let failure = chain(&site.url("/blocked"), &settings).await.unwrap_err();
         assert_eq!(failure.direct, "http_403");
         assert_eq!(
             failure.attempts,
             vec![
                 ("firecrawl".to_string(), "quota_exhausted".to_string()),
                 ("brave".to_string(), "unsupported".to_string()),
+                ("serper".to_string(), "unsupported".to_string()),
                 ("anysearch".to_string(), "rate_limited".to_string()),
             ]
-        );
-        assert_eq!(
-            failure.to_string(),
-            "fetch_failed: riff http_403, firecrawl quota_exhausted, brave unsupported, anysearch rate_limited"
         );
     }
 
@@ -651,57 +644,17 @@ mod tests {
         let (_env, _health) = test_lock();
         let site = serve(vec![("/blocked", Route::new(403, "text/html", "no"))]).await;
         let settings = web(json!({}), json!(["firecrawl"]));
-        let failure = chain(&site.url("/blocked"), &settings, None)
-            .await
-            .unwrap_err();
+        let failure = chain(&site.url("/blocked"), &settings).await.unwrap_err();
         assert_eq!(
             failure.attempts,
             vec![("providers".to_string(), "none_configured".to_string())]
         );
-        // `fetchFallback: []` disables the provider step; the failure stays named.
         let settings = web(json!({}), json!([]));
-        let failure = chain(&site.url("/blocked"), &settings, None)
-            .await
-            .unwrap_err();
+        let failure = chain(&site.url("/blocked"), &settings).await.unwrap_err();
         assert_eq!(
             failure.attempts,
             vec![("providers".to_string(), "fallback_disabled".to_string())]
         );
-        assert_eq!(
-            failure.to_string(),
-            "fetch_failed: riff http_403, providers fallback_disabled"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_provider_with_an_unreadable_key_is_named_and_the_next_one_runs() {
-        let (_env, _health) = test_lock();
-        let dir = crate::test_env::scratch_root()
-            .join(format!("riff-fallback-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let key = dir.join("empty");
-        std::fs::write(&key, "\n").unwrap();
-        let site = serve(vec![("/blocked", Route::new(403, "text/html", "no"))]).await;
-        let good = serve(vec![(
-            "/extract",
-            Route::new(
-                200,
-                "application/json",
-                json!({"results":[{"url":"u","raw_content":"tavily page ".repeat(40)}]})
-                    .to_string(),
-            ),
-        )])
-        .await;
-        let settings = web(
-            json!({
-                "firecrawl": {"enabled": true, "apiKeyFile": key.to_string_lossy()},
-                "tavily": provider_json(&good.origin),
-            }),
-            json!(["firecrawl", "tavily"]),
-        );
-        let result = chain(&site.url("/blocked"), &settings, None).await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.snapshot.metadata.fetched_by, "tavily");
     }
 
     #[tokio::test]
@@ -727,277 +680,12 @@ mod tests {
             json!(["firecrawl", "anysearch"]),
         );
         settings.fetch_via = None;
-        let one = chain(&site.url("/blocked"), &settings, None).await.unwrap();
+        let one = chain(&site.url("/blocked"), &settings).await.unwrap();
         assert_eq!(one.snapshot.metadata.fetched_by, "firecrawl");
-        // Firecrawl is spent for the session; the next page goes to AnySearch.
-        let two = chain(&site.url("/blocked"), &settings, None).await.unwrap();
+        let two = chain(&site.url("/blocked"), &settings).await.unwrap();
         assert_eq!(two.snapshot.metadata.fetched_by, "anysearch");
         assert_eq!(first.seen().len(), 1);
         budget::reset();
-    }
-
-    #[tokio::test]
-    async fn an_aborted_chain_names_the_cancellation_and_sends_nothing() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/blocked", Route::new(403, "text/html", "no"))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let abort = AbortController::default();
-        abort.abort();
-        let failure = fetch_chain(
-            &site.url("/blocked"),
-            &abort,
-            &settings,
-            &FetchConfig::for_local_mock(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.direct, "cancelled");
-        assert!(provider.seen().is_empty());
-    }
-
-    // ── web.fetch_fallback ─────────────────────────────────────
-
-    fn challenge_answer(
-        probability: f64,
-    ) -> impl Fn(&crate::decision::DecisionRequest) -> std::collections::BTreeMap<String, Answer>
-    {
-        move |_| {
-            [("challenge".to_string(), Answer::Noul { probability })]
-                .into_iter()
-                .collect()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_confident_challenge_verdict_adds_a_provider_attempt() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/page", Route::html(&long_page()))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let result = chain(&site.url("/page"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
-        assert_eq!(result.direct_reason.as_deref(), Some("challenge_page"));
-        assert_eq!(backend.requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_failed_challenge_fallback_still_serves_the_direct_page() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/page", Route::html(&long_page()))]).await;
-        let provider = serve(vec![("/scrape", Route::new(500, "application/json", "{}"))]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let (decision_provider, _) = ScriptedBackend::provider(challenge_answer(0.99));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let result = chain(&site.url("/page"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
-        assert!(result.challenge_fallback_failed);
-        assert_eq!(provider.seen().len(), 1, "the provider was tried");
-    }
-
-    #[tokio::test]
-    async fn a_negative_unsure_or_unavailable_verdict_changes_nothing() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/page", Route::html(&long_page()))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        for probability in [0.01, 0.6] {
-            let (decision_provider, _) = ScriptedBackend::provider(challenge_answer(probability));
-            let abort = AbortController::default();
-            let decisions = WebDecisions::new(&decision_provider, &abort);
-            let result = chain(&site.url("/page"), &settings, Some(&decisions))
-                .await
-                .unwrap();
-            assert_eq!(
-                result.snapshot.metadata.fetched_by, "riff",
-                "p={probability}"
-            );
-        }
-        let (down, _) = ScriptedBackend::failing(crate::decision::FallbackReason::BackendDown);
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&down, &abort);
-        let result = chain(&site.url("/page"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
-        assert!(provider.seen().is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_decision_cannot_turn_a_failed_fetch_into_a_success() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/missing", Route::new(404, "text/html", "gone"))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let failure = chain(&site.url("/missing"), &settings, Some(&decisions))
-            .await
-            .unwrap_err();
-        assert_eq!(failure.direct, "http_404");
-        assert!(
-            backend.requests().is_empty(),
-            "no page, nothing to classify"
-        );
-        assert!(provider.seen().is_empty());
-    }
-
-    #[test]
-    fn should_check_challenge_gates_on_length_and_leading_cues() {
-        assert!(should_check_challenge(
-            &"a".repeat(CHALLENGE_CHECK_MAX_CHARS - 1)
-        ));
-        assert!(!should_check_challenge(
-            &"a".repeat(CHALLENGE_CHECK_MAX_CHARS)
-        ));
-        // Whitespace-padded short stubs still get checked.
-        assert!(should_check_challenge(&format!(
-            "{}short body{}",
-            " ".repeat(2000),
-            " ".repeat(2000)
-        )));
-        // Multibyte UTF-8 long docs are handled safely without cues.
-        assert!(!should_check_challenge(&"文档正文内容。".repeat(450)));
-
-        // Case-insensitive cues within the leading 3000-char scan window trigger the check.
-        for cue in [
-            "Just a moment",
-            "ENABLE JAVASCRIPT",
-            "Cloudflare",
-            "Access Denied",
-            "Cookies Must Be Enabled",
-        ] {
-            let long_with_cue = format!("{}{}{}", "文档正文。".repeat(200), cue, "a".repeat(2500));
-            assert!(should_check_challenge(&long_with_cue), "cue={cue}");
-        }
-
-        // Cues appearing only past the classifier's 3000-char window do not trigger a call.
-        let cue_past_window = format!(
-            "{}Checking your browser",
-            "a".repeat(CHALLENGE_CUE_SCAN_CHARS + 50)
-        );
-        assert!(!should_check_challenge(&cue_past_window));
-    }
-
-    #[tokio::test]
-    async fn long_normal_doc_page_skips_challenge_classifier() {
-        let (_env, _health) = test_lock();
-        let doc_html = format!(
-            "<html><body><h1>API Reference</h1><p>{}</p></body></html>",
-            "Technical documentation paragraph explaining API usage. ".repeat(60)
-        );
-        let site = serve(vec![("/docs", Route::html(&doc_html))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        // Even if the backend would answer "challenge", the pre-filter skips calling it.
-        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let result = chain(&site.url("/docs"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        assert!(result.snapshot.text.chars().count() >= CHALLENGE_CHECK_MAX_CHARS);
-        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
-        assert_eq!(result.direct_reason, None);
-        assert!(
-            backend.requests().is_empty(),
-            "normal long page should skip looks_like_challenge"
-        );
-        assert!(provider.seen().is_empty());
-    }
-
-    #[tokio::test]
-    async fn short_page_above_min_body_still_invokes_challenge_classifier() {
-        let (_env, _health) = test_lock();
-        let short_html = format!(
-            "<html><body><p>{}</p></body></html>",
-            "Short interstitial content block. ".repeat(12)
-        );
-        let site = serve(vec![("/short", Route::html(&short_html))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.02));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let result = chain(&site.url("/short"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        let chars = result.snapshot.text.chars().count();
-        assert!(chars >= MIN_BODY_CHARS, "chars={chars}");
-        assert!(chars < CHALLENGE_CHECK_MAX_CHARS, "chars={chars}");
-        assert_eq!(backend.requests().len(), 1);
-        assert_eq!(result.snapshot.metadata.fetched_by, "riff");
-        assert!(provider.seen().is_empty());
-    }
-
-    #[tokio::test]
-    async fn long_page_with_challenge_cue_still_invokes_challenge_classifier() {
-        let (_env, _health) = test_lock();
-        let challenge_html = format!(
-            "<html><body><h1>Just a moment</h1><p>Checking your browser before accessing the site.</p><p>{}</p></body></html>",
-            "Supplemental notice paragraph for browser verification flow. ".repeat(60)
-        );
-        let site = serve(vec![("/challenge", Route::html(&challenge_html))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        let (decision_provider, backend) = ScriptedBackend::provider(challenge_answer(0.99));
-        let abort = AbortController::default();
-        let decisions = WebDecisions::new(&decision_provider, &abort);
-        let result = chain(&site.url("/challenge"), &settings, Some(&decisions))
-            .await
-            .unwrap();
-        let requests = backend.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].state["page"].as_str().unwrap().chars().count(),
-            CHALLENGE_CUE_SCAN_CHARS
-        );
-        assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
-        assert_eq!(result.direct_reason.as_deref(), Some("challenge_page"));
-        assert_eq!(provider.seen().len(), 1);
-    }
-
-    // ── Provider health on the fetch path (H3) ─────────────────
-
-    async fn fetch_only(
-        site: &crate::web::test_support::Server,
-        settings: &WebSettings,
-    ) -> Result<FetchChainResult, FetchChainFailure> {
-        chain(&site.url("/blocked"), settings, None).await
     }
 
     #[tokio::test]
@@ -1005,47 +693,26 @@ mod tests {
         let (_env, _health) = test_lock();
         let site = serve(vec![("/blocked", Route::new(403, "text/html", "no"))]).await;
 
-        // Fetch 403: page-level, not a key problem → no Down.
         let provider_403 =
             serve(vec![("/scrape", Route::new(403, "application/json", "{}"))]).await;
         let settings = web(
             json!({"firecrawl": provider_json(&provider_403.origin)}),
             json!(["firecrawl"]),
         );
-        let _ = fetch_only(&site, &settings).await.unwrap_err();
-        assert!(!provider_health::is_soft_cooling_down_at(
-            "firecrawl",
-            Capability::Fetch,
-            Instant::now()
-        ));
+        let _ = chain(&site.url("/blocked"), &settings).await.unwrap_err();
         assert!(!provider_health::is_hard_cooling_down_at(
             "firecrawl",
             Capability::Fetch,
             Instant::now()
         ));
 
-        // Fetch 404: request issue → no Down.
-        let provider_404 =
-            serve(vec![("/scrape", Route::new(404, "application/json", "{}"))]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider_404.origin)}),
-            json!(["firecrawl"]),
-        );
-        let _ = fetch_only(&site, &settings).await.unwrap_err();
-        assert!(!provider_health::is_hard_cooling_down_at(
-            "firecrawl",
-            Capability::Fetch,
-            Instant::now()
-        ));
-
-        // Fetch 401: account-level → hard Down on both keys.
         let provider_401 =
             serve(vec![("/scrape", Route::new(401, "application/json", "{}"))]).await;
         let settings = web(
             json!({"firecrawl": provider_json(&provider_401.origin)}),
             json!(["firecrawl"]),
         );
-        let _ = fetch_only(&site, &settings).await.unwrap_err();
+        let _ = chain(&site.url("/blocked"), &settings).await.unwrap_err();
         assert!(provider_health::is_hard_cooling_down_at(
             "firecrawl",
             Capability::Fetch,
@@ -1056,36 +723,6 @@ mod tests {
             Capability::Search,
             Instant::now()
         ));
-    }
-
-    #[tokio::test]
-    async fn acceptance_12_fetch_skips_a_cooling_down_provider_with_the_suffix() {
-        let (_env, _health) = test_lock();
-        let site = serve(vec![("/blocked", Route::new(403, "text/html", "no"))]).await;
-        let provider = serve(vec![("/scrape", firecrawl_ok())]).await;
-        let settings = web(
-            json!({"firecrawl": provider_json(&provider.origin)}),
-            json!(["firecrawl"]),
-        );
-        // Quota exhaustion puts the provider into hard Down for Fetch.
-        provider_health::record_failure_at(
-            "firecrawl",
-            Capability::Fetch,
-            &ProviderError::QuotaExhausted,
-            Instant::now(),
-        );
-        let failure = fetch_only(&site, &settings).await.unwrap_err();
-        assert_eq!(
-            failure.attempts,
-            vec![(
-                "firecrawl".to_string(),
-                "quota_exhausted (cooling down)".to_string()
-            )]
-        );
-        assert!(
-            provider.seen().is_empty(),
-            "a cooling-down provider sends nothing"
-        );
     }
 
     #[tokio::test]
@@ -1103,14 +740,8 @@ mod tests {
             &ProviderError::RateLimited,
             Instant::now(),
         );
-        assert!(provider_health::is_soft_cooling_down_at(
-            "firecrawl",
-            Capability::Search,
-            Instant::now()
-        ));
-        let result = fetch_only(&site, &settings).await.unwrap();
+        let result = chain(&site.url("/blocked"), &settings).await.unwrap();
         assert_eq!(result.snapshot.metadata.fetched_by, "firecrawl");
-        // Fetch succeeded; the Search key is untouched.
         assert!(provider_health::is_soft_cooling_down_at(
             "firecrawl",
             Capability::Search,

@@ -4,7 +4,7 @@ description: Searches the web and reads pages via riff, citing read sources. Use
 license: Apache-2.0
 compatibility: Requires the riff command on PATH, configured in ~/.riff/config.json.
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2026-12-31"
 ---
 
 # Searching the web
@@ -20,9 +20,11 @@ riff, run the command or MCP tool it names: it is the same request.
 
 - [ ] **Search with a precise query.** `riff web search -- <words>`. Add
       `--allow-domain docs.rs` (repeatable) when an official source exists,
-      `--block-domain` to drop a site that keeps misleading, and `--limit <1-20>`
-      when you need more or fewer leads. Put the query last, after `--`, so words
-      starting with `-` stay in the query.
+      `--block-domain` to drop a site that keeps misleading,
+      `--freshness <day|week|month|year>` when recency matters (recent releases,
+      advisories, breaking news), and `--limit <1-20>` when you need more or fewer
+      leads. Put the query last, after `--`, so words starting with `-` stay in the
+      query.
 - [ ] **Treat results as leads.** A title and snippet say a page might be relevant,
       not what it says. The top hit is often a forum answer or an outdated copy;
       prefer the primary source (official docs, the project's repository, the RFC)

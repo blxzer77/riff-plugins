@@ -1,8 +1,8 @@
 //! Commercial web search and fetch provider health state machine.
 //!
-//! six commercial providers (anysearch, brave, deepseek, exa, firecrawl,
-//! tavily) share a `(provider, capability)`-keyed health machine. SearXNG is
-//! self-hosted and continues to use [`crate::service_health::ServiceHealth`].
+//! Ten providers (`anysearch`, `brave`, `deepseek`, `exa`, `firecrawl`, `jina`,
+//! `parallel`, `serper`, `tavily`, `tinyfish`) share a `(provider, capability)`-keyed
+//! health machine.
 //!
 //! Key differences from self-hosted service health:
 //! 1. Failure grading: soft errors (timeout, network, 5xx, invalid) enter Down on 2 consecutive
@@ -29,14 +29,18 @@ use sha2::{Digest, Sha256};
 
 use super::providers::ProviderError;
 
-/// The six commercial providers tracked by this health registry.
-pub const COMMERCIAL_PROVIDERS: [&str; 6] = [
+/// The ten providers tracked by this health registry.
+pub const COMMERCIAL_PROVIDERS: [&str; 10] = [
     "anysearch",
     "brave",
     "deepseek",
     "exa",
     "firecrawl",
+    "jina",
+    "parallel",
+    "serper",
     "tavily",
+    "tinyfish",
 ];
 
 pub fn is_commercial_provider(name: &str) -> bool {
@@ -148,9 +152,13 @@ pub fn classify_failure(capability: Capability, error: &ProviderError) -> Failur
     }
 }
 
-/// Hard failure backoff: 10 min base, doubles up to 60 min ceiling.
+/// Hard failure backoff (auth): 10 min base, doubles up to 60 min ceiling.
 pub const HARD_BACKOFF_BASE: Duration = Duration::from_secs(600);
 pub const HARD_BACKOFF_CAP: Duration = Duration::from_secs(3600);
+/// Quota exhaustion backoff: 6 h base, doubles up to 24 h ceiling so spent
+/// monthly/daily allowances do not wake up every 10 minutes.
+pub const QUOTA_BACKOFF_BASE: Duration = Duration::from_secs(6 * 3600);
+pub const QUOTA_BACKOFF_CAP: Duration = Duration::from_secs(24 * 3600);
 
 pub fn hard_backoff_for(downs: u32) -> Duration {
     let exponent = downs.saturating_sub(1).min(16);
@@ -158,6 +166,15 @@ pub fn hard_backoff_for(downs: u32) -> Duration {
         .as_secs()
         .saturating_mul(1u64 << exponent)
         .min(HARD_BACKOFF_CAP.as_secs());
+    Duration::from_secs(seconds)
+}
+
+pub fn quota_backoff_for(downs: u32) -> Duration {
+    let exponent = downs.saturating_sub(1).min(16);
+    let seconds = QUOTA_BACKOFF_BASE
+        .as_secs()
+        .saturating_mul(1u64 << exponent)
+        .min(QUOTA_BACKOFF_CAP.as_secs());
     Duration::from_secs(seconds)
 }
 
@@ -472,7 +489,11 @@ impl ProviderHealthRegistry {
                 FailureSeverity::Hard => {
                     entry.soft_streak = 0;
                     entry.downs += 1;
-                    let window = hard_backoff_for(entry.downs);
+                    let window = if matches!(error, ProviderError::QuotaExhausted) {
+                        quota_backoff_for(entry.downs)
+                    } else {
+                        hard_backoff_for(entry.downs)
+                    };
                     entry.down_until = Some(now + window);
                 }
             }
@@ -511,10 +532,22 @@ impl ProviderHealthRegistry {
     }
 
     pub fn all_commercial_in_soft_cooldown_at(&self, capability: Capability, now: Instant) -> bool {
+        self.are_all_in_soft_cooldown_at(&COMMERCIAL_PROVIDERS, capability, now)
+    }
+
+    pub fn are_all_in_soft_cooldown_at(
+        &self,
+        candidates: &[&str],
+        capability: Capability,
+        now: Instant,
+    ) -> bool {
+        if candidates.is_empty() {
+            return false;
+        }
         let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        COMMERCIAL_PROVIDERS.iter().all(|name| {
+        candidates.iter().all(|name| {
             entries
-                .get(&(name.to_string(), capability))
+                .get(&((*name).to_string(), capability))
                 .is_some_and(|entry| entry.is_soft_down_at(now))
         })
     }
@@ -654,6 +687,10 @@ pub fn is_hard_cooling_down_at(provider: &str, capability: Capability, now: Inst
 
 pub fn all_commercial_in_soft_cooldown(capability: Capability) -> bool {
     all_commercial_in_soft_cooldown_at(capability, Instant::now())
+}
+
+pub fn are_all_in_soft_cooldown(candidates: &[&str], capability: Capability) -> bool {
+    shared().are_all_in_soft_cooldown_at(candidates, capability, Instant::now())
 }
 
 pub fn all_commercial_in_soft_cooldown_at(capability: Capability, now: Instant) -> bool {

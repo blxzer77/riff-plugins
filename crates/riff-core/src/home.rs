@@ -159,21 +159,13 @@ fn validate(config: &Config) -> Result<(), String> {
     if let Some(web) = &config.web {
         let known = crate::settings::provider_names();
         for name in web.providers.iter().flat_map(|providers| providers.keys()) {
-            if !known.contains(&name.as_str()) {
+            if !known.contains(&name.as_str()) && !crate::settings::is_retired_provider(name) {
                 return Err(format!("web.providers: unknown provider `{name}`"));
             }
         }
         for name in web.fetch_fallback.iter().flatten() {
-            if !known.contains(&name.as_str()) {
+            if !known.contains(&name.as_str()) && !crate::settings::is_retired_provider(name) {
                 return Err(format!("web.fetchFallback: unknown provider `{name}`"));
-            }
-        }
-    }
-    if let Some(decision) = &config.decision {
-        let known = crate::settings::decision_point_names();
-        for name in decision.points.iter().flat_map(|points| points.keys()) {
-            if !known.contains(&name.as_str()) {
-                return Err(format!("decision.points: unknown decision point `{name}`"));
             }
         }
     }
@@ -194,21 +186,28 @@ mod tests {
         assert!(parse_config(r#"{"wbe": {}}"#).is_err());
         assert!(parse_config(r#"{"web": {"providers": {"google": {}}}}"#).is_err());
         assert!(parse_config(r#"{"web": {"fetchFallback": ["brave2"]}}"#).is_err());
-        assert!(parse_config(r#"{"decision": {"points": {"memory.type": {}}}}"#).is_err());
     }
 
     #[test]
-    fn web_and_decision_sections_parse() {
+    fn web_and_retired_legacy_sections_parse_without_breaking_existing_hosts() {
         let config = parse_config(
-            r#"{"web": {"providers": {"exa": {"enabled": false}}, "fetchVia": "direct",
-                 "search": {"rerank": {"service": {"url": "http://h:1"}}}},
-                "decision": {"points": {"web.prune": {"mode": "off"}}}}"#,
+            r#"{"web": {"providers": {"exa": {"enabled": false}, "searxng": {"enabled": true, "url": "http://10.144.0.3:8454"}},
+                 "fetchFallback": ["searxng", "jina", "firecrawl"],
+                 "fetchVia": "direct",
+                 "search": {"rerank": {"url": "http://h:1"}}},
+                "decision": {"enabled": true, "points": {"web.prune": {"mode": "off"}}}}"#,
         )
         .unwrap();
+        assert!(config.has_retired_decision());
         let web = config.web.unwrap();
+        assert!(web.has_retired_providers());
         assert!(!web.provider("exa").enabled);
+        assert_eq!(web.fallback_order(), vec!["jina", "firecrawl"]);
         assert_eq!(web.fetch_via(), crate::settings::FetchVia::Direct);
-        assert_eq!(web.search().rerank().service.unwrap().url(), "http://h:1");
+        assert_eq!(
+            web.search().rerank().effective_service().unwrap().url(),
+            "http://h:1"
+        );
     }
 
     #[test]
