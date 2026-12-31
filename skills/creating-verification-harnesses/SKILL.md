@@ -52,6 +52,53 @@ is machine-enforced without cluttering product repositories.
   evidence survived cleanup, real data stayed untouched, and zero child processes
   were left behind. A harness nobody ran is a draft.
 
+## Canonical `.riff/verify.toml` keys
+
+`.riff/verify.toml` strictly rejects unknown fields (`version = 1` at top level,
+with optional `timeout_secs`, `max_parallel_probes`, `min_free_mem_gb`, `[env]`):
+
+| Table | Exact keys |
+|---|---|
+| `[[services]]` | `name`, `command` (not `cmd`), `ready_url` or `ready_tcp`, `ready_timeout_ms`, `auto_port_var`, `when_changed` (optional: `cwd`, `env`, `port`, `skip_if_env_set`) |
+| `[[probes]]` (common) | `id`, `kind`, `uses_services`, `depends_on`, `when_changed`, `tier` (`"fast"` / `"full"`), `heavy` (optional: `always_run`, `parallel`, `timeout_ms`, `remediation`, `max_duration_ms`) |
+| `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env` |
+| `kind = "http"` | `url`, `method`, `headers`, `body`, `form`, `expect_status`, `body_contains` (`[...]`), `body_not_contains`, `json_pointer_equals` |
+
+Minimal validated skeleton (`command` on `[[services]]`, `cmd` on `kind = "command"`,
+`body_contains = [...]` string array on `kind = "http"`):
+
+```toml
+version = 1
+max_parallel_probes = 2
+
+[[services]]
+name = "api"
+command = "python3 -m app --port ${PORT} --data ${RIFF_VERIFY_SCRATCH}/data"
+auto_port_var = "PORT"
+ready_url = "http://127.0.0.1:${PORT}/health"
+ready_timeout_ms = 10000
+when_changed = ["src/**"]
+
+[[probes]]
+id = "unit-smoke"
+kind = "command"
+cmd = "python3 -m unittest discover -s tests"
+stdout_contains = ["OK"]
+tier = "fast"
+when_changed = ["src/**", "tests/**"]
+
+[[probes]]
+id = "health-http"
+kind = "http"
+url = "http://127.0.0.1:${PORT}/health"
+expect_status = 200
+body_contains = ["ok"]
+uses_services = ["api"]
+depends_on = ["unit-smoke"]
+tier = "fast"
+heavy = false
+```
+
 ## Maintaining a broken or drifted harness
 
 1. Run the existing harness live as written on throwaway data first.
@@ -70,8 +117,10 @@ is machine-enforced without cluttering product repositories.
 
 - README default commands often write to `./data` or a shared dev database; verify
   defaults before the first launch.
-- `when_changed` is the valid `.riff/verify.toml` glob key (`ServiceSpec` rejects
-  unknown fields).
+- `.riff/verify.toml` rejects unknown fields: `[[services]]` takes `command`
+  (not `cmd`) and `when_changed`; `kind = "command"` probes take `cmd` and
+  `stdout_contains = [...]`; `kind = "http"` probes take `url`, `expect_status`,
+  and `body_contains = [...]` (string array).
 - A `/health` 200 does not prove the instance is yours; confirm version and
   throwaway data path or bind an isolated ephemeral port (`auto_port_var`).
 - For SPAs, `curl` HTTP 200 proves only that the HTML shell served—drive a real
