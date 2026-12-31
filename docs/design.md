@@ -4,8 +4,8 @@
 
 > **2026-12-31 Web v2 架构变更提要**（覆盖下文中第一代涉及 SearXNG 与 Decision Provider 的旧条款）：
 > 1. **彻底移除 SearXNG 与 Decision Provider（EMRank）**：SearXNG 召回噪声高、自托管实例已下线；Decision Provider 串行远程 LLM 分类占搜索总耗时 `43%–63%`（`1.6s–3.7s`），已整模块移除（改由零延迟确定性 CJK/时效识别、加权 RRF + 官网权威度乘子、确定性反爬拦截检测替代）。旧 `$RIFF_HOME/config.json`、`health.json`、`sessions/*.json` 中的遗留 `"searxng"` / `"decision"` 字段自动兼容忽略，零破坏升级。
-> 2. **扩展至 10 家内置源 + 凭据自动激活**：内置源为 `anysearch`、`brave`、`deepseek`、`exa`、`firecrawl`、`jina`、`parallel`（V1 GA `/v1/search` + `/v1/extract`）、`serper`、`tavily`、`tinyfish`（TinySearch + TinyFetch）。放入密钥即自动激活，未配密钥的源静默跳过不刷 `auth_failed`；`jina`（Jina Reader `POST https://r.jina.ai/`）在无密钥下默认作为第一顺位免费网页抓取回退源。
-> 3. **速度、质量与高并发升级**：新增 `--freshness <day|week|month|year>`、Quorum 慢节点截断（`quorumDeadlineMs = 1500`、`stragglerGraceMs = 600`）、深度 URL 归一化（`http→https`、`www.`、追踪参数、`raw.githubusercontent.com` ↔ `github.com/blob`）、分档加权 RRF（`rrfK = 30`）、`Accept: text/markdown` 优先协商、ATX `#` 标题转换修复 `--range '#Heading'`，以及会话文件**毫秒级短锁预扣 + 无锁并行网络 I/O**（消除同会话多进程串行阻塞，同时严格保证零超支）。
+> 2. **扩展至 10 家内置源 + 凭据自动激活**：内置源为 `anysearch`、`brave`、`deepseek`、`exa`、`firecrawl`、`jina`、`parallel`（V1 GA `/v1/search` + `/v1/extract`）、`serper`、`tavily`、`tinyfish`（TinySearch + TinyFetch）。放入密钥即自动激活，未配密钥的源静默跳过不刷 `auth_failed`；网页抓取回退默认按 `parallel → firecrawl → jina（免 Key 兜底） → exa → tavily → tinyfish → anysearch → deepseek` 顺序尝试（未配密钥的商业源自动跳过，`jina`/`tinyfish` 分别设 5s/6s 快速失败上限）。
+> 3. **速度、质量与高并发升级**：新增 `--freshness <day|week|month|year>`、Quorum 慢节点截断（`quorumDeadlineMs = 1100`、`stragglerGraceMs = 350`，并在 5 源达标时启用 Super-Quorum 提前收口至最多 `+150ms`）、深度 URL 归一化（`http→https`、`www.`、追踪参数、`raw.githubusercontent.com` ↔ `github.com/blob`）、分档加权 RRF（`rrfK = 30`）、`Accept: text/markdown` 优先协商、ATX `#` 标题转换修复 `--range '#Heading'`，以及会话文件**毫秒级短锁预扣 + 无锁并行网络 I/O**（消除同会话多进程串行阻塞，同时严格保证零超支）。
 
 本文是 riff-plugins 第一个功能的整体设计。范围只有**外部搜索（`riff web search`）、网页抓取（`riff web fetch`）和它们
 内部用的 Decision Provider**。代码检索、记忆、压缩已决定不做（2026-11-19），本文不涉及。

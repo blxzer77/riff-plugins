@@ -23,6 +23,11 @@ use crate::web::providers::{self, Freshness, Hit, ProviderError, SearchRequest};
 
 /// Minimum number of successful providers required before straggler cutoff may arm.
 const QUORUM_MIN_SUCCESSES: usize = 3;
+/// Once this many distinct providers have succeeded, tighten any remaining
+/// straggler wait so 6–10 provider setups do not stall on a single slow tail.
+const SUPER_QUORUM_SUCCESSES: usize = 5;
+/// Maximum additional wait (ms) once `SUPER_QUORUM_SUCCESSES` have returned.
+const SUPER_QUORUM_MAX_GRACE_MS: u64 = 150;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchFailure {
@@ -341,13 +346,20 @@ pub async fn search_with_options(
         completed_names.insert(name.clone());
         if result.is_ok() {
             succeeded_count += 1;
-            if total_providers > QUORUM_MIN_SUCCESSES
-                && succeeded_count >= QUORUM_MIN_SUCCESSES
-                && cutoff_at.is_none()
-            {
-                let min_cutoff = fanout_started + quorum_deadline;
-                let grace_cutoff = tokio::time::Instant::now() + straggler_grace;
-                cutoff_at = Some(min_cutoff.max(grace_cutoff));
+            if total_providers > QUORUM_MIN_SUCCESSES && succeeded_count >= QUORUM_MIN_SUCCESSES {
+                let now = tokio::time::Instant::now();
+                if cutoff_at.is_none() {
+                    let min_cutoff = fanout_started + quorum_deadline;
+                    let grace_cutoff = now + straggler_grace;
+                    cutoff_at = Some(min_cutoff.max(grace_cutoff));
+                }
+                if succeeded_count >= SUPER_QUORUM_SUCCESSES
+                    && let Some(existing) = cutoff_at
+                {
+                    let super_grace =
+                        (straggler_grace / 2).min(Duration::from_millis(SUPER_QUORUM_MAX_GRACE_MS));
+                    cutoff_at = Some(existing.min(now + super_grace));
+                }
             }
         }
         responses.push((name, result));
@@ -1215,6 +1227,55 @@ mod tests {
             provider_health::shared().soft_streak("tavily", Capability::Search),
             0,
             "straggler cut off after quorum must not be penalized in provider_health"
+        );
+    }
+
+    #[tokio::test]
+    async fn super_quorum_tightens_cutoff_when_five_providers_already_succeeded() {
+        let _lock = test_lock();
+        let fast_a = serve(vec![("/search", search_route())]).await;
+        let fast_b = serve(vec![("/search", search_route())]).await;
+        let fast_c = serve(vec![("/search", search_route())]).await;
+        let fast_d = serve(vec![("/search", search_route())]).await;
+        let fast_e = serve(vec![("/search", search_route())]).await;
+        let straggler = serve(vec![(
+            "/search",
+            search_route().delayed(Duration::from_millis(2_500)),
+        )])
+        .await;
+        let settings = web(
+            json!({
+                "anysearch": provider(&fast_a.origin, None),
+                "deepseek": provider(&fast_b.origin, None),
+                "exa": provider(&fast_c.origin, None),
+                "parallel": provider(&fast_d.origin, None),
+                "tavily": provider(&fast_e.origin, None),
+                "tinyfish": provider(&straggler.origin, None),
+            }),
+            json!({
+                "search": {
+                    "quorumDeadlineMs": 1_100,
+                    "stragglerGraceMs": 350,
+                    "perProviderDeadlineMs": 3_000,
+                    "deadlineMs": 3_000,
+                }
+            }),
+        );
+        let started = Instant::now();
+        let outcome = search_web("q", &settings, None).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "5-provider super-quorum should cut off slow tail well before quorumDeadlineMs: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.providers_used.len(), 5);
+        assert_eq!(
+            outcome.failures,
+            vec![SearchFailure {
+                provider: "tinyfish".into(),
+                reason: "straggler_cutoff".into(),
+                cooling_down: false,
+            }]
         );
     }
 
