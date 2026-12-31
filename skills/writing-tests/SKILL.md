@@ -34,13 +34,15 @@ checks.
   the spec—never paste unverified production output to freeze bugs. Pair any
   "nothing happened" assertion with a positive twin proving the check detects
   the side effect when it occurs.
-- **Diff-scoped mutation and contract gates.** Judge critical changed logic by
-  whether realistic mutants fail the suite, not line coverage: wire or run
-  diff-scoped mutation checks (`.riff/verify.toml` `kind = "mutation"` probe,
-  `cargo-mutants --in-diff`, `mutmut`, `stryker`, or a manual mutant on the
-  changed branch). When `.riff/` is present, run `riff contract check` so
-  anti-weakening rules (`forbid_hollow_tests`, `forbid_assertion_reduction`,
-  `forbid_test_skips`) verify no test strength was lost.
+- **Diff-scoped mutation and contract gates (proportional to risk).** Reserve
+  mutation checks for explicit suite-strength audits or high-risk changed logic,
+  using an existing tool (`.riff/verify.toml` `kind = "mutation"` probe,
+  `cargo-mutants --in-diff`, `mutmut`, `stryker`) or 1–2 quick manual spot-check
+  mutants—**never hand-roll custom multi-mutant harnesses from scratch for small
+  localized edits**. Keep test suites concise and proportional to change scope.
+  When `.riff/` is present, run `riff contract check` so anti-weakening rules
+  (`forbid_hollow_tests`, `forbid_assertion_reduction`, `forbid_test_skips`)
+  verify no test strength was lost.
 - **Spec-derived properties and differential oracles.** For parsers, codecs,
   math, or invariant-heavy transforms, write property-based tests derived from
   the **spec** (not restating the implementation) and compare optimized or

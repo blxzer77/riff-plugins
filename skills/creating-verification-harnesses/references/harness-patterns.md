@@ -26,6 +26,19 @@ drift and product bugs. Skip it for simple short-lived CLIs. Verified on 2026-12
   `.riff/task-contract.toml`, and `.riff/decisions.tsv`. Run `riff verify trust`
   after authoring or intentionally updating `.riff/verify.toml`.
 
+### Additional `[[probes]]` kinds (exact keys)
+
+All probe kinds share `id`, `kind`, `when_changed`, `always_run`, `parallel`,
+`depends_on`, `uses_services`, `tier` (`"fast"`/`"full"`), `heavy`, `remediation`,
+and `max_duration_ms`. Beyond `command`, `http`, and browser kinds:
+
+- `tcp`: `addr`, `send`, `expect_contains` (string), `timeout_ms`.
+- `file`: `path`, `exists`, `non_empty`, `contains` (`[...]`), `not_contains`, `json_pointer_equals`.
+- `sqlite`: `db_path`, `sql`, `expect_contains` (`[...]`), `expect_equals`.
+- `restart_service`: `service` (name from `[[services]]`).
+- `mutation`: `cmd`, `cwd`, `env`, `timeout_secs`, `timeout_ms`, `min_kill_rate`.
+- `tla`: `spec`, `config`, `workers`, `timeout_ms`.
+
 ## Auth, seeded data, and multi-component apps
 
 - **Use ephemeral non-default credentials.** Generate per-run throwaway tokens or

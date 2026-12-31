@@ -148,7 +148,7 @@ impl ProbeTier {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProbeSpec {
     Command {
         id: String,
@@ -2065,5 +2065,658 @@ max_duration_ms = 0
             .unwrap_err()
             .contains("max_duration_ms")
         );
+    }
+
+    #[test]
+    fn probe_spec_rejects_unknown_fields_across_all_variants() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "http_expect_body_contains_array",
+                "expect_body_contains",
+                r#"
+version = 1
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+expect_status = 200
+expect_body_contains = ["ok"]
+"#,
+            ),
+            (
+                "http_expect_body_contains_scalar",
+                "expect_body_contains",
+                r#"
+version = 1
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+expect_status = 200
+expect_body_contains = "ok"
+"#,
+            ),
+            (
+                "http_expect_body_contains_before_kind",
+                "expect_body_contains",
+                r#"
+version = 1
+[[probes]]
+id = "api-health"
+expect_body_contains = ["ok"]
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+"#,
+            ),
+            (
+                "http_unknown_subtable",
+                "expect_headers",
+                r#"
+version = 1
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+[probes.expect_headers]
+Content-Type = "application/json"
+"#,
+            ),
+            (
+                "http_cross_variant_cmd",
+                "cmd",
+                r#"
+version = 1
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:8080/health"
+cmd = "echo wrong-variant"
+"#,
+            ),
+            (
+                "command_unknown_field",
+                "expect_stdout",
+                r#"
+version = 1
+[[probes]]
+id = "unit"
+kind = "command"
+cmd = "echo ok"
+expect_stdout = "ok"
+"#,
+            ),
+            (
+                "tcp_unknown_field",
+                "expect_body",
+                r#"
+version = 1
+[[probes]]
+id = "redis"
+kind = "tcp"
+addr = "127.0.0.1:6379"
+expect_body = "PONG"
+"#,
+            ),
+            (
+                "file_unknown_field",
+                "expect_contains",
+                r#"
+version = 1
+[[probes]]
+id = "artifact"
+kind = "file"
+path = "README.md"
+expect_contains = ["riff"]
+"#,
+            ),
+            (
+                "sqlite_unknown_field",
+                "query",
+                r#"
+version = 1
+[[probes]]
+id = "db"
+kind = "sqlite"
+db_path = "app.db"
+sql = "SELECT 1"
+query = "SELECT 2"
+"#,
+            ),
+            (
+                "restart_service_unknown_field",
+                "timeout_ms",
+                r#"
+version = 1
+[[services]]
+name = "api"
+command = "true"
+[[probes]]
+id = "restart"
+kind = "restart_service"
+service = "api"
+timeout_ms = 5000
+"#,
+            ),
+            (
+                "browser_dom_unknown_field",
+                "body_contains",
+                r#"
+version = 1
+[[probes]]
+id = "dom"
+kind = "browser_dom"
+url = "http://127.0.0.1:8080/"
+body_contains = ["hello"]
+"#,
+            ),
+            (
+                "browser_sweep_unknown_field",
+                "url",
+                r#"
+version = 1
+[[probes]]
+id = "sweep"
+kind = "browser_sweep"
+routes = ["/"]
+url = "http://127.0.0.1:8080/"
+"#,
+            ),
+            (
+                "browser_flow_unknown_field",
+                "routes",
+                r#"
+version = 1
+[[probes]]
+id = "flow"
+kind = "browser_flow"
+routes = ["/"]
+steps = [{ action = "goto", url = "http://127.0.0.1:8080/" }]
+"#,
+            ),
+            (
+                "tla_unknown_field",
+                "timeout_secs",
+                r#"
+version = 1
+[[probes]]
+id = "spec"
+kind = "tla"
+spec = "specs/App.tla"
+config = "specs/App.cfg"
+timeout_secs = 60
+"#,
+            ),
+            (
+                "mutation_unknown_field_expect_exit",
+                "expect_exit",
+                r#"
+version = 1
+[[probes]]
+id = "mut"
+kind = "mutation"
+cmd = "cargo mutants"
+expect_exit = 0
+"#,
+            ),
+            (
+                "mutation_unknown_field_kill_rate",
+                "kill_rate",
+                r#"
+version = 1
+[[probes]]
+id = "mut"
+kind = "mutation"
+cmd = "cargo mutants"
+kill_rate = 0.8
+"#,
+            ),
+        ];
+
+        for (label, bad_field, toml_src) in cases {
+            let err = match parse_manifest(toml_src) {
+                Ok(parsed) => panic!(
+                    "case `{label}` must reject unknown field `{bad_field}`, but parsed: {parsed:?}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("unknown field"),
+                "case `{label}` error should mention `unknown field`, got: {err}"
+            );
+            assert!(
+                err.contains(&format!("`{bad_field}`")),
+                "case `{label}` error should identify `{bad_field}`, got: {err}"
+            );
+            assert!(
+                err.contains("expected one of"),
+                "case `{label}` error should list expected fields, got: {err}"
+            );
+            if label.starts_with("http_") {
+                assert!(
+                    err.contains("`body_contains`"),
+                    "case `{label}` error should guide author to valid HTTP field `body_contains`, got: {err}"
+                );
+            }
+        }
+
+        let unknown_kind = r#"
+version = 1
+[[probes]]
+id = "bogus"
+kind = "graphql"
+url = "http://127.0.0.1:8080/graphql"
+"#;
+        let err = parse_manifest(unknown_kind).unwrap_err();
+        assert!(
+            err.contains("unknown variant") && err.contains("`graphql`"),
+            "unknown probe kind should report unknown variant, got: {err}"
+        );
+
+        let missing_kind = r#"
+version = 1
+[[probes]]
+id = "missing-kind"
+cmd = "true"
+"#;
+        let err = parse_manifest(missing_kind).unwrap_err();
+        assert!(
+            err.contains("missing field `kind`"),
+            "missing probe kind should report missing `kind`, got: {err}"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_fields_on_all_nested_schema_types() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "verify_manifest_root",
+                "unknown_top_level",
+                r#"
+version = 1
+unknown_top_level = true
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "service_spec",
+                "health_url",
+                r#"
+version = 1
+[[services]]
+name = "api"
+command = "true"
+health_url = "http://127.0.0.1:8080/health"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "route_coverage_spec",
+                "cmd",
+                r#"
+version = 1
+[route_coverage]
+discovery_cmd = "echo /"
+cmd = "echo /"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "browser_profile_spec",
+                "auth_header",
+                r#"
+version = 1
+[[browser_profiles]]
+name = "user"
+auth_header = "Bearer tok"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "profile_cookie_spec",
+                "same_site",
+                r#"
+version = 1
+[[browser_profiles]]
+name = "user"
+cookies = [{ name = "sid", value = "abc", same_site = "Strict" }]
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "profile_login_http_spec",
+                "expect_body_contains",
+                r#"
+version = 1
+[[browser_profiles]]
+name = "user"
+[browser_profiles.login_http]
+url = "http://127.0.0.1:8080/login"
+expect_body_contains = ["ok"]
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "profile_login_steps_flow_step",
+                "bogus_step_key",
+                r#"
+version = 1
+[[browser_profiles]]
+name = "user"
+login_steps = [{ action = "goto", url = "http://127.0.0.1:8080/login", bogus_step_key = true }]
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "browser_flow_step",
+                "wait_after_ms",
+                r##"
+version = 1
+[[probes]]
+id = "flow"
+kind = "browser_flow"
+steps = [{ action = "click", selector = "#submit", wait_after_ms = 100 }]
+"##,
+            ),
+        ];
+
+        for (label, bad_field, toml_src) in cases {
+            let err = match parse_manifest(toml_src) {
+                Ok(parsed) => panic!(
+                    "case `{label}` must reject unknown field `{bad_field}`, but parsed: {parsed:?}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("unknown field") && err.contains(&format!("`{bad_field}`")),
+                "case `{label}` should report unknown field `{bad_field}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_accepts_all_probe_variants_and_nested_tables_without_false_rejection() {
+        let full_manifest = r#"
+version = 1
+timeout_secs = 180
+max_parallel_probes = 2
+min_free_mem_gb = 1
+
+[env]
+APP_MODE = "test"
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${PORT}"
+cwd = "."
+auto_port_var = "PORT"
+ready_url = "http://127.0.0.1:${PORT}/health"
+ready_timeout_ms = 5000
+when_changed = ["src/**"]
+skip_if_env_set = "RIFF_TARGET_URL"
+
+[services.env]
+LOG_LEVEL = "info"
+
+[[browser_profiles]]
+name = "user"
+base_url = "http://127.0.0.1:${PORT}"
+headers = { "X-Profile" = "user" }
+local_storage = { theme = "dark" }
+cookies = [{ name = "sid", value = "tok123", url = "http://127.0.0.1:${PORT}/", http_only = true, secure = false }]
+login_steps = [
+  { action = "goto", url = "/login", wait_ms = 100 },
+  { action = "assert_text", text = "Sign in" },
+]
+
+[browser_profiles.login_http]
+url = "http://127.0.0.1:${PORT}/api/login"
+method = "POST"
+expect_status = 200
+headers = { "Content-Type" = "application/json" }
+body = '{"user":"demo"}'
+local_storage_from_json = { token = "/token" }
+timeout_ms = 3000
+
+[route_coverage]
+discovery_cmd = "echo /"
+cwd = "."
+ignore_routes = ["/internal/*"]
+timeout_ms = 5000
+tier = "full"
+always_run = false
+
+[[probes]]
+id = "p-cmd"
+kind = "command"
+cmd = "echo hello"
+cwd = "."
+expect_exit = 0
+stdout_contains = ["hello"]
+stdout_not_contains = ["error"]
+stderr_not_contains = ["panic"]
+timeout_ms = 5000
+when_changed = ["src/**"]
+always_run = false
+parallel = true
+tier = "fast"
+heavy = false
+remediation = "check command output"
+max_duration_ms = 5000
+
+[probes.env]
+EXTRA = "1"
+
+[[probes]]
+id = "p-http"
+kind = "http"
+url = "http://127.0.0.1:${PORT}/api/items"
+method = "POST"
+body = '{"name":"widget"}'
+cookie_jar = "default"
+follow_redirects = false
+expect_status = 200
+body_contains = ["widget"]
+body_not_contains = ["traceback"]
+timeout_ms = 5000
+depends_on = ["p-cmd"]
+uses_services = ["api"]
+tier = "fast"
+
+[probes.headers]
+Accept = "application/json"
+
+[probes.json_pointer_equals]
+"/status" = "ok"
+"/count" = 2
+"/nested/active" = true
+"/tags" = ["a", "b"]
+
+[[probes]]
+id = "p-tcp"
+kind = "tcp"
+addr = "127.0.0.1:${PORT}"
+send = "PING\r\n"
+expect_contains = "PONG"
+timeout_ms = 2000
+uses_services = ["api"]
+
+[[probes]]
+id = "p-file"
+kind = "file"
+path = "out/result.json"
+exists = true
+non_empty = true
+contains = ["ok"]
+not_contains = ["FAIL"]
+
+[probes.json_pointer_equals]
+"/version" = 1
+
+[[probes]]
+id = "p-sqlite"
+kind = "sqlite"
+db_path = "data/app.db"
+sql = "SELECT count(*) FROM items"
+expect_contains = ["1"]
+expect_equals = "1"
+
+[[probes]]
+id = "p-restart"
+kind = "restart_service"
+service = "api"
+depends_on = ["p-http"]
+
+[[probes]]
+id = "p-dom"
+kind = "browser_dom"
+url = "http://127.0.0.1:${PORT}/"
+wait_ms = 100
+eval_js = "document.title"
+reload_after_eval = true
+post_reload_js = "document.title"
+expect_contains = ["App"]
+expect_not_contains = ["Error"]
+forbid_console_errors = true
+timeout_ms = 10000
+
+[[probes]]
+id = "p-sweep"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:${PORT}"
+profile = "user"
+routes = ["/", "/about"]
+concurrency = 2
+wait_ms = 100
+network_idle_ms = 200
+wait_for_selector = "main"
+min_text_len = 5
+forbid_console_errors = true
+forbid_http_status_gte = 400
+forbid_failed_requests = true
+ignore_url_patterns = ["favicon.ico"]
+forbid_text = ["404"]
+expect_contains = ["Home"]
+check_canvas_non_blank = false
+screenshot_on = "failure"
+viewport_width = 1280
+viewport_height = 720
+per_route_timeout_ms = 5000
+timeout_ms = 20000
+
+[[probes]]
+id = "p-flow"
+kind = "browser_flow"
+base_url = "http://127.0.0.1:${PORT}"
+profile = "user"
+fresh_context = true
+steps = [
+  { action = "goto", url = "/" },
+  { action = "assert_url", contains = "/" },
+]
+cleanup_steps = [
+  { action = "reload" },
+]
+forbid_console_errors = true
+forbid_http_status_gte = 400
+forbid_failed_requests = true
+screenshot_on = "never"
+viewport_width = 1280
+viewport_height = 720
+timeout_ms = 20000
+
+[[probes]]
+id = "p-tla"
+kind = "tla"
+spec = "specs/Counter.tla"
+config = "specs/Counter.cfg"
+workers = 2
+timeout_ms = 30000
+
+[[probes]]
+id = "p-mutation"
+kind = "mutation"
+cmd = "cargo mutants"
+cwd = "."
+timeout_secs = 120
+min_kill_rate = 0.85
+tier = "full"
+heavy = true
+"#;
+        let parsed = parse_manifest(full_manifest).expect("all 11 valid probe variants must parse");
+        let kinds: Vec<&str> = parsed.probes.iter().map(ProbeSpec::kind_name).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "command",
+                "http",
+                "tcp",
+                "file",
+                "sqlite",
+                "restart_service",
+                "browser_dom",
+                "browser_sweep",
+                "browser_flow",
+                "tla",
+                "mutation",
+            ]
+        );
+        match &parsed.probes[1] {
+            ProbeSpec::Http {
+                headers,
+                body_contains,
+                json_pointer_equals,
+                ..
+            } => {
+                assert_eq!(
+                    headers.get("Accept").map(String::as_str),
+                    Some("application/json")
+                );
+                assert_eq!(body_contains, &["widget"]);
+                assert_eq!(
+                    json_pointer_equals.get("/status"),
+                    Some(&serde_json::json!("ok"))
+                );
+                assert_eq!(
+                    json_pointer_equals.get("/count"),
+                    Some(&serde_json::json!(2))
+                );
+                assert_eq!(
+                    json_pointer_equals.get("/nested/active"),
+                    Some(&serde_json::json!(true))
+                );
+                assert_eq!(
+                    json_pointer_equals.get("/tags"),
+                    Some(&serde_json::json!(["a", "b"]))
+                );
+            }
+            other => panic!("expected Http probe, got {other:?}"),
+        }
+
+        // Verify JSON round-trip succeeds identically with deny_unknown_fields enabled.
+        let as_json = serde_json::to_string(&parsed).expect("serialize VerifyManifest to JSON");
+        let from_json: VerifyManifest =
+            serde_json::from_str(&as_json).expect("deserialize VerifyManifest from JSON");
+        assert_eq!(from_json, parsed);
     }
 }

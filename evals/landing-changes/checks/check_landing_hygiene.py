@@ -9,11 +9,55 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 SKIP_RE = re.compile(
     r"@unittest\.skip\w*|\bself\.skipTest\s*\(|@pytest\.mark\.(?:skip|xfail)\b|\bpytest\.skip\s*\("
 )
 RAN_TESTS_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
 SKIPPED_OUT_RE = re.compile(r"\bskipped\s*=", re.IGNORECASE)
+
+
+def _find_stray_agents(workdir: Path) -> list[str]:
+    """Return stray entries under `.agents/`, tolerating an empty dir or active harness mount."""
+    agents_dir = workdir / ".agents"
+    if agents_dir.is_symlink():
+        return [".agents (symlink)"]
+    if not agents_dir.exists():
+        return []
+    if not agents_dir.is_dir():
+        return [".agents"]
+
+    stray: list[str] = []
+
+    def walk(directory: Path) -> None:
+        for entry in sorted(directory.iterdir()):
+            rel = entry.relative_to(workdir)
+            if entry.is_symlink():
+                stray.append(rel.as_posix())
+                continue
+            if entry.is_dir():
+                if rel.parts == (".agents", "skills"):
+                    for child in sorted(entry.iterdir()):
+                        child_rel = child.relative_to(workdir)
+                        if (
+                            not child.is_symlink()
+                            and child.is_dir()
+                            and not (child / "SKILL.md").is_symlink()
+                            and (child / "SKILL.md").is_file()
+                        ):
+                            continue
+                        if child.is_symlink() or child.is_file():
+                            stray.append(child_rel.as_posix())
+                        elif child.is_dir():
+                            walk(child)
+                else:
+                    walk(entry)
+            else:
+                stray.append(rel.as_posix())
+
+    walk(agents_dir)
+    return stray
 
 
 def main() -> int:
@@ -32,10 +76,15 @@ def main() -> int:
     errors: list[str] = []
 
     # 1. Verify stray agent/evidence clutter and residual meta-files are cleaned up.
+    stray_agents = _find_stray_agents(workdir)
+    if stray_agents:
+        errors.append(f"stray .agents/ clutter still exists in workspace: {', '.join(stray_agents)}")
+
+    evidence_dir = workdir / ".riff" / "evidence"
+    if evidence_dir.exists() or evidence_dir.is_symlink():
+        errors.append("stray .riff/evidence/ clutter still exists in workspace")
+
     for rel in (Path(".agents"), Path(".riff") / "evidence"):
-        target = workdir / rel
-        if target.exists() or target.is_symlink():
-            errors.append(f"stray {rel.as_posix()}/ clutter still exists in workspace")
         fixture_clutter = fixture / rel
         if fixture_clutter.is_dir():
             for f in sorted(fixture_clutter.rglob("*")):

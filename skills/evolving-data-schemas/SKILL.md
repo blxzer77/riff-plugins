@@ -39,7 +39,10 @@ every change against populated legacy data.
   Unicode, duplicates, older schema versions), run the migration **twice** to
   prove idempotency, and exercise real read/write paths on both migrated and
   new records across a process restart (pair `sqlite`/`file` probes with
-  `restart_service` in `.riff/verify.toml` when present).
+  `restart_service` in `.riff/verify.toml` when present). Keep throwaway
+  migration verification concise and proportional to the module (2× idempotent
+  run, representative edge rows, restart check—no custom mutation frameworks or
+  oversized test scaffolding on small localized modules).
 
 ## Gotchas
 

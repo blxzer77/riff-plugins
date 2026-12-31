@@ -15,8 +15,8 @@ use riff_verify::overlay::task_contract_path;
 use riff_verify::review::{
     REVIEW_RECEIPT_REL, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
 };
-use riff_verify::runner::{RunOptions, run_verification};
-use riff_verify::trust::{lock_contract_toml, trust_verify_toml};
+use riff_verify::runner::{RunOptions, VerifyRunError, run_verification};
+use riff_verify::trust::{check_verify_trust, lock_contract_toml, trust_verify_toml};
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
@@ -1144,5 +1144,70 @@ cmd = '''python3 -c 'import sys; print("\x1b[32m" + "HEAD_" + "START_MARKER\x1b[
     assert!(
         stderr_sec.contains("STDERR_TRACEBACK: AssertionError: expected 200 got 500"),
         "stderr section missing traceback: {stderr_sec}"
+    );
+}
+
+#[test]
+fn verify_trust_and_run_reject_unknown_probe_field_expect_body_contains() {
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("verify-deny-unknown-probe-field");
+    let repo = scratch_dir("e2e-deny-unknown-probe-field");
+    let p = repo.as_path();
+
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+
+    // Exact regression from wb3-verify-toml-bootstrap: `expect_body_contains`
+    // instead of `body_contains` on a `kind = "http"` probe must never be
+    // silently ignored by either `riff verify trust` or `riff verify run`.
+    let bad_manifest = r#"
+version = 1
+
+[[probes]]
+id = "health-check"
+kind = "http"
+url = "http://127.0.0.1:18080/health"
+expect_status = 200
+expect_body_contains = ["ok"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), bad_manifest).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "initial"]);
+
+    let cwd_str = p.to_string_lossy().into_owned();
+
+    // 1. `riff verify trust` must exit 2 (invalid manifest) and refuse to record trust.
+    assert_eq!(
+        run_verify_cli(vec_strings(&["trust", "--cwd", &cwd_str])),
+        2,
+        "riff verify trust must reject unknown field `expect_body_contains`"
+    );
+    assert!(
+        check_verify_trust(p, bad_manifest.as_bytes()).is_err(),
+        "rejected manifest must not be trusted in ledger"
+    );
+
+    // 2. Even if the bytes were previously trusted, `run_verification` and `riff verify run`
+    //    must fail with `InvalidManifest` mentioning `expect_body_contains` (never silent PASS).
+    trust_verify_toml(p, bad_manifest.as_bytes()).unwrap();
+    let run_err = run_verification(p, &RunOptions::default())
+        .expect_err("run_verification must reject unknown probe field");
+    match run_err {
+        VerifyRunError::InvalidManifest(msg) => {
+            assert!(
+                msg.contains("unknown field")
+                    && msg.contains("`expect_body_contains`")
+                    && msg.contains("`body_contains`"),
+                "unexpected InvalidManifest message: {msg}"
+            );
+        }
+        other => panic!("expected VerifyRunError::InvalidManifest, got: {other:?}"),
+    }
+    assert_eq!(
+        run_verify_cli(vec_strings(&["run", "--cwd", &cwd_str])),
+        2,
+        "riff verify run must exit 2 on unknown probe field"
     );
 }

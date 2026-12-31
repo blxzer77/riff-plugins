@@ -1,6 +1,6 @@
 ---
 name: verifying-changes
-description: Proves changes work by running them for real. Use when confirming edits, defaults, or config work, someone claims a fix is done, or tests pass unconfirmed. Not for tests, reviews, or debugging.
+description: Proves edits or claims work live. Use when checking if an edit, config, or claimed fix/ticket really works. Not for authoring verify.toml harnesses, landing PRs/CI setup, tests, reviews, or debugging.
 license: Apache-2.0
 metadata:
   verified-on: "2026-12-30"

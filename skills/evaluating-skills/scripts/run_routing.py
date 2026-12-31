@@ -149,6 +149,8 @@ def render_routing_markdown(report: dict, cells: dict) -> str:
         f"({s['owner_loaded_runs']}/{s['positive_runs']})",
         f"- **Macro Precision / Recall / F1**: `{_fmt_opt(s.get('macro_precision'))}` / "
         f"`{_fmt_opt(s.get('macro_recall'))}` / `{_fmt_opt(s.get('macro_f1'))}`",
+        f"- **Positive-Only Macro Precision / F1** (excl. neighbor-negative cross-loads): "
+        f"`{_fmt_opt(s.get('positive_only_macro_precision'))}` / `{_fmt_opt(s.get('positive_only_macro_f1'))}`",
         f"- **Negative False-Trigger Rate (owner)**: `{_fmt_opt(s.get('negative_false_trigger_rate'))}` "
         f"(95% Wilson {_fmt_ci(s.get('negative_false_trigger_wilson_95'))}) "
         f"({s['negative_owner_loaded_runs']}/{s['negative_runs']})",
@@ -162,8 +164,8 @@ def render_routing_markdown(report: dict, cells: dict) -> str:
         "",
         "## Per-Skill Metrics",
         "",
-        "| Skill | Pos | TP | FP | Precision (95% CI) | Recall (95% CI) | F1 | Neg-FP Rate | Contam Rate |",
-        "|---|---:|---:|---:|---|---|---:|---:|---:|",
+        "| Skill | Pos | TP | FP | Precision (95% CI) | Recall (95% CI) | F1 | Pos-Only Prec | Pos-Only F1 | Neg-FP Rate | Contam Rate |",
+        "|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
     ]
     for skill in evaluated_owners:
         ps = report["per_skill"][skill]
@@ -171,7 +173,8 @@ def render_routing_markdown(report: dict, cells: dict) -> str:
             f"| `{skill}` | {ps['positive_runs']} | {ps['tp']} | {ps['fp']} | "
             f"{_fmt_opt(ps['precision'])} {_fmt_ci(ps.get('precision_wilson_95'))} | "
             f"{_fmt_opt(ps['recall'])} {_fmt_ci(ps.get('recall_wilson_95'))} | "
-            f"{_fmt_opt(ps['f1'])} | {_fmt_opt(ps.get('negative_false_trigger_rate'))} | "
+            f"{_fmt_opt(ps['f1'])} | {_fmt_opt(ps.get('positive_only_precision'))} | "
+            f"{_fmt_opt(ps.get('positive_only_f1'))} | {_fmt_opt(ps.get('negative_false_trigger_rate'))} | "
             f"{_fmt_opt(ps.get('cross_skill_contamination_rate'))} |"
         )
     lines += [
@@ -330,7 +333,7 @@ def main() -> int:
     # Compute full per-skill Precision, Recall, F1, Wilson 95% CI, negative false-trigger & contamination.
     per_skill: dict[str, dict] = {}
     for skill in evaluated_owners:
-        pos_runs = tp = stolen_runs = neg_runs = neg_owner_fp = neg_any_fp = cross_fp = 0
+        pos_runs = tp = stolen_runs = neg_runs = neg_owner_fp = neg_any_fp = cross_fp = pos_only_cross_fp = 0
         for q, pq in zip(queries, per_query):
             if pq["runs"] == 0:
                 continue
@@ -351,6 +354,8 @@ def main() -> int:
                     # Query owned by another skill: loading `skill` is a cross-skill FP onto `skill`.
                     if skill in run_set:
                         cross_fp += 1
+                        if q["should_trigger"]:
+                            pos_only_cross_fp += 1
         fn = pos_runs - tp
         fp = neg_owner_fp + cross_fp
         prec = round(tp / (tp + fp), 4) if (tp + fp) > 0 else None
@@ -359,20 +364,33 @@ def main() -> int:
             f1 = round((2 * prec * rec / (prec + rec)), 4) if (prec + rec) > 0 else 0.0
         else:
             f1 = None
+        pos_only_fp = neg_owner_fp + pos_only_cross_fp
+        pos_only_prec = round(tp / (tp + pos_only_fp), 4) if (tp + pos_only_fp) > 0 else None
+        if pos_only_prec is not None and rec is not None:
+            pos_only_f1 = (
+                round((2 * pos_only_prec * rec / (pos_only_prec + rec)), 4)
+                if (pos_only_prec + rec) > 0
+                else 0.0
+            )
+        else:
+            pos_only_f1 = None
         per_skill[skill] = {
             "positive_runs": pos_runs,
             "tp": tp,
             "fn": fn,
             "fp": fp,
             "cross_skill_fp": cross_fp,
+            "positive_only_cross_skill_fp": pos_only_cross_fp,
             "negative_runs": neg_runs,
             "negative_owner_fp": neg_owner_fp,
             "negative_any_fp": neg_any_fp,
             "precision": prec,
             "precision_wilson_95": [round(x, 4) for x in stats.wilson_ci(tp, tp + fp)] if (tp + fp) > 0 else None,
+            "positive_only_precision": pos_only_prec,
             "recall": rec,
             "recall_wilson_95": [round(x, 4) for x in stats.wilson_ci(tp, pos_runs)] if pos_runs > 0 else None,
             "f1": f1,
+            "positive_only_f1": pos_only_f1,
             "negative_false_trigger_rate": round(neg_owner_fp / neg_runs, 4) if neg_runs > 0 else None,
             "negative_false_trigger_wilson_95": [round(x, 4) for x in stats.wilson_ci(neg_owner_fp, neg_runs)] if neg_runs > 0 else None,
             "negative_any_skill_rate": round(neg_any_fp / neg_runs, 4) if neg_runs > 0 else None,
@@ -402,6 +420,14 @@ def main() -> int:
     prec_vals = [ps["precision"] for ps in per_skill.values() if ps["precision"] is not None]
     rec_vals = [ps["recall"] for ps in per_skill.values() if ps["recall"] is not None]
     f1_vals = [ps["f1"] for ps in per_skill.values() if ps["f1"] is not None]
+    pos_only_prec_vals = [
+        ps["positive_only_precision"] for ps in per_skill.values()
+        if ps["positive_only_precision"] is not None
+    ]
+    pos_only_f1_vals = [
+        ps["positive_only_f1"] for ps in per_skill.values()
+        if ps["positive_only_f1"] is not None
+    ]
 
     all_wall = [v for pq in per_query for v in pq["wall_ms"]]
     all_model_ms = [v for pq in per_query for v in pq["model_duration_ms"]]
@@ -422,6 +448,8 @@ def main() -> int:
         "macro_precision": round(statistics.fmean(prec_vals), 4) if prec_vals else None,
         "macro_recall": round(statistics.fmean(rec_vals), 4) if rec_vals else None,
         "macro_f1": round(statistics.fmean(f1_vals), 4) if f1_vals else None,
+        "positive_only_macro_precision": round(statistics.fmean(pos_only_prec_vals), 4) if pos_only_prec_vals else None,
+        "positive_only_macro_f1": round(statistics.fmean(pos_only_f1_vals), 4) if pos_only_f1_vals else None,
         "negative_false_trigger_rate": round(negative_owner_loaded_runs / negative_runs, 4) if negative_runs else None,
         "negative_false_trigger_wilson_95": [round(x, 4) for x in stats.wilson_ci(negative_owner_loaded_runs, negative_runs)] if negative_runs else None,
         "negative_any_skill_loaded_runs": negative_any_skill_runs,
