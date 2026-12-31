@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::decision::egress::redact_text;
+use crate::redact::redact_text;
 use crate::state::{lock_file, lock_path, set_private, state_dir, unix_now};
 
 const COMPACT_TRIGGER_BYTES: u64 = 8 * 1024 * 1024;

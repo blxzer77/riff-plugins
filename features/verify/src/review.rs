@@ -20,8 +20,8 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use riff_core::decision::egress::redact_text;
 use riff_core::home::ensure_private_dir;
+use riff_core::redact::redact_text;
 use riff_core::settings::{ReviewMode, ReviewSettings};
 use riff_core::state::{set_private, unix_now};
 use riff_core::telemetry::{

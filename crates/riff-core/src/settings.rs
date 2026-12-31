@@ -119,6 +119,13 @@ pub struct WebSearchSettings {
     pub per_provider_deadline_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// Soft quorum elapsed time (ms) after which straggler providers only get
+    /// `straggler_grace_ms` once enough providers have already succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quorum_deadline_ms: Option<u64>,
+    /// Extra grace window (ms) given to stragglers once quorum is met past `quorum_deadline_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub straggler_grace_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_per_session: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,9 +140,17 @@ pub struct WebSearchSettings {
 pub struct WebRerankSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// The rerank service (`/score`). nyan kept it under
-    /// `nyan.retrieval.rerank`; riff has no retrieval (design 3.2). Absent
-    /// means web rerank is unavailable and search keeps the RRF order.
+    /// Flat rerank endpoint URL (`web.search.rerank.url`), matching `docs/design.md`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_document_chars: Option<u32>,
+    /// Legacy nested service block (`web.search.rerank.service.url`), retained
+    /// for backward compatibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<RerankSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,7 +214,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderDefaults] = &[
     ProviderDefaults {
         name: "exa",
         api_key_file: Some("$RIFF_HOME/keys/exa"),
-        max_calls_per_session: Some(30),
+        max_calls_per_session: Some(40),
         url: None,
     },
     ProviderDefaults {
@@ -209,18 +224,44 @@ pub const BUILTIN_PROVIDERS: &[ProviderDefaults] = &[
         url: None,
     },
     ProviderDefaults {
+        name: "jina",
+        api_key_file: Some("$RIFF_HOME/keys/jina"),
+        max_calls_per_session: Some(60),
+        url: None,
+    },
+    ProviderDefaults {
+        name: "parallel",
+        api_key_file: Some("$RIFF_HOME/keys/parallel"),
+        max_calls_per_session: Some(40),
+        url: None,
+    },
+    ProviderDefaults {
+        name: "serper",
+        api_key_file: Some("$RIFF_HOME/keys/serper"),
+        max_calls_per_session: Some(40),
+        url: None,
+    },
+    ProviderDefaults {
         name: "tavily",
         api_key_file: Some("$RIFF_HOME/keys/tavily"),
         max_calls_per_session: Some(20),
         url: None,
     },
     ProviderDefaults {
-        name: "searxng",
-        api_key_file: None,
-        max_calls_per_session: None,
-        url: Some("http://10.144.0.3:8454"),
+        name: "tinyfish",
+        api_key_file: Some("$RIFF_HOME/keys/tinyfish"),
+        max_calls_per_session: Some(60),
+        url: None,
     },
 ];
+
+/// Legacy provider identifiers accepted and ignored in `$RIFF_HOME/config.json`
+/// so existing installations do not break on upgrade.
+pub const RETIRED_PROVIDERS: &[&str] = &["searxng"];
+
+pub fn is_retired_provider(name: &str) -> bool {
+    RETIRED_PROVIDERS.contains(&name)
+}
 
 pub fn provider_names() -> Vec<&'static str> {
     BUILTIN_PROVIDERS.iter().map(|p| p.name).collect()
@@ -267,12 +308,37 @@ impl WebSettings {
         self.fetch_via.unwrap_or(FetchVia::Proxy)
     }
     pub fn fallback_order(&self) -> Vec<String> {
-        self.fetch_fallback.clone().unwrap_or_else(|| {
-            ["firecrawl", "anysearch", "exa", "deepseek", "tavily"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        })
+        match &self.fetch_fallback {
+            Some(list) => list
+                .iter()
+                .filter(|name| !is_retired_provider(name.as_str()))
+                .cloned()
+                .collect(),
+            None => [
+                "jina",
+                "tinyfish",
+                "firecrawl",
+                "parallel",
+                "exa",
+                "tavily",
+                "anysearch",
+                "deepseek",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        }
+    }
+    pub fn has_retired_providers(&self) -> bool {
+        let in_map = self
+            .providers
+            .as_ref()
+            .is_some_and(|m| m.keys().any(|k| is_retired_provider(k.as_str())));
+        let in_fb = self
+            .fetch_fallback
+            .as_ref()
+            .is_some_and(|fb| fb.iter().any(|k| is_retired_provider(k.as_str())));
+        in_map || in_fb
     }
     pub fn allow_hosts(&self) -> &[String] {
         self.allow_hosts.as_deref().unwrap_or(&[])
@@ -308,7 +374,7 @@ impl WebSearchSettings {
         self.domain_cap.unwrap_or(3)
     }
     pub fn rrf_k(&self) -> u32 {
-        self.rrf_k.unwrap_or(60)
+        self.rrf_k.unwrap_or(30)
     }
     pub fn per_provider_deadline_ms(&self) -> u64 {
         self.per_provider_deadline_ms.unwrap_or(8_000)
@@ -316,11 +382,17 @@ impl WebSearchSettings {
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms.unwrap_or(10_000)
     }
+    pub fn quorum_deadline_ms(&self) -> u64 {
+        self.quorum_deadline_ms.unwrap_or(1_500)
+    }
+    pub fn straggler_grace_ms(&self) -> u64 {
+        self.straggler_grace_ms.unwrap_or(600)
+    }
     pub fn max_per_session(&self) -> u32 {
         self.max_per_session.unwrap_or(40)
     }
     pub fn max_concurrent_searches(&self) -> u32 {
-        self.max_concurrent_searches.unwrap_or(2)
+        self.max_concurrent_searches.unwrap_or(4)
     }
     pub fn rerank(&self) -> WebRerankSettings {
         self.rerank.clone().unwrap_or_default()
@@ -336,6 +408,25 @@ impl WebRerankSettings {
     }
     pub fn snippet_chars(&self) -> u32 {
         self.snippet_chars.unwrap_or(500)
+    }
+    /// Resolves either flat `web.search.rerank.url` or legacy nested `service.url`.
+    pub fn effective_service(&self) -> Option<RerankSettings> {
+        let nested = self.service.as_ref();
+        let url = self
+            .url
+            .clone()
+            .or_else(|| nested.and_then(|s| s.url.clone()))?;
+        Some(RerankSettings {
+            url: Some(url),
+            model: self
+                .model
+                .clone()
+                .or_else(|| nested.and_then(|s| s.model.clone())),
+            top_n: self.top_n.or_else(|| nested.and_then(|s| s.top_n)),
+            max_document_chars: self
+                .max_document_chars
+                .or_else(|| nested.and_then(|s| s.max_document_chars)),
+        })
     }
 }
 
@@ -357,285 +448,6 @@ impl WebFetchSettings {
     }
     pub fn fallback_deadline_ms(&self) -> u64 {
         self.fallback_deadline_ms.unwrap_or(30_000)
-    }
-}
-
-// ════════════════════════════════════════════════════════════
-// Decision Provider
-// ════════════════════════════════════════════════════════════
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct DecisionSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emrank: Option<EmrankSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deadline_ms: Option<DecisionDeadlineSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_batch: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_calls_per_session: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_input_tokens_per_session: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub points: Option<BTreeMap<String, DecisionPointConfig>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub log_retention_days: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct EmrankSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_file: Option<String>,
-    /// `fast` / `accurate` → model ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub models: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pool_idle_timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct DecisionDeadlineSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub critical: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[serde(default)]
-pub struct DecisionPointConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<DecisionMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<DecisionModel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_confidence: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_prob: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep_at_least: Option<u32>,
-    /// Optional per-point wall-clock timeout in milliseconds, decoupling slow or
-    /// cold-start background classifiers (e.g. `verify.risk_tier`) from shared budgets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DecisionMode {
-    Off,
-    Shadow,
-    Active,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DecisionModel {
-    Fast,
-    Accurate,
-}
-
-/// Built-in mode/model/threshold per decision point (decision-provider 4 /
-/// 8). The table is the source of truth for both the settings schema's key
-/// set and the decision module's closed enum.
-pub struct BuiltinDecisionPoint {
-    pub name: &'static str,
-    pub mode: DecisionMode,
-    pub model: DecisionModel,
-    pub min_confidence: f64,
-    pub max_prob: Option<f64>,
-    pub keep_at_least: Option<u32>,
-}
-
-pub const BUILTIN_DECISION_POINTS: &[BuiltinDecisionPoint] = &[
-    BuiltinDecisionPoint {
-        name: "web.answers",
-        mode: DecisionMode::Active,
-        model: DecisionModel::Fast,
-        min_confidence: 0.6,
-        max_prob: None,
-        keep_at_least: None,
-    },
-    BuiltinDecisionPoint {
-        name: "web.page_answers",
-        mode: DecisionMode::Active,
-        model: DecisionModel::Fast,
-        min_confidence: 0.7,
-        max_prob: None,
-        keep_at_least: None,
-    },
-    BuiltinDecisionPoint {
-        name: "web.fetch_fallback",
-        mode: DecisionMode::Active,
-        model: DecisionModel::Accurate,
-        min_confidence: 0.8,
-        max_prob: None,
-        keep_at_least: None,
-    },
-    BuiltinDecisionPoint {
-        name: "web.query_kind",
-        mode: DecisionMode::Active,
-        model: DecisionModel::Fast,
-        min_confidence: 0.7,
-        max_prob: None,
-        keep_at_least: None,
-    },
-    BuiltinDecisionPoint {
-        name: "web.prune",
-        mode: DecisionMode::Shadow,
-        model: DecisionModel::Fast,
-        min_confidence: 0.7,
-        max_prob: Some(0.05),
-        keep_at_least: Some(5),
-    },
-    BuiltinDecisionPoint {
-        name: "verify.risk_tier",
-        mode: DecisionMode::Shadow,
-        model: DecisionModel::Fast,
-        min_confidence: 0.75,
-        max_prob: None,
-        keep_at_least: None,
-    },
-];
-
-pub fn decision_point_names() -> Vec<&'static str> {
-    BUILTIN_DECISION_POINTS.iter().map(|p| p.name).collect()
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedDecisionPoint {
-    pub name: String,
-    pub mode: DecisionMode,
-    pub model: DecisionModel,
-    pub min_confidence: f64,
-    pub max_prob: Option<f64>,
-    pub keep_at_least: Option<u32>,
-}
-
-impl DecisionSettings {
-    pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
-    pub fn emrank(&self) -> EmrankSettings {
-        self.emrank.clone().unwrap_or_default()
-    }
-    pub fn max_batch(&self) -> u32 {
-        self.max_batch.unwrap_or(30)
-    }
-    pub fn max_calls_per_session(&self) -> u32 {
-        self.max_calls_per_session.unwrap_or(600)
-    }
-    pub fn max_input_tokens_per_session(&self) -> u64 {
-        self.max_input_tokens_per_session.unwrap_or(3_000_000)
-    }
-    pub fn log_retention_days(&self) -> u32 {
-        self.log_retention_days.unwrap_or(30)
-    }
-    pub fn deadline(&self, critical: bool) -> std::time::Duration {
-        let deadlines = self.deadline_ms.clone().unwrap_or_default();
-        let millis = if critical {
-            deadlines.critical.unwrap_or(800)
-        } else {
-            deadlines.background.unwrap_or(2_000)
-        };
-        std::time::Duration::from_millis(millis)
-    }
-    /// Resolves the wall-clock deadline for a specific decision point.
-    ///
-    /// Precedence:
-    /// 1. Explicit per-point `decision.points.<name>.timeoutMs`
-    /// 2. Explicit `decision.deadlineMs.{critical|background}`
-    /// 3. Built-in per-point default (`verify.risk_tier` gets 5,000 ms to cover
-    ///    cold CLI TLS handshakes without hitting `timeout`/`budget_exhausted`;
-    ///    critical web points keep 800 ms; other background points keep 2,000 ms).
-    pub fn deadline_for_point(&self, name: &str) -> std::time::Duration {
-        if let Some(ms) = self
-            .points
-            .as_ref()
-            .and_then(|pts| pts.get(name))
-            .and_then(|cfg| cfg.timeout_ms)
-            .filter(|&ms| ms > 0)
-        {
-            return std::time::Duration::from_millis(ms);
-        }
-        let critical = Self::is_critical_point(name);
-        let explicit = self
-            .deadline_ms
-            .as_ref()
-            .and_then(|d| if critical { d.critical } else { d.background });
-        if let Some(ms) = explicit {
-            return std::time::Duration::from_millis(ms);
-        }
-        if name == "verify.risk_tier" {
-            return std::time::Duration::from_millis(5_000);
-        }
-        self.deadline(critical)
-    }
-    /// Built-in defaults overlaid with the user's per-point config.
-    pub fn resolved_point(&self, name: &str) -> Option<ResolvedDecisionPoint> {
-        let builtin = BUILTIN_DECISION_POINTS.iter().find(|p| p.name == name)?;
-        let config = self.points.as_ref().and_then(|points| points.get(name));
-        Some(ResolvedDecisionPoint {
-            name: name.to_string(),
-            mode: config.and_then(|c| c.mode).unwrap_or(builtin.mode),
-            model: config.and_then(|c| c.model).unwrap_or(builtin.model),
-            min_confidence: config
-                .and_then(|c| c.min_confidence)
-                .unwrap_or(builtin.min_confidence),
-            max_prob: config.and_then(|c| c.max_prob).or(builtin.max_prob),
-            keep_at_least: config
-                .and_then(|c| c.keep_at_least)
-                .or(builtin.keep_at_least),
-        })
-    }
-    /// Every web point sits on the critical path (decision-provider 5.2).
-    pub fn is_critical_point(name: &str) -> bool {
-        name.starts_with("web.")
-    }
-}
-
-impl EmrankSettings {
-    pub fn url(&self) -> &str {
-        self.url
-            .as_deref()
-            .unwrap_or("https://emrank.tech/v1/decisions")
-    }
-    pub fn api_key_file(&self) -> &str {
-        self.api_key_file
-            .as_deref()
-            .unwrap_or("$RIFF_HOME/keys/emrank")
-    }
-    pub fn model_id(&self, alias: DecisionModel) -> String {
-        let fallback = match alias {
-            // `typesafe/jev-1.14.0` (decision-provider 5.1) is no longer
-            // listed by EMRank; clef is the one decision model that answered
-            // both point shapes correctly (design 5, 2026-11-19).
-            DecisionModel::Fast => "cloudflare/clef",
-            DecisionModel::Accurate => "cloudflare/clef",
-        };
-        let key = match alias {
-            DecisionModel::Fast => "fast",
-            DecisionModel::Accurate => "accurate",
-        };
-        self.models
-            .as_ref()
-            .and_then(|models| models.get(key))
-            .cloned()
-            .unwrap_or_else(|| fallback.to_string())
-    }
-    pub fn pool_idle_timeout_ms(&self) -> u64 {
-        self.pool_idle_timeout_ms.unwrap_or(90_000)
     }
 }
 
@@ -1093,8 +905,10 @@ impl TelemetrySettings {
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decision: Option<DecisionSettings>,
+    /// Legacy `decision` section accepted and ignored for backward compatibility
+    /// with existing `$RIFF_HOME/config.json` files after Decision Provider retirement.
+    #[serde(default, skip_serializing)]
+    pub decision: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifySettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1104,6 +918,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn has_retired_decision(&self) -> bool {
+        self.decision.is_some()
+    }
+
     pub fn telemetry_settings(&self) -> TelemetrySettings {
         self.telemetry.clone().unwrap_or_default()
     }
@@ -1309,50 +1127,17 @@ mod tests {
     }
 
     #[test]
-    fn verify_risk_tier_deadline_is_decoupled_and_respects_overrides() {
-        let defaults = DecisionSettings::default();
+    fn flat_and_nested_web_rerank_settings_resolve_identically() {
+        let flat: WebRerankSettings =
+            serde_json::from_str(r#"{"enabled": true, "url": "http://127.0.0.1:8091"}"#).unwrap();
+        let nested: WebRerankSettings = serde_json::from_str(
+            r#"{"enabled": true, "service": {"url": "http://127.0.0.1:8091"}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            defaults.deadline_for_point("web.answers"),
-            std::time::Duration::from_millis(800)
+            flat.effective_service().unwrap().url(),
+            "http://127.0.0.1:8091"
         );
-        assert_eq!(
-            defaults.deadline_for_point("verify.risk_tier"),
-            std::time::Duration::from_millis(5_000)
-        );
-
-        let with_bg = DecisionSettings {
-            deadline_ms: Some(DecisionDeadlineSettings {
-                critical: Some(900),
-                background: Some(3_500),
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            with_bg.deadline_for_point("verify.risk_tier"),
-            std::time::Duration::from_millis(3_500)
-        );
-        assert_eq!(
-            with_bg.deadline_for_point("web.answers"),
-            std::time::Duration::from_millis(900)
-        );
-
-        let with_point = DecisionSettings {
-            deadline_ms: Some(DecisionDeadlineSettings {
-                critical: None,
-                background: Some(3_500),
-            }),
-            points: Some(BTreeMap::from([(
-                "verify.risk_tier".to_string(),
-                DecisionPointConfig {
-                    timeout_ms: Some(7_500),
-                    ..Default::default()
-                },
-            )])),
-            ..Default::default()
-        };
-        assert_eq!(
-            with_point.deadline_for_point("verify.risk_tier"),
-            std::time::Duration::from_millis(7_500)
-        );
+        assert_eq!(flat.effective_service(), nested.effective_service());
     }
 }

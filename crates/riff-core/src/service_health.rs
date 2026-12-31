@@ -30,8 +30,6 @@ pub enum ServiceKind {
     Embedding,
     Rerank,
     Qdrant,
-    Searxng,
-    Emrank,
 }
 
 impl ServiceKind {
@@ -40,8 +38,6 @@ impl ServiceKind {
             ServiceKind::Embedding => "embedding",
             ServiceKind::Rerank => "rerank",
             ServiceKind::Qdrant => "qdrant",
-            ServiceKind::Searxng => "searxng",
-            ServiceKind::Emrank => "emrank",
         }
     }
 
@@ -50,18 +46,9 @@ impl ServiceKind {
     /// shorter than the request deadline.
     pub fn default_timeouts(self) -> (Duration, Duration) {
         match self {
-            // retrieval 3.2: connect 1.5 s covers a DERP-relayed handshake;
-            // query embedding 2.5 s, sync batches override the request timeout.
             ServiceKind::Embedding => (Duration::from_millis(1_500), Duration::from_millis(2_500)),
-            // retrieval 3.2 / 4.9.
             ServiceKind::Rerank => (Duration::from_millis(1_500), Duration::from_millis(2_000)),
-            // retrieval 3.2.
             ServiceKind::Qdrant => (Duration::from_millis(1_500), Duration::from_millis(1_500)),
-            // external search 3.2.1: per-provider deadline is 8 s.
-            ServiceKind::Searxng => (Duration::from_millis(1_500), Duration::from_millis(8_000)),
-            // decision-provider 5.2: the critical-path budget is 800 ms; the
-            // request timeout is the background budget.
-            ServiceKind::Emrank => (Duration::from_millis(1_000), Duration::from_millis(2_000)),
         }
     }
 }
@@ -352,8 +339,6 @@ struct Registry {
     embedding: Arc<ServiceHealth>,
     rerank: Arc<ServiceHealth>,
     qdrant: Arc<ServiceHealth>,
-    searxng: Arc<ServiceHealth>,
-    emrank: Arc<ServiceHealth>,
 }
 
 fn registry() -> &'static Registry {
@@ -362,8 +347,6 @@ fn registry() -> &'static Registry {
         embedding: Arc::new(ServiceHealth::new(ServiceKind::Embedding)),
         rerank: Arc::new(ServiceHealth::new(ServiceKind::Rerank)),
         qdrant: Arc::new(ServiceHealth::new(ServiceKind::Qdrant)),
-        searxng: Arc::new(ServiceHealth::new(ServiceKind::Searxng)),
-        emrank: Arc::new(ServiceHealth::new(ServiceKind::Emrank)),
     })
 }
 
@@ -384,11 +367,7 @@ fn inline_probes() -> bool {
 }
 
 /// Services riff uses; only these are stored in `state/health.json`.
-const PERSISTED_KINDS: [ServiceKind; 3] = [
-    ServiceKind::Searxng,
-    ServiceKind::Rerank,
-    ServiceKind::Emrank,
-];
+const PERSISTED_KINDS: [ServiceKind; 1] = [ServiceKind::Rerank];
 
 /// One service's health as stored in `state/health.json`. `probing` is not
 /// stored (see [`set_inline_probes`]).
@@ -468,8 +447,6 @@ pub fn shared(kind: ServiceKind) -> Arc<ServiceHealth> {
         ServiceKind::Embedding => Arc::clone(&registry().embedding),
         ServiceKind::Rerank => Arc::clone(&registry().rerank),
         ServiceKind::Qdrant => Arc::clone(&registry().qdrant),
-        ServiceKind::Searxng => Arc::clone(&registry().searxng),
-        ServiceKind::Emrank => Arc::clone(&registry().emrank),
     }
 }
 
@@ -546,7 +523,7 @@ mod tests {
 
     #[test]
     fn probe_failure_doubles_the_next_window() {
-        let health = ServiceHealth::new(ServiceKind::Searxng);
+        let health = ServiceHealth::new(ServiceKind::Rerank);
         let t0 = Instant::now();
         health.record_failure_at(t0, FailureKind::Unreachable);
         assert_eq!(health.call_permit_at(t0 + BACKOFF_BASE), CallPermit::Probe);
@@ -565,7 +542,7 @@ mod tests {
 
     #[test]
     fn consecutive_failures_saturate_at_the_cap() {
-        let health = ServiceHealth::new(ServiceKind::Emrank);
+        let health = ServiceHealth::new(ServiceKind::Rerank);
         let mut now = Instant::now();
         for _ in 0..20 {
             health.record_failure_at(now, FailureKind::RateLimited);
@@ -593,18 +570,11 @@ mod tests {
         let rerank = ServiceHealth::new(ServiceKind::Rerank);
         assert_eq!(rerank.request_timeout(), Duration::from_millis(2_000));
 
-        let searxng = ServiceHealth::new(ServiceKind::Searxng);
-        assert_eq!(searxng.request_timeout(), Duration::from_millis(8_000));
-
-        let emrank = ServiceHealth::new(ServiceKind::Emrank);
-        assert_eq!(emrank.request_timeout(), Duration::from_millis(2_000));
         // Every service's connect budget is shorter than its request budget.
         for kind in [
             ServiceKind::Embedding,
             ServiceKind::Rerank,
             ServiceKind::Qdrant,
-            ServiceKind::Searxng,
-            ServiceKind::Emrank,
         ] {
             let (connect, request) = kind.default_timeouts();
             assert!(connect <= request, "{kind:?}");
@@ -625,8 +595,6 @@ mod tests {
             ServiceKind::Embedding,
             ServiceKind::Rerank,
             ServiceKind::Qdrant,
-            ServiceKind::Searxng,
-            ServiceKind::Emrank,
         ] {
             shared(kind).reset();
         }
@@ -707,7 +675,7 @@ mod tests {
 
     #[test]
     fn inline_mode_lets_the_next_real_call_probe_and_record_its_outcome() {
-        let health = ServiceHealth::new(ServiceKind::Searxng);
+        let health = ServiceHealth::new(ServiceKind::Rerank);
         health.set_inline(true);
         let t0 = Instant::now();
         health.record_failure_at(t0, FailureKind::Unreachable);

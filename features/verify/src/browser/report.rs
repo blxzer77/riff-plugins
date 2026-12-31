@@ -9,8 +9,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use riff_core::decision::egress::redact_text;
 use riff_core::home::ensure_private_dir;
+use riff_core::redact::redact_text;
 use riff_core::state::set_private;
 use riff_core::workspace::ensure_no_symlink_components;
 

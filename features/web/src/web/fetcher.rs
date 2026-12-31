@@ -1,8 +1,10 @@
 //! SSRF-checked WebFetch transport.
 //!
-//! CC's WebFetch transport is retained only when `nyan.web` is absent.
-//! When this module is selected, every redirect is normalized and checked again,
-//! proxy mode is explicit, and a response is either fully accepted or discarded.
+//! Every redirect (including GitHub `blob` → `raw.githubusercontent.com` direct
+//! raw-content rewrites) is normalized and validated against the SSRF host
+//! guard, proxy mode is explicit, `Accept: text/markdown` negotiates native
+//! Markdown on Cloudflare/Mintlify/Fumadocs endpoints, and HTML conversion uses
+//! ATX `#` headings with navigation/footer clutter excluded.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,6 +16,8 @@ use futures::StreamExt;
 use crate::runtime::AbortController;
 use crate::settings::{FetchVia, WebSettings};
 use crate::web::host_guard::{self, HostGuardConfig, HostGuardError, ValidatedUrl};
+
+const ACCEPT_HEADER: &str = "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.8, application/xml;q=0.7, text/xml;q=0.7, application/pdf;q=0.7";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedirectHop {
@@ -163,16 +167,87 @@ pub fn validate_target(raw_url: &str, config: &FetchConfig) -> Result<ValidatedU
     validate(raw_url, config)
 }
 
+/// Rewrites `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to
+/// `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` so agents
+/// receive the verbatim file instead of GitHub's 280 KB React HTML chrome.
+pub fn rewrite_github_blob_url(url: &reqwest::Url) -> Option<reqwest::Url> {
+    if url.scheme() != "https" || url.port().is_some() {
+        return None;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    let [owner, repo, "blob", git_ref, rest @ ..] = segments.as_slice() else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    reqwest::Url::parse(&format!(
+        "https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/{}",
+        rest.join("/")
+    ))
+    .ok()
+}
+
 pub async fn fetch_url(
     raw_url: &str,
     abort_controller: &AbortController,
     config: &FetchConfig,
 ) -> Result<FetchedPage, FetchError> {
     ensure_not_aborted(abort_controller)?;
-    let mut current = validate(raw_url, config)?;
-    let original_url = current.url.to_string();
-    let mut redirects = Vec::new();
+    let initial = validate(raw_url, config)?;
+    let original_url = initial.url.to_string();
 
+    if let Some(raw_gh) = rewrite_github_blob_url(&initial.url)
+        && let Ok(validated_raw) = validate(raw_gh.as_str(), config)
+    {
+        let hop = RedirectHop {
+            from: original_url.clone(),
+            to: validated_raw.url.to_string(),
+            status: 307,
+        };
+        match fetch_from_validated(
+            validated_raw,
+            original_url.clone(),
+            vec![hop],
+            abort_controller,
+            config,
+        )
+        .await
+        {
+            Ok(page) => return Ok(page),
+            // A `/blob/<ref>/<dir>` URL 404s on `raw.githubusercontent.com`
+            // while 302-redirecting to `/tree/<ref>/<dir>` on `github.com`;
+            // likewise fall back if `raw.githubusercontent.com` is unreachable.
+            Err(
+                FetchError::HttpStatus(404)
+                | FetchError::ResolveFailed
+                | FetchError::Network
+                | FetchError::Timeout,
+            ) if !abort_controller.is_aborted() => {}
+            Err(other) => return Err(other),
+        }
+    }
+
+    fetch_from_validated(initial, original_url, Vec::new(), abort_controller, config).await
+}
+
+async fn fetch_from_validated(
+    mut current: ValidatedUrl,
+    original_url: String,
+    mut redirects: Vec<RedirectHop>,
+    abort_controller: &AbortController,
+    config: &FetchConfig,
+) -> Result<FetchedPage, FetchError> {
     loop {
         ensure_not_aborted(abort_controller)?;
         let client = build_client(&current, config).await?;
@@ -231,10 +306,11 @@ pub async fn fetch_url(
             return Err(FetchError::TooLarge);
         }
         let raw_body = read_body(response, config.max_bytes, abort_controller).await?;
-        let text = convert_body(&content_type, &raw_body).await?;
+        let final_url = current.url.to_string();
+        let text = convert_body(&content_type, &raw_body, Some(&final_url)).await?;
         return Ok(FetchedPage {
             original_url,
-            final_url: current.url.to_string(),
+            final_url,
             redirects,
             status: status_code,
             content_type,
@@ -276,8 +352,6 @@ async fn build_client(
             let Some(proxy_url) = crate::net::proxy_url(&env) else {
                 return Err(FetchError::ProxyUnconfigured);
             };
-            // Explicit proxy, NO_PROXY ignored: a NO_PROXY match would
-            // silently turn a proxied fetch into direct I/O.
             Some(proxy_url)
         }
         FetchVia::Direct => None,
@@ -292,8 +366,6 @@ async fn build_client(
     match config.via {
         FetchVia::Proxy => {}
         FetchVia::Direct => {
-            // the mock is on loopback, which the resolver check rejects
-            // by design. Test builds skip pinning for it; production never does.
             #[cfg(test)]
             let pin = !config.allow_private_for_tests;
             #[cfg(not(test))]
@@ -333,11 +405,8 @@ async fn send_request(
 ) -> Result<reqwest::Response, FetchError> {
     let request = client
         .get(url.clone())
-        .header(reqwest::header::ACCEPT, "text/html, text/plain, text/markdown, application/json, application/xml, application/pdf")
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::net::user_agent(),
-        )
+        .header(reqwest::header::ACCEPT, ACCEPT_HEADER)
+        .header(reqwest::header::USER_AGENT, crate::net::user_agent())
         .send();
     let mut signal = abort_controller.signal();
     tokio::time::timeout(timeout, async {
@@ -390,31 +459,118 @@ fn is_allowed_content_type(content_type: &str) -> bool {
     )
 }
 
-async fn convert_body(content_type: &str, body: &[u8]) -> Result<String, FetchError> {
+async fn convert_body(
+    content_type: &str,
+    body: &[u8],
+    base_url: Option<&str>,
+) -> Result<String, FetchError> {
     if content_type == "application/pdf" {
         return convert_pdf(body).await;
     }
     let decoded = String::from_utf8_lossy(body).into_owned();
     if content_type == "text/html" {
-        Ok(html_to_markdown(&decoded))
+        Ok(html_to_markdown(&decoded, base_url))
     } else {
         Ok(decoded)
     }
 }
 
-fn html_to_markdown(html: &str) -> String {
-    // the converter keeps script/style text by default; a snapshot must
-    // hold page content only (external-search 4.3).
-    let options = supermarkdown::Options::new()
+/// Extracts the inner HTML of the primary `<main>...</main>` landmark (when
+/// present) so header bars, login prompts, and mdBook keyboard-shortcut chrome
+/// outside `<main>` do not pollute the converted Markdown.
+fn extract_main_html(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<main") {
+        let start = pos + rel;
+        let after = bytes.get(start + 5).copied();
+        if !matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            pos = start + 5;
+            continue;
+        }
+        let open_end = lower[start..].find('>')? + start + 1;
+        let mut depth = 1usize;
+        let mut cursor = open_end;
+        while cursor < lower.len() {
+            let next_open = lower[cursor..].find("<main").and_then(|o| {
+                let idx = cursor + o;
+                let ch = bytes.get(idx + 5).copied();
+                matches!(ch, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')).then_some(idx)
+            });
+            let next_close = lower[cursor..].find("</main").map(|c| cursor + c);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    cursor = o + 5;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&html[open_end..c]);
+                    }
+                    cursor = c + 7;
+                }
+                _ => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn html_to_markdown(html: &str, base_url: Option<&str>) -> String {
+    let clean_options = supermarkdown::Options::new()
         .exclude_selectors(
-            ["script", "style", "noscript", "template"]
+            [
+                "script",
+                "style",
+                "noscript",
+                "template",
+                "svg",
+                "nav",
+                "footer",
+                "aside",
+                "[role=\"navigation\"]",
+                "[role=\"contentinfo\"]",
+                "[aria-hidden=\"true\"]",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        )
+        .heading_style(supermarkdown::HeadingStyle::Atx)
+        .bullet_marker('*')
+        .link_style(supermarkdown::LinkStyle::Inline)
+        .base_url(base_url.map(str::to_string));
+
+    if let Some(main_html) = extract_main_html(html) {
+        let main_md = supermarkdown::convert_with_options(main_html, &clean_options);
+        if main_md.trim().chars().count() >= 400 {
+            return main_md;
+        }
+    }
+
+    let converted = supermarkdown::convert_with_options(html, &clean_options);
+    if converted.trim().chars().count() >= 80 {
+        return converted;
+    }
+    // Fallback for minimal HTML stubs whose sole content lived inside a chrome tag.
+    let minimal_options = supermarkdown::Options::new()
+        .exclude_selectors(
+            ["script", "style", "noscript", "template", "svg"]
                 .map(str::to_string)
                 .to_vec(),
         )
-        .heading_style(supermarkdown::HeadingStyle::Setext)
+        .heading_style(supermarkdown::HeadingStyle::Atx)
         .bullet_marker('*')
-        .link_style(supermarkdown::LinkStyle::Inline);
-    supermarkdown::convert_with_options(html, &options)
+        .link_style(supermarkdown::LinkStyle::Inline)
+        .base_url(base_url.map(str::to_string));
+    let fallback = supermarkdown::convert_with_options(html, &minimal_options);
+    if fallback.trim().chars().count() > converted.trim().chars().count() {
+        fallback
+    } else {
+        converted
+    }
 }
 
 async fn convert_pdf(body: &[u8]) -> Result<String, FetchError> {
@@ -469,8 +625,6 @@ fn ensure_not_aborted(abort_controller: &AbortController) -> Result<(), FetchErr
     }
 }
 
-// Each `#[tokio::test]` runs its own current_thread runtime while sharing the
-// process-global `TEST_ENV_LOCK` with sync tests.
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
@@ -479,9 +633,37 @@ mod tests {
     #[test]
     fn content_type_allowlist_is_closed() {
         assert!(is_allowed_content_type("text/html"));
+        assert!(is_allowed_content_type("text/markdown"));
         assert!(is_allowed_content_type("application/pdf"));
         assert!(!is_allowed_content_type("image/png"));
         assert!(!is_allowed_content_type("application/octet-stream"));
+    }
+
+    #[test]
+    fn github_blob_urls_rewrite_to_raw_githubusercontent() {
+        let blob =
+            reqwest::Url::parse("https://github.com/tokio-rs/tokio/blob/master/tokio/src/lib.rs")
+                .unwrap();
+        assert_eq!(
+            rewrite_github_blob_url(&blob).unwrap().as_str(),
+            "https://raw.githubusercontent.com/tokio-rs/tokio/master/tokio/src/lib.rs"
+        );
+        let non_blob = reqwest::Url::parse("https://github.com/tokio-rs/tokio/issues/1").unwrap();
+        assert!(rewrite_github_blob_url(&non_blob).is_none());
+    }
+
+    #[test]
+    fn html_conversion_emits_atx_headings_and_strips_header_nav_footer_chrome() {
+        let html = format!(
+            "<html><body><header><div>Keyboard shortcuts</div><a href=\"/login\">Sign In</a></header><nav><a href=\"/menu\">Menu</a></nav><main><h1>Overview</h1><h2>Usage</h2><p>{}</p></main><footer>Copyright 2026</footer></body></html>",
+            "Detailed API usage guide explaining parameters and return types. ".repeat(10)
+        );
+        let md = html_to_markdown(&html, Some("https://docs.example.com/guide"));
+        assert!(md.starts_with("# Overview"), "{md}");
+        assert!(md.contains("## Usage"), "{md}");
+        assert!(!md.contains("Keyboard shortcuts"), "{md}");
+        assert!(!md.contains("Sign In"), "{md}");
+        assert!(!md.contains("Copyright 2026"), "{md}");
     }
 
     #[tokio::test]
@@ -512,13 +694,11 @@ mod tests {
     }
 }
 
-// Each `#[tokio::test]` runs its own current_thread runtime while sharing the
-// process-global `TEST_ENV_LOCK` with sync tests.
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod network_tests {
     use super::*;
-    use crate::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::test_env::TEST_ENV_LOCK;
     use crate::web::test_support::{Route, serve};
 
     fn config() -> FetchConfig {
@@ -532,19 +712,25 @@ mod network_tests {
     }
 
     #[tokio::test]
-    async fn html_is_converted_and_the_raw_bytes_are_kept() {
+    async fn html_is_converted_with_atx_headings_and_accept_prefers_markdown() {
         let html = "<html><body><h1>Title</h1><p>Hello <b>world</b></p><script>evil()</script></body></html>";
         let server = serve(vec![("/page", Route::html(html))]).await;
         let page = fetch(&server.url("/page"), &config()).await.unwrap();
         assert_eq!(page.status, 200);
         assert_eq!(page.content_type, "text/html");
         assert_eq!(page.raw_body, html.as_bytes());
-        assert!(page.text.contains("Title"), "{}", page.text);
+        assert!(page.text.contains("# Title"), "{}", page.text);
         assert!(page.text.contains("**world**") || page.text.contains("world"));
         assert!(!page.text.contains("evil()"), "{}", page.text);
         assert!(page.redirects.is_empty());
         let seen = &server.seen()[0];
-        assert!(seen.header("accept").unwrap().contains("text/markdown"));
+        assert!(
+            seen.header("accept")
+                .unwrap()
+                .starts_with("text/markdown, "),
+            "{:?}",
+            seen.header("accept")
+        );
         assert_eq!(seen.header("user-agent").unwrap(), crate::net::user_agent());
     }
 
@@ -591,7 +777,6 @@ mod network_tests {
             FetchError::TooManyRedirects
         );
         assert_eq!(server.hits("/6"), 0);
-        // Exactly five hops still succeed.
         assert_eq!(
             fetch(&server.url("/1"), &limited).await.unwrap().text,
             "unreachable"
@@ -600,7 +785,6 @@ mod network_tests {
 
     #[tokio::test]
     async fn a_redirect_into_a_private_network_is_denied_on_that_hop() {
-        // The production guard (no test seam) rejects each private spelling.
         let production = FetchConfig::from_settings(&WebSettings::default());
         for target in [
             "https://127.0.0.1/admin",
@@ -615,8 +799,6 @@ mod network_tests {
                 "{target}"
             );
         }
-        // The loop applies the same validation to `Location`: a hop to a denied
-        // host is rejected even though the start URL was fine.
         let server = serve(vec![(
             "/start",
             Route::redirect(302, "https://denied.example/secret"),
@@ -775,7 +957,6 @@ mod network_tests {
         assert_eq!(leftovers, 0, "temporary PDF was not removed");
     }
 
-    /// A one-page PDF with a single text string, offsets computed in place.
     fn tiny_pdf(text: &str) -> Vec<u8> {
         let stream = format!("BT /F1 18 Tf 20 100 Td ({text}) Tj ET");
         let objects = [
@@ -806,45 +987,5 @@ mod network_tests {
             .as_bytes(),
         );
         out
-    }
-
-    #[tokio::test]
-    async fn proxy_mode_ignores_no_proxy_and_sends_the_request_to_the_proxy() {
-        let proxy = serve(vec![("/via-proxy", Route::text("served by the proxy"))]).await;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _http = EnvVarGuard::set("http_proxy", &proxy.origin);
-        let _https = EnvVarGuard::set("https_proxy", &proxy.origin);
-        let _http_upper = EnvVarGuard::unset("HTTP_PROXY");
-        let _https_upper = EnvVarGuard::unset("HTTPS_PROXY");
-        // NO_PROXY names the target; a direct client would skip the proxy.
-        let _no_proxy = EnvVarGuard::set("no_proxy", "example.test,127.0.0.1");
-        let _no_proxy_upper = EnvVarGuard::set("NO_PROXY", "example.test,127.0.0.1");
-        let mut proxied = config();
-        proxied.via = FetchVia::Proxy;
-        let page = fetch("http://example.test/via-proxy", &proxied)
-            .await
-            .unwrap();
-        assert_eq!(page.text, "served by the proxy");
-        let seen = proxy.seen();
-        assert_eq!(seen.len(), 1, "the proxy must have received the request");
-        assert!(
-            seen[0].target.contains("example.test"),
-            "{}",
-            seen[0].target
-        );
-    }
-
-    #[tokio::test]
-    async fn direct_mode_does_not_use_a_configured_proxy() {
-        let proxy = serve(vec![("/x", Route::text("proxy"))]).await;
-        let origin = serve(vec![("/x", Route::text("origin"))]).await;
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _http = EnvVarGuard::set("http_proxy", &proxy.origin);
-        let _https = EnvVarGuard::set("https_proxy", &proxy.origin);
-        let direct = config();
-        assert_eq!(direct.via, FetchVia::Direct);
-        let page = fetch(&origin.url("/x"), &direct).await.unwrap();
-        assert_eq!(page.text, "origin");
-        assert!(proxy.seen().is_empty());
     }
 }

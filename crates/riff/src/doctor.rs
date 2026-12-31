@@ -91,12 +91,28 @@ pub fn collect_report() -> DoctorReport {
     let mut browser_settings = riff_core::settings::BrowserSettings::default();
     match riff_core::home::load_config(None) {
         Ok(cfg) => {
+            let mut cfg_detail = cfg_path.display().to_string();
+            let mut retired = Vec::new();
+            if cfg.has_retired_decision() {
+                retired.push("decision");
+            }
+            if cfg
+                .web
+                .as_ref()
+                .and_then(|w| w.providers.as_ref())
+                .is_some_and(|m| m.contains_key("searxng"))
+            {
+                retired.push("web.providers.searxng");
+            }
+            if !retired.is_empty() {
+                cfg_detail.push_str(&format!(" (ignoring retired: {})", retired.join(", ")));
+            }
             checks.push(DoctorCheck {
                 category: "core",
                 name: "config".into(),
                 ok: true,
                 required: false,
-                detail: cfg_path.display().to_string(),
+                detail: cfg_detail,
             });
             if let Some(ref ver) = cfg.verify {
                 browser_settings = ver.browser();
@@ -124,7 +140,7 @@ pub fn collect_report() -> DoctorReport {
                 ok: cooldowns.is_empty(),
                 required: false,
                 detail: if cooldowns.is_empty() {
-                    "no active emrank or search provider cooldowns".into()
+                    "no active web provider or rerank cooldowns".into()
                 } else {
                     format!(
                         "active cooldown(s): {} (check quotas/keys or run `riff web reset`)",
@@ -312,14 +328,17 @@ fn format_remaining_secs(secs: u64) -> String {
 }
 
 /// Inspects `$RIFF_HOME/state/health.json` read-only and returns concise
-/// descriptions for every service (`emrank`, `searxng`, `rerank`) or commercial
-/// search/fetch provider currently in active cooldown (`downUntil > now_unix`).
+/// descriptions for every active service (`rerank`) or commercial search/fetch
+/// provider currently in active cooldown (`downUntil > now_unix`).
 fn inspect_active_cooldowns(state_dir: &Path, now_unix: u64) -> Vec<String> {
     let path = state_dir.join("health.json");
     let health: HealthFileSnapshot = riff_core::state::peek_json(&path);
     let mut warnings = Vec::new();
 
     for svc in &health.services {
+        if svc.kind != "rerank" {
+            continue;
+        }
         if let Some(until) = svc.down_until
             && until > now_unix
         {
@@ -335,6 +354,9 @@ fn inspect_active_cooldowns(state_dir: &Path, now_unix: u64) -> Vec<String> {
     // Group active provider cooldowns by provider name when search & fetch share a reason.
     let mut by_provider: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
     for entry in &health.providers {
+        if !riff_web::web::provider_health::is_commercial_provider(&entry.provider) {
+            continue;
+        }
         if let Some(until) = entry.down_until
             && until > now_unix
         {
@@ -1969,13 +1991,20 @@ mod tests {
     }
 
     #[test]
-    fn doctor_warns_when_emrank_or_search_providers_are_in_active_cooldown() {
+    fn doctor_warns_when_rerank_or_search_providers_are_in_active_cooldown_and_ignores_retired() {
         let state = scratch_dir("doctor-cooldowns");
         let now = 1_800_000_000u64;
         std::fs::write(
             state.join("health.json"),
             serde_json::json!({
                 "services": [
+                    {
+                        "kind": "rerank",
+                        "downUntil": now + 240,
+                        "consecutiveFailures": 2,
+                        "lastFailure": "http_503",
+                        "updatedAt": now * 1000
+                    },
                     {
                         "kind": "emrank",
                         "downUntil": now + 240,
@@ -1985,10 +2014,10 @@ mod tests {
                     },
                     {
                         "kind": "searxng",
-                        "downUntil": now - 10,
+                        "downUntil": now + 240,
                         "consecutiveFailures": 1,
                         "lastFailure": "unreachable",
-                        "updatedAt": (now - 60) * 1000
+                        "updatedAt": now * 1000
                     }
                 ],
                 "providers": [
@@ -2030,10 +2059,9 @@ mod tests {
 
         let active = inspect_active_cooldowns(&state, now);
         assert_eq!(active.len(), 2, "{active:?}");
-        assert!(active[0].contains("emrank") && active[0].contains("budget_exhausted"));
+        assert!(active[0].contains("rerank") && active[0].contains("http_503"));
         assert!(active[1].contains("brave") && active[1].contains("quota_exhausted"));
 
-        // After cooldowns expire, zero warnings remain.
         let expired = inspect_active_cooldowns(&state, now + 3600);
         assert!(expired.is_empty(), "{expired:?}");
     }

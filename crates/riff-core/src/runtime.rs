@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::settings::{Config, DecisionSettings, WebSettings};
+use crate::settings::{Config, WebSettings};
 
 fn config_cell() -> &'static RwLock<Option<Arc<Config>>> {
     static CELL: OnceLock<RwLock<Option<Arc<Config>>>> = OnceLock::new();
@@ -26,10 +26,6 @@ pub fn config() -> Option<Arc<Config>> {
 
 pub fn web_settings() -> Option<WebSettings> {
     config().and_then(|config| config.web.clone())
-}
-
-pub fn decision_settings() -> Option<DecisionSettings> {
-    config().and_then(|config| config.decision.clone())
 }
 
 fn shared_runtime() -> &'static tokio::runtime::Runtime {

@@ -1,12 +1,6 @@
 //! The verbatim page read behind `riff web fetch`: snapshot lookup, budgeted
 //! fresh fetch with provider fallback, and range selection.
-//!
-//! From nyan's WebFetch tool (`tools/web_fetch_tool/mod.rs` 125-266, the part
-//! shared with `nyan web fetch`); the tool wrapper and `prompt` extraction are
-//! not carried over (design 4.4).
 
-/// One direct-fetch + provider-fallback chain, with the mock seam when a test
-/// supplies its own fetcher configuration.
 async fn fetch_once(
     url: &str,
     abort_controller: &crate::runtime::AbortController,
@@ -17,13 +11,7 @@ async fn fetch_once(
         Some(config) => config.clone(),
         None => crate::web::fetcher::FetchConfig::from_settings(web),
     };
-    // `web.fetch_fallback` runs on the same decision seam as the page check,
-    // so a scripted provider in tests reaches both.
-    let provider = crate::web::decision::provider();
-    let decisions = provider
-        .as_ref()
-        .map(|provider| crate::web::decision::WebDecisions::new(provider, abort_controller));
-    crate::web::fallback::fetch_chain(url, abort_controller, web, &config, decisions.as_ref()).await
+    crate::web::fallback::fetch_chain(url, abort_controller, web, &config).await
 }
 
 /// How [`read_page`] obtained its snapshot.
@@ -44,8 +32,8 @@ pub(crate) struct PageRead {
     pub origin: Origin,
     pub direct_reason: Option<String>,
     pub challenge_fallback_failed: bool,
-    /// Set by `--query` when `web.page_answers` judged the page unhelpful:
-    /// the URL to suggest instead.
+    /// Optional deterministic next-candidate hint when `--query` terms are
+    /// absent from a fresh page.
     pub next_hint: Option<String>,
 }
 
@@ -87,9 +75,8 @@ pub(crate) async fn read_page(
         .url
         .to_string();
 
-    // A `range` continuation reads an existing snapshot for as long as
-    // the file exists and counts against neither the call nor the byte budget
-    // (external-search 3.5 / 4.3). Only a fresh fetch is budgeted.
+    // A `range` continuation reads an existing snapshot for as long as the file
+    // exists and counts against neither the call nor the byte budget.
     let cached = if range.is_some() {
         crate::web::snapshot::lookup_any(&normalized_url)
             .map(|snapshot| (snapshot, Origin::Continuation))

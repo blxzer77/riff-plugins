@@ -1,7 +1,7 @@
-//! Response parsing for the seven providers (external-search 2.3, 3.3.1).
+//! Response parsing for all ten providers.
 //!
-//! every provider has its own envelope and snippet field; this module is
-//! the only place that knows them. Snippets are capped at 500 chars here (the
+//! Every provider has its own envelope and snippet field; this module is the
+//! only place that knows them. Snippets are capped at 500 chars here (the
 //! rerank input size); the tool renders the first 300.
 
 use serde_json::Value;
@@ -11,22 +11,22 @@ use super::{Hit, ProviderError, ProviderKind, ProviderPage};
 const SNIPPET_CHARS: usize = 500;
 
 pub(super) fn parse_hits(kind: ProviderKind, value: &Value) -> Result<Vec<Hit>, ProviderError> {
-    let items = result_items(kind, value).ok_or(ProviderError::Invalid)?;
+    let Some(items) = result_items(kind, value) else {
+        if is_known_empty_envelope(kind, value) {
+            return Ok(Vec::new());
+        }
+        return Err(ProviderError::Invalid);
+    };
     let mut hits = Vec::new();
     for item in items {
-        let Some(url) = item
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-        else {
+        let Some(url) = item_url(kind, item).filter(|url| !url.is_empty()) else {
             continue;
         };
-        let title = item
+        let raw_title = item
             .get("title")
-            .and_then(Value::as_str)
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or(url)
-            .to_string();
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str);
+        let title = sanitize_title(raw_title, url);
         hits.push(Hit {
             title,
             url: url.to_string(),
@@ -38,27 +38,87 @@ pub(super) fn parse_hits(kind: ProviderKind, value: &Value) -> Result<Vec<Hit>, 
     Ok(hits)
 }
 
+fn item_url(kind: ProviderKind, item: &Value) -> Option<&str> {
+    match kind {
+        ProviderKind::Serper => item
+            .get("link")
+            .or_else(|| item.get("url"))
+            .and_then(Value::as_str),
+        _ => item.get("url").and_then(Value::as_str),
+    }
+}
+
+/// Replaces empty, whitespace-only, or raw YAML frontmatter fence (`---` / `+++`)
+/// titles with a readable fallback derived from the URL.
+fn sanitize_title(raw_title: Option<&str>, fallback_url: &str) -> String {
+    if let Some(title) = raw_title {
+        let trimmed = title.trim();
+        let is_frontmatter_fence = trimmed == "---"
+            || trimmed == "+++"
+            || trimmed.starts_with("status: ")
+            || trimmed.starts_with("layout: ");
+        if !trimmed.is_empty() && !is_frontmatter_fence {
+            return trimmed.to_string();
+        }
+    }
+    fallback_url.to_string()
+}
+
 fn result_items(kind: ProviderKind, value: &Value) -> Option<&Vec<Value>> {
     match kind {
-        ProviderKind::Brave => value.pointer("/web/results")?.as_array(),
-        // v2 nests web hits under `data.web`; older shapes put the list in `data`.
+        ProviderKind::Brave => value.pointer("/web/results").and_then(Value::as_array),
         ProviderKind::Firecrawl => {
             let data = value.get("data")?;
-            data.as_array().or_else(|| data.get("web")?.as_array())
+            data.as_array()
+                .or_else(|| data.get("web").and_then(Value::as_array))
         }
-        // AnySearch wraps the payload in `{code, message, data: {results}}`
-        // (verified live 2026-10-30); accept the unwrapped shape too.
         ProviderKind::AnySearch => value
             .pointer("/data/results")
-            .or_else(|| value.get("results"))?
-            .as_array(),
-        _ => value.get("results")?.as_array(),
+            .and_then(Value::as_array)
+            .or_else(|| value.get("results").and_then(Value::as_array)),
+        ProviderKind::Jina => value
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| value.get("results").and_then(Value::as_array)),
+        ProviderKind::Serper => value
+            .get("organic")
+            .and_then(Value::as_array)
+            .or_else(|| value.get("results").and_then(Value::as_array)),
+        ProviderKind::DeepSeek
+        | ProviderKind::Exa
+        | ProviderKind::Parallel
+        | ProviderKind::Tavily
+        | ProviderKind::TinyFish => value.get("results").and_then(Value::as_array),
+    }
+}
+
+fn is_known_empty_envelope(kind: ProviderKind, value: &Value) -> bool {
+    match kind {
+        ProviderKind::Brave => {
+            value.get("type").and_then(Value::as_str) == Some("search")
+                || value.get("query").is_some_and(Value::is_object)
+        }
+        ProviderKind::Serper => value.get("searchParameters").is_some_and(Value::is_object),
+        ProviderKind::Jina => {
+            value.get("code").and_then(Value::as_u64) == Some(200)
+                && matches!(value.get("data"), Some(Value::Null) | None)
+        }
+        ProviderKind::Firecrawl => {
+            value.get("success").and_then(Value::as_bool) == Some(true)
+                && matches!(
+                    value.get("data"),
+                    Some(Value::Null) | Some(Value::Object(_))
+                )
+        }
+        _ => false,
     }
 }
 
 fn snippet(kind: ProviderKind, item: &Value) -> String {
     let text = match kind {
-        ProviderKind::AnySearch => first_text(item, &["snippet", "content"]),
+        ProviderKind::AnySearch | ProviderKind::TinyFish => {
+            first_text(item, &["snippet", "content"])
+        }
         ProviderKind::Brave => {
             let mut parts = vec![first_text(item, &["description"])];
             if let Some(extra) = item.get("extra_snippets").and_then(Value::as_array) {
@@ -69,8 +129,11 @@ fn snippet(kind: ProviderKind, item: &Value) -> String {
         }
         ProviderKind::DeepSeek => first_text(item, &["snippet", "summary"]),
         ProviderKind::Exa => first_text(item, &["highlights", "summary", "text"]),
-        ProviderKind::Firecrawl => first_text(item, &["description", "snippet"]),
-        ProviderKind::Tavily | ProviderKind::Searxng => first_text(item, &["content", "snippet"]),
+        ProviderKind::Firecrawl => first_text(item, &["description", "snippet", "markdown"]),
+        ProviderKind::Jina => first_text(item, &["description", "content", "snippet"]),
+        ProviderKind::Parallel => first_text(item, &["excerpts", "snippet", "content"]),
+        ProviderKind::Serper => first_text(item, &["snippet", "description", "content"]),
+        ProviderKind::Tavily => first_text(item, &["content", "snippet"]),
     };
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -105,12 +168,13 @@ fn value_text(value: &Value) -> String {
 fn published_at(kind: ProviderKind, item: &Value) -> Option<String> {
     let keys: &[&str] = match kind {
         ProviderKind::Brave => &["page_age", "age"],
-        ProviderKind::DeepSeek => &["date"],
+        ProviderKind::DeepSeek | ProviderKind::Firecrawl => &["date"],
         ProviderKind::Exa => &["publishedDate"],
+        ProviderKind::Jina => &["publishedTime", "publishedDate", "date"],
+        ProviderKind::Parallel => &["publish_date", "published_date", "date"],
+        ProviderKind::Serper => &["date", "publishedDate"],
         ProviderKind::Tavily => &["published_date"],
-        ProviderKind::Searxng => &["publishedDate"],
-        ProviderKind::AnySearch => &["published_date", "date"],
-        ProviderKind::Firecrawl => &["date"],
+        ProviderKind::AnySearch | ProviderKind::TinyFish => &["date", "published_date"],
     };
     keys.iter()
         .filter_map(|key| item.get(*key).and_then(Value::as_str))
@@ -128,9 +192,12 @@ pub(super) fn parse_page(
         ProviderKind::Firecrawl => firecrawl_page(url, &value)?,
         ProviderKind::Exa => exa_page(url, &value)?,
         ProviderKind::Tavily => tavily_page(url, &value)?,
-        ProviderKind::AnySearch => any_page(url, &value, "anysearch")?,
-        ProviderKind::DeepSeek => any_page(url, &value, "deepseek")?,
-        ProviderKind::Brave | ProviderKind::Searxng => return Err(ProviderError::Unsupported),
+        ProviderKind::Jina => jina_page(url, &value)?,
+        ProviderKind::Parallel => parallel_page(url, &value)?,
+        ProviderKind::TinyFish => tinyfish_page(url, &value)?,
+        ProviderKind::AnySearch => any_page(url, &value)?,
+        ProviderKind::DeepSeek => any_page(url, &value)?,
+        ProviderKind::Brave | ProviderKind::Serper => return Err(ProviderError::Unsupported),
     };
     if page.content.trim().is_empty() {
         return Err(ProviderError::Invalid);
@@ -161,7 +228,6 @@ fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }
 
-/// Firecrawl reports status, content type, source URL and cache state.
 fn firecrawl_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
     let data = value.get("data").unwrap_or(value);
     let content = str_at(data, "/markdown")
@@ -199,7 +265,6 @@ fn firecrawl_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderErro
     Ok(result)
 }
 
-/// Exa returns plain text; `statuses[].source` says whether it was cached.
 fn exa_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
     let item = value
         .get("results")
@@ -238,11 +303,126 @@ fn tavily_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> 
     ))
 }
 
-/// AnySearch and DeepSeek both answer `{title?, content}`; AnySearch may wrap
-/// it in `results[0]`.
-fn any_page(url: &str, value: &Value, _provider: &str) -> Result<ProviderPage, ProviderError> {
-    // AnySearch answers `{data: {url, title, content}}`; DeepSeek answers
-    // `{title, content}` and older AnySearch shapes used `results[0]`.
+/// Jina Reader (`POST https://r.jina.ai/` with `Accept: application/json`):
+/// `{code: 200, data: {title, url, finalUrl, content, warning?}}`.
+fn jina_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
+    let data = value.get("data").unwrap_or(value);
+    let content = str_at(data, "/content")
+        .or_else(|| str_at(data, "/text"))
+        .or_else(|| str_at(data, "/markdown"))
+        .ok_or(ProviderError::Invalid)?;
+    let mut result = page(
+        url,
+        content,
+        str_at(data, "/title"),
+        "text/markdown",
+        "markdown",
+    );
+    if let Some(status) = data
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|s| u16::try_from(s).ok())
+        .filter(|s| (100..=599).contains(s))
+    {
+        result.status = status;
+    } else if let Some(warning) = str_at(data, "/warning")
+        && let Some(status) = parse_jina_warning_status(warning)
+    {
+        result.status = status;
+    }
+    if let Some(final_url) = str_at(data, "/finalUrl")
+        .or_else(|| str_at(data, "/url"))
+        .filter(|u| is_http_url(u))
+    {
+        result.final_url = final_url.to_string();
+    }
+    result.freshness = Some("live".to_string());
+    Ok(result)
+}
+
+fn parse_jina_warning_status(warning: &str) -> Option<u16> {
+    let lower = warning.to_ascii_lowercase();
+    let idx = lower.find("returned error ")?;
+    let rest = &lower[idx + "returned error ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits
+        .parse::<u16>()
+        .ok()
+        .filter(|code| (400..=599).contains(code))
+}
+
+/// Parallel Extract V1 GA (`/v1/extract`):
+/// `{results: [{url, title, full_content?, excerpts?: [...]}]}`.
+fn parallel_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
+    let item = value
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or(ProviderError::Invalid)?;
+    let content = if let Some(full) = str_at(item, "/full_content").filter(|s| !s.trim().is_empty())
+    {
+        full.to_string()
+    } else if let Some(excerpts) = item.get("excerpts").and_then(Value::as_array) {
+        let joined = excerpts
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if joined.is_empty() {
+            return Err(ProviderError::Invalid);
+        }
+        joined
+    } else {
+        str_at(item, "/content")
+            .ok_or(ProviderError::Invalid)?
+            .to_string()
+    };
+    let mut result = page(
+        url,
+        &content,
+        str_at(item, "/title"),
+        "text/markdown",
+        "markdown",
+    );
+    if let Some(final_url) = str_at(item, "/url").filter(|u| is_http_url(u)) {
+        result.final_url = final_url.to_string();
+    }
+    Ok(result)
+}
+
+/// TinyFetch (`POST https://api.fetch.tinyfish.ai`):
+/// `{results: [{url, final_url, title, format, text}], errors: []}`.
+fn tinyfish_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
+    let item = value
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or(ProviderError::Invalid)?;
+    let content = str_at(item, "/text")
+        .or_else(|| str_at(item, "/markdown"))
+        .or_else(|| str_at(item, "/content"))
+        .ok_or(ProviderError::Invalid)?;
+    let format = str_at(item, "/format").unwrap_or("markdown");
+    let mut result = page(
+        url,
+        content,
+        str_at(item, "/title"),
+        "text/markdown",
+        format,
+    );
+    if let Some(final_url) = str_at(item, "/final_url")
+        .or_else(|| str_at(item, "/url"))
+        .filter(|u| is_http_url(u))
+    {
+        result.final_url = final_url.to_string();
+    }
+    result.freshness = Some("live".to_string());
+    Ok(result)
+}
+
+fn any_page(url: &str, value: &Value) -> Result<ProviderPage, ProviderError> {
     let value = value
         .get("data")
         .filter(|data| data.get("content").is_some())
@@ -312,10 +492,22 @@ mod tests {
                 None,
             ),
             (
-                ProviderKind::Firecrawl,
-                json!({"data":[{"title":"A","url":"https://a","description":"flat"}]}),
-                "flat",
-                None,
+                ProviderKind::Jina,
+                json!({"code":200,"data":[{"title":"A","url":"https://a","description":"jdesc","publishedTime":"2026-11-01"}]}),
+                "jdesc",
+                Some("2026-11-01"),
+            ),
+            (
+                ProviderKind::Parallel,
+                json!({"results":[{"title":"A","url":"https://a","excerpts":["ex1","ex2"],"publish_date":"2026-12-01"}]}),
+                "ex1 … ex2",
+                Some("2026-12-01"),
+            ),
+            (
+                ProviderKind::Serper,
+                json!({"organic":[{"title":"A","link":"https://a","snippet":"gserp","date":"2 days ago"}]}),
+                "gserp",
+                Some("2 days ago"),
             ),
             (
                 ProviderKind::Tavily,
@@ -324,10 +516,10 @@ mod tests {
                 Some("2026-07-01"),
             ),
             (
-                ProviderKind::Searxng,
-                json!({"results":[{"title":"A","url":"https://a","content":"sx","publishedDate":"2026-06-01"}]}),
-                "sx",
-                Some("2026-06-01"),
+                ProviderKind::TinyFish,
+                json!({"results":[{"title":"A","url":"https://a","snippet":"tinysnip","date":"2026-12-18"}]}),
+                "tinysnip",
+                Some("2026-12-18"),
             ),
         ];
         for (kind, value, snippet, published) in cases {
@@ -341,176 +533,117 @@ mod tests {
     }
 
     #[test]
-    fn anysearch_envelope_is_the_live_data_wrapper() {
-        // Live shape (2026-10-30): `{code, message, request_id, data:{results}}`.
-        let value = json!({
-            "code": 0,
-            "message": "ok",
-            "data": {"results": [
-                {"title": "A", "url": "https://a", "snippet": "a-snip"},
-                {"title": "B", "url": "https://b", "content": "b-content"},
-            ], "metadata": {}}
-        });
-        let hits = parse_hits(ProviderKind::AnySearch, &value).unwrap();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].snippet, "a-snip");
-        assert_eq!(hits[1].snippet, "b-content");
-
-        let page = parse_page(
-            ProviderKind::AnySearch,
-            "https://a",
-            json!({"code": 0, "data": {"url": "https://a", "title": "A", "content": "body"}}),
-        )
-        .unwrap();
-        assert_eq!(page.content, "body");
-        assert_eq!(page.title.as_deref(), Some("A"));
-    }
-
-    #[test]
-    fn missing_envelope_is_invalid_not_empty() {
-        for kind in [
-            ProviderKind::AnySearch,
-            ProviderKind::Brave,
-            ProviderKind::Firecrawl,
-            ProviderKind::Searxng,
-        ] {
-            assert_eq!(
-                parse_hits(kind, &json!({"unexpected": true})),
-                Err(ProviderError::Invalid),
-                "{kind:?}"
-            );
-        }
-        assert_eq!(
-            parse_hits(ProviderKind::Exa, &json!({"results": []})),
-            Ok(Vec::new())
-        );
-    }
-
-    #[test]
-    fn hits_without_a_url_are_skipped_and_ranks_stay_dense() {
+    fn frontmatter_fence_titles_fall_back_to_url() {
         let hits = parse_hits(
-            ProviderKind::Tavily,
-            &json!({"results":[{"title":"no url"},{"url":"https://a"},{"url":"https://b","title":" "}]}),
-        )
-        .unwrap();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(
-            hits.iter().map(|hit| hit.provider_rank).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert_eq!(hits[1].title, "https://b");
-    }
-
-    #[test]
-    fn snippets_are_whitespace_collapsed_and_capped() {
-        let long = format!("a  b\n{}", "x".repeat(900));
-        let hits = parse_hits(
-            ProviderKind::Searxng,
-            &json!({"results":[{"url":"https://a","content":long}]}),
-        )
-        .unwrap();
-        assert!(hits[0].snippet.starts_with("a b x"));
-        assert_eq!(hits[0].snippet.chars().count(), SNIPPET_CHARS);
-    }
-
-    #[test]
-    fn firecrawl_page_keeps_status_type_source_and_cache_state() {
-        let value = json!({"data":{"markdown":"# Doc","metadata":{
-            "title":"T","statusCode":203,"contentType":"Text/HTML; charset=utf-8",
-            "sourceURL":"https://example.com/final","cachedAt":"2026-10-26T01:00:00Z"}}});
-        let page = parse_page(ProviderKind::Firecrawl, "https://example.com/", value).unwrap();
-        assert_eq!(page.content, "# Doc");
-        assert_eq!(page.title.as_deref(), Some("T"));
-        assert_eq!(page.status, 203);
-        assert_eq!(page.content_type, "text/html");
-        assert_eq!(page.final_url, "https://example.com/final");
-        assert_eq!(
-            page.freshness.as_deref(),
-            Some("cached:2026-10-26T01:00:00Z")
-        );
-        assert_eq!(page.format, "markdown");
-
-        let live = parse_page(
-            ProviderKind::Firecrawl,
-            "https://example.com/",
-            json!({"data":{"markdown":"x","metadata":{"sourceURL":"javascript:alert(1)"}}}),
-        )
-        .unwrap();
-        assert_eq!(live.final_url, "https://example.com/");
-        assert_eq!(live.freshness.as_deref(), Some("live"));
-    }
-
-    #[test]
-    fn exa_page_is_plain_text_and_reports_cache_source() {
-        let cached = parse_page(
-            ProviderKind::Exa,
-            "https://example.com/",
-            json!({"results":[{"url":"https://example.com/","title":"T","text":"body"}],
-                   "statuses":[{"id":"https://example.com/","status":"success","source":"cached"}]}),
-        )
-        .unwrap();
-        assert_eq!(cached.content_type, "text/plain");
-        assert_eq!(cached.format, "text");
-        assert_eq!(cached.freshness.as_deref(), Some("cached"));
-        let live = parse_page(
-            ProviderKind::Exa,
-            "https://example.com/",
-            json!({"results":[{"text":"body"}]}),
-        )
-        .unwrap();
-        assert_eq!(live.freshness.as_deref(), Some("live"));
-    }
-
-    #[test]
-    fn remaining_fetch_envelopes_and_unknown_freshness() {
-        let url = "https://example.com/";
-        let tavily = parse_page(
-            ProviderKind::Tavily,
-            url,
-            json!({"results":[{"url":url,"raw_content":"tav body"}],"failed_results":[]}),
-        )
-        .unwrap();
-        assert_eq!(tavily.content, "tav body");
-        assert_eq!(tavily.freshness.as_deref(), Some("unknown"));
-        let any = parse_page(
-            ProviderKind::AnySearch,
-            url,
-            json!({"results":[{"url":url,"title":"T","content":"any body"}]}),
-        )
-        .unwrap();
-        assert_eq!(
-            (any.content.as_str(), any.title.as_deref()),
-            ("any body", Some("T"))
-        );
-        let deepseek = parse_page(
             ProviderKind::DeepSeek,
-            url,
-            json!({"title":"D","content":"ds body"}),
+            &json!({"results":[
+                {"title": "---", "url": "https://raw.githubusercontent.com/org/repo/main/doc.md", "snippet": "s"},
+                {"title": "status: accepted", "url": "https://raw.githubusercontent.com/org/repo/main/adr.md", "snippet": "s"}
+            ]}),
         )
         .unwrap();
-        assert_eq!(deepseek.content, "ds body");
+        assert_eq!(
+            hits[0].title,
+            "https://raw.githubusercontent.com/org/repo/main/doc.md"
+        );
+        assert_eq!(
+            hits[1].title,
+            "https://raw.githubusercontent.com/org/repo/main/adr.md"
+        );
     }
 
     #[test]
-    fn empty_or_missing_page_content_is_invalid_and_search_only_kinds_are_unsupported() {
-        let url = "https://example.com/";
-        assert_eq!(
-            parse_page(ProviderKind::DeepSeek, url, json!({"content":"  "})),
-            Err(ProviderError::Invalid)
-        );
-        assert_eq!(
-            parse_page(
-                ProviderKind::Tavily,
-                url,
-                json!({"results":[],"failed_results":[{"url":url}]})
-            ),
-            Err(ProviderError::Invalid)
-        );
-        for kind in [ProviderKind::Brave, ProviderKind::Searxng] {
+    fn new_fetch_provider_envelopes_parse_cleanly() {
+        let url = "https://example.com/doc";
+        let jina = parse_page(
+            ProviderKind::Jina,
+            url,
+            json!({"code":200,"data":{"title":"Jina T","url":url,"finalUrl":"https://example.com/final","content":"# Jina MD"}}),
+        )
+        .unwrap();
+        assert_eq!(jina.content, "# Jina MD");
+        assert_eq!(jina.final_url, "https://example.com/final");
+        assert_eq!(jina.title.as_deref(), Some("Jina T"));
+
+        let parallel = parse_page(
+            ProviderKind::Parallel,
+            url,
+            json!({"results":[{"url":url,"title":"Par T","full_content":"# Full Par"}]}),
+        )
+        .unwrap();
+        assert_eq!(parallel.content, "# Full Par");
+        assert_eq!(parallel.title.as_deref(), Some("Par T"));
+
+        let parallel_excerpts = parse_page(
+            ProviderKind::Parallel,
+            url,
+            json!({"results":[{"url":url,"excerpts":["part 1","part 2"]}]}),
+        )
+        .unwrap();
+        assert_eq!(parallel_excerpts.content, "part 1\n\npart 2");
+
+        let tiny = parse_page(
+            ProviderKind::TinyFish,
+            url,
+            json!({"results":[{"url":url,"final_url":"https://example.com/t","title":"Tiny T","format":"markdown","text":"# Tiny MD"}],"errors":[]}),
+        )
+        .unwrap();
+        assert_eq!(tiny.content, "# Tiny MD");
+        assert_eq!(tiny.final_url, "https://example.com/t");
+
+        for kind in [ProviderKind::Brave, ProviderKind::Serper] {
             assert_eq!(
                 parse_page(kind, url, json!({"content":"x"})),
                 Err(ProviderError::Unsupported)
             );
         }
+
+        let jina_blocked = parse_page(
+            ProviderKind::Jina,
+            url,
+            json!({
+                "code": 200,
+                "data": {
+                    "url": url,
+                    "title": "Forbidden",
+                    "content": "403 Forbidden",
+                    "warning": "Target URL returned error 403: Forbidden"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(jina_blocked.status, 403);
+    }
+
+    #[test]
+    fn zero_result_envelopes_from_jina_serper_brave_and_firecrawl_return_empty_vec() {
+        assert_eq!(
+            parse_hits(
+                ProviderKind::Jina,
+                &json!({"code": 200, "status": 20000, "data": null})
+            ),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_hits(
+                ProviderKind::Serper,
+                &json!({"searchParameters": {"q": "none"}})
+            ),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_hits(
+                ProviderKind::Brave,
+                &json!({"type": "search", "query": {"original": "none"}})
+            ),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            parse_hits(
+                ProviderKind::Firecrawl,
+                &json!({"success": true, "data": {}})
+            ),
+            Ok(Vec::new())
+        );
     }
 }

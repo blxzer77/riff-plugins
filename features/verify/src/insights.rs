@@ -7,7 +7,6 @@ use std::path::Path;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use riff_core::decision::log::{DecisionSummary, summarize_decisions};
 use riff_core::state::{peek_json, unix_now};
 use riff_core::telemetry::{
     EventKind, TelemetryEvent, read_events_since, resolve_machine_id, sanitize_machine_label,
@@ -204,8 +203,6 @@ pub struct InsightsReport {
     pub by_host_model: Vec<HostModelInsights>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_project: Vec<ProjectInsights>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_decisions: Option<DecisionSummary>,
     pub top_failed_probes: Vec<(String, usize)>,
     pub top_failure_tags: Vec<(String, usize)>,
     pub recommendations: Vec<String>,
@@ -225,8 +222,9 @@ pub struct TelemetryBundle {
     pub days_filter: Option<u32>,
     #[serde(default)]
     pub events: Vec<TelemetryEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_summary: Option<DecisionSummary>,
+    /// Legacy Decision Provider summary accepted and ignored when merging historical bundles.
+    #[serde(default, skip_serializing)]
+    pub decision_summary: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,14 +420,8 @@ pub fn build_insights_at(opts: &InsightsOptions<'_>, now_unix: u64) -> InsightsR
         .map(|d| now_unix.saturating_sub(u64::from(d).saturating_mul(SECONDS_PER_DAY)));
     let events = read_events_since(ws_filter.as_deref(), since_unix);
     let ledger_names = load_ledger_project_names();
-    let web_decisions = if ws_filter.is_none() {
-        let summary = summarize_decisions(since_unix);
-        (!summary.is_empty()).then_some(summary)
-    } else {
-        None
-    };
 
-    aggregate_events(&events, ws_filter, opts.days, &ledger_names, web_decisions)
+    aggregate_events(&events, ws_filter, opts.days, &ledger_names)
 }
 
 /// Builds a portable privacy-safe telemetry bundle from local `$RIFF_HOME` state.
@@ -464,13 +456,6 @@ pub fn export_telemetry_bundle_at(
         })
         .collect();
 
-    let decision_summary = if ws_filter.is_none() {
-        let s = summarize_decisions(since_unix);
-        (!s.is_empty()).then_some(s)
-    } else {
-        None
-    };
-
     TelemetryBundle {
         kind: "riff-telemetry-bundle".into(),
         schema_version: 1,
@@ -479,13 +464,12 @@ pub fn export_telemetry_bundle_at(
         exported_at: Utc::now().to_rfc3339(),
         days_filter: days,
         events,
-        decision_summary,
+        decision_summary: None,
     }
 }
 
 /// Idempotently merges multiple machine telemetry bundles into one unified
-/// [`InsightsReport`], deduplicating events by `eventId` (or legacy content hash)
-/// and keeping the newest `DecisionSummary` per machine.
+/// [`InsightsReport`], deduplicating events by `eventId` (or legacy content hash).
 pub fn merge_telemetry_bundles(
     bundles: &[TelemetryBundle],
     days: Option<u32>,
@@ -497,24 +481,10 @@ pub fn merge_telemetry_bundles(
     let mut merged_events: Vec<TelemetryEvent> = Vec::new();
     let mut machines: BTreeSet<String> = BTreeSet::new();
     let mut raw_events = 0usize;
-    let mut latest_decision_by_machine: BTreeMap<String, (String, DecisionSummary)> =
-        BTreeMap::new();
 
     for bundle in bundles {
         let b_machine = sanitize_machine_label(&bundle.machine).unwrap_or_else(|| "local".into());
         machines.insert(b_machine.clone());
-        if let Some(ref ds) = bundle.decision_summary
-            && !ds.is_empty()
-        {
-            let replace = match latest_decision_by_machine.get(&b_machine) {
-                None => true,
-                Some((prev_ts, _)) => bundle.exported_at >= *prev_ts,
-            };
-            if replace {
-                latest_decision_by_machine
-                    .insert(b_machine.clone(), (bundle.exported_at.clone(), ds.clone()));
-            }
-        }
 
         for ev in &bundle.events {
             if let Some(cutoff) = since_unix
@@ -535,16 +505,8 @@ pub fn merge_telemetry_bundles(
         }
     }
 
-    let merged_decisions = if latest_decision_by_machine.is_empty() {
-        None
-    } else {
-        let merged =
-            DecisionSummary::merge_all(latest_decision_by_machine.values().map(|(_, s)| s));
-        (!merged.is_empty()).then_some(merged)
-    };
-
     let ledger_names = load_ledger_project_names();
-    let report = aggregate_events(&merged_events, None, days, &ledger_names, merged_decisions);
+    let report = aggregate_events(&merged_events, None, days, &ledger_names);
     let stats = MergeStats {
         bundles_read: bundles.len(),
         raw_events,
@@ -560,13 +522,11 @@ fn aggregate_events(
     workspace_filter: Option<String>,
     days_filter: Option<u32>,
     ledger_names: &BTreeMap<String, String>,
-    web_decisions: Option<DecisionSummary>,
 ) -> InsightsReport {
     let mut report = InsightsReport {
         workspace_filter,
         days_filter,
         total_events: events.len(),
-        web_decisions,
         ..Default::default()
     };
 
@@ -1156,7 +1116,7 @@ fn aggregate_events(
 }
 
 pub fn render_insights_markdown(report: &InsightsReport) -> String {
-    if report.total_events == 0 && report.web_decisions.is_none() {
+    if report.total_events == 0 {
         return match report.days_filter {
             Some(days) => format!(
                 "No local verification or gate telemetry recorded in the last {days} day(s) (run `riff verify`).\n"
@@ -1353,28 +1313,6 @@ pub fn render_insights_markdown(report: &InsightsReport) -> String {
                 proj.gate_allowed,
                 proj.gate_blocked,
                 proj.gate_circuit_breaks
-            ));
-        }
-    }
-
-    if let Some(ref web) = report.web_decisions
-        && !web.is_empty()
-    {
-        out.push_str("\n## Web Decision Provider\n");
-        out.push_str(&format!(
-            "- Decisions: **{}** (answered: {}, shadow: {}, fallback: {}, probes used: {}/{})\n",
-            web.total_samples, web.answered, web.shadow, web.fallback, web.used_probes, web.probes
-        ));
-        for pt in &web.by_point {
-            out.push_str(&format!(
-                "  - `{}`: n={}, answered={}, shadow={}, fallback={}, p50={} ms, p95={} ms\n",
-                pt.point,
-                pt.samples,
-                pt.answered,
-                pt.shadow,
-                pt.fallback,
-                pt.p50_latency_ms,
-                pt.p95_latency_ms
             ));
         }
     }
@@ -1952,7 +1890,7 @@ mod tests {
         cc_gb.model = Some("claude-sonnet-4".into());
         events.push(cc_gb);
 
-        let report = aggregate_events(&events, None, Some(7), &BTreeMap::new(), None);
+        let report = aggregate_events(&events, None, Some(7), &BTreeMap::new());
         assert_eq!(report.by_host_model.len(), 3);
 
         // Sorted by tracked_turns desc: pi (3), codex (2), claude-code (0).
@@ -2016,7 +1954,7 @@ mod tests {
         ];
         criteria_only_events.push(cb_crit);
 
-        let r_crit = aggregate_events(&criteria_only_events, None, Some(7), &BTreeMap::new(), None);
+        let r_crit = aggregate_events(&criteria_only_events, None, Some(7), &BTreeMap::new());
         assert!(
             r_crit
                 .top_failure_tags
@@ -2073,7 +2011,7 @@ mod tests {
         cv.tags = vec!["contract_violation".into()];
         mixed_events.push(cv);
 
-        let r_mixed = aggregate_events(&mixed_events, None, Some(7), &BTreeMap::new(), None);
+        let r_mixed = aggregate_events(&mixed_events, None, Some(7), &BTreeMap::new());
         assert!(
             r_mixed
                 .top_failure_tags
@@ -2217,7 +2155,7 @@ mod tests {
         });
 
         let events = vec![vr1, ts1, vr2_pass, vr2_fail, ts2, vr3, ts3];
-        let report = aggregate_events(&events, None, None, &BTreeMap::new(), None);
+        let report = aggregate_events(&events, None, None, &BTreeMap::new());
 
         assert_eq!(report.turn_health.tracked_turns, 3);
         assert_eq!(report.turn_health.turns_with_verify, 3);
@@ -2299,7 +2237,7 @@ mod tests {
             mk_vr(1_800_001_012, "PASS"), // idx 7: post-turn orphan (no TurnSummary)
         ];
 
-        let report = aggregate_events(&events, None, None, &BTreeMap::new(), None);
+        let report = aggregate_events(&events, None, None, &BTreeMap::new());
         assert_eq!(report.turn_health.tracked_turns, 4);
         assert_eq!(report.turn_health.turns_with_verify, 3);
         assert_eq!(report.turn_health.first_pass_verify_turns, 1);
@@ -2373,7 +2311,7 @@ mod tests {
         });
 
         // resolved = 3, open = 1, dismissed = 1 -> 3 / 5 = 0.60; pass_rate = 1 / 2 = 0.50.
-        let report = aggregate_events(&[r1, r2], None, None, &BTreeMap::new(), None);
+        let report = aggregate_events(&[r1, r2], None, None, &BTreeMap::new());
         assert_eq!(report.review.review_runs, 2);
         assert_eq!(report.review.review_passed, 1);
         assert_eq!(report.review.review_warned, 1);

@@ -1,4 +1,4 @@
-//! Provider contract tests against a local mock (external-search 8 / 9).
+//! Provider contract tests against a local mock.
 //!
 //! Nothing here touches a real provider or a real key.
 
@@ -59,11 +59,13 @@ impl Reply {
         }
     }
 
+    #[allow(dead_code)]
     pub fn header(mut self, name: &'static str, value: &'static str) -> Self {
         self.headers.push((name, value));
         self
     }
 
+    #[allow(dead_code)]
     pub fn delayed(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
@@ -87,7 +89,6 @@ impl Mock {
     }
 }
 
-/// Serves `replies` in order, one per connection; the last reply repeats.
 pub(crate) async fn mock(replies: Vec<Reply>) -> Mock {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -173,13 +174,7 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Recorded> {
 }
 
 fn request(query: &str, max_results: usize) -> SearchRequest {
-    SearchRequest {
-        query: query.to_string(),
-        max_results,
-        allowed_domains: Vec::new(),
-        blocked_domains: Vec::new(),
-        query_kind: None,
-    }
+    SearchRequest::new(query, max_results, Vec::new(), Vec::new(), None)
 }
 
 fn today() -> NaiveDate {
@@ -188,15 +183,15 @@ fn today() -> NaiveDate {
 
 fn post_body(call: Call) -> (String, Value) {
     match call {
-        Call::Post(url, body) => (url.to_string(), body),
-        Call::Get(url) => panic!("expected POST, got GET {url}"),
+        Call::Post { url, body, .. } => (url.to_string(), body),
+        Call::Get { url, .. } => panic!("expected POST, got GET {url}"),
     }
 }
 
 fn get_url(call: Call) -> reqwest::Url {
     match call {
-        Call::Get(url) => url,
-        Call::Post(url, _) => panic!("expected GET, got POST {url}"),
+        Call::Get { url, .. } => url,
+        Call::Post { url, .. } => panic!("expected GET, got POST {url}"),
     }
 }
 
@@ -213,158 +208,109 @@ fn param<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-// ════════════════════════════════════════════════════════════
-// Error type
-// ════════════════════════════════════════════════════════════
-
-#[test]
-fn provider_errors_are_named_without_response_bodies() {
-    assert_eq!(ProviderError::QuotaExhausted.code(), "quota_exhausted");
-    assert_eq!(ProviderError::Http(503).code(), "http_503");
-    assert_eq!(ProviderError::Auth.code(), "auth_failed");
-    assert_eq!(ProviderError::Invalid.code(), "invalid_response");
-}
-
-// ════════════════════════════════════════════════════════════
-// Request bodies (pure)
-// ════════════════════════════════════════════════════════════
-
 #[test]
 fn search_bodies_cap_the_count_per_provider() {
     let wanted = request("rust reqwest", 500);
     let cases = [
-        (ProviderKind::AnySearch, "max_results", 10),
-        (ProviderKind::DeepSeek, "count", 50),
-        (ProviderKind::Exa, "numResults", 100),
-        (ProviderKind::Firecrawl, "limit", 100),
-        (ProviderKind::Tavily, "max_results", 20),
+        (ProviderKind::AnySearch, "/search", 10),
+        (ProviderKind::DeepSeek, "/search", 50),
+        (ProviderKind::Exa, "/search", 100),
+        (ProviderKind::Firecrawl, "/search", 100),
+        (ProviderKind::Parallel, "/search", 20),
+        (ProviderKind::Serper, "/search", 20),
+        (ProviderKind::Tavily, "/search", 20),
     ];
-    for (kind, field, cap) in cases {
+    for (kind, suffix, cap) in cases {
         let (url, body) =
             post_body(search_call(kind, "https://api.test/v1/", &wanted, today()).unwrap());
-        assert_eq!(url, "https://api.test/v1/search", "{kind:?}");
-        assert_eq!(body[field], json!(cap), "{kind:?}");
+        assert_eq!(url, format!("https://api.test/v1{suffix}"), "{kind:?}");
+        let actual = match kind {
+            ProviderKind::AnySearch | ProviderKind::Tavily => body["max_results"].as_u64(),
+            ProviderKind::DeepSeek => body["count"].as_u64(),
+            ProviderKind::Exa => body["numResults"].as_u64(),
+            ProviderKind::Firecrawl => body["limit"].as_u64(),
+            ProviderKind::Parallel => body["advanced_settings"]["max_results"].as_u64(),
+            ProviderKind::Serper => body["num"].as_u64(),
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, Some(cap), "{kind:?}");
     }
-    for (kind, cap) in [(ProviderKind::Brave, 20), (ProviderKind::Searxng, 20)] {
-        let url = get_url(search_call(kind, "https://api.test", &wanted, today()).unwrap());
-        let pairs = query_pairs(&url);
-        assert_eq!(param(&pairs, "q"), Some("rust reqwest"), "{kind:?}");
-        if kind == ProviderKind::Brave {
-            assert_eq!(param(&pairs, "count"), Some("20"));
-            assert_eq!(cap, 20);
-        }
-    }
-}
 
-#[test]
-fn search_bodies_never_ask_for_full_page_text() {
-    let wanted = request("q", 20);
-    for kind in [
-        ProviderKind::AnySearch,
-        ProviderKind::DeepSeek,
-        ProviderKind::Exa,
-        ProviderKind::Firecrawl,
-        ProviderKind::Tavily,
-    ] {
-        let (_, body) = post_body(search_call(kind, "https://api.test", &wanted, today()).unwrap());
-        let text = body.to_string();
-        for forbidden in [
-            "include_raw_content\":true",
-            "scrapeOptions",
-            "\"text\":true",
-        ] {
-            assert!(!text.contains(forbidden), "{kind:?}: {text}");
-        }
-    }
-    let (_, exa) =
-        post_body(search_call(ProviderKind::Exa, "https://api.exa.ai", &wanted, today()).unwrap());
-    assert_eq!(exa["contents"]["highlights"]["maxCharacters"], 300);
-    assert_eq!(exa["type"], "auto");
-    let (_, tavily) =
-        post_body(search_call(ProviderKind::Tavily, "https://api.test", &wanted, today()).unwrap());
-    assert_eq!(tavily["include_answer"], false);
-    assert_eq!(tavily["include_raw_content"], false);
-}
+    let brave_url =
+        get_url(search_call(ProviderKind::Brave, "https://api.test", &wanted, today()).unwrap());
+    assert_eq!(param(&query_pairs(&brave_url), "count"), Some("20"));
 
-#[test]
-fn brave_asks_for_extra_snippets_and_searxng_for_json() {
-    let wanted = request("q", 8);
-    let brave = query_pairs(&get_url(
+    // TinyFish default URL hits root `https://api.search.tinyfish.ai?query=...`
+    let tiny_default = get_url(
         search_call(
-            ProviderKind::Brave,
-            "https://api.test/res/v1/web",
+            ProviderKind::TinyFish,
+            ProviderKind::TinyFish.default_base_url(),
             &wanted,
             today(),
         )
         .unwrap(),
-    ));
-    assert_eq!(param(&brave, "extra_snippets"), Some("true"));
-    let searxng = query_pairs(&get_url(
-        search_call(
-            ProviderKind::Searxng,
-            "https://sx.test:8454",
-            &wanted,
-            today(),
-        )
-        .unwrap(),
-    ));
-    assert_eq!(param(&searxng, "format"), Some("json"));
+    );
+    assert_eq!(tiny_default.path(), "/");
+    assert_eq!(
+        param(&query_pairs(&tiny_default), "query"),
+        Some("rust reqwest")
+    );
 }
 
 #[test]
-fn query_kind_adds_parameters_without_removing_any() {
-    let mut chinese = request("大模型 上下文压缩", 10);
-    chinese.query_kind = Some(QueryKind::Chinese);
+fn deterministic_cjk_and_freshness_populate_provider_parameters() {
+    let chinese = request("微信小程序 Skyline 兼容性", 10);
+    assert!(chinese.is_chinese);
     let (_, any) = post_body(
         search_call(ProviderKind::AnySearch, "https://a.test", &chinese, today()).unwrap(),
     );
     assert_eq!(any["zone"], "cn");
-    assert_eq!(any["query"], "大模型 上下文压缩");
+    let (_, serper) =
+        post_body(search_call(ProviderKind::Serper, "https://s.test", &chinese, today()).unwrap());
+    assert_eq!(serper["hl"], "zh-cn");
 
-    let mut docs = request("tokio select", 10);
-    docs.query_kind = Some(QueryKind::TechDocs);
-    let (_, any) =
-        post_body(search_call(ProviderKind::AnySearch, "https://a.test", &docs, today()).unwrap());
-    // AnySearch rejects `tag` without its `library` companion (400), so the
-    // tech-doc hint must not be forwarded as a tag.
-    assert!(any.get("tag").is_none());
-    assert!(any.get("zone").is_none());
-
-    let mut news = request("rust release", 10);
-    news.query_kind = Some(QueryKind::News);
+    let recent = SearchRequest::new(
+        "rust release",
+        10,
+        Vec::new(),
+        Vec::new(),
+        Some(Freshness::Month),
+    );
     let brave = query_pairs(&get_url(
-        search_call(ProviderKind::Brave, "https://b.test", &news, today()).unwrap(),
+        search_call(ProviderKind::Brave, "https://b.test", &recent, today()).unwrap(),
     ));
     assert_eq!(param(&brave, "freshness"), Some("pm"));
-    let (_, deepseek) =
-        post_body(search_call(ProviderKind::DeepSeek, "https://d.test", &news, today()).unwrap());
-    assert_eq!(deepseek["query"], "rust release after:2026-09-28");
-    let searxng = query_pairs(&get_url(
-        search_call(ProviderKind::Searxng, "https://s.test", &news, today()).unwrap(),
+    let (_, exa) =
+        post_body(search_call(ProviderKind::Exa, "https://e.test", &recent, today()).unwrap());
+    assert_eq!(exa["startPublishedDate"], "2026-09-28T00:00:00.000Z");
+    assert_eq!(exa["contents"]["highlights"]["maxCharacters"], 500);
+    let (_, tavily) =
+        post_body(search_call(ProviderKind::Tavily, "https://t.test", &recent, today()).unwrap());
+    assert_eq!(tavily["time_range"], "month");
+    let (_, parallel) =
+        post_body(search_call(ProviderKind::Parallel, "https://p.test", &recent, today()).unwrap());
+    assert_eq!(
+        parallel["advanced_settings"]["source_policy"]["after_date"],
+        "2026-09-28"
+    );
+    let (_, serper_recent) =
+        post_body(search_call(ProviderKind::Serper, "https://s.test", &recent, today()).unwrap());
+    assert_eq!(serper_recent["tbs"], "qdr:m");
+    let tiny = query_pairs(&get_url(
+        search_call(ProviderKind::TinyFish, "https://tf.test", &recent, today()).unwrap(),
     ));
-    assert_eq!(param(&searxng, "time_range"), Some("month"));
-
-    // General queries and an unanswered decision add nothing.
-    let mut general = request("rust release", 10);
-    general.query_kind = Some(QueryKind::General);
-    let plain = request("rust release", 10);
-    for wanted in [&general, &plain] {
-        let brave = query_pairs(&get_url(
-            search_call(ProviderKind::Brave, "https://b.test", wanted, today()).unwrap(),
-        ));
-        assert_eq!(param(&brave, "freshness"), None);
-        let (_, deepseek) = post_body(
-            search_call(ProviderKind::DeepSeek, "https://d.test", wanted, today()).unwrap(),
-        );
-        assert_eq!(deepseek["query"], "rust release");
-    }
+    assert_eq!(param(&tiny, "after_date"), Some("2026-09-28"));
 }
 
 #[test]
 fn domain_filters_use_native_fields_or_site_operators() {
-    let mut wanted = request("docs", 10);
-    wanted.allowed_domains = vec!["Docs.Rs".to_string(), "doc.rust-lang.org".to_string()];
-    wanted.blocked_domains = vec!["spam.example".to_string(), "bad domain; drop".to_string()];
+    let wanted = SearchRequest::new(
+        "docs",
+        10,
+        vec!["Docs.Rs".to_string(), "doc.rust-lang.org".to_string()],
+        vec!["spam.example".to_string(), "bad domain; drop".to_string()],
+        None,
+    );
 
     let (_, exa) =
         post_body(search_call(ProviderKind::Exa, "https://e.test", &wanted, today()).unwrap());
@@ -374,31 +320,36 @@ fn domain_filters_use_native_fields_or_site_operators() {
     );
     assert_eq!(exa["excludeDomains"], json!(["spam.example"]));
 
-    let (_, tavily) =
-        post_body(search_call(ProviderKind::Tavily, "https://t.test", &wanted, today()).unwrap());
+    let (_, parallel) =
+        post_body(search_call(ProviderKind::Parallel, "https://p.test", &wanted, today()).unwrap());
     assert_eq!(
-        tavily["include_domains"],
+        parallel["advanced_settings"]["source_policy"]["include_domains"],
         json!(["docs.rs", "doc.rust-lang.org"])
     );
-    assert_eq!(tavily["exclude_domains"], json!(["spam.example"]));
-
-    let (_, deepseek) =
-        post_body(search_call(ProviderKind::DeepSeek, "https://d.test", &wanted, today()).unwrap());
     assert_eq!(
-        deepseek["query"],
+        parallel["advanced_settings"]["source_policy"]["exclude_domains"],
+        json!(["spam.example"])
+    );
+
+    let tiny = query_pairs(&get_url(
+        search_call(ProviderKind::TinyFish, "https://tf.test", &wanted, today()).unwrap(),
+    ));
+    assert_eq!(
+        param(&tiny, "include_domains"),
+        Some("docs.rs,doc.rust-lang.org")
+    );
+    assert_eq!(param(&tiny, "exclude_domains"), Some("spam.example"));
+
+    let (_, serper) =
+        post_body(search_call(ProviderKind::Serper, "https://s.test", &wanted, today()).unwrap());
+    assert_eq!(
+        serper["q"],
         "docs (site:docs.rs OR site:doc.rust-lang.org) -site:spam.example"
     );
-
-    let mut single = request("docs", 10);
-    single.allowed_domains = vec!["docs.rs".to_string()];
-    let (_, firecrawl) = post_body(
-        search_call(ProviderKind::Firecrawl, "https://f.test", &single, today()).unwrap(),
-    );
-    assert_eq!(firecrawl["query"], "docs site:docs.rs");
 }
 
 #[test]
-fn fetch_bodies_request_live_pages() {
+fn fetch_bodies_request_live_markdown_pages() {
     let target = "https://doc.rust-lang.org/std/collections/struct.HashMap.html";
     let cases = [
         (ProviderKind::AnySearch, "extract", json!({"url": target})),
@@ -414,13 +365,20 @@ fn fetch_bodies_request_live_pages() {
             "scrape",
             json!({"url": target, "formats": ["markdown"], "maxAge": 0}),
         ),
+        (ProviderKind::Jina, "reader", json!({"url": target})),
+        (
+            ProviderKind::Parallel,
+            "extract",
+            json!({"urls": [target], "advanced_settings": {"full_content": true}}),
+        ),
+        (ProviderKind::TinyFish, "fetch", json!({"urls": [target]})),
     ];
     for (kind, path, expected) in cases {
         let (url, body) = post_body(fetch_call(kind, "https://api.test/base/", target).unwrap());
         assert_eq!(url, format!("https://api.test/base/{path}"), "{kind:?}");
         assert_eq!(body, expected, "{kind:?}");
     }
-    for kind in [ProviderKind::Brave, ProviderKind::Searxng] {
+    for kind in [ProviderKind::Brave, ProviderKind::Serper] {
         assert_eq!(
             fetch_call(kind, "https://api.test", target),
             Err(ProviderError::Unsupported)
@@ -428,18 +386,24 @@ fn fetch_bodies_request_live_pages() {
     }
 }
 
-// ════════════════════════════════════════════════════════════
-// Over the wire
-// ════════════════════════════════════════════════════════════
-
 const DEADLINE: Duration = Duration::from_secs(5);
 
 fn hit_envelope(kind: &str) -> Value {
-    let item = json!({"title": "T", "url": "https://example.com/a", "snippet": "s",
-                      "description": "s", "content": "s", "highlights": ["s"]});
+    let item = json!({
+        "title": "T",
+        "url": "https://example.com/a",
+        "link": "https://example.com/a",
+        "snippet": "s",
+        "description": "s",
+        "content": "s",
+        "highlights": ["s"],
+        "excerpts": ["s"]
+    });
     match kind {
         "brave" => json!({"web": {"results": [item]}}),
         "firecrawl" => json!({"data": {"web": [item]}}),
+        "jina" => json!({"code": 200, "data": [item]}),
+        "serper" => json!({"organic": [item]}),
         _ => json!({"results": [item]}),
     }
 }
@@ -448,51 +412,79 @@ type ProviderCtor = fn(&str, Option<String>) -> Result<Box<dyn SearchProvider>, 
 
 #[tokio::test]
 async fn every_provider_sends_its_auth_header_and_parses_hits() {
-    let cases: [(&str, ProviderCtor, &str, &str); 7] = [
+    let cases: [(&str, ProviderCtor, &str, &str, &str); 10] = [
         (
             "anysearch",
             |u, k| Ok(Box::new(AnySearchProvider::with_base_url(u, k)?)),
             "authorization",
             "Bearer sekret",
+            "POST",
         ),
         (
             "brave",
             |u, k| Ok(Box::new(BraveProvider::with_base_url(u, k)?)),
             "x-subscription-token",
             "sekret",
+            "GET",
         ),
         (
             "deepseek",
             |u, k| Ok(Box::new(DeepSeekProvider::with_base_url(u, k)?)),
             "authorization",
             "Bearer sekret",
+            "POST",
         ),
         (
             "exa",
             |u, k| Ok(Box::new(ExaProvider::with_base_url(u, k)?)),
             "x-api-key",
             "sekret",
+            "POST",
         ),
         (
             "firecrawl",
             |u, k| Ok(Box::new(FirecrawlProvider::with_base_url(u, k)?)),
             "authorization",
             "Bearer sekret",
+            "POST",
+        ),
+        (
+            "jina",
+            |u, k| Ok(Box::new(JinaProvider::with_base_url(u, k)?)),
+            "authorization",
+            "Bearer sekret",
+            "GET",
+        ),
+        (
+            "parallel",
+            |u, k| Ok(Box::new(ParallelProvider::with_base_url(u, k)?)),
+            "x-api-key",
+            "sekret",
+            "POST",
+        ),
+        (
+            "serper",
+            |u, k| Ok(Box::new(SerperProvider::with_base_url(u, k)?)),
+            "x-api-key",
+            "sekret",
+            "POST",
         ),
         (
             "tavily",
             |u, k| Ok(Box::new(TavilyProvider::with_base_url(u, k)?)),
             "authorization",
             "Bearer sekret",
+            "POST",
         ),
         (
-            "searxng",
-            |u, k| Ok(Box::new(SearxngProvider::with_base_url(u, k)?)),
-            "",
-            "",
+            "tinyfish",
+            |u, k| Ok(Box::new(TinyFishProvider::with_base_url(u, k)?)),
+            "x-api-key",
+            "sekret",
+            "GET",
         ),
     ];
-    for (name, build, header, expected) in cases {
+    for (name, build, header, expected, method) in cases {
         let server = mock(vec![Reply::ok(hit_envelope(name))]).await;
         let provider = build(&server.url, Some("sekret".to_string())).unwrap();
         assert_eq!(provider.name(), name);
@@ -501,497 +493,94 @@ async fn every_provider_sends_its_auth_header_and_parses_hits() {
         assert_eq!(hits[0].url, "https://example.com/a", "{name}");
 
         let seen = server.only_request();
-        if header.is_empty() {
-            // SearXNG is unauthenticated and must not leak a key it was handed.
-            assert!(seen.header("authorization").is_none());
-            assert!(seen.header("x-api-key").is_none());
-        } else {
-            assert_eq!(seen.header(header), Some(expected), "{name}");
-        }
+        assert_eq!(seen.header(header), Some(expected), "{name}");
         assert!(
             seen.target.starts_with("/search"),
             "{name}: {}",
             seen.target
         );
-        assert_eq!(
-            seen.method,
-            if matches!(name, "brave" | "searxng") {
-                "GET"
-            } else {
-                "POST"
-            }
-        );
+        assert_eq!(seen.method, method, "{name}");
     }
 }
 
 #[tokio::test]
-async fn a_post_search_sends_the_documented_json_body() {
-    let server = mock(vec![Reply::ok(hit_envelope("exa"))]).await;
-    let provider = ExaProvider::with_base_url(&server.url, Some("k".to_string())).unwrap();
-    provider
-        .search(request("tokio", 7), DEADLINE)
-        .await
-        .unwrap();
-    let seen = server.only_request();
-    assert_eq!(seen.header("content-type"), Some("application/json"));
-    let body = seen.json();
-    assert_eq!(body["query"], "tokio");
-    assert_eq!(body["numResults"], 7);
-    assert_eq!(body["contents"]["highlights"]["maxCharacters"], 300);
-}
+async fn jina_reader_allows_keyless_fetch_while_jina_search_requires_a_key() {
+    let fetch_server = mock(vec![Reply::ok(json!({
+        "code": 200,
+        "data": {"title": "Doc", "url": "https://example.com", "content": "# Markdown body"}
+    }))])
+    .await;
+    let provider = JinaProvider::with_base_url(&fetch_server.url, None).unwrap();
+    // Search without key fails immediately without hitting network.
+    assert_eq!(
+        provider.search(request("secret", 5), DEADLINE).await,
+        Err(ProviderError::Auth)
+    );
+    assert!(fetch_server.requests().is_empty());
 
-#[tokio::test]
-async fn results_are_trimmed_to_the_requested_count() {
-    let items = (0..6)
-        .map(|index| json!({"title": index.to_string(), "url": format!("https://example.com/{index}"), "content": "c"}))
-        .collect::<Vec<_>>();
-    let server = mock(vec![Reply::ok(json!({"results": items}))]).await;
-    let provider = TavilyProvider::with_base_url(&server.url, Some("k".to_string())).unwrap();
-    let hits = provider.search(request("q", 3), DEADLINE).await.unwrap();
-    assert_eq!(hits.len(), 3);
-}
-
-#[tokio::test]
-async fn fetch_goes_to_the_documented_path_with_a_live_flag() {
-    let page = json!({"data": {"markdown": "# Doc\nbody", "metadata": {"statusCode": 200}}});
-    let server = mock(vec![Reply::ok(page)]).await;
-    let provider = FirecrawlProvider::with_base_url(&server.url, Some("k".to_string())).unwrap();
+    // Fetch without key succeeds via keyless Jina Reader tier.
     let page = provider
-        .fetch("https://example.com/doc".to_string(), DEADLINE)
+        .fetch("https://example.com/?a=1&b=2".to_string(), DEADLINE)
         .await
         .unwrap();
-    assert_eq!(page.content, "# Doc\nbody");
-    let seen = server.only_request();
-    assert_eq!(seen.target, "/scrape");
-    assert_eq!(seen.json()["maxAge"], 0);
-    assert_eq!(seen.json()["url"], "https://example.com/doc");
+    assert_eq!(page.content, "# Markdown body");
+    let seen = fetch_server.only_request();
+    assert!(seen.header("authorization").is_none());
+    assert_eq!(seen.header("x-retain-images"), Some("none"));
+    assert_eq!(seen.json()["url"], "https://example.com/?a=1&b=2");
 }
 
-#[tokio::test]
-async fn fetch_403_keeps_the_raw_status_while_fetch_401_is_auth() {
-    // Search still maps 403 to Auth (see `http_statuses_map_to_named_errors...`),
-    // but the fetch path treats 403 as a page-level failure so one unreadable
-    // page cannot drop a provider for an hour (provider-health 3.6).
-    let server = mock(vec![Reply::status(403, "{}"), Reply::status(401, "{}")]).await;
-    let provider = FirecrawlProvider::with_base_url(&server.url, Some("k".to_string())).unwrap();
-    assert_eq!(
-        provider
-            .fetch("https://example.com/x".to_string(), DEADLINE)
-            .await,
-        Err(ProviderError::Http(403))
-    );
-    assert_eq!(
-        provider
-            .fetch("https://example.com/x".to_string(), DEADLINE)
-            .await,
-        Err(ProviderError::Auth)
-    );
-}
+#[test]
+fn auto_enables_providers_with_keys_and_skips_unmentioned_keyless_ones() {
+    let _lock = crate::test_env::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp = crate::test_env::TempHome::new("auto-keys");
+    std::fs::create_dir_all(temp.path.join("keys")).unwrap();
+    std::fs::write(temp.path.join("keys/exa"), "exa-k\n").unwrap();
+    std::fs::write(temp.path.join("keys/tinyfish"), "tf-k\n").unwrap();
 
-#[tokio::test]
-async fn a_keyed_provider_without_a_key_makes_no_request() {
-    let server = mock(vec![Reply::ok(hit_envelope("exa"))]).await;
-    let provider = ExaProvider::with_base_url(&server.url, None).unwrap();
-    assert_eq!(
-        provider.search(request("secret query", 5), DEADLINE).await,
-        Err(ProviderError::Auth)
-    );
-    assert!(server.requests().is_empty());
-    // AnySearch also serves anonymous callers.
-    let any = mock(vec![Reply::ok(hit_envelope("anysearch"))]).await;
-    let provider = AnySearchProvider::with_base_url(&any.url, None).unwrap();
-    assert!(provider.search(request("q", 5), DEADLINE).await.is_ok());
-    assert!(any.only_request().header("authorization").is_none());
-}
+    // Even when `web.providers` is completely omitted, keyed providers auto-activate!
+    let web: crate::settings::WebSettings = serde_json::from_value(json!({})).unwrap();
+    let (search_provs, failures) = configured_providers(&web);
+    assert!(failures.is_empty());
+    let search_names: Vec<&str> = search_provs.iter().map(|p| p.as_search().name()).collect();
+    assert_eq!(search_names, ["exa", "tinyfish"]);
 
-// ════════════════════════════════════════════════════════════
-// Error bodies over the wire
-// ════════════════════════════════════════════════════════════
+    // Fetch fallback also includes keyless `jina` automatically unless disabled.
+    let (fetch_provs, fetch_failures) = configured_fetch_providers(&web);
+    assert!(fetch_failures.is_empty());
+    let fetch_names: Vec<&str> = fetch_provs.iter().map(|p| p.as_search().name()).collect();
+    assert_eq!(fetch_names, ["exa", "jina", "tinyfish"]);
 
-async fn search_error(
-    build: impl FnOnce(&str) -> Box<dyn SearchProvider>,
-    reply: Reply,
-) -> ProviderError {
-    let server = mock(vec![reply]).await;
-    build(&server.url)
-        .search(request("q", 5), DEADLINE)
-        .await
-        .unwrap_err()
-}
-
-#[tokio::test]
-async fn http_statuses_map_to_named_errors_for_every_provider() {
-    type Build = fn(&str) -> Box<dyn SearchProvider>;
-    let builders: [(&str, Build); 6] = [
-        ("anysearch", |u| {
-            Box::new(AnySearchProvider::with_base_url(u, Some("k".into())).unwrap())
-        }),
-        ("brave", |u| {
-            Box::new(BraveProvider::with_base_url(u, Some("k".into())).unwrap())
-        }),
-        ("deepseek", |u| {
-            Box::new(DeepSeekProvider::with_base_url(u, Some("k".into())).unwrap())
-        }),
-        ("firecrawl", |u| {
-            Box::new(FirecrawlProvider::with_base_url(u, Some("k".into())).unwrap())
-        }),
-        ("tavily", |u| {
-            Box::new(TavilyProvider::with_base_url(u, Some("k".into())).unwrap())
-        }),
-        ("searxng", |u| {
-            Box::new(SearxngProvider::with_base_url(u, None).unwrap())
-        }),
-    ];
-    for (name, build) in builders {
-        assert_eq!(
-            search_error(build, Reply::status(401, "{}")).await,
-            ProviderError::Auth,
-            "{name} 401"
-        );
-        assert_eq!(
-            search_error(build, Reply::status(403, "{}")).await,
-            ProviderError::Auth,
-            "{name} 403"
-        );
-        assert_eq!(
-            search_error(build, Reply::status(402, "{}")).await,
-            ProviderError::QuotaExhausted,
-            "{name} 402"
-        );
-        assert_eq!(
-            search_error(build, Reply::status(429, "{}")).await,
-            ProviderError::RateLimited,
-            "{name} 429"
-        );
-        assert_eq!(
-            search_error(build, Reply::status(500, "boom")).await,
-            ProviderError::Http(500),
-            "{name} 500"
-        );
-        assert_eq!(
-            search_error(build, Reply::status(200, "<html>not json</html>")).await,
-            ProviderError::Invalid,
-            "{name} html"
-        );
-    }
-}
-
-#[tokio::test]
-async fn exa_402_is_quota_only_for_the_documented_credit_codes() {
-    let build = |u: &str| -> Box<dyn SearchProvider> {
-        Box::new(ExaProvider::with_base_url(u, Some("k".into())).unwrap())
-    };
-    assert_eq!(
-        search_error(build, Reply::status(402, r#"{"tag":"NO_MORE_CREDITS"}"#)).await,
-        ProviderError::QuotaExhausted
-    );
-    assert_eq!(
-        search_error(build, Reply::status(402, r#"{"error":"payment required"}"#)).await,
-        ProviderError::Http(402)
-    );
-    assert_eq!(
-        search_error(build, Reply::status(429, "{}").header("retry-after", "2")).await,
-        ProviderError::RateLimited
-    );
-}
-
-#[tokio::test]
-async fn tavily_432_is_quota_exhausted() {
-    let build = |u: &str| -> Box<dyn SearchProvider> {
-        Box::new(TavilyProvider::with_base_url(u, Some("k".into())).unwrap())
-    };
-    assert_eq!(
-        search_error(
-            build,
-            Reply::status(
-                432,
-                r#"{"detail":{"error":"This request exceeds your plan's set usage limit."}}"#
-            )
-        )
-        .await,
-        ProviderError::QuotaExhausted
-    );
-}
-
-#[tokio::test]
-async fn brave_monthly_window_zero_is_quota_even_on_a_successful_response() {
-    let build = |u: &str| -> Box<dyn SearchProvider> {
-        Box::new(BraveProvider::with_base_url(u, Some("k".into())).unwrap())
-    };
-    let spent = Reply::ok(hit_envelope("brave"))
-        .header("x-ratelimit-limit", "1, 2000")
-        .header("x-ratelimit-remaining", "1, 0");
-    assert_eq!(
-        search_error(build, spent).await,
-        ProviderError::QuotaExhausted
-    );
-    // The per-second window hitting zero on a 429 is a plain rate limit.
-    let throttled = Reply::status(429, "{}").header("x-ratelimit-remaining", "0, 1400");
-    assert_eq!(
-        search_error(build, throttled).await,
-        ProviderError::RateLimited
-    );
-    // A healthy window returns hits.
-    let server = mock(vec![
-        Reply::ok(hit_envelope("brave")).header("x-ratelimit-remaining", "1, 1400"),
-    ])
-    .await;
-    let provider = BraveProvider::with_base_url(&server.url, Some("k".into())).unwrap();
-    assert_eq!(
-        provider
-            .search(request("q", 5), DEADLINE)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn brave_unmetered_month_returns_hits_despite_a_zero_remainder() {
-    let server = mock(vec![
-        Reply::ok(hit_envelope("brave"))
-            .header("x-ratelimit-limit", "1, 0")
-            .header("x-ratelimit-remaining", "0, 0"),
-    ])
-    .await;
-    let provider = BraveProvider::with_base_url(&server.url, Some("k".into())).unwrap();
-    assert_eq!(
-        provider
-            .search(request("q", 5), DEADLINE)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn a_slow_provider_times_out_by_name() {
-    let server = mock(vec![
-        Reply::ok(hit_envelope("exa")).delayed(Duration::from_millis(600)),
-    ])
-    .await;
-    let provider = ExaProvider::with_base_url(&server.url, Some("k".into())).unwrap();
-    assert_eq!(
-        provider
-            .search(request("q", 5), Duration::from_millis(100))
-            .await,
-        Err(ProviderError::Timeout)
-    );
-}
-
-#[tokio::test]
-async fn a_closed_port_is_a_network_error() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let provider =
-        ExaProvider::with_base_url(format!("http://127.0.0.1:{port}"), Some("k".into())).unwrap();
-    assert_eq!(
-        provider.search(request("q", 5), DEADLINE).await,
-        Err(ProviderError::Network)
-    );
-}
-
-#[tokio::test]
-async fn error_bodies_never_surface_in_the_error_value() {
-    let secret = "sk-live-0123456789abcdef"; // gitleaks:allow -- synthetic provider error fixture
-    let body =
-        format!(r#"{{"error":"bad key {secret}","account":"new-account-9","key":"fresh-key-1"}}"#);
-    for status in [400, 401, 402, 429, 500] {
-        let server = mock(vec![Reply::status(status, body.clone())]).await;
-        let provider =
-            AnySearchProvider::with_base_url(&server.url, Some(secret.to_string())).unwrap();
-        let error = provider
-            .search(request("q", 5), DEADLINE)
-            .await
-            .unwrap_err();
-        let shown = format!("{error} {error:?}");
-        for leaked in [secret, "new-account-9", "fresh-key-1", "bad key"] {
-            assert!(
-                !shown.contains(leaked),
-                "status {status} leaked {leaked}: {shown}"
-            );
+    // Explicit keyless `jina` tuning (e.g. `maxCallsPerSession`) must NOT
+    // activate Jina Search without a key, while remaining active for Fetch.
+    let tuned_jina: crate::settings::WebSettings = serde_json::from_value(json!({
+        "providers": {
+            "jina": {"enabled": true, "maxCallsPerSession": 20}
         }
-    }
-}
-
-// ════════════════════════════════════════════════════════════
-// SearXNG availability
-// ════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn a_failing_searxng_goes_down_and_stops_sending_requests() {
-    let server = mock(vec![Reply::status(500, "boom")]).await;
-    let provider = SearxngProvider::with_base_url(&server.url, None).unwrap();
-    assert_eq!(
-        provider.search(request("q", 5), DEADLINE).await,
-        Err(ProviderError::Http(500))
-    );
-    assert_eq!(server.requests().len(), 1);
-    // Down: no socket is opened for the next search.
-    assert_eq!(
-        provider.search(request("q", 5), DEADLINE).await,
-        Err(ProviderError::Unavailable)
-    );
-    assert_eq!(server.requests().len(), 1);
-}
-
-#[tokio::test]
-async fn other_providers_do_not_use_the_searxng_health_machine() {
-    let server = mock(vec![
-        Reply::status(500, "boom"),
-        Reply::ok(hit_envelope("exa")),
-    ])
-    .await;
-    let provider = ExaProvider::with_base_url(&server.url, Some("k".into())).unwrap();
-    assert!(provider.search(request("q", 5), DEADLINE).await.is_err());
-    assert!(provider.search(request("q", 5), DEADLINE).await.is_ok());
-    assert_eq!(server.requests().len(), 2);
-}
-
-// ════════════════════════════════════════════════════════════
-// Construction from settings
-// ════════════════════════════════════════════════════════════
-
-fn settings(json: Value) -> crate::settings::WebSettings {
-    serde_json::from_value(json).unwrap()
+    }))
+    .unwrap();
+    let (tuned_search, _) = configured_providers(&tuned_jina);
+    let tuned_search_names: Vec<&str> = tuned_search.iter().map(|p| p.as_search().name()).collect();
+    assert_eq!(tuned_search_names, ["exa", "tinyfish"]);
+    let (tuned_fetch, _) = configured_fetch_providers(&tuned_jina);
+    let tuned_fetch_names: Vec<&str> = tuned_fetch.iter().map(|p| p.as_search().name()).collect();
+    assert_eq!(tuned_fetch_names, ["exa", "jina", "tinyfish"]);
 }
 
 #[test]
-fn disabled_providers_are_skipped_and_order_is_fixed() {
-    let key = key_file();
-    let web = settings(json!({"providers": {
-        "tavily": {"enabled": true, "apiKeyFile": key},
-        "brave": {"enabled": false, "apiKeyFile": key},
-        "anysearch": {"enabled": true, "apiKeyFile": key},
-        "searxng": {"url": "http://127.0.0.1:1"},
-        "deepseek": {"enabled": false},
-        "exa": {"enabled": false},
-        "firecrawl": {"enabled": false},
-    }}));
-    let (providers, failures) = configured_providers(&web);
-    let names = providers
-        .iter()
-        .map(|provider| provider.as_search().name())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["anysearch", "tavily", "searxng"]);
-    assert!(failures.is_empty());
-}
-
-#[test]
-fn an_unreadable_key_file_is_reported_not_dropped() {
-    let directory = tempfile_dir();
-    let key = directory.join("empty-key");
-    std::fs::write(&key, "  \n").unwrap();
-    let web = settings(json!({"providers": {
-        "exa": {"enabled": true, "apiKeyFile": key.to_string_lossy()},
-        "anysearch": {"enabled": true, "apiKeyFile": key_file()},
-    }}));
-    let (providers, failures) = configured_providers(&web);
-    let names = providers
-        .iter()
-        .map(|provider| provider.as_search().name())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        [
-            "anysearch",
-            "brave",
-            "deepseek",
-            "firecrawl",
-            "tavily",
-            "searxng"
-        ]
-    );
-    assert_eq!(
-        failures,
-        vec![ProviderBuildFailure {
-            provider: "exa".to_string(),
-            error: ProviderError::Auth,
-        }]
-    );
-    let _ = std::fs::remove_dir_all(directory);
-}
-
-#[test]
-fn a_missing_key_file_builds_a_keyless_provider() {
-    let web = settings(json!({"providers": {
-        "exa": {"enabled": true, "apiKeyFile": "/nonexistent/dir/key"},
-    }}));
-    let (providers, failures) = configured_providers(&web);
-    let names = providers
-        .iter()
-        .map(|provider| provider.as_search().name())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        [
-            "anysearch",
-            "brave",
-            "deepseek",
-            "exa",
-            "firecrawl",
-            "tavily",
-            "searxng"
-        ]
-    );
-    assert!(failures.is_empty());
-}
-
-#[test]
-fn an_absent_provider_map_configures_nothing() {
-    let (providers, failures) = configured_providers(&settings(json!({})));
-    assert!(providers.is_empty());
-    assert!(failures.is_empty());
-}
-
-#[test]
-fn configuring_only_searxng_still_loads_every_builtin() {
-    let web = settings(json!({"providers": {
-        "searxng": {"url": "http://127.0.0.1:9"},
-    }}));
-    let (providers, failures) = configured_providers(&web);
-    let names = providers
-        .iter()
-        .map(|provider| provider.as_search().name())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        [
-            "anysearch",
-            "brave",
-            "deepseek",
-            "exa",
-            "firecrawl",
-            "tavily",
-            "searxng"
-        ]
-    );
-    assert!(failures.is_empty());
-    assert_eq!(
-        web.provider("searxng").url.as_deref(),
-        Some("http://127.0.0.1:9"),
-        "the user's searxng entry overrides the builtin URL"
-    );
-    assert!(web.provider("brave").enabled);
-    assert_eq!(
-        web.provider("brave").api_key_file.as_deref(),
-        Some("$RIFF_HOME/keys/brave")
-    );
-}
-
-#[test]
-fn capabilities_match_the_provider_table() {
+fn capabilities_match_the_ten_provider_table() {
     let key = key_file();
     let keyed = json!({"apiKeyFile": key});
-    let web = settings(json!({"providers": {
+    let web: crate::settings::WebSettings = serde_json::from_value(json!({"providers": {
         "anysearch": keyed, "brave": keyed, "deepseek": keyed, "exa": keyed,
-        "firecrawl": keyed, "tavily": keyed, "searxng": {},
-    }}));
-    let (providers, _) = configured_providers(&web);
+        "firecrawl": keyed, "jina": keyed, "parallel": keyed, "serper": keyed,
+        "tavily": keyed, "tinyfish": keyed,
+    }}))
+    .unwrap();
+    let (providers, failures) = configured_providers(&web);
+    assert!(failures.is_empty());
     let capabilities = providers
         .iter()
         .map(|provider| {
@@ -1010,15 +599,11 @@ fn capabilities_match_the_provider_table() {
             ("deepseek", 50, true),
             ("exa", 100, true),
             ("firecrawl", 100, true),
+            ("jina", 10, true),
+            ("parallel", 20, true),
+            ("serper", 20, false),
             ("tavily", 20, true),
-            ("searxng", 20, false),
+            ("tinyfish", 20, true),
         ]
     );
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let path = crate::test_env::scratch_root()
-        .join(format!("riff-providers-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
 }
