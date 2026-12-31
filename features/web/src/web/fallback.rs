@@ -210,9 +210,18 @@ async fn fallback(
             continue;
         }
         let remaining = deadline.saturating_sub(started.elapsed());
+        // Bound each individual fallback provider so a stalled L1 reader (e.g.
+        // keyless Jina hanging on a Cloudflare wall) fails fast and leaves
+        // budget for stealth providers behind it.
+        let attempt_cap = if name == "jina" {
+            Duration::from_millis(5_000)
+        } else {
+            Duration::from_millis(10_000)
+        };
+        let attempt_budget = remaining.min(attempt_cap);
         let fetched = tokio::time::timeout(
-            remaining,
-            fetch_provider.fetch(raw_url.to_string(), remaining),
+            attempt_budget,
+            fetch_provider.fetch(raw_url.to_string(), attempt_budget),
         )
         .await
         .map_err(|_| ProviderError::Timeout)

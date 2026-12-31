@@ -530,8 +530,9 @@ fn lexical_match_multiplier(tokens: &[String], title: &str, url: &str) -> f64 {
 }
 
 /// Bounded deterministic domain authority multiplier: boosts primary official
-/// documentation & registries while demoting scraper content farms and
-/// mismatched-language Wikipedia homographs.
+/// documentation & registries while demoting scraper content farms, mismatched
+/// foreign locales on English queries, and third-party tutorial blogs competing
+/// directly with official documentation.
 fn domain_authority_multiplier(url: &str, query_is_cjk: bool) -> f64 {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return 1.0;
@@ -539,10 +540,13 @@ fn domain_authority_multiplier(url: &str, query_is_cjk: bool) -> f64 {
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return 1.0;
     };
+    let path_lower = parsed.path().to_ascii_lowercase();
 
     const CONTENT_FARMS: &[&str] = &[
         "csdn.net",
         "w3schools.in",
+        "w3cschool.cn",
+        "geek-docs.com",
         "javatpoint.com",
         "tutorialspoint.com",
         "it120.cc",
@@ -554,7 +558,7 @@ fn domain_authority_multiplier(url: &str, query_is_cjk: bool) -> f64 {
         "51cto.com",
     ];
     if CONTENT_FARMS.iter().any(|farm| host_matches(farm, &host)) {
-        return 0.65;
+        return 0.55;
     }
 
     // Foreign-language Wikipedia homograph guard (e.g. `de.wikipedia.org/wiki/Tokio`
@@ -566,7 +570,53 @@ fn domain_authority_multiplier(url: &str, query_is_cjk: bool) -> f64 {
         return 0.72;
     }
 
-    if [
+    // Foreign-locale path guard on non-CJK queries (e.g. `docs.aws.amazon.com/ja_jp/...`).
+    let foreign_locale_factor = if !query_is_cjk && has_foreign_locale_segment(&path_lower) {
+        0.65
+    } else {
+        1.0
+    };
+
+    const PRIMARY_DOC_DOMAINS: &[&str] = &[
+        "docs.rs",
+        "crates.io",
+        "rust-lang.org",
+        "rust-lang.github.io",
+        "tokio.rs",
+        "serde.rs",
+        "pkg.go.dev",
+        "go.dev",
+        "pypi.org",
+        "python.org",
+        "npmjs.com",
+        "nodejs.org",
+        "typescriptlang.org",
+        "postgresql.org",
+        "sqlite.org",
+        "nginx.org",
+        "redis.io",
+        "react.dev",
+        "nextjs.org",
+        "vuejs.org",
+        "git-scm.com",
+        "kernel.org",
+        "man7.org",
+        "cppreference.com",
+        "docker.com",
+        "rfc-editor.org",
+        "ietf.org",
+        "w3.org",
+        "whatwg.org",
+        "kubernetes.io",
+        "modelcontextprotocol.io",
+        "learn.microsoft.com",
+        "ai.google.dev",
+        "cloud.google.com",
+        "openai.com",
+        "anthropic.com",
+        "arxiv.org",
+    ];
+    let is_primary_doc_host = [
         "docs.",
         "doc.",
         "developer.",
@@ -578,44 +628,38 @@ fn domain_authority_multiplier(url: &str, query_is_cjk: bool) -> f64 {
     ]
     .iter()
     .any(|prefix| host.starts_with(prefix))
-    {
-        return 1.18;
-    }
-
-    const PRIMARY_DOC_DOMAINS: &[&str] = &[
-        "docs.rs",
-        "crates.io",
-        "rust-lang.org",
-        "pkg.go.dev",
-        "go.dev",
-        "pypi.org",
-        "python.org",
-        "npmjs.com",
-        "nodejs.org",
-        "typescriptlang.org",
-        "rfc-editor.org",
-        "ietf.org",
-        "w3.org",
-        "whatwg.org",
-        "kubernetes.io",
-        "modelcontextprotocol.io",
-        "learn.microsoft.com",
-        "ai.google.dev",
-        "cloud.google.com",
-        "arxiv.org",
-    ];
-    if PRIMARY_DOC_DOMAINS
-        .iter()
-        .any(|doc| host_matches(doc, &host))
-    {
-        return 1.18;
+        || PRIMARY_DOC_DOMAINS
+            .iter()
+            .any(|doc| host_matches(doc, &host));
+    if is_primary_doc_host {
+        return 1.35 * foreign_locale_factor;
     }
 
     if host_matches("github.com", &host) || host_matches("gitlab.com", &host) {
-        return 1.08;
+        return 1.08 * foreign_locale_factor;
     }
 
-    1.0
+    // Mildly damp third-party tutorial blogs so official documentation beats
+    // secondary blog posts when consensus is close (official project blogs like
+    // `blog.rust-lang.org` / `blog.nginx.org` already matched PRIMARY_DOC_DOMAINS).
+    if host.starts_with("blog.")
+        || path_lower.starts_with("/blog/")
+        || path_lower.contains("/blog/")
+    {
+        return 0.90 * foreign_locale_factor;
+    }
+
+    foreign_locale_factor
+}
+
+fn has_foreign_locale_segment(path_lower: &str) -> bool {
+    const NON_EN_LOCALES: &[&str] = &[
+        "ja_jp", "ja-jp", "ja", "zh_cn", "zh-cn", "zh_tw", "zh-tw", "zh", "ko_kr", "ko-kr", "ko",
+        "de_de", "de-de", "fr_fr", "fr-fr", "es_es", "es-es", "pt_br", "pt-br", "ru_ru", "ru-ru",
+    ];
+    path_lower
+        .split('/')
+        .any(|seg| NON_EN_LOCALES.contains(&seg))
 }
 
 async fn rerank_hits(

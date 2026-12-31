@@ -381,9 +381,10 @@ pub fn select_range(
     })
 }
 
-/// Strips inline Markdown link targets (`[Label](url)` → `Label`) and decorative
-/// emphasis/code wrappers so anchor-linked doc headings (`## [Install](#install)`)
-/// match `--range '#install'` cleanly.
+/// Strips inline Markdown link targets (`[Label](url)` → `Label`), permalink
+/// anchor glyphs (`§`, `¶`), and decorative emphasis/code wrappers so rustdoc
+/// (`## [§](...)Fairness`) and Sphinx (`## Task groups[¶](...)`) headings match
+/// `--range '#fairness'` / `--range '#task-groups'` cleanly.
 fn clean_heading_title(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('#').trim();
     let mut out = String::with_capacity(trimmed.len());
@@ -398,12 +399,15 @@ fn clean_heading_title(raw: &str) -> String {
                 && let Some(close_paren) = chars[close_idx + 2..].iter().position(|&c| c == ')')
             {
                 let label: String = chars[i + 1..close_idx].iter().collect();
-                out.push_str(&label);
+                let label_trimmed = label.trim();
+                if !matches!(label_trimmed, "§" | "¶" | "#" | "🔗") {
+                    out.push_str(&label);
+                }
                 i = close_idx + 2 + close_paren + 1;
                 continue;
             }
         }
-        if !matches!(chars[i], '`' | '*') {
+        if !matches!(chars[i], '`' | '*' | '§' | '¶') {
             out.push(chars[i]);
         }
         i += 1;
@@ -464,10 +468,14 @@ fn section_bounds(
             continue;
         }
         if !in_fence {
-            let bytes = without_newline.as_bytes();
+            // Rustdoc `<details class="toggle top-doc" open>` wraps section
+            // headings inside blockquote lines (`> ## [§](...)Fairness`);
+            // strip optional leading `> ` prefixes when matching ATX headings.
+            let heading_line = without_newline.trim_start_matches(['>', ' ']);
+            let bytes = heading_line.as_bytes();
             let level = bytes.iter().take_while(|byte| **byte == b'#').count();
             if (1..=6).contains(&level) && bytes.get(level) == Some(&b' ') {
-                let title = clean_heading_title(&without_newline[level + 1..]);
+                let title = clean_heading_title(&heading_line[level + 1..]);
                 headings.push(title.clone());
                 candidates.push((slug(&title), title, level, char_offset));
                 prev_line = None;
@@ -685,6 +693,14 @@ mod tests {
                 headings: vec!["Real Intro".into()],
             }
         );
+
+        // Rustdoc `<details>` blockquote headings and Sphinx `¶` anchors.
+        let rustdoc_page = "> ## [§](https://docs.rs/tokio#fairness)Fairness\n> fair body\n> ## [§](https://docs.rs/tokio#panics)Panics\n> panic body\n";
+        let rustdoc_spec = parse_range(Some("#fairness")).unwrap().unwrap();
+        let rustdoc_sel = select_range(rustdoc_page, Some(&rustdoc_spec), 200).unwrap();
+        assert_eq!(rustdoc_sel.section.as_deref(), Some("Fairness"));
+        assert!(rustdoc_sel.text.contains("fair body"));
+        assert!(!rustdoc_sel.text.contains("panic body"));
     }
 
     #[test]

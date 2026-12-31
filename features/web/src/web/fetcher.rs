@@ -475,6 +475,50 @@ async fn convert_body(
     }
 }
 
+/// Extracts the inner HTML of the primary `<main>...</main>` landmark (when
+/// present) so header bars, login prompts, and mdBook keyboard-shortcut chrome
+/// outside `<main>` do not pollute the converted Markdown.
+fn extract_main_html(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<main") {
+        let start = pos + rel;
+        let after = bytes.get(start + 5).copied();
+        if !matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            pos = start + 5;
+            continue;
+        }
+        let open_end = lower[start..].find('>')? + start + 1;
+        let mut depth = 1usize;
+        let mut cursor = open_end;
+        while cursor < lower.len() {
+            let next_open = lower[cursor..].find("<main").and_then(|o| {
+                let idx = cursor + o;
+                let ch = bytes.get(idx + 5).copied();
+                matches!(ch, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')).then_some(idx)
+            });
+            let next_close = lower[cursor..].find("</main").map(|c| cursor + c);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    cursor = o + 5;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&html[open_end..c]);
+                    }
+                    cursor = c + 7;
+                }
+                _ => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn html_to_markdown(html: &str, base_url: Option<&str>) -> String {
     let clean_options = supermarkdown::Options::new()
         .exclude_selectors(
@@ -498,6 +542,14 @@ fn html_to_markdown(html: &str, base_url: Option<&str>) -> String {
         .bullet_marker('*')
         .link_style(supermarkdown::LinkStyle::Inline)
         .base_url(base_url.map(str::to_string));
+
+    if let Some(main_html) = extract_main_html(html) {
+        let main_md = supermarkdown::convert_with_options(main_html, &clean_options);
+        if main_md.trim().chars().count() >= 400 {
+            return main_md;
+        }
+    }
+
     let converted = supermarkdown::convert_with_options(html, &clean_options);
     if converted.trim().chars().count() >= 80 {
         return converted;
@@ -601,14 +653,15 @@ mod tests {
     }
 
     #[test]
-    fn html_conversion_emits_atx_headings_and_strips_nav_footer_chrome() {
+    fn html_conversion_emits_atx_headings_and_strips_header_nav_footer_chrome() {
         let html = format!(
-            "<html><body><nav><a href=\"/login\">Sign In</a></nav><main><h1>Overview</h1><h2>Usage</h2><p>{}</p></main><footer>Copyright 2026</footer></body></html>",
-            "Detailed API usage guide. ".repeat(10)
+            "<html><body><header><div>Keyboard shortcuts</div><a href=\"/login\">Sign In</a></header><nav><a href=\"/menu\">Menu</a></nav><main><h1>Overview</h1><h2>Usage</h2><p>{}</p></main><footer>Copyright 2026</footer></body></html>",
+            "Detailed API usage guide explaining parameters and return types. ".repeat(10)
         );
         let md = html_to_markdown(&html, Some("https://docs.example.com/guide"));
-        assert!(md.contains("# Overview"), "{md}");
+        assert!(md.starts_with("# Overview"), "{md}");
         assert!(md.contains("## Usage"), "{md}");
+        assert!(!md.contains("Keyboard shortcuts"), "{md}");
         assert!(!md.contains("Sign In"), "{md}");
         assert!(!md.contains("Copyright 2026"), "{md}");
     }
