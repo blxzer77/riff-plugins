@@ -11,6 +11,7 @@ use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id
 use riff_core::workspace::{compute_digest, ensure_no_symlink_components, resolve_workspace_root};
 
 use crate::browser::write_private_file_atomic;
+use crate::canary::{CanaryOptions, render_canary_report, run_downstream_canaries};
 use crate::contract::{
     CONTRACT_REL_PATH, VAULT_CONTRACT_FILENAME, contract_toml_path,
     evaluate_contract_with_receipt_error, parse_contract, resolve_contract_toml, starter_contract,
@@ -27,12 +28,17 @@ use crate::gate::{
 };
 use crate::harness::{
     HarnessSource, ProbeTier, VAULT_HELPERS_DIRNAME, VAULT_VERIFY_FILENAME, VERIFY_REL_PATH,
-    detect_starter_manifest, parse_manifest, read_resolved_file, repo_vault_dir, repo_vault_key,
-    resolve_verify_toml, sibling_main_workspace_root, sync_vault_helpers, verify_toml_path,
+    detect_starter_manifest_with_options, parse_manifest, read_resolved_file, repo_vault_dir,
+    repo_vault_key, resolve_verify_toml, sibling_main_workspace_root, sync_vault_helpers,
+    verify_toml_path,
 };
 use crate::insights::{
     InsightsOptions, TelemetryBundle, build_insights_with_options, export_telemetry_bundle,
     merge_telemetry_bundles, render_insights_markdown,
+};
+use crate::observe::{
+    DEFAULT_OBSERVE_MAX_BYTES, DEFAULT_OBSERVE_MAX_LINES, ObserveOptions, ObserveSourceStatus,
+    query_observability, render_observe_report,
 };
 use crate::overlay::{
     TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
@@ -62,10 +68,12 @@ Subcommands:
   review             Run risk-gated deterministic checklist & optional external reviewer
   bundle             Render compact proof-of-work summary (receipt, contract, review, artifacts)
   gate               Check delivery gate (`--stage stop|pre-commit|ci`)
-  init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`)
+  init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`, `--with-fitness`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
   vault              Manage host-side harness vault (`sync`, `status`, `path`)
   cache              Inspect or clear per-probe verification cache (`status`, `clear`)
+  canary             Run downstream consumer canaries (`--name <id>`, `--all`)
+  observe            Alias for `riff observe` (query read-only runtime observability sources)
   install-git-hook   Install `riff verify gate --stage pre-commit` into `.git/hooks/pre-commit`
 
 Options:
@@ -81,6 +89,7 @@ Options:
   --headless         Force spawned desktop-parity headless Chrome
   --cdp-url <url>    Attach browser probes to an existing loopback Chrome CDP URL
   --verbose          Include full probe details & changed paths in `status` output
+  --with-fitness     Append stack-appropriate architecture-fitness probes on `init`
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
   --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
@@ -92,6 +101,50 @@ Options:
   --model <name>     Explicit model identifier for telemetry attribution (default $RIFF_MODEL)
   --json             Emit machine-readable JSON
   --help, -h         Print this help
+";
+
+pub const VERIFY_CANARY_HELP: &str = "\
+Usage: riff verify canary [options]
+
+Runs configured `[[downstream_canaries]]` from trusted `.riff/verify.toml` against
+downstream consumer repositories before publishing shared libraries or SDKs, and
+persists a redacted report at `.riff/evidence/canary.json`.
+
+Options:
+  --name <id>        Run only the named downstream canary (ignores `when_changed`)
+  --all              Run all configured downstream canaries (ignores `when_changed`)
+  --cwd <dir>        Target workspace directory (defaults to current working directory)
+  --json             Emit machine-readable JSON
+  --help, -h         Print this help
+
+Exit codes:
+  0  All executed downstream canaries passed
+  1  One or more canaries failed, or `.riff/verify.toml` is missing/untrusted
+  2  Invalid CLI arguments
+";
+
+pub const OBSERVE_HELP: &str = "\
+Usage: riff observe [options]
+
+Queries read-only runtime observability sources: the built-in `browser_report`
+source (`.riff/evidence/browser-report.json` or latest run's `browser-report.json`)
+plus any optional `[[observability]]` entries in `.riff/verify.toml`. All output
+is secret-redacted and bounded before filtering and display.
+
+Options:
+  --source <id>      Query only the named observability source
+  --query <text>     Filter redacted lines by case-insensitive regex (literal fallback)
+  --max-lines <N>    Maximum total lines returned (default 80, positive integer >= 1)
+  --max-bytes <N>    Maximum total bytes returned (default 8000, positive integer >= 1)
+  --cwd <dir>        Target workspace directory (defaults to current working directory)
+  --json             Emit machine-readable JSON
+  --help, -h         Print this help
+
+Exit codes:
+  0  Query succeeded with no source errors
+  1  A queried source errored (e.g. untrusted manifest, symlink, command/HTTP failure)
+     or an explicitly requested `--source <id>` is missing
+  2  Invalid CLI arguments or unknown `--source <id>`
 ";
 
 pub const VERIFY_VAULT_HELP: &str = "\
@@ -308,6 +361,12 @@ pub fn run_verify_cli(args: Vec<String>) -> i32 {
     }
     if args.first().map(String::as_str) == Some("cache") {
         return cmd_verify_cache(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("canary") {
+        return cmd_verify_canary(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("observe") {
+        return run_observe(&args[1..]);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{VERIFY_HELP}");
@@ -678,6 +737,172 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
         other => {
             eprintln!("riff contract: unknown subcommand `{other}`\n\n{CONTRACT_HELP}");
             2
+        }
+    }
+}
+
+/// CLI entrypoint for `riff observe` (and `riff verify observe`).
+pub fn run_observe(args: &[String]) -> i32 {
+    let _ = load_optional_config();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{OBSERVE_HELP}");
+        return 0;
+    }
+
+    let mut source_filter: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut max_lines = DEFAULT_OBSERVE_MAX_LINES;
+    let mut max_bytes = DEFAULT_OBSERVE_MAX_BYTES;
+    let mut cwd: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--source" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("riff observe: `--source` requires a source id");
+                    return 2;
+                };
+                if val.trim().is_empty() {
+                    eprintln!("riff observe: `--source` cannot be empty");
+                    return 2;
+                }
+                source_filter = Some(val.clone());
+            }
+            "--query" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("riff observe: `--query` requires a search pattern");
+                    return 2;
+                };
+                query = Some(val.clone());
+            }
+            "--max-lines" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("riff observe: `--max-lines` requires a positive integer (>= 1)");
+                    return 2;
+                };
+                match parse_positive_usize("--max-lines", raw) {
+                    Ok(n) => max_lines = n,
+                    Err(e) => {
+                        eprintln!("riff observe: {e}");
+                        return 2;
+                    }
+                }
+            }
+            "--max-bytes" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("riff observe: `--max-bytes` requires a positive integer (>= 1)");
+                    return 2;
+                };
+                match parse_positive_usize("--max-bytes", raw) {
+                    Ok(n) => max_bytes = n,
+                    Err(e) => {
+                        eprintln!("riff observe: {e}");
+                        return 2;
+                    }
+                }
+            }
+            "--cwd" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("riff observe: `--cwd` requires a directory path");
+                    return 2;
+                };
+                cwd = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--source=") => {
+                let val = &other["--source=".len()..];
+                if val.trim().is_empty() {
+                    eprintln!("riff observe: `--source` cannot be empty");
+                    return 2;
+                }
+                source_filter = Some(val.to_string());
+            }
+            other if other.starts_with("--query=") => {
+                query = Some(other["--query=".len()..].to_string());
+            }
+            other if other.starts_with("--max-lines=") => {
+                match parse_positive_usize("--max-lines", &other["--max-lines=".len()..]) {
+                    Ok(n) => max_lines = n,
+                    Err(e) => {
+                        eprintln!("riff observe: {e}");
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("--max-bytes=") => {
+                match parse_positive_usize("--max-bytes", &other["--max-bytes=".len()..]) {
+                    Ok(n) => max_bytes = n,
+                    Err(e) => {
+                        eprintln!("riff observe: {e}");
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("--cwd=") => {
+                cwd = Some(PathBuf::from(&other["--cwd=".len()..]));
+            }
+            other => {
+                eprintln!("riff observe: unknown option `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_cwd = cwd
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let opts = ObserveOptions {
+        source_filter,
+        query,
+        max_lines,
+        max_bytes,
+    };
+
+    match query_observability(&resolved_cwd, &opts) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", render_observe_report(&report));
+            }
+            let has_error = report
+                .sources
+                .iter()
+                .any(|s| s.status == ObserveSourceStatus::Error);
+            let explicit_missing = opts.source_filter.is_some()
+                && report
+                    .sources
+                    .iter()
+                    .all(|s| s.status == ObserveSourceStatus::Missing);
+            if has_error || explicit_missing { 1 } else { 0 }
+        }
+        Err(err) => {
+            let code = if err.contains("unknown observability source") {
+                2
+            } else {
+                1
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": err,
+                        "exitCode": code,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff observe: {err}");
+            }
+            code
         }
     }
 }
@@ -1481,7 +1706,7 @@ fn cmd_verify_init(cwd: &Path, flags: &CommonFlags) -> i32 {
         eprintln!("riff verify init: cannot create {}: {e}", parent.display());
         return 1;
     }
-    let starter = detect_starter_manifest(&root);
+    let starter = detect_starter_manifest_with_options(&root, flags.with_fitness);
     if let Err(e) = std::fs::write(&path, starter.as_bytes()) {
         eprintln!("riff verify init: cannot write {}: {e}", path.display());
         return 1;
@@ -1984,6 +2209,100 @@ fn cmd_verify_cache(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_verify_canary(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{VERIFY_CANARY_HELP}");
+        return 0;
+    }
+
+    let mut name_filter: Option<String> = None;
+    let mut force_all = false;
+    let mut cwd: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => force_all = true,
+            "--json" => as_json = true,
+            "--name" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("riff verify canary: `--name` requires a canary name");
+                    return 2;
+                };
+                if val.trim().is_empty() {
+                    eprintln!("riff verify canary: `--name` cannot be empty");
+                    return 2;
+                }
+                name_filter = Some(val.clone());
+            }
+            "--cwd" | "--dir" => {
+                let flag = args[i].as_str();
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("riff verify canary: `{flag}` requires a directory path");
+                    return 2;
+                };
+                cwd = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--name=") => {
+                let val = &other["--name=".len()..];
+                if val.trim().is_empty() {
+                    eprintln!("riff verify canary: `--name` cannot be empty");
+                    return 2;
+                }
+                name_filter = Some(val.to_string());
+            }
+            other if other.starts_with("--cwd=") => {
+                cwd = Some(PathBuf::from(&other["--cwd=".len()..]));
+            }
+            other if other.starts_with("--dir=") => {
+                cwd = Some(PathBuf::from(&other["--dir=".len()..]));
+            }
+            other => {
+                eprintln!("riff verify canary: unknown option `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_cwd = cwd
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let opts = CanaryOptions {
+        name_filter,
+        force_all,
+    };
+
+    match run_downstream_canaries(&resolved_cwd, &opts) {
+        Ok(report) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", render_canary_report(&report));
+            }
+            if report.passed { 0 } else { 1 }
+        }
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": err,
+                        "exitCode": 1,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff verify canary: {err}");
+            }
+            1
+        }
+    }
+}
+
 fn cmd_install_git_hook(cwd: &Path, force: bool) -> i32 {
     let root = resolve_workspace_root(cwd);
     match install_git_pre_commit_hook(&root, force) {
@@ -2237,6 +2556,15 @@ fn parse_days(raw: &str) -> Result<u32, String> {
     }
 }
 
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "`{flag}` requires a positive integer (>= 1), got `{raw}`"
+        )),
+    }
+}
+
 #[derive(Default)]
 struct CommonFlags {
     probe: Option<String>,
@@ -2259,6 +2587,7 @@ struct CommonFlags {
     headed: bool,
     headless: bool,
     verbose: bool,
+    with_fitness: bool,
     trust: bool,
     lock: bool,
     approve_retirement: bool,
@@ -2300,6 +2629,7 @@ impl CommonFlags {
                 "--headed" => self.headed = true,
                 "--headless" => self.headless = true,
                 "--verbose" => self.verbose = true,
+                "--with-fitness" => self.with_fitness = true,
                 "--trust" => self.trust = true,
                 "--lock" => self.lock = true,
                 "--approve-retirement" => self.approve_retirement = true,

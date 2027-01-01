@@ -1,9 +1,10 @@
 use std::process::Command;
 
 use riff_core::settings::{Config, ReviewSettings};
-use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+use riff_core::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempHome, scratch_dir};
 use riff_core::workspace::{RiskTier, classify_risk_tier_deterministic};
-use riff_verify::cli::{run_contract_cli, run_verify_cli};
+use riff_verify::browser::VisualAuditConfig;
+use riff_verify::cli::{run_contract_cli, run_observe, run_verify_cli};
 use riff_verify::contract::parse_contract;
 use riff_verify::evidence::{EVIDENCE_DIR_REL, Verdict, build_verification_bundle};
 use riff_verify::feedback::{CLI_FAILURE_MAX_BYTES, CLI_PASS_MAX_BYTES, render_cli_summary};
@@ -12,7 +13,9 @@ use riff_verify::gate::{
     evaluate_gate_with_options,
 };
 use riff_verify::harness::parse_manifest;
+use riff_verify::observe::{ObserveOptions, ObserveSourceStatus, query_observability};
 use riff_verify::overlay::task_contract_path;
+use riff_verify::probe::resolve_probe_visual_audit;
 use riff_verify::review::{
     REVIEW_RECEIPT_REL, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
     run_independent_review,
@@ -1523,4 +1526,446 @@ forbidden_globs = ["secrets.txt"]
             "gate ({stage:?}) must block `git rm .riff/{{verify,contract}}.toml` even when Vault is synced, got: {dec:?}"
         );
     }
+}
+
+#[test]
+fn phase3_browser_visual_audit_config_wires_through_probe_and_observe() {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("phase3-visual-wire");
+    let _secret_guard = EnvVarGuard::set("RIFF_TEST_VIS_TOKEN", "vis-secret-token-987654");
+    let _stuck_guard = EnvVarGuard::unset("RIFF_TEST_UNSET_STUCK");
+
+    // 1. Parse TOML manifest with all 6 visual audit fields on both BrowserSweep and BrowserFlow
+    //    and verify `probe::resolve_probe_visual_audit` preserves and interpolates them (never default()).
+    let manifest_toml = r#"
+version = 1
+
+[[probes]]
+id = "sweep-visual"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:4000"
+routes = ["/studio"]
+max_request_ms = 120
+forbid_stuck_text = ["Loading ${APP_SECTION}...", "${env:RIFF_TEST_UNSET_STUCK:-Still rendering}"]
+check_no_overlap = true
+check_no_clipped_overflow = true
+forbid_empty_cards = true
+visual_check_cmd = "${RIFF_HARNESS_DIR}/check-vis.sh \"$RIFF_SCREENSHOT_PATH\" \"${env:RIFF_TEST_VIS_TOKEN}\""
+
+[[probes]]
+id = "flow-visual"
+kind = "browser_flow"
+base_url = "http://127.0.0.1:4000"
+steps = [{ action = "goto", url = "/studio" }]
+max_request_ms = 250
+forbid_stuck_text = ["Preparing ${APP_SECTION}"]
+check_no_overlap = true
+check_no_clipped_overflow = false
+forbid_empty_cards = true
+visual_check_cmd = "test -f \"${RIFF_SCREENSHOT_PATH}\" && echo ${APP_SECTION}"
+"#;
+    let parsed = parse_manifest(manifest_toml).unwrap();
+    assert_eq!(parsed.probes.len(), 2);
+
+    let mut vars = BTreeMap::new();
+    vars.insert("APP_SECTION".into(), "3D scene".into());
+    vars.insert("RIFF_HARNESS_DIR".into(), "/repo/.riff".into());
+    let mut secrets = Vec::new();
+
+    let sweep_cfg = resolve_probe_visual_audit(&parsed.probes[0], &vars, &mut secrets)
+        .unwrap()
+        .expect("browser_sweep must yield VisualAuditConfig");
+    assert_ne!(sweep_cfg, VisualAuditConfig::default());
+    assert_eq!(sweep_cfg.max_request_ms, Some(120));
+    assert_eq!(
+        sweep_cfg.forbid_stuck_text,
+        vec!["Loading 3D scene...", "Still rendering"]
+    );
+    assert!(sweep_cfg.check_no_overlap);
+    assert!(sweep_cfg.check_no_clipped_overflow);
+    assert!(sweep_cfg.forbid_empty_cards);
+    assert_eq!(
+        sweep_cfg.visual_check_cmd.as_deref(),
+        Some("/repo/.riff/check-vis.sh \"$RIFF_SCREENSHOT_PATH\" \"vis-secret-token-987654\"")
+    );
+    assert!(
+        secrets.iter().any(|s| s == "vis-secret-token-987654"),
+        "env secret interpolated into visual_check_cmd must be tracked for scrubbing: {secrets:?}"
+    );
+
+    let flow_cfg = resolve_probe_visual_audit(&parsed.probes[1], &vars, &mut secrets)
+        .unwrap()
+        .expect("browser_flow must yield VisualAuditConfig");
+    assert_ne!(flow_cfg, VisualAuditConfig::default());
+    assert_eq!(flow_cfg.max_request_ms, Some(250));
+    assert_eq!(flow_cfg.forbid_stuck_text, vec!["Preparing 3D scene"]);
+    assert!(flow_cfg.check_no_overlap);
+    assert!(!flow_cfg.check_no_clipped_overflow);
+    assert!(flow_cfg.forbid_empty_cards);
+    // Unknown runtime shell placeholder `${RIFF_SCREENSHOT_PATH}` stays intact for `sh -c`.
+    assert_eq!(
+        flow_cfg.visual_check_cmd.as_deref(),
+        Some("test -f \"${RIFF_SCREENSHOT_PATH}\" && echo 3D scene")
+    );
+
+    // Empty interpolated `forbid_stuck_text` or `visual_check_cmd` fails cleanly.
+    let bad_empty_toml = r#"
+version = 1
+[[probes]]
+id = "bad-empty"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:4000"
+routes = ["/"]
+forbid_stuck_text = ["${env:RIFF_TEST_UNSET_STUCK:-}"]
+"#;
+    let bad_parsed = parse_manifest(bad_empty_toml).unwrap();
+    let err = resolve_probe_visual_audit(&bad_parsed.probes[0], &vars, &mut secrets).unwrap_err();
+    assert!(err.contains("forbid_stuck_text"), "{err}");
+
+    // 2. When Chrome is present on this host, execute a real `run_verification` with a
+    //    `browser_sweep` AND `browser_flow` probe against a local server that violates
+    //    all visual/waterfall oracles, proving `probe.rs` wires `VisualAuditConfig` end-to-end
+    //    all the way into `browser-report.json` and `riff observe`!
+    if riff_verify::browser::find_chrome_binary().is_none() {
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let html = r#"<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #btn-a, #btn-b { position: fixed; top: 16px; left: 16px; width: 140px; height: 40px; }
+  .card { width: 160px; height: 90px; border: 1px solid #ccc; margin-top: 80px; }
+  #clipped-wrap { position: relative; width: 80px; height: 40px; overflow: hidden; }
+  #clipped-btn { position: absolute; left: 120px; top: 0; width: 80px; height: 30px; }
+</style>
+</head>
+<body>
+  <button id="btn-a">Save</button>
+  <button id="btn-b">Export</button>
+  <div id="status">Loading 3D mesh...</div>
+  <div data-card class="card" id="empty-card"></div>
+  <div id="clipped-wrap"><button id="clipped-btn">Hidden Action</button></div>
+  <script>
+    fetch('/slow-asset.json').then(r => r.json()).catch(() => {});
+  </script>
+</body>
+</html>"#;
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/slow-asset.json") {
+                        std::thread::sleep(Duration::from_millis(160));
+                        let body = r#"{"mesh":"ok"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let repo = scratch_dir("e2e-phase3-visual-chrome");
+    std::fs::create_dir_all(repo.join(".riff")).unwrap();
+    let live_manifest = format!(
+        r#"
+version = 1
+
+[[probes]]
+id = "sweep-live-visual"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:{port}"
+routes = ["/studio"]
+wait_ms = 250
+network_idle_ms = 200
+max_request_ms = 60
+forbid_stuck_text = ["Loading 3D mesh..."]
+check_no_overlap = true
+check_no_clipped_overflow = true
+forbid_empty_cards = true
+visual_check_cmd = "test -s \"$RIFF_SCREENSHOT_PATH\" && echo 'critic: layout broken token=${{env:RIFF_TEST_VIS_TOKEN}}' >&2 && exit 1"
+
+[[probes]]
+id = "flow-live-visual"
+kind = "browser_flow"
+base_url = "http://127.0.0.1:{port}"
+steps = [
+  {{ action = "goto", url = "/studio", wait_ms = 250, network_idle_ms = 200 }}
+]
+max_request_ms = 60
+forbid_stuck_text = ["Loading 3D mesh..."]
+check_no_overlap = true
+forbid_empty_cards = true
+visual_check_cmd = "test -s \"$RIFF_SCREENSHOT_PATH\" && echo 'flow-critic-failed' >&2 && exit 1"
+"#
+    );
+    std::fs::write(repo.join(".riff/verify.toml"), &live_manifest).unwrap();
+    trust_verify_toml(&repo, live_manifest.as_bytes()).unwrap();
+
+    let rec = run_verification(&repo, &RunOptions::default()).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+
+    assert_eq!(
+        rec.verdict,
+        Verdict::Fail,
+        "visual/waterfall oracles must fail the verification run, got: {rec:?}"
+    );
+    assert_eq!(rec.probes.len(), 2);
+    assert!(
+        !rec.probes[0].passed && !rec.probes[0].blocked,
+        "sweep-live-visual must fail (not pass or block): {:?}",
+        rec.probes[0]
+    );
+    assert!(
+        !rec.probes[1].passed && !rec.probes[1].blocked,
+        "flow-live-visual must fail (not pass or block): {:?}",
+        rec.probes[1]
+    );
+
+    // Check persisted browser-report.json has visualFindings & slowRequests AND scrubbed secret!
+    let report_path = repo.join(format!(
+        "{EVIDENCE_DIR_REL}/runs/{}/browser-report.json",
+        rec.run_id
+    ));
+    assert!(
+        report_path.is_file(),
+        "missing browser-report.json at {}",
+        report_path.display()
+    );
+    let report_text = std::fs::read_to_string(&report_path).unwrap();
+    assert!(report_text.contains("stuck_text"), "{report_text}");
+    assert!(report_text.contains("ui_overlap"), "{report_text}");
+    assert!(report_text.contains("clipped_overflow"), "{report_text}");
+    assert!(report_text.contains("empty_card"), "{report_text}");
+    assert!(report_text.contains("visual_check_cmd"), "{report_text}");
+    assert!(report_text.contains("/slow-asset.json"), "{report_text}");
+    assert!(
+        !report_text.contains("vis-secret-token-987654"),
+        "env secret leaked into browser-report.json: {report_text}"
+    );
+
+    // `riff observe` reads the generated browser-report.json cleanly and surfaces visual/slow lines.
+    let obs = query_observability(&repo, &ObserveOptions::default()).unwrap();
+    assert_eq!(obs.sources.len(), 1);
+    assert_eq!(obs.sources[0].status, ObserveSourceStatus::Ok);
+    let joined = obs.sources[0].lines.join("\n");
+    assert!(joined.contains("[visual_finding]"), "{joined}");
+    assert!(joined.contains("[slow_request]"), "{joined}");
+    assert!(!joined.contains("vis-secret-token-987654"), "{joined}");
+}
+
+#[test]
+fn phase3_cli_observe_canary_and_init_with_fitness_integration() {
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("phase3-cli-integration");
+
+    // 1. `riff observe` without `verify.toml`
+    let obs_ws = scratch_dir("e2e-phase3-observe-ws");
+    std::fs::create_dir_all(&obs_ws).unwrap();
+    git(&obs_ws, &["init", "-q"]);
+    let obs_cwd = obs_ws.to_string_lossy().into_owned();
+
+    // No browser-report.json yet: default observe exits 0 (missing is informational),
+    // explicit `--source browser_report` exits 1, unknown `--source` exits 2.
+    assert_eq!(run_observe(&vec_strings(&["--cwd", &obs_cwd, "--json"])), 0);
+    assert_eq!(
+        run_observe(&vec_strings(&[
+            "--cwd",
+            &obs_cwd,
+            "--source",
+            "browser_report",
+            "--json"
+        ])),
+        1
+    );
+    assert_eq!(
+        run_observe(&vec_strings(&["--cwd", &obs_cwd, "--source", "unknown"])),
+        2
+    );
+
+    // Populate `.riff/evidence/browser-report.json` (still NO `verify.toml`!).
+    std::fs::create_dir_all(obs_ws.join(".riff/evidence")).unwrap();
+    std::fs::write(
+        obs_ws.join(".riff/evidence/browser-report.json"),
+        r#"{
+          "runId": "run-obs-1",
+          "probes": [{
+            "probeId": "sweep",
+            "kind": "browser_sweep",
+            "profile": "default",
+            "passed": false,
+            "totalRoutes": 1,
+            "passedRoutes": 0,
+            "failedRoutes": 1,
+            "routes": [{
+              "route": "/dashboard",
+              "url": "http://127.0.0.1:3000/dashboard",
+              "passed": false,
+              "durationMs": 410,
+              "consoleErrors": ["TypeError: undefined property"],
+              "visualFindings": ["ui_overlap: #save overlaps #cancel"]
+            }]
+          }]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_observe(&vec_strings(&[
+            "--cwd",
+            &obs_cwd,
+            "--source",
+            "browser_report",
+            "--query",
+            "overlap",
+            "--max-lines",
+            "20",
+            "--max-bytes",
+            "4000",
+            "--json"
+        ])),
+        0
+    );
+    assert_eq!(
+        run_verify_cli(vec_strings(&["observe", "--cwd", &obs_cwd])),
+        0
+    );
+
+    // Untrusted `verify.toml` with `command` observability source fails closed (exit 1).
+    std::fs::write(
+        obs_ws.join(".riff/verify.toml"),
+        "version = 1\n[[probes]]\nid = \"ok\"\nkind = \"command\"\ncmd = \"true\"\n[[observability]]\nid = \"sys\"\nkind = \"command\"\ncmd = \"echo hi\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_observe(&vec_strings(&["--cwd", &obs_cwd, "--source", "sys"])),
+        1
+    );
+
+    // 2. `riff verify canary` with mock downstream consumer repo + `pack_cmd`
+    let canary_base = scratch_dir("e2e-phase3-canary-base");
+    let upstream = canary_base.join("my-sdk");
+    let consumer = canary_base.join("consumer-app");
+    std::fs::create_dir_all(upstream.join(".riff")).unwrap();
+    std::fs::create_dir_all(&consumer).unwrap();
+    let up_cwd = upstream.to_string_lossy().into_owned();
+
+    let canary_manifest = r#"
+version = 1
+[[probes]]
+id = "unit"
+kind = "command"
+cmd = "true"
+
+[[downstream_canaries]]
+name = "consumer-ok"
+repo_dir = "../consumer-app"
+pack_cmd = "printf 'pkg-ready' > \"$RIFF_CANARY_PACKAGE_DIR/sdk.tgz\""
+cmd = "test -f \"$RIFF_CANARY_PACKAGE_DIR/sdk.tgz\" && echo consumer-verified"
+
+[[downstream_canaries]]
+name = "consumer-fail"
+repo_dir = "../consumer-app"
+cmd = "echo broken >&2; exit 1"
+"#;
+    std::fs::write(upstream.join(".riff/verify.toml"), canary_manifest).unwrap();
+
+    // Untrusted fails with exit 1.
+    assert_eq!(
+        run_verify_cli(vec_strings(&["canary", "--cwd", &up_cwd, "--json"])),
+        1
+    );
+
+    // Trust -> `--name consumer-ok` passes (exit 0) and writes `.riff/evidence/canary.json`.
+    trust_verify_toml(&upstream, canary_manifest.as_bytes()).unwrap();
+    assert_eq!(
+        run_verify_cli(vec_strings(&[
+            "canary",
+            "--name",
+            "consumer-ok",
+            "--cwd",
+            &up_cwd,
+            "--json"
+        ])),
+        0
+    );
+    assert!(upstream.join(".riff/evidence/canary.json").is_file());
+
+    // `--all` runs both including `consumer-fail` -> exit 1.
+    assert_eq!(
+        run_verify_cli(vec_strings(&["canary", "--all", "--cwd", &up_cwd])),
+        1
+    );
+
+    // 3. `riff verify init --with-fitness` scaffolds architecture-fitness probes
+    let rust_ws = scratch_dir("e2e-phase3-init-rust");
+    std::fs::create_dir_all(&rust_ws).unwrap();
+    git(&rust_ws, &["init", "-q"]);
+    std::fs::write(
+        rust_ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let rust_cwd = rust_ws.to_string_lossy().into_owned();
+
+    assert_eq!(
+        run_verify_cli(vec_strings(&["init", "--cwd", &rust_cwd])),
+        0
+    );
+    let plain_toml = std::fs::read_to_string(rust_ws.join(".riff/verify.toml")).unwrap();
+    assert!(!plain_toml.contains("arch-rust-fmt"), "{plain_toml}");
+
+    assert_eq!(
+        run_verify_cli(vec_strings(&[
+            "init",
+            "--with-fitness",
+            "--force",
+            "--cwd",
+            &rust_cwd
+        ])),
+        0
+    );
+    let fitness_toml = std::fs::read_to_string(rust_ws.join(".riff/verify.toml")).unwrap();
+    assert!(fitness_toml.contains("arch-rust-fmt"), "{fitness_toml}");
+    assert!(
+        fitness_toml.contains("arch-rust-workspace"),
+        "{fitness_toml}"
+    );
+    parse_manifest(&fitness_toml).expect("generated --with-fitness manifest must parse cleanly");
 }

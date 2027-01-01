@@ -673,3 +673,136 @@ fn concurrent_searches_in_one_session_run_in_parallel_without_overspending() {
         "expected parallel execution (< 1250ms for 3 x 450ms calls), got {elapsed:?}"
     );
 }
+
+#[test]
+fn phase3_bin_observe_canary_and_init_with_fitness_end_to_end() {
+    let h = home("phase3-cli-bin");
+
+    // 1. `riff observe --json` on workspace with `.riff/evidence/browser-report.json` and NO `verify.toml`.
+    let obs_ws = h.join("obs-ws");
+    std::fs::create_dir_all(obs_ws.join(".riff/evidence")).unwrap();
+    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz012345";
+    std::fs::write(
+        obs_ws.join(".riff/evidence/browser-report.json"),
+        serde_json::json!({
+            "runId": "bin-obs-1",
+            "probes": [{
+                "probeId": "sweep-ui",
+                "kind": "browser_sweep",
+                "profile": "default",
+                "passed": false,
+                "totalRoutes": 1,
+                "passedRoutes": 0,
+                "failedRoutes": 1,
+                "routes": [{
+                    "route": "/checkout",
+                    "url": "http://127.0.0.1:3000/checkout",
+                    "passed": false,
+                    "durationMs": 620,
+                    "consoleErrors": [format!("TypeError: bad token {secret}")],
+                    "visualFindings": ["stuck_text: Loading checkout..."]
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let obs_out = riff(
+        &h,
+        &obs_ws,
+        &["observe", "--json", "--cwd", &obs_ws.to_string_lossy()],
+    );
+    assert!(
+        obs_out.status.success(),
+        "riff observe --json failed: {}",
+        stderr(&obs_out)
+    );
+    let obs_json: serde_json::Value = serde_json::from_str(&stdout(&obs_out)).unwrap();
+    assert_eq!(obs_json["sources"][0]["id"], "browser_report");
+    assert_eq!(obs_json["sources"][0]["status"], "ok");
+    let obs_lines = obs_json["sources"][0]["lines"].to_string();
+    assert!(
+        obs_lines.contains("stuck_text: Loading checkout..."),
+        "{obs_lines}"
+    );
+    assert!(!obs_lines.contains(secret), "secret leaked: {obs_lines}");
+
+    // 2. `riff verify canary --json` on trusted workspace with mock downstream consumer + `pack_cmd`.
+    let upstream = h.join("upstream-sdk");
+    let consumer = h.join("consumer-repo");
+    std::fs::create_dir_all(upstream.join(".riff")).unwrap();
+    std::fs::create_dir_all(&consumer).unwrap();
+    std::fs::write(upstream.join("package.json"), r#"{"name":"demo-sdk"}"#).unwrap();
+    std::fs::write(
+        upstream.join(".riff/verify.toml"),
+        r#"
+version = 1
+[[probes]]
+id = "unit"
+kind = "command"
+cmd = "true"
+
+[[downstream_canaries]]
+name = "consumer-smoke"
+repo_dir = "../consumer-repo"
+pack_cmd = "printf 'tarball-ok' > \"$RIFF_CANARY_PACKAGE_DIR/demo-sdk.tgz\""
+cmd = "test -f \"$RIFF_CANARY_PACKAGE_DIR/demo-sdk.tgz\" && test -f \"$RIFF_UPSTREAM_ROOT/package.json\" && echo canary-pass"
+"#,
+    )
+    .unwrap();
+
+    let up_str = upstream.to_string_lossy().into_owned();
+    let trust_out = riff(&h, &upstream, &["verify", "trust", "--cwd", &up_str]);
+    assert!(trust_out.status.success(), "{}", stderr(&trust_out));
+
+    let canary_out = riff(
+        &h,
+        &upstream,
+        &["verify", "canary", "--json", "--cwd", &up_str],
+    );
+    assert!(
+        canary_out.status.success(),
+        "riff verify canary --json failed: {}\n{}",
+        stdout(&canary_out),
+        stderr(&canary_out)
+    );
+    let canary_json: serde_json::Value = serde_json::from_str(&stdout(&canary_out)).unwrap();
+    assert_eq!(canary_json["passed"], true);
+    assert_eq!(canary_json["total"], 1);
+    assert_eq!(canary_json["failed"], 0);
+    assert_eq!(canary_json["results"][0]["name"], "consumer-smoke");
+    assert!(canary_json["results"][0]["packDurationMs"].is_u64());
+    assert!(upstream.join(".riff/evidence/canary.json").is_file());
+
+    // 3. `riff verify init --with-fitness` scaffolds architecture-fitness probes.
+    let fit_ws = h.join("fitness-ws");
+    std::fs::create_dir_all(&fit_ws).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&fit_ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        fit_ws.join("package.json"),
+        r#"{"name":"web-app","scripts":{"test":"echo ok","fitness":"echo arch-ok"}}"#,
+    )
+    .unwrap();
+    let fit_str = fit_ws.to_string_lossy().into_owned();
+    let init_out = riff(
+        &h,
+        &fit_ws,
+        &["verify", "init", "--with-fitness", "--cwd", &fit_str],
+    );
+    assert!(
+        init_out.status.success(),
+        "riff verify init --with-fitness failed: {}",
+        stderr(&init_out)
+    );
+    let generated = std::fs::read_to_string(fit_ws.join(".riff/verify.toml")).unwrap();
+    assert!(generated.contains("arch-node-fitness"), "{generated}");
+    assert!(generated.contains("npm run fitness"), "{generated}");
+}
