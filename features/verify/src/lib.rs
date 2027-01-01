@@ -14,6 +14,7 @@ pub mod insights;
 pub mod overlay;
 pub mod probe;
 pub mod process;
+pub mod remote;
 pub mod review;
 pub mod runner;
 pub mod scheduler;

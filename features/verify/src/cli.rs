@@ -38,6 +38,9 @@ use crate::overlay::{
     TASK_CONTRACT_REL_PATH, clear_task_contract, parse_task_contract, starter_task_contract,
     task_contract_locked_or_present, task_contract_path,
 };
+use crate::remote::{
+    RemoteRunOptions, RemoteTarget, RemoteVerifyResult, run_remote_verification, validate_ssh_host,
+};
 use crate::review::{
     ReviewRunOptions, ReviewVerdict, render_review_summary, run_independent_review_with_options,
 };
@@ -68,9 +71,10 @@ Subcommands:
 Options:
   --tier <fast|full> Select probe tier (`fast`: fast probes + deps; `full`: all probes)
   --full             Disable incremental skipping and run all probes & services
-  --no-cache         Bypass per-probe cache and re-execute cached command probes
-  --probe <id>       Run only one named probe (does not overwrite `latest.json`)
-  --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
+  --no-cache           Bypass per-probe cache and re-execute cached command probes
+  --probe <id>         Run only one named probe (does not overwrite `latest.json`)
+  --remote <host|auto> Offload `verify run` over SSH (`auto` uses `verify.remoteRunner.host`)
+  --target-url <url>   Export `RIFF_TARGET_URL` to target an already-running app URL
   --findings-json <p> Merge multi-round review findings JSON file (or `-` for stdin) on `review`
   --browser-mode <m> Browser engine mode: `auto`, `headed`, or `headless`
   --headed           Require real headed Chrome (attached CDP or local GUI window)
@@ -966,7 +970,125 @@ fn evaluate_and_record_contract_check(
     Ok(report)
 }
 
+fn format_remote_cli_summary(res: &RemoteVerifyResult, workspace_root: Option<&Path>) -> String {
+    let summary = render_cli_summary(&res.receipt, workspace_root);
+    let mut out = if let Some(rest) = summary.strip_prefix("riff verify:") {
+        format!("riff verify [remote:{}]:{rest}", res.remote_host)
+    } else {
+        format!("riff verify [remote:{}]: {summary}", res.remote_host)
+    };
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "remote: {} (sync={} {}ms, run={}ms)\n",
+        res.remote_host,
+        res.sync_method.as_str(),
+        res.sync_duration_ms,
+        res.run_duration_ms
+    ));
+    out
+}
+
+fn cmd_verify_run_remote(cwd: &Path, flags: &CommonFlags, remote_arg: &str) -> i32 {
+    let root = resolve_workspace_root(cwd);
+    let host_override = if remote_arg.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(remote_arg)
+    };
+    let active_cfg = riff_core::runtime::config();
+    let remote_settings = active_cfg
+        .as_ref()
+        .and_then(|c| c.verify.as_ref().and_then(|v| v.remote_runner()));
+    let target = match RemoteTarget::from_host_and_settings(host_override, remote_settings) {
+        Ok(t) => t,
+        Err(e) => {
+            if flags.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": e,
+                        "exitCode": 2,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff verify --remote: {e}");
+            }
+            return 2;
+        }
+    };
+
+    let opts = RemoteRunOptions {
+        probe_filter: flags.probe.clone(),
+        force_full: flags.full,
+        tier: flags.tier,
+        no_cache: flags.no_cache,
+        session_override: flags.session.clone(),
+        host_override: flags.host.clone(),
+        model_override: flags.model.clone(),
+        ..Default::default()
+    };
+
+    match run_remote_verification(cwd, &target, &opts) {
+        Ok(res) => {
+            if flags.json {
+                let mut val = serde_json::to_value(&res.receipt).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("remoteHost".into(), json!(res.remote_host));
+                    obj.insert("remoteWorkspaceDir".into(), json!(res.remote_workspace_dir));
+                    obj.insert("remoteSyncMethod".into(), json!(res.sync_method));
+                    obj.insert("remoteSyncDurationMs".into(), json!(res.sync_duration_ms));
+                    obj.insert("remoteRunDurationMs".into(), json!(res.run_duration_ms));
+                }
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                print!("{}", format_remote_cli_summary(&res, Some(&root)));
+            }
+            match res.receipt.verdict {
+                Verdict::Pass => 0,
+                Verdict::Fail => 1,
+                Verdict::Blocked => 5,
+            }
+        }
+        Err(err) => {
+            let code = if err.contains("missing `.riff/verify.toml`") {
+                3
+            } else if err.contains("is not trusted yet")
+                || err.contains("changed since it was trusted")
+                || err.contains("was modified after `riff contract lock`")
+            {
+                4
+            } else if err.contains("invalid SSH host")
+                || err.contains("invalid `--probe`")
+                || err.contains("no remote SSH host configured")
+            {
+                2
+            } else {
+                1
+            };
+            if flags.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "error": err,
+                        "exitCode": code,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("riff verify [remote:{}]: {err}", target.host);
+            }
+            code
+        }
+    }
+}
+
 fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
+    if let Some(ref remote_arg) = flags.remote {
+        return cmd_verify_run_remote(cwd, flags, remote_arg);
+    }
     let root = resolve_workspace_root(cwd);
     let opts = RunOptions {
         probe_filter: flags.probe.clone(),
@@ -2118,6 +2240,7 @@ fn parse_days(raw: &str) -> Result<u32, String> {
 #[derive(Default)]
 struct CommonFlags {
     probe: Option<String>,
+    remote: Option<String>,
     target_url: Option<String>,
     findings_json: Option<String>,
     cdp_url: Option<String>,
@@ -2203,6 +2326,14 @@ impl CommonFlags {
                             .ok_or_else(|| "`--probe` requires a probe id".to_string())?
                             .clone(),
                     );
+                }
+                "--remote" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or_else(|| {
+                        "`--remote` requires an SSH host or `auto` (using `verify.remoteRunner.host`)"
+                            .to_string()
+                    })?;
+                    self.remote = Some(parse_remote_flag(raw)?);
                 }
                 "--target-url" => {
                     i += 1;
@@ -2295,6 +2426,10 @@ impl CommonFlags {
                 other if other.starts_with("--probe=") => {
                     self.probe = Some(other["--probe=".len()..].to_string());
                 }
+                other if other.starts_with("--remote=") => {
+                    let raw = &other["--remote=".len()..];
+                    self.remote = Some(parse_remote_flag(raw)?);
+                }
                 other if other.starts_with("--target-url=") => {
                     self.target_url = Some(other["--target-url=".len()..].to_string());
                 }
@@ -2352,8 +2487,34 @@ impl CommonFlags {
         if self.full && self.tier == Some(ProbeTier::Fast) {
             return Err("cannot combine `--tier fast` with `--full`".to_string());
         }
+        if self.remote.is_some() {
+            if self.target_url.is_some() {
+                return Err("cannot combine `--remote` with `--target-url`".to_string());
+            }
+            if self.cdp_url.is_some() || self.headed || self.headless || self.browser_mode.is_some()
+            {
+                return Err(
+                    "cannot combine `--remote` with local browser options (`--headed`, `--headless`, `--browser-mode`, `--cdp-url`)"
+                        .to_string(),
+                );
+            }
+        }
         Ok(())
     }
+}
+
+fn parse_remote_flag(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err(
+            "`--remote` requires a non-empty SSH host or `auto` (using `verify.remoteRunner.host`)"
+                .to_string(),
+        );
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_string());
+    }
+    validate_ssh_host(raw)?;
+    Ok(raw.to_string())
 }
 
 #[cfg(test)]
@@ -3410,5 +3571,148 @@ stdout_contains = ["HARNESS_HELPER_OK:"]
             "expected RIFF_HARNESS_DIR pointing to vault helpers dir in summary: {}",
             rec.probes[0].summary
         );
+    }
+
+    #[test]
+    fn cli_remote_flag_validates_ssh_hosts_before_ssh_and_formats_remote_summary() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-remote-flag");
+        let prev_cfg = riff_core::runtime::config().map(|c| (*c).clone());
+        riff_core::runtime::set_config(None);
+
+        let ws = scratch_dir("cli-remote-flag-ws");
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        assert!(VERIFY_HELP.contains("--remote"));
+
+        // Invalid SSH hosts must be rejected immediately with exit code 2 before touching SSH!
+        for bad_args in [
+            vec![
+                "run".into(),
+                "--remote".into(),
+                "-oProxyCommand=id".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec![
+                "--remote=-oProxyCommand=id".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec![
+                "run".into(),
+                "--remote".into(),
+                "corp-pc;id".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec![
+                "run".into(),
+                "--remote".into(),
+                "corp-pc$(id)".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec![
+                "run".into(),
+                "--remote=".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec!["run".into(), "--remote".into()],
+            // Incompatible local-only flags combined with `--remote`
+            vec![
+                "run".into(),
+                "--remote".into(),
+                "corp-pc".into(),
+                "--target-url".into(),
+                "http://127.0.0.1:8080".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+            vec![
+                "run".into(),
+                "--remote".into(),
+                "corp-pc".into(),
+                "--headed".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+            ],
+        ] {
+            assert_eq!(
+                run_verify_cli(bad_args.clone()),
+                2,
+                "expected exit 2 for invalid remote args {bad_args:?}"
+            );
+        }
+
+        // `--remote auto` without `verify.remoteRunner.host` configured fails cleanly with exit 2.
+        assert_eq!(
+            run_verify_cli(vec![
+                "run".into(),
+                "--remote".into(),
+                "auto".into(),
+                "--cwd".into(),
+                ws_str,
+            ]),
+            2
+        );
+
+        // Verify remote summary formatting carries `[remote:<host>]` headline cleanly.
+        let sample = RemoteVerifyResult {
+            receipt: EvidenceReceipt {
+                schema_version: 1,
+                run_id: "20270101T120000Z-12345678".into(),
+                timestamp_utc: "2027-01-01T12:00:00Z".into(),
+                timestamp_unix: 1_800_000_000,
+                workspace_root: ws.display().to_string(),
+                git_head: None,
+                git_tree: None,
+                workspace_digest: "ws-sha256:abcdef1234567890".into(),
+                harness_sha256: "h-sha".into(),
+                contract_sha256: None,
+                risk_tier: riff_core::workspace::RiskTier::StandardCode,
+                verdict: Verdict::Pass,
+                incremental: false,
+                tier: None,
+                external_target: false,
+                target_url_hint: None,
+                skipped_services: Vec::new(),
+                duration_ms: 88,
+                probes: vec![crate::evidence::ProbeReceipt {
+                    id: "unit".into(),
+                    kind: "command".into(),
+                    passed: true,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms: 80,
+                    summary: "ok".into(),
+                    stderr_excerpt: None,
+                    artifacts: Vec::new(),
+                    remediation: None,
+                    max_duration_ms: None,
+                    latency_budget_exceeded: false,
+                }],
+                service_logs_tail: Default::default(),
+                weakening_findings: Vec::new(),
+                contract_violations: Vec::new(),
+                unmet_criteria: Vec::new(),
+            },
+            remote_host: "corp-pc".into(),
+            remote_workspace_dir: "/tmp/riff-remote-verify/repo-abc".into(),
+            sync_method: crate::remote::SyncMethod::Rsync,
+            sync_duration_ms: 35,
+            run_duration_ms: 90,
+            persisted_latest: true,
+        };
+        let formatted = format_remote_cli_summary(&sample, Some(&ws));
+        assert!(
+            formatted.starts_with("riff verify [remote:corp-pc]: PASS "),
+            "unexpected formatted summary: {formatted}"
+        );
+        assert!(formatted.contains("remote: corp-pc (sync=rsync 35ms, run=90ms)"));
+
+        riff_core::runtime::set_config(prev_cfg);
     }
 }

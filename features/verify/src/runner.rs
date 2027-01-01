@@ -25,13 +25,15 @@ use crate::contract::evaluate_contract;
 use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{
-    HarnessSource, ProbeTier, VERIFY_REL_PATH, VerifyManifest, is_loopback_host, parse_manifest,
-    read_resolved_file, record_url_secret_components, resolve_harness_dir, resolve_verify_toml,
+    HarnessSource, ProbeSpec, ProbeTier, VERIFY_REL_PATH, VerifyManifest, is_loopback_host,
+    parse_manifest, read_resolved_file, record_url_secret_components, resolve_harness_dir,
+    resolve_verify_toml,
 };
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
 use crate::scheduler::{
-    ExecutionMode, ExecutionPlan, execute_phase1_waves, select_plan_with_options,
+    ExecutionMode, ExecutionPlan, execute_phase1_waves, execute_phase2_waves_with,
+    select_plan_with_options,
 };
 use crate::session_mutations::{
     read_session_telemetry_context, record_verify_outcome_in_session, resolve_telemetry_context,
@@ -237,8 +239,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         )));
     }
 
-    // Native host heavy-job serialization (`$RIFF_HOME/state/heavy-job.lock`)
-    // when any selected probe is marked `heavy = true` or `RIFF_HEAVY_LOCK=1`.
+    // Native host heavy-job slot pool (`$RIFF_HOME/state/heavy-job.lock` +
+    // `heavy-job-slot-<n>.lock` when `verify.heavySlots > 1`) when any selected
+    // probe is marked `heavy = true` or `RIFF_HEAVY_LOCK=1`.
     let any_selected_heavy = plan
         .selected_indices
         .iter()
@@ -247,9 +250,13 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let _heavy_lock = if any_selected_heavy || env_heavy_lock {
-        match riff_core::state::HeavyJobLock::acquire(|lock_path| {
+        let heavy_slots = riff_core::runtime::config()
+            .and_then(|c| c.verify.as_ref().map(|v| v.heavy_slots()))
+            .unwrap_or_else(|| VerifySettings::default().heavy_slots());
+        match riff_core::state::HeavyJobLock::acquire_slot(heavy_slots, |lock_path| {
             eprintln!(
-                "riff verify: waiting for host heavy-job lock ({})...",
+                "riff verify: waiting for host heavy-job lock ({} slot(s), {})...",
+                heavy_slots,
                 lock_path.display()
             );
         }) {
@@ -1009,7 +1016,8 @@ fn execute_plan(
         }
     }
 
-    let mut cookie_jars = BTreeMap::new();
+    let cookie_jars: Mutex<BTreeMap<String, BTreeMap<String, String>>> =
+        Mutex::new(BTreeMap::new());
     let mut browser_settings = active_browser_settings();
     if let Some(mode) = browser_mode_override {
         browser_settings.mode = Some(mode);
@@ -1021,32 +1029,122 @@ fn execute_plan(
         }
         None => false,
     };
-    let mut browser_pool = BrowserPool::new(scratch_dir.to_path_buf(), browser_settings)
-        .with_explicit_cdp_required(explicit_cdp);
-    let mut browser_reports = Vec::new();
-    {
-        let mut ctx = ProbeContext {
-            workspace_root,
-            scratch_dir,
-            run_id,
-            vars,
-            services: &mut services,
-            skipped_services,
-            cookie_jars: &mut cookie_jars,
-            browser_profiles: &browser_profiles,
-            browser_pool: Some(&mut browser_pool),
-            browser_reports: Some(&mut browser_reports),
-            extra_secrets: Some(shared_secrets),
-            contacted_non_loopback: Some(contacted_non_loopback),
-            default_timeout,
-        };
-        for &idx in &plan.phase2_ordered {
-            receipts_by_idx.insert(
-                idx,
-                execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx),
+    let browser_state: Mutex<(BrowserPool, Vec<BrowserProbeReport>)> = Mutex::new((
+        BrowserPool::new(scratch_dir.to_path_buf(), browser_settings)
+            .with_explicit_cdp_required(explicit_cdp),
+        Vec::new(),
+    ));
+
+    let phase2_results = execute_phase2_waves_with(
+        &plan.phase2_waves,
+        max_parallel,
+        // Single-probe exclusive/stateful barrier wave (or `max_parallel == 1`):
+        // retains full `&mut` access to `services`, `cookie_jars`, `browser_pool`,
+        // and `browser_reports`.
+        |idx| {
+            let mut jars_guard = cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+            let mut browser_guard = browser_state.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref mut pool, ref mut reports) = *browser_guard;
+            let mut ctx = ProbeContext {
+                workspace_root,
+                scratch_dir,
+                run_id,
+                vars,
+                services: &mut services,
+                skipped_services,
+                cookie_jars: &mut jars_guard,
+                browser_profiles: &browser_profiles,
+                browser_pool: Some(pool),
+                browser_reports: Some(reports),
+                extra_secrets: Some(shared_secrets),
+                contacted_non_loopback: Some(contacted_non_loopback),
+                default_timeout,
+            };
+            execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx)
+        },
+        // Multi-probe disjoint-service wave: non-browser / non-cookie-jar probes
+        // (HTTP, TCP, Command, File, Sqlite, Tla) execute lock-free in parallel
+        // while any browser or cookie-jar probe in the wave safely coordinates
+        // access to the shared `BrowserPool` / `cookie_jars`.
+        |idx| {
+            let probe = &manifest.probes[idx];
+            let mut empty_services = BTreeMap::new();
+            let needs_browser = matches!(
+                probe,
+                ProbeSpec::BrowserDom { .. }
+                    | ProbeSpec::BrowserSweep { .. }
+                    | ProbeSpec::BrowserFlow { .. }
             );
-        }
-    }
+            let needs_cookie_jar = matches!(
+                probe,
+                ProbeSpec::Http {
+                    cookie_jar: Some(_),
+                    ..
+                }
+            );
+            if needs_browser {
+                let mut empty_jars = BTreeMap::new();
+                let mut browser_guard = browser_state.lock().unwrap_or_else(|e| e.into_inner());
+                let (ref mut pool, ref mut reports) = *browser_guard;
+                let mut ctx = ProbeContext {
+                    workspace_root,
+                    scratch_dir,
+                    run_id,
+                    vars,
+                    services: &mut empty_services,
+                    skipped_services,
+                    cookie_jars: &mut empty_jars,
+                    browser_profiles: &browser_profiles,
+                    browser_pool: Some(pool),
+                    browser_reports: Some(reports),
+                    extra_secrets: Some(shared_secrets),
+                    contacted_non_loopback: Some(contacted_non_loopback),
+                    default_timeout,
+                };
+                execute_probe_with_raw_output(probe, &mut ctx)
+            } else if needs_cookie_jar {
+                let mut jars_guard = cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ctx = ProbeContext {
+                    workspace_root,
+                    scratch_dir,
+                    run_id,
+                    vars,
+                    services: &mut empty_services,
+                    skipped_services,
+                    cookie_jars: &mut jars_guard,
+                    browser_profiles: &browser_profiles,
+                    browser_pool: None,
+                    browser_reports: None,
+                    extra_secrets: Some(shared_secrets),
+                    contacted_non_loopback: Some(contacted_non_loopback),
+                    default_timeout,
+                };
+                execute_probe_with_raw_output(probe, &mut ctx)
+            } else {
+                let mut empty_jars = BTreeMap::new();
+                let mut ctx = ProbeContext {
+                    workspace_root,
+                    scratch_dir,
+                    run_id,
+                    vars,
+                    services: &mut empty_services,
+                    skipped_services,
+                    cookie_jars: &mut empty_jars,
+                    browser_profiles: &browser_profiles,
+                    browser_pool: None,
+                    browser_reports: None,
+                    extra_secrets: Some(shared_secrets),
+                    contacted_non_loopback: Some(contacted_non_loopback),
+                    default_timeout,
+                };
+                execute_probe_with_raw_output(probe, &mut ctx)
+            }
+        },
+    );
+    receipts_by_idx.extend(phase2_results);
+    let (browser_pool, browser_reports) = browser_state
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     if browser_pool.contacted_non_loopback() {
         contacted_non_loopback.store(true, Ordering::SeqCst);
     }
@@ -2324,5 +2422,216 @@ stdout_contains = ["ok"]
         assert_eq!(r3.verdict, Verdict::Pass);
         assert_eq!(count_lines(), 2);
         assert!(!r3.probes[0].summary.starts_with("[cached] "));
+    }
+
+    struct RuntimeConfigGuard(Option<riff_core::settings::Config>);
+
+    impl RuntimeConfigGuard {
+        fn install(cfg: Option<riff_core::settings::Config>) -> Self {
+            let prev = riff_core::runtime::config().map(|c| (*c).clone());
+            riff_core::runtime::set_config(cfg);
+            Self(prev)
+        }
+    }
+
+    impl Drop for RuntimeConfigGuard {
+        fn drop(&mut self) {
+            riff_core::runtime::set_config(self.0.take());
+        }
+    }
+
+    #[test]
+    fn heavy_slots_config_allows_concurrent_heavy_runs_up_to_configured_limit() {
+        use std::sync::mpsc;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-heavy-slots");
+        let _cfg = RuntimeConfigGuard::install(Some(riff_core::settings::Config {
+            verify: Some(VerifySettings {
+                heavy_slots: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let ws = scratch_dir("runner-heavy-slots-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let verify_toml = r#"version = 1
+
+[[probes]]
+id = "heavy-check"
+kind = "command"
+cmd = "echo heavy-ok"
+heavy = true
+stdout_contains = ["heavy-ok"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+
+        // 1. Hold slot 0 externally -> with `heavy_slots = 2`, `run_verification`
+        //    must immediately acquire slot 1 and succeed without blocking!
+        let slot0 = riff_core::state::HeavyJobLock::acquire_slot(2, |_| {
+            panic!("slot 0 should be free");
+        })
+        .unwrap();
+        assert_eq!(slot0.slot(), 0);
+
+        let rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass, "{rec:#?}");
+
+        // 2. Hold BOTH slots (0 and 1) externally -> `run_verification` must block
+        //    until one slot is released, then proceed and succeed!
+        let slot1 = riff_core::state::HeavyJobLock::acquire_slot(2, |_| {
+            panic!("slot 1 should be free");
+        })
+        .unwrap();
+        assert_eq!(slot1.slot(), 1);
+
+        let ws_clone = ws.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = run_verification(&ws_clone, &RunOptions::default());
+            let _ = done_tx.send(res);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(180)).is_err(),
+            "heavy verification must wait while all 2 configured heavy_slots are held"
+        );
+
+        drop(slot1);
+        let delayed = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("heavy verification should proceed once a slot is freed")
+            .unwrap();
+        assert_eq!(delayed.verdict, Verdict::Pass, "{delayed:#?}");
+
+        drop(slot0);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn phase2_disjoint_service_probes_execute_in_parallel_faster_than_sequential() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-phase2-par");
+        let ws = scratch_dir("runner-phase2-par-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+
+        let server_py = ws.join("slow_server.py");
+        std::fs::write(
+            &server_py,
+            r#"import http.server, socketserver, sys, time
+port = int(sys.argv[1])
+label = sys.argv[2]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/slow":
+            time.sleep(0.35)
+        body = f"{label}:ok\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+with Server(("127.0.0.1", port), Handler) as httpd:
+    httpd.serve_forever()
+"#,
+        )
+        .unwrap();
+
+        let make_manifest = |max_par: usize| -> String {
+            format!(
+                r#"version = 1
+max_parallel_probes = {max_par}
+
+[[services]]
+name = "svc-a"
+command = "python3 \"${{RIFF_WORKSPACE_ROOT}}/slow_server.py\" ${{PORT_A}} svc-a"
+auto_port_var = "PORT_A"
+ready_url = "http://127.0.0.1:${{PORT_A}}/health"
+ready_timeout_ms = 5000
+
+[[services]]
+name = "svc-b"
+command = "python3 \"${{RIFF_WORKSPACE_ROOT}}/slow_server.py\" ${{PORT_B}} svc-b"
+auto_port_var = "PORT_B"
+ready_url = "http://127.0.0.1:${{PORT_B}}/health"
+ready_timeout_ms = 5000
+
+[[probes]]
+id = "probe-a"
+kind = "http"
+url = "http://127.0.0.1:${{PORT_A}}/slow"
+uses_services = ["svc-a"]
+expect_status = 200
+body_contains = ["svc-a:ok"]
+
+[[probes]]
+id = "probe-b"
+kind = "http"
+url = "http://127.0.0.1:${{PORT_B}}/slow"
+uses_services = ["svc-b"]
+expect_status = 200
+body_contains = ["svc-b:ok"]
+
+[[probes]]
+id = "restart-a"
+kind = "restart_service"
+service = "svc-a"
+
+[[probes]]
+id = "probe-a-after"
+kind = "http"
+url = "http://127.0.0.1:${{PORT_A}}/health"
+uses_services = ["svc-a"]
+expect_status = 200
+body_contains = ["svc-a:ok"]
+"#
+            )
+        };
+
+        // Sequential baseline (`max_parallel_probes = 1`): two 350ms slow HTTP probes run back-to-back (>= 700ms).
+        let seq_toml = make_manifest(1);
+        std::fs::write(ws.join(".riff/verify.toml"), &seq_toml).unwrap();
+        trust_verify_toml(&ws, seq_toml.as_bytes()).unwrap();
+        let seq_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(seq_rec.verdict, Verdict::Pass, "{seq_rec:#?}");
+
+        // Parallel Phase-2 wave (`max_parallel_probes = 2`): disjoint `svc-a` & `svc-b` run concurrently (~350ms).
+        let par_toml = make_manifest(2);
+        std::fs::write(ws.join(".riff/verify.toml"), &par_toml).unwrap();
+        trust_verify_toml(&ws, par_toml.as_bytes()).unwrap();
+        let par_rec = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(par_rec.verdict, Verdict::Pass, "{par_rec:#?}");
+
+        let expected_ids = vec!["probe-a", "probe-b", "restart-a", "probe-a-after"];
+        let seq_ids: Vec<&str> = seq_rec.probes.iter().map(|p| p.id.as_str()).collect();
+        let par_ids: Vec<&str> = par_rec.probes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(seq_ids, expected_ids);
+        assert_eq!(
+            par_ids, expected_ids,
+            "receipt probe order must strictly match manifest declaration order"
+        );
+
+        // Measure the Phase-2 slow wave duration directly via wall clock difference
+        // between sequential and parallel runs (ignoring service startup jitter by
+        // comparing total run times: sequential incurs +350ms extra probe time).
+        assert!(
+            seq_rec.probes[0].duration_ms >= 300 && seq_rec.probes[1].duration_ms >= 300,
+            "expected both slow HTTP probes >= 300ms, got {:?}",
+            seq_rec.probes
+        );
+        assert!(
+            par_rec.duration_ms + 150 < seq_rec.duration_ms,
+            "expected parallel Phase-2 run ({}ms) to beat sequential run ({}ms) by >150ms",
+            par_rec.duration_ms,
+            seq_rec.duration_ms
+        );
     }
 }

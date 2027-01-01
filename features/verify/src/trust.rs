@@ -64,6 +64,10 @@ pub struct WorkspaceTrust {
     pub workspace_rel_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_globs_approved_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_remote_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_remote_synced_at: Option<u64>,
 }
 
 pub type WorkspaceTrustEntry = WorkspaceTrust;
@@ -268,6 +272,8 @@ pub fn record_verified_receipt(
     entry.latest_receipt_digest = Some(workspace_digest.to_string());
     entry.latest_receipt_harness_sha256 = Some(harness_sha256.to_string());
     entry.latest_receipt_verdict = Some(verdict.to_string());
+    entry.latest_receipt_remote_host = None;
+    entry.latest_receipt_remote_synced_at = None;
     ledger.store()?;
     Ok(receipt_sha)
 }
@@ -740,6 +746,8 @@ mod tests {
         assert!(val.get("gitCommonDir").is_none());
         assert!(val.get("workspaceRelPath").is_none());
         assert!(val.get("retiredGlobsApprovedSha256").is_none());
+        assert!(val.get("latestReceiptRemoteHost").is_none());
+        assert!(val.get("latestReceiptRemoteSyncedAt").is_none());
     }
 
     #[test]
