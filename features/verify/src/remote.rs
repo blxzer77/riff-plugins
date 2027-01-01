@@ -1203,7 +1203,11 @@ fn is_ephemeral_remote_output(rel: &str) -> bool {
         .any(|seg| seg.ends_with(".egg-info") || seg == ".mypy_cache" || seg == ".ruff_cache")
 }
 
-fn git_ignored_paths(local_root: &Path, rel_paths: &[String]) -> BTreeSet<String> {
+fn git_ignored_paths(
+    local_root: &Path,
+    rel_paths: &[String],
+    timeout: Duration,
+) -> BTreeSet<String> {
     if rel_paths.is_empty() {
         return BTreeSet::new();
     }
@@ -1212,20 +1216,18 @@ fn git_ignored_paths(local_root: &Path, rel_paths: &[String]) -> BTreeSet<String
         stdin_bytes.extend_from_slice(p.as_bytes());
         stdin_bytes.push(0);
     }
-    let Ok(mut child) = Command::new("git")
+    let Ok(child) = Command::new("git")
         .args(["check-ignore", "--stdin", "-z"])
         .current_dir(local_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     else {
         return BTreeSet::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&stdin_bytes);
-    }
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = wait_child_with_timeout(child, Some(&stdin_bytes), timeout, "git check-ignore")
+    else {
         return BTreeSet::new();
     };
     // `git check-ignore` exits 0 when >=1 path is ignored, 1 when none are ignored.
@@ -1308,8 +1310,17 @@ fn reconcile_remote_digest(
         ));
     }
 
-    let ignored = if local_is_git {
-        git_ignored_paths(local_root, &added)
+    let needs_git_check: Vec<String> = added
+        .iter()
+        .filter(|p| is_safe_remote_cleanup_rel_path(p) && !is_ephemeral_remote_output(p))
+        .cloned()
+        .collect();
+    let ignored = if local_is_git && !needs_git_check.is_empty() {
+        git_ignored_paths(
+            local_root,
+            &needs_git_check,
+            remaining_timeout(overall_deadline, "git check-ignore")?,
+        )
     } else {
         BTreeSet::new()
     };
@@ -2648,5 +2659,50 @@ exit 2
         let err = wait_child_with_timeout(child, None, Duration::from_millis(120), "hung ssh")
             .unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn git_ignored_paths_handles_large_payload_over_128kib_without_pipe_deadlock() {
+        let ws = scratch_dir("remote-git-check-ignore-large");
+        std::fs::write(ws.join(".gitignore"), "custom_gen/\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // >200 KiB of NUL-delimited ignored paths (well above the 64 KiB pipe buffer).
+        let mut paths: Vec<String> = (0..3_500)
+            .map(|i| {
+                format!(
+                    "custom_gen/bucket_{:04}/generated_build_artifact_chunk_{:04}.js",
+                    i / 100,
+                    i
+                )
+            })
+            .collect();
+        let total_bytes: usize = paths.iter().map(|p| p.len() + 1).sum();
+        assert!(
+            total_bytes > 128 * 1024,
+            "test payload must exceed 128 KiB, got {total_bytes}"
+        );
+        for i in 0..5 {
+            paths.push(format!("src/tracked_candidate_{i}.rs"));
+        }
+
+        let ignored = git_ignored_paths(&ws, &paths, Duration::from_secs(15));
+        assert_eq!(ignored.len(), 3_500);
+        for i in 0..5 {
+            assert!(!ignored.contains(&format!("src/tracked_candidate_{i}.rs")));
+        }
     }
 }
