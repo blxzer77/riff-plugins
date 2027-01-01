@@ -18,7 +18,7 @@ use crate::browser::coverage::{MAX_ROUTES_PER_PROBE, load_routes_file_raw};
 use crate::browser::{
     BrowserOutcome, BrowserPool, BrowserProbeReport, BrowserProbeRequest, BrowserProfileSpec,
     FlowOutcome, FlowRequest, FlowStep, ProfileCookieSpec, ProfileLoginHttpSpec,
-    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport,
+    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport, VisualAuditConfig,
     active_browser_settings, run_browser_dom_on_pool, run_browser_dom_probe, run_browser_flow,
     run_browser_sweep,
 };
@@ -2068,6 +2068,7 @@ fn exec_browser_sweep(
         forbid_text: &expanded_forbid,
         expect_contains: &expanded_expect,
         check_canvas_non_blank,
+        visual_audit: VisualAuditConfig::default(),
         screenshot_on,
         viewport,
         per_route_timeout,
@@ -2250,6 +2251,7 @@ fn exec_browser_flow(
         forbid_http_status_gte,
         forbid_failed_requests,
         ignore_url_patterns: &expanded_ignores,
+        visual_audit: VisualAuditConfig::default(),
         screenshot_on,
         viewport,
         timeout,

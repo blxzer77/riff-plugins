@@ -17,11 +17,12 @@ use tokio::sync::Mutex;
 use riff_core::settings::BrowserSettings;
 
 use crate::browser::actions::{
-    capture_screenshot_artifact, execute_wait_for, navigate_and_settle_tab,
-    wait_for_network_idle_strict,
+    VisualAuditConfig, capture_screenshot_artifact, capture_screenshot_png_bytes,
+    evaluate_visual_check_cmd_async, execute_wait_for, navigate_and_settle_tab,
+    run_dom_visual_audit, wait_for_network_idle_strict, write_screenshot_artifact_bytes,
 };
 use crate::browser::observer::{
-    ObserverConfig, inspect_page_health_with_assertions, verify_canvas_non_blank,
+    ObserverConfig, SlowRequestRecord, inspect_page_health_with_assertions, verify_canvas_non_blank,
 };
 use crate::browser::pool::{
     BrowserPool, PoolEndpoint, PreparedProfile, ResolvedProfileSpec, ScreenshotPolicy, Viewport,
@@ -29,6 +30,9 @@ use crate::browser::pool::{
     validate_browser_url_not_cdp,
 };
 use crate::browser::report::{BrowserProbeReport, RouteAuditEntry};
+
+const TOP_SLOW_REQUESTS_PER_ROUTE: usize = 5;
+const TOP_SLOW_REQUESTS_PER_PROBE: usize = 10;
 
 pub struct SweepRequest<'a> {
     pub probe_id: &'a str,
@@ -47,6 +51,7 @@ pub struct SweepRequest<'a> {
     pub forbid_text: &'a [String],
     pub expect_contains: &'a [String],
     pub check_canvas_non_blank: bool,
+    pub visual_audit: VisualAuditConfig,
     pub screenshot_on: ScreenshotPolicy,
     pub viewport: Viewport,
     pub per_route_timeout: Duration,
@@ -85,6 +90,8 @@ struct SweepWorkerConfig {
     forbid_text: Vec<String>,
     expect_contains: Vec<String>,
     check_canvas: bool,
+    visual_audit: VisualAuditConfig,
+    extra_secrets: Vec<String>,
     screenshot_on: ScreenshotPolicy,
     per_route_timeout: Duration,
 }
@@ -165,6 +172,7 @@ pub fn run_browser_sweep(
             forbid_http_status_gte: req.forbid_http_status_gte,
             forbid_failed_requests: req.forbid_failed_requests,
             ignore_url_patterns: req.ignore_url_patterns.to_vec(),
+            max_request_ms: req.visual_audit.max_request_ms,
         },
         probe_id: req.probe_id.to_string(),
         run_id: req.run_id.to_string(),
@@ -176,6 +184,8 @@ pub fn run_browser_sweep(
         forbid_text: req.forbid_text.to_vec(),
         expect_contains: req.expect_contains.to_vec(),
         check_canvas: req.check_canvas_non_blank,
+        visual_audit: req.visual_audit.clone(),
+        extra_secrets: discovered_secrets.clone(),
         screenshot_on: req.screenshot_on,
         per_route_timeout: req.per_route_timeout,
     });
@@ -306,6 +316,9 @@ pub fn run_browser_sweep(
         }
     }
 
+    let (probe_slow_requests, probe_top_slow_requests, probe_visual_findings) =
+        aggregate_sweep_telemetry(&entries, TOP_SLOW_REQUESTS_PER_PROBE);
+
     let report = BrowserProbeReport {
         probe_id: req.probe_id.to_string(),
         kind: "browser_sweep".into(),
@@ -321,6 +334,9 @@ pub fn run_browser_sweep(
         flow_steps_total: None,
         flow_error: None,
         cleanup_error: None,
+        slow_requests: probe_slow_requests,
+        top_slow_requests: probe_top_slow_requests,
+        visual_findings: probe_visual_findings,
         artifacts: artifacts.clone(),
     };
 
@@ -404,6 +420,9 @@ async fn sweep_single_route_supervised(
                 console_errors: Vec::new(),
                 http_errors: Vec::new(),
                 failed_requests: Vec::new(),
+                slow_requests: Vec::new(),
+                top_slow_requests: Vec::new(),
+                visual_findings: Vec::new(),
                 screenshot: None,
             };
         }
@@ -411,8 +430,11 @@ async fn sweep_single_route_supervised(
 
     let target_id = tab.target_id.clone();
     let mut failures = Vec::new();
+    let mut visual_findings = Vec::new();
     let mut screenshot: Option<String> = None;
+    let mut captured_png: Option<Vec<u8>> = None;
     let mut landed_url: Option<String> = None;
+    let mut nav_ok = false;
 
     let rem_work = route_deadline.saturating_duration_since(tokio::time::Instant::now());
     let body_res = tokio::time::timeout(rem_work, async {
@@ -422,6 +444,7 @@ async fn sweep_single_route_supervised(
         {
             Err(e) => failures.push(format!("navigation_error: {e}")),
             Ok(final_url) => {
+                nav_ok = true;
                 // N4: Record the actual post-redirect landed URL separately so
                 // `/admin -> /login` never claims route coverage for `/admin`.
                 if !final_url.is_empty() && final_url != "about:blank" {
@@ -502,6 +525,30 @@ async fn sweep_single_route_supervised(
                         failures.push(e);
                     }
                 }
+
+                if cfg.visual_audit.has_dom_checks() {
+                    let rem_vis = route_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(500));
+                    match run_dom_visual_audit(
+                        &mut tab.conn,
+                        &mut tab.observer,
+                        &cfg.visual_audit,
+                        rem_vis,
+                    )
+                    .await
+                    {
+                        Ok(findings) => {
+                            failures.extend(findings.iter().cloned());
+                            visual_findings.extend(findings);
+                        }
+                        Err(e) => {
+                            let msg = format!("visual_audit_error: {e}");
+                            failures.push(msg.clone());
+                            visual_findings.push(msg);
+                        }
+                    }
+                }
             }
         }
 
@@ -516,6 +563,52 @@ async fn sweep_single_route_supervised(
         ));
     }
 
+    let effective_url = landed_url.clone().unwrap_or_else(|| url.to_string());
+
+    if body_res.is_ok()
+        && nav_ok
+        && cfg.visual_audit.has_visual_cmd()
+        && let Some(cmd) = cfg.visual_audit.visual_check_cmd.clone()
+    {
+        match capture_screenshot_png_bytes(&mut tab.conn, &mut tab.observer, Duration::from_secs(4))
+            .await
+        {
+            Ok(bytes) => {
+                captured_png = Some(bytes.clone());
+                let cmd_budget = route_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .clamp(Duration::from_secs(1), Duration::from_secs(30));
+                match evaluate_visual_check_cmd_async(
+                    cmd,
+                    bytes,
+                    effective_url.clone(),
+                    cfg.probe_id.clone(),
+                    cfg.workspace_root.clone(),
+                    cmd_budget,
+                    cfg.extra_secrets.clone(),
+                )
+                .await
+                {
+                    Ok(Some(finding)) => {
+                        failures.push(finding.clone());
+                        visual_findings.push(finding);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let msg = format!("visual_check_cmd_error: {e}");
+                        failures.push(msg.clone());
+                        visual_findings.push(msg);
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!("visual_check_cmd_screenshot_error: {err}");
+                failures.push(msg.clone());
+                visual_findings.push(msg);
+            }
+        }
+    }
+
     let passed = failures.is_empty();
     let want_shot = match cfg.screenshot_on {
         ScreenshotPolicy::Always => true,
@@ -524,17 +617,28 @@ async fn sweep_single_route_supervised(
     };
     if want_shot {
         let slot = format!("r{:04}", route_idx + 1);
-        match capture_screenshot_artifact(
-            &mut tab.conn,
-            &mut tab.observer,
-            &cfg.workspace_root,
-            &cfg.run_id,
-            &cfg.probe_id,
-            &slot,
-            Duration::from_secs(4),
-        )
-        .await
-        {
+        let shot_res = match captured_png.as_deref() {
+            Some(bytes) => write_screenshot_artifact_bytes(
+                bytes,
+                &cfg.workspace_root,
+                &cfg.run_id,
+                &cfg.probe_id,
+                &slot,
+            ),
+            None => {
+                capture_screenshot_artifact(
+                    &mut tab.conn,
+                    &mut tab.observer,
+                    &cfg.workspace_root,
+                    &cfg.run_id,
+                    &cfg.probe_id,
+                    &slot,
+                    Duration::from_secs(4),
+                )
+                .await
+            }
+        };
+        match shot_res {
             Ok(rel) => screenshot = Some(rel),
             Err(err) => {
                 failures.push(format!("screenshot_error: {err}"));
@@ -545,13 +649,14 @@ async fn sweep_single_route_supervised(
     let console_errors = tab.observer.console_errors.clone();
     let http_errors = tab.observer.http_errors.clone();
     let failed_requests = tab.observer.failed_requests.clone();
+    let slow_requests = tab.observer.slow_requests().to_vec();
+    let top_slow_requests = tab.observer.top_slow_requests(TOP_SLOW_REQUESTS_PER_ROUTE);
 
     let closed = close_tab_async(&cfg.endpoint, &target_id).await;
     if !closed {
         pool_poisoned.store(true, Ordering::SeqCst);
     }
 
-    let effective_url = landed_url.clone().unwrap_or_else(|| url.to_string());
     RouteAuditEntry {
         route: route.to_string(),
         url: effective_url,
@@ -562,6 +667,119 @@ async fn sweep_single_route_supervised(
         console_errors,
         http_errors,
         failed_requests,
+        slow_requests,
+        top_slow_requests,
+        visual_findings,
         screenshot,
+    }
+}
+
+fn aggregate_sweep_telemetry(
+    entries: &[RouteAuditEntry],
+    top_limit: usize,
+) -> (Vec<SlowRequestRecord>, Vec<SlowRequestRecord>, Vec<String>) {
+    let mut slow: Vec<SlowRequestRecord> = entries
+        .iter()
+        .flat_map(|e| e.slow_requests.iter().cloned())
+        .collect();
+    slow.sort_by(|a, b| {
+        b.duration_ms
+            .cmp(&a.duration_ms)
+            .then_with(|| a.url.cmp(&b.url))
+            .then_with(|| a.method.cmp(&b.method))
+    });
+    slow.truncate(20);
+
+    let mut top_slow: Vec<SlowRequestRecord> = entries
+        .iter()
+        .flat_map(|e| e.top_slow_requests.iter().cloned())
+        .collect();
+    top_slow.sort_by(|a, b| {
+        b.duration_ms
+            .cmp(&a.duration_ms)
+            .then_with(|| a.url.cmp(&b.url))
+            .then_with(|| a.method.cmp(&b.method))
+    });
+    top_slow.truncate(top_limit);
+
+    let mut visual_findings: Vec<String> = Vec::new();
+    for e in entries {
+        for vf in &e.visual_findings {
+            visual_findings.push(format!("[{}] {vf}", e.route));
+        }
+    }
+
+    (slow, top_slow, visual_findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_sweep_telemetry_ranks_slow_requests_and_prefixes_visual_findings() {
+        let entries = vec![
+            RouteAuditEntry {
+                route: "/a".into(),
+                url: "http://127.0.0.1:3000/a".into(),
+                landed_url: None,
+                passed: false,
+                duration_ms: 500,
+                failures: vec!["ui_overlap: x".into()],
+                console_errors: Vec::new(),
+                http_errors: Vec::new(),
+                failed_requests: Vec::new(),
+                slow_requests: vec![SlowRequestRecord {
+                    url: "http://127.0.0.1:3000/a.glb".into(),
+                    method: "GET".into(),
+                    status: Some(200),
+                    duration_ms: 320,
+                }],
+                top_slow_requests: vec![SlowRequestRecord {
+                    url: "http://127.0.0.1:3000/a.glb".into(),
+                    method: "GET".into(),
+                    status: Some(200),
+                    duration_ms: 320,
+                }],
+                visual_findings: vec!["ui_overlap: x".into()],
+                screenshot: None,
+            },
+            RouteAuditEntry {
+                route: "/b".into(),
+                url: "http://127.0.0.1:3000/b".into(),
+                landed_url: None,
+                passed: false,
+                duration_ms: 700,
+                failures: vec!["stuck_text: Loading...".into()],
+                console_errors: Vec::new(),
+                http_errors: Vec::new(),
+                failed_requests: Vec::new(),
+                slow_requests: vec![SlowRequestRecord {
+                    url: "http://127.0.0.1:3000/b.glb".into(),
+                    method: "GET".into(),
+                    status: Some(200),
+                    duration_ms: 610,
+                }],
+                top_slow_requests: vec![SlowRequestRecord {
+                    url: "http://127.0.0.1:3000/b.glb".into(),
+                    method: "GET".into(),
+                    status: Some(200),
+                    duration_ms: 610,
+                }],
+                visual_findings: vec!["stuck_text: Loading...".into()],
+                screenshot: None,
+            },
+        ];
+
+        let (slow, top, vis) = aggregate_sweep_telemetry(&entries, 1);
+        assert_eq!(slow.len(), 2);
+        assert_eq!(slow[0].duration_ms, 610);
+        assert_eq!(slow[1].duration_ms, 320);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].duration_ms, 610);
+        assert_eq!(
+            vis,
+            vec!["[/a] ui_overlap: x", "[/b] stuck_text: Loading..."]
+        );
     }
 }
