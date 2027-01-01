@@ -898,6 +898,72 @@ test('health view surfaces Vault/local harness, verify.review.mode readiness, do
   assert.ok(standaloneHealth.body.includes('Session Hygiene, Harness & Watchdog Guidance'))
 })
 
+test('health view parses riff verify status --json when exitCode is 1 (dirty/untrusted Vault harness)', async () => {
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-untrusted': {},
+      'sess-dirty-trusted': {},
+    },
+    processRun: ({ args, session }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.8.0\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'doctor') {
+        return { exitCode: 0, stdout: 'riff 0.8.0 (/root/.riff)\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'verify' && args?.[1] === 'status') {
+        if (session === 'sess-untrusted') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              harnessPresent: true,
+              harnessSource: 'vault',
+              harnessTrusted: false,
+              receiptFresh: false,
+            }),
+            stderr: '',
+            timedOut: false,
+          }
+        }
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({
+            harnessPresent: true,
+            harnessSource: 'vault',
+            harnessTrusted: true,
+            receiptFresh: false,
+          }),
+          stderr: '',
+          timedOut: false,
+        }
+      }
+      return { exitCode: 0, stdout: 'OK\n', stderr: '', timedOut: false }
+    },
+  })
+
+  // Untrusted Vault harness (riff verify status intentionally exits 1 with valid JSON)
+  const untrusted = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-untrusted', projectName: 'demo' } },
+  })
+  const untrustedField = untrusted.fields.find((f) => f.label === 'Verify Harness')?.value || ''
+  assert.match(untrustedField, /Host Vault.*untrusted — run riff verify trust/)
+  assert.ok(!untrustedField.includes('No local .riff/verify.toml'))
+
+  // Trusted Vault harness with stale/dirty workspace (riff verify status also exits 1)
+  const dirtyTrusted = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-dirty-trusted', projectName: 'demo' } },
+  })
+  assert.ok(dirtyTrusted.badges.some((b) => b.text === 'Vault harness active'))
+  const dirtyField = dirtyTrusted.fields.find((f) => f.label === 'Verify Harness')?.value || ''
+  assert.match(dirtyField, /Host Vault.*\(trusted\)/)
+})
+
 test('official @kettuai/plugin-api/testing loadPlugin passes when built package and SDK are present', async (t) => {
   let testingMod = null
   try {

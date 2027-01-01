@@ -11,6 +11,7 @@
 //! enforces local Git-aware contract/anti-weakening checks, and persists the
 //! verified receipt locally via [`crate::evidence::write_receipt`].
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -35,18 +36,26 @@ use crate::evidence::{
 };
 use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{
-    HarnessSource, ProbeTier, VERIFY_REL_PATH, read_resolved_file, resolve_verify_toml,
+    HarnessSource, ProbeTier, ResolvedFile, VERIFY_REL_PATH, is_safe_vault_helper_filename,
+    read_resolved_file, resolve_harness_dir, resolve_verify_toml, sibling_main_workspace_root,
 };
-use crate::trust::{check_contract_lock, check_verify_trust, trust_ledger_path};
+use crate::overlay::TASK_CONTRACT_REL_PATH;
+use crate::trust::{
+    check_contract_lock, check_task_contract_lock, check_verify_trust, trust_ledger_path,
+};
 
 /// Paths excluded when syncing a local workspace to a remote verification host.
 /// Mirrors `riff_core::workspace` digest exclusions so remote `target/`,
 /// `node_modules/`, and `.venv/` caches survive incremental `rsync --delete`
-/// runs while local `.git` metadata and `.riff/evidence/` never leak across.
+/// runs while local `.git` metadata, `.riff/evidence/`, and contracts (which
+/// are always evaluated locally with full Git and `$RIFF_HOME` lock context)
+/// never leak across.
 pub const REMOTE_SYNC_EXCLUDES: &[&str] = &[
     ".git",
     ".riff/evidence",
     ".riff/tmp",
+    ".riff/contract.toml",
+    ".riff/task-contract.toml",
     ".workspace",
     "target",
     "node_modules",
@@ -59,6 +68,8 @@ const RSYNC_EXCLUDES: &[&str] = &[
     "/.git",
     "/.riff/evidence",
     "/.riff/tmp",
+    "/.riff/contract.toml",
+    "/.riff/task-contract.toml",
     "/.workspace",
     "/target",
     "/node_modules",
@@ -71,6 +82,8 @@ const TAR_EXCLUDES: &[&str] = &[
     "./.git",
     "./.riff/evidence",
     "./.riff/tmp",
+    "./.riff/contract.toml",
+    "./.riff/task-contract.toml",
     "./.workspace",
     "./target",
     "./node_modules",
@@ -80,6 +93,7 @@ const TAR_EXCLUDES: &[&str] = &[
 ];
 
 const REMOTE_PRE_STATUS_REL: &str = ".riff/tmp/remote-pre-status.json";
+const REMOTE_POST_STATUS_REL: &str = ".riff/tmp/remote-post-status.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTarget {
@@ -300,11 +314,19 @@ pub fn build_remote_verify_command(
     run_args.push("--json".into());
 
     format!(
-        "set -e; {bin_init}; cd {quoted_dir}; \"$RIFF_BIN\" verify trust >/dev/null; \
+        "set -e; {bin_init}; cd {quoted_dir}; \
+         rm -f {latest_receipt} {contract} {task_contract} {pre_status} {post_status}; \
+         \"$RIFF_BIN\" verify trust >/dev/null; \
          mkdir -p .riff/tmp; \
-         \"$RIFF_BIN\" verify status --json > {pre_status} 2>/dev/null || true; \
-         set +e; \"$RIFF_BIN\" {run_args}; rc=$?; exit \"$rc\"",
+         \"$RIFF_BIN\" verify status --json --verbose > {pre_status} 2>/dev/null || true; \
+         set +e; \"$RIFF_BIN\" {run_args}; rc=$?; \
+         \"$RIFF_BIN\" verify status --json --verbose > {post_status} 2>/dev/null || true; \
+         exit \"$rc\"",
+        latest_receipt = shell_quote(LATEST_RECEIPT_REL),
+        contract = shell_quote(CONTRACT_REL_PATH),
+        task_contract = shell_quote(TASK_CONTRACT_REL_PATH),
         pre_status = shell_quote(REMOTE_PRE_STATUS_REL),
+        post_status = shell_quote(REMOTE_POST_STATUS_REL),
         run_args = run_args.join(" "),
     )
 }
@@ -402,8 +424,11 @@ pub fn run_remote_verification(
     let expected_harness_sha256 =
         check_verify_trust(&root, &verify_bytes).map_err(|e| e.to_string())?;
 
-    // Resolve optional `contract.toml` (Local > Vault > SiblingMain) and enforce
-    // any local contract lock before syncing.
+    // Resolve optional `contract.toml` (Local > Vault > SiblingMain) and
+    // ephemeral `task-contract.toml` locally, enforcing BOTH local contract
+    // locks before contacting any remote host. Contracts are NEVER staged to
+    // the non-git remote (they are evaluated locally in step 7 with full Git
+    // diff & `$RIFF_HOME` lock context).
     ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH))?;
     let resolved_contract = resolve_contract_toml(&root);
     let contract_bytes = match &resolved_contract {
@@ -411,6 +436,19 @@ pub fn run_remote_verification(
         None => None,
     };
     check_contract_lock(&root, contract_bytes.as_deref()).map_err(|e| e.to_string())?;
+
+    let task_contract_path =
+        ensure_no_symlink_components(&root, Path::new(TASK_CONTRACT_REL_PATH))?;
+    let task_contract_bytes = match std::fs::read(&task_contract_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read `{TASK_CONTRACT_REL_PATH}`: {e}")),
+    };
+    check_task_contract_lock(&root, task_contract_bytes.as_deref()).map_err(|e| e.to_string())?;
+
+    // Collect safe top-level helper scripts from Vault / SiblingMain harness
+    // directories so `${RIFF_HARNESS_DIR}` probes work seamlessly on remote.
+    let harness_helpers = collect_non_local_harness_helpers(&root, &resolved_verify)?;
 
     let pre_snap = compute_digest(&root)?;
     let ssh_bin = opts.ssh_bin.as_deref().unwrap_or("ssh");
@@ -429,7 +467,8 @@ pub fn run_remote_verification(
     )?;
 
     // 2. Sync workspace tree (preferring `rsync -az --delete` when available on
-    //    both ends so build caches persist; falling back to `tar` stream).
+    //    both ends so build caches persist; falling back to `tar` stream with
+    //    stale-file cleanup).
     let sync_start = Instant::now();
     let use_rsync =
         !opts.force_tar_sync && remote_has_rsync && local_tool_available(rsync_bin, "--version");
@@ -455,42 +494,35 @@ pub fn run_remote_verification(
     };
     let sync_duration_ms = sync_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-    // 3. Stage the exact locally-verified `verify.toml` (and `contract.toml` if
-    //    present; clear stale remote `contract.toml` otherwise) into remote `.riff/`.
-    stage_remote_file(
+    // 3. Stage the exact locally-verified `verify.toml` (and any safe helper
+    //    scripts resolved from Vault / SiblingMain) into remote `.riff/`.
+    //    Contracts are intentionally excluded/removed on remote and evaluated
+    //    strictly locally with Git diff and `$RIFF_HOME` lock enforcement.
+    stage_remote_file_mode(
         ssh_bin,
         target,
         &resolved_remote_dir,
         VERIFY_REL_PATH,
         &verify_bytes,
+        "600",
         remaining_timeout(overall_deadline, "remote stage verify.toml")?,
     )?;
-    if let Some(ref cbytes) = contract_bytes {
-        stage_remote_file(
+    for (helper_name, helper_bytes, executable) in &harness_helpers {
+        let rel = format!(".riff/{helper_name}");
+        let mode = if *executable { "700" } else { "600" };
+        stage_remote_file_mode(
             ssh_bin,
             target,
             &resolved_remote_dir,
-            CONTRACT_REL_PATH,
-            cbytes,
-            remaining_timeout(overall_deadline, "remote stage contract.toml")?,
+            &rel,
+            helper_bytes,
+            mode,
+            remaining_timeout(overall_deadline, "remote stage harness helper")?,
         )?;
-    } else {
-        let rm_cmd = format!(
-            "rm -f {}/{}",
-            quote_remote_path(&resolved_remote_dir),
-            shell_quote(CONTRACT_REL_PATH)
-        );
-        let _ = run_ssh_command(
-            ssh_bin,
-            target,
-            &rm_cmd,
-            None,
-            remaining_timeout(overall_deadline, "remote clean contract.toml")?,
-        );
     }
 
     // 4. Execute remote `riff verify trust` + pre-status digest capture +
-    //    `riff verify run ... --json`.
+    //    `riff verify run ... --json` + post-status digest capture.
     let run_start = Instant::now();
     let verify_cmd = build_remote_verify_command(target, &resolved_remote_dir, opts);
     let run_out = run_ssh_command(
@@ -520,14 +552,31 @@ pub fn run_remote_verification(
             }
         ));
     }
+    // Fail closed if remote `riff verify run --json` emitted an `{"error":...}`
+    // payload (e.g., `VerifyRunError::Io` exiting 1 before writing a receipt).
+    if let Ok(val) = serde_json::from_slice::<Value>(&run_out.stdout)
+        && let Some(err) = val.get("error").and_then(Value::as_str)
+    {
+        return Err(format!(
+            "remote verification on `{}` failed (exit={exit_code}): {err}",
+            target.host
+        ));
+    }
 
-    // 5. Fetch remote pre-run digest (best-effort; falls back to strict local
-    //    digest equality if absent) and remote receipt JSON.
-    let expected_remote_digest = fetch_remote_pre_digest(
+    // 5. Fetch remote pre/post status snapshots and remote receipt JSON.
+    let pre_status = fetch_remote_status(
         ssh_bin,
         target,
         &resolved_remote_dir,
+        REMOTE_PRE_STATUS_REL,
         remaining_timeout(overall_deadline, "remote pre-status fetch")?,
+    );
+    let post_status = fetch_remote_status(
+        ssh_bin,
+        target,
+        &resolved_remote_dir,
+        REMOTE_POST_STATUS_REL,
+        remaining_timeout(overall_deadline, "remote post-status fetch")?,
     );
 
     let is_full_suite = opts.probe_filter.is_none();
@@ -569,8 +618,39 @@ pub fn run_remote_verification(
         parse_receipt_from_stdout(&run_out.stdout, &target.host, exit_code)?
     };
 
-    // 6. Verify local stability, remote non-drift, and harness SHA-256 match,
+    // Fail closed if the remote process exit code disagrees with the fetched
+    // receipt's verdict (guards against stale or mismatched receipts).
+    let expected_verdict = match exit_code {
+        0 => Verdict::Pass,
+        1 => Verdict::Fail,
+        5 => Verdict::Blocked,
+        _ => unreachable!(),
+    };
+    if remote_receipt.verdict != expected_verdict {
+        return Err(format!(
+            "remote verification on `{}` exited with code {exit_code} (expected verdict `{}`), but fetched receipt reported `{}`",
+            target.host,
+            expected_verdict.as_str(),
+            remote_receipt.verdict.as_str()
+        ));
+    }
+
+    // 6. Verify remote non-drift (tolerating ONLY newly-created `.gitignore`d /
+    //    known tool-cache outputs while proving every synced file remained
+    //    bit-for-bit unchanged), local stability, and harness SHA-256 match,
     //    then stamp local workspace metadata onto the receipt.
+    let expected_remote_digest = reconcile_remote_digest(
+        &root,
+        pre_snap.is_git,
+        ssh_bin,
+        target,
+        &resolved_remote_dir,
+        &remote_receipt.workspace_digest,
+        pre_status.as_ref(),
+        post_status.as_ref(),
+        overall_deadline,
+    )?;
+
     let post_snap = compute_digest(&root)?;
     let mut receipt = verify_and_stamp_remote_receipt(
         remote_receipt,
@@ -848,7 +928,33 @@ fn sync_via_tar(
         .ok_or_else(|| "failed to capture local `tar` stdout".to_string())?;
 
     let quoted_dir = quote_remote_path(remote_dir);
-    let extract_cmd = format!("set -e; mkdir -p {quoted_dir}; tar -xzf - -C {quoted_dir}");
+    // Clean non-excluded entries before extracting so files deleted locally do
+    // not linger as phantom files on the remote host, while preserving remote
+    // build caches (`target`, `node_modules`, `.venv`, `.pytest_cache`) and
+    // `.riff/evidence` / `.riff/tmp`.
+    let extract_cmd = format!(
+        "set -e; mkdir -p {quoted_dir}; cd {quoted_dir}; \
+         for entry in * .[!.]* ..?*; do \
+           [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue; \
+           case \"$entry\" in \
+             .git|.workspace|target|node_modules|.pytest_cache|.venv|__pycache__) continue ;; \
+             .riff) \
+               if [ -d .riff ] && [ ! -L .riff ]; then \
+                 for r in .riff/* .riff/.[!.]* .riff/..?*; do \
+                   [ -e \"$r\" ] || [ -L \"$r\" ] || continue; \
+                   case \"$r\" in \
+                     .riff/evidence|.riff/tmp) continue ;; \
+                     *) rm -rf -- \"$r\" ;; \
+                   esac; \
+                 done; \
+               else \
+                 rm -rf -- \"$entry\"; \
+               fi ;; \
+             *) rm -rf -- \"$entry\" ;; \
+           esac; \
+         done; \
+         tar -xzf - -C {quoted_dir}"
+    );
 
     let mut ssh_cmd = Command::new(ssh_bin);
     ssh_cmd.args(ssh_base_args(target)).arg(&extract_cmd);
@@ -884,12 +990,97 @@ fn sync_via_tar(
     Ok(())
 }
 
-fn stage_remote_file(
+fn collect_non_local_harness_helpers(
+    workspace_root: &Path,
+    resolved_verify: &ResolvedFile,
+) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
+    if resolved_verify.source == HarnessSource::Local {
+        return Ok(Vec::new());
+    }
+    let Some(harness_dir) = resolve_harness_dir(resolved_verify) else {
+        return Ok(Vec::new());
+    };
+    if resolved_verify.source == HarnessSource::SiblingMain {
+        let (_, _, main_ws) = sibling_main_workspace_root(workspace_root).ok_or_else(|| {
+            format!(
+                "cannot resolve sibling main workspace for `{}`",
+                resolved_verify.path.display()
+            )
+        })?;
+        ensure_no_symlink_components(&main_ws, Path::new(".riff"))?;
+    }
+    let dir_meta = match std::fs::symlink_metadata(&harness_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect harness directory `{}`: {e}",
+                harness_dir.display()
+            ));
+        }
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory or symlink harness directory `{}`",
+            harness_dir.display()
+        ));
+    }
+
+    let entries = std::fs::read_dir(&harness_dir).map_err(|e| {
+        format!(
+            "cannot read harness directory `{}`: {e}",
+            harness_dir.display()
+        )
+    })?;
+    let mut helpers = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_safe_vault_helper_filename(name) {
+            continue;
+        }
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match open_opts.open(&path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("cannot stat helper `{}`: {e}", path.display()))?;
+        if !fd_meta.is_file() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read helper `{}`: {e}", path.display()))?;
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            fd_meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        helpers.push((name.to_string(), bytes, executable));
+    }
+    helpers.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(helpers)
+}
+
+fn stage_remote_file_mode(
     ssh_bin: &str,
     target: &RemoteTarget,
     remote_dir: &str,
     rel_path: &str,
     bytes: &[u8],
+    mode: &str,
     timeout: Duration,
 ) -> Result<(), String> {
     let quoted_dir = quote_remote_path(remote_dir);
@@ -903,7 +1094,9 @@ fn stage_remote_file(
     } else {
         format!("mkdir -p {quoted_dir}/{}", shell_quote(&parent_rel))
     };
-    let cmd = format!("set -e; {mkdir_part}; cat > {quoted_dir}/{quoted_rel}");
+    let cmd = format!(
+        "set -e; {mkdir_part}; cat > {quoted_dir}/{quoted_rel}; chmod {mode} {quoted_dir}/{quoted_rel}"
+    );
     let out = run_ssh_command(ssh_bin, target, &cmd, Some(bytes), timeout)?;
     if !out.status.success() {
         return Err(format!(
@@ -915,27 +1108,257 @@ fn stage_remote_file(
     Ok(())
 }
 
-fn fetch_remote_pre_digest(
+#[derive(Clone, Debug)]
+struct RemoteStatusSnapshot {
+    workspace_digest: String,
+    changed_paths: Option<Vec<String>>,
+}
+
+fn fetch_remote_status(
     ssh_bin: &str,
     target: &RemoteTarget,
     remote_dir: &str,
+    rel_path: &str,
     timeout: Duration,
-) -> Option<String> {
+) -> Option<RemoteStatusSnapshot> {
     let cmd = format!(
         "cat {}/{}",
         quote_remote_path(remote_dir),
-        shell_quote(REMOTE_PRE_STATUS_REL)
+        shell_quote(rel_path)
     );
     let out = run_ssh_command(ssh_bin, target, &cmd, None, timeout).ok()?;
     if !out.status.success() {
         return None;
     }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    val.get("workspaceDigest")
+    parse_remote_status_json(&out.stdout)
+}
+
+fn parse_remote_status_json(bytes: &[u8]) -> Option<RemoteStatusSnapshot> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    let workspace_digest = val
+        .get("workspaceDigest")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+    let changed_paths = val
+        .get("changedPaths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+    Some(RemoteStatusSnapshot {
+        workspace_digest,
+        changed_paths,
+    })
+}
+
+fn is_safe_remote_cleanup_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel == "."
+        || rel == VERIFY_REL_PATH
+        || rel.starts_with('/')
+        || rel.contains('\0')
+        || rel.contains('\n')
+        || rel.contains('\r')
+    {
+        return false;
+    }
+    !rel.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// Returns `true` for standard ephemeral tool cache / build output paths that
+/// probes commonly materialize on non-git remote hosts even when absent from
+/// `riff_core::workspace::EXCLUDED_PREFIXES`.
+fn is_ephemeral_remote_output(rel: &str) -> bool {
+    let normalized = rel.trim_start_matches("./").replace('\\', "/");
+    const EPHEMERAL_PREFIXES: &[&str] = &[
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".tox/",
+        ".nox/",
+        ".next/",
+        ".nuxt/",
+        ".svelte-kit/",
+        ".turbo/",
+        ".parcel-cache/",
+        ".cache/",
+        "htmlcov/",
+        "coverage/",
+        "dist/",
+        "build/",
+    ];
+    if normalized == ".coverage"
+        || normalized.starts_with(".coverage.")
+        || EPHEMERAL_PREFIXES.iter().any(|p| normalized.starts_with(p))
+    {
+        return true;
+    }
+    normalized
+        .split('/')
+        .any(|seg| seg.ends_with(".egg-info") || seg == ".mypy_cache" || seg == ".ruff_cache")
+}
+
+fn git_ignored_paths(local_root: &Path, rel_paths: &[String]) -> BTreeSet<String> {
+    if rel_paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut stdin_bytes = Vec::new();
+    for p in rel_paths {
+        stdin_bytes.extend_from_slice(p.as_bytes());
+        stdin_bytes.push(0);
+    }
+    let Ok(mut child) = Command::new("git")
+        .args(["check-ignore", "--stdin", "-z"])
+        .current_dir(local_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&stdin_bytes);
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return BTreeSet::new();
+    };
+    // `git check-ignore` exits 0 when >=1 path is ignored, 1 when none are ignored.
+    if !matches!(out.status.code(), Some(0) | Some(1)) {
+        return BTreeSet::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
         .map(str::to_string)
+        .collect()
+}
+
+/// Verifies remote workspace digest stability between pre-run and post-run.
+///
+/// - Fast path: `remote_receipt_digest == pre_status.workspace_digest` returns
+///   immediately with zero extra SSH round-trips.
+/// - Fallback path (when probes materialized `.gitignore`d / tool-cache outputs
+///   on the non-git remote): requires `remote_receipt_digest == post_status.workspace_digest`,
+///   confirms zero synced files were deleted and every added path is either
+///   locally gitignored or a known ephemeral tool cache, removes only those
+///   newly-added files on remote, and re-verifies `riff verify status --json`
+///   matches `pre_status.workspace_digest` bit-for-bit (proving zero synced
+///   source/test files were modified).
+#[allow(clippy::too_many_arguments)]
+fn reconcile_remote_digest(
+    local_root: &Path,
+    local_is_git: bool,
+    ssh_bin: &str,
+    target: &RemoteTarget,
+    remote_dir: &str,
+    remote_receipt_digest: &str,
+    pre_status: Option<&RemoteStatusSnapshot>,
+    post_status: Option<&RemoteStatusSnapshot>,
+    overall_deadline: Instant,
+) -> Result<Option<String>, String> {
+    let Some(pre) = pre_status else {
+        return Ok(None);
+    };
+    if remote_receipt_digest == pre.workspace_digest {
+        return Ok(Some(pre.workspace_digest.clone()));
+    }
+
+    let Some(post) = post_status else {
+        return Ok(Some(pre.workspace_digest.clone()));
+    };
+    if remote_receipt_digest != post.workspace_digest {
+        return Err(format!(
+            "remote workspace digest drifted during verification (expected={}, post_status={}, remote_receipt={remote_receipt_digest})",
+            pre.workspace_digest, post.workspace_digest
+        ));
+    }
+
+    let (Some(pre_paths), Some(post_paths)) =
+        (pre.changed_paths.as_ref(), post.changed_paths.as_ref())
+    else {
+        return Ok(Some(pre.workspace_digest.clone()));
+    };
+
+    let pre_set: BTreeSet<&str> = pre_paths.iter().map(String::as_str).collect();
+    let post_set: BTreeSet<&str> = post_paths.iter().map(String::as_str).collect();
+
+    let deleted: Vec<&str> = pre_set.difference(&post_set).copied().collect();
+    if !deleted.is_empty() {
+        return Err(format!(
+            "remote workspace digest drifted during verification: synced file(s) deleted on remote ({})",
+            deleted.join(", ")
+        ));
+    }
+
+    let added: Vec<String> = post_set
+        .difference(&pre_set)
+        .map(|s| (*s).to_string())
+        .collect();
+    if added.is_empty() {
+        return Err(format!(
+            "remote workspace digest drifted during verification: synced files were modified (pre={}, post={remote_receipt_digest})",
+            pre.workspace_digest
+        ));
+    }
+
+    let ignored = if local_is_git {
+        git_ignored_paths(local_root, &added)
+    } else {
+        BTreeSet::new()
+    };
+    let unexpected: Vec<&str> = added
+        .iter()
+        .filter(|p| {
+            !is_safe_remote_cleanup_rel_path(p)
+                || (!ignored.contains(p.as_str()) && !is_ephemeral_remote_output(p))
+        })
+        .map(String::as_str)
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "remote workspace digest drifted during verification: unexpected non-ignored file(s) created on remote ({})",
+            unexpected.join(", ")
+        ));
+    }
+
+    // Remove only the newly-added ignored/ephemeral output files and confirm
+    // the remote tree's digest returns bit-for-bit to `pre.workspace_digest`.
+    let stdin_list = format!("{}\n", added.join("\n"));
+    let bin_init = remote_riff_bin_init(&target.remote_riff_bin);
+    let quoted_dir = quote_remote_path(remote_dir);
+    let cleanup_cmd = format!(
+        "set -e; {bin_init}; cd {quoted_dir}; \
+         while IFS= read -r p; do [ -n \"$p\" ] && rm -f -- \"$p\"; done; \
+         \"$RIFF_BIN\" verify status --json 2>/dev/null || true"
+    );
+    let verify_out = run_ssh_command(
+        ssh_bin,
+        target,
+        &cleanup_cmd,
+        Some(stdin_list.as_bytes()),
+        remaining_timeout(overall_deadline, "remote ephemeral output verification")?,
+    )?;
+    let cleaned_status = parse_remote_status_json(&verify_out.stdout).ok_or_else(|| {
+        format!(
+            "remote workspace digest drifted during verification and post-cleanup status check failed on `{}`",
+            target.host
+        )
+    })?;
+    if cleaned_status.workspace_digest != pre.workspace_digest {
+        return Err(format!(
+            "remote workspace digest drifted during verification: synced files were modified alongside ephemeral outputs (expected={}, after_cleanup={})",
+            pre.workspace_digest, cleaned_status.workspace_digest
+        ));
+    }
+
+    Ok(Some(remote_receipt_digest.to_string()))
 }
 
 fn parse_receipt_from_stdout(
@@ -1197,6 +1620,9 @@ mod tests {
         };
         let cmd = build_remote_verify_command(&target, "/tmp/riff-remote-verify/repo-abc", &opts);
         assert!(cmd.contains("RIFF_BIN=\"$HOME\"/.local/bin/riff"));
+        assert!(cmd.contains(
+            "rm -f .riff/evidence/latest.json .riff/contract.toml .riff/task-contract.toml"
+        ));
         assert!(cmd.contains("\"$RIFF_BIN\" verify trust"));
         assert!(cmd.contains("--full"));
         assert!(cmd.contains("--tier full"));
@@ -1541,8 +1967,8 @@ exit 2
 
     #[cfg(unix)]
     #[test]
-    fn remote_verify_excludes_linked_worktree_dot_git_file_stages_contract_and_handles_fail_verdict()
-     {
+    fn remote_verify_excludes_linked_worktree_dot_git_file_and_contracts_and_handles_fail_verdict()
+    {
         let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = TempHome::new("remote-verify-contract-fail");
 
@@ -1569,7 +1995,8 @@ exit 2
             r#"#!/bin/sh
 set -e
 if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then
-    [ -f .riff/verify.toml ] && [ -f .riff/contract.toml ] || exit 3
+    [ -f .riff/verify.toml ] || exit 3
+    [ ! -e .riff/contract.toml ] && [ ! -e .riff/task-contract.toml ] || exit 9
     exit 0
 fi
 if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
@@ -1629,7 +2056,583 @@ exit 2
             !remote_ws.join(".git").exists(),
             "linked worktree `.git` file must never be copied to remote staging dir"
         );
-        assert!(remote_ws.join(".riff/contract.toml").is_file());
+        assert!(
+            !remote_ws.join(".riff/contract.toml").exists(),
+            "contract.toml must NOT be staged onto non-git remote"
+        );
+        assert!(
+            !remote_ws.join(".riff/task-contract.toml").exists(),
+            "task-contract.toml must NOT be synced onto non-git remote"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_verify_rejects_stale_latest_json_error_payload_and_verdict_mismatch() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("remote-verify-stale-latest");
+
+        let ws = scratch_dir("remote-ws-stale");
+        let tools_dir = scratch_dir("remote-tools-stale");
+        let remote_root = scratch_dir("remote-root-stale");
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let verify_toml =
+            b"version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ncmd = \"true\"\n";
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        trust_verify_toml(&ws, verify_toml).unwrap();
+
+        let fake_ssh = std::fs::canonicalize(create_fake_ssh_script(&tools_dir)).unwrap();
+        let remote_root = std::fs::canonicalize(&remote_root).unwrap();
+        let remote_ws = PathBuf::from(remote_workspace_dir(&remote_root.to_string_lossy(), &ws));
+        std::fs::create_dir_all(remote_ws.join(".riff/evidence")).unwrap();
+
+        // Pre-seed a stale PASS receipt on remote (simulating Run 1 passing).
+        let harness_sha = sha256_hex(verify_toml);
+        let stale_pass = sample_remote_receipt("ws-sha256:remote_synced_ok", &harness_sha);
+        std::fs::write(
+            remote_ws.join(".riff/evidence/latest.json"),
+            serde_json::to_vec(&stale_pass).unwrap(),
+        )
+        .unwrap();
+
+        // Case 1: Run 2 exits 1 with `{"error":...}` JSON (e.g. VerifyRunError::Io)
+        // without creating a new latest.json. Must FAIL CLOSED and never accept stale PASS!
+        let fake_io_err_riff = tools_dir.join("fake-io-err-riff.sh");
+        write_executable_script(
+            &fake_io_err_riff,
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then
+    [ ! -e .riff/evidence/latest.json ] || exit 9
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
+    echo '{"workspaceDigest":"ws-sha256:remote_synced_ok"}'
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "run" ]; then
+    echo '{"error":"simulated remote IO failure","exitCode":1}'
+    exit 1
+fi
+exit 2
+"#,
+        );
+        let fake_io_err_riff = std::fs::canonicalize(&fake_io_err_riff).unwrap();
+        let target_io = RemoteTarget {
+            host: "corp-pc".into(),
+            remote_riff_bin: fake_io_err_riff.to_string_lossy().into_owned(),
+            remote_root_dir: remote_root.to_string_lossy().into_owned(),
+            timeout_secs: 60,
+        };
+        let opts = RemoteRunOptions {
+            ssh_bin: Some(fake_ssh.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let io_err = run_remote_verification(&ws, &target_io, &opts).unwrap_err();
+        assert!(
+            io_err.contains("simulated remote IO failure"),
+            "expected remote JSON error failure, got: {io_err}"
+        );
+        assert!(
+            matches!(load_verified_latest_receipt(&ws), VerifiedReceipt::Missing),
+            "must never persist local latest.json on remote IO failure"
+        );
+
+        // Case 2: Remote exits 1 yet writes a PASS latest.json (exit code / verdict mismatch).
+        let fake_mismatch_riff = tools_dir.join("fake-mismatch-riff.sh");
+        write_executable_script(
+            &fake_mismatch_riff,
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then exit 0; fi
+if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
+    echo '{"workspaceDigest":"ws-sha256:remote_synced_ok"}'
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "run" ]; then
+    HARNESS_SHA=$(sha256sum .riff/verify.toml | awk '{print $1}')
+    mkdir -p .riff/evidence
+    cat > .riff/evidence/latest.json <<EOF
+{
+  "schemaVersion": 1,
+  "runId": "mismatch-1",
+  "timestampUtc": "2027-01-01T12:00:00Z",
+  "timestampUnix": 1800000000,
+  "workspaceRoot": "$PWD",
+  "workspaceDigest": "ws-sha256:remote_synced_ok",
+  "harnessSha256": "$HARNESS_SHA",
+  "riskTier": "standard_code",
+  "verdict": "PASS",
+  "durationMs": 10,
+  "probes": [{"id":"unit","kind":"command","passed":true,"blocked":false,"durationMs":8,"summary":"ok"}]
+}
+EOF
+    exit 1
+fi
+exit 2
+"#,
+        );
+        let fake_mismatch_riff = std::fs::canonicalize(&fake_mismatch_riff).unwrap();
+        let target_mismatch = RemoteTarget {
+            remote_riff_bin: fake_mismatch_riff.to_string_lossy().into_owned(),
+            ..target_io
+        };
+        let mismatch_err = run_remote_verification(&ws, &target_mismatch, &opts).unwrap_err();
+        assert!(
+            mismatch_err.contains("exited with code 1") && mismatch_err.contains("PASS"),
+            "expected exit-code vs verdict mismatch error, got: {mismatch_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_verify_never_stages_contracts_enforces_local_task_lock_and_evaluates_locally() {
+        use crate::trust::{lock_contract_toml, lock_task_contract};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("remote-verify-local-contracts");
+
+        let ws = scratch_dir("remote-ws-contracts");
+        let tools_dir = scratch_dir("remote-tools-contracts");
+        let remote_root = scratch_dir("remote-root-contracts");
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("docs/guide.md"), "# guide\n").unwrap();
+
+        let verify_toml =
+            b"version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ncmd = \"true\"\n";
+        let contract_toml = br#"version = 1
+goal = "Only edit src/** and never modify tests"
+
+[boundaries]
+allowed_globs = ["src/**"]
+allow_test_modifications = false
+
+[[criteria]]
+id = "C1"
+requirement = "unit passes"
+probes = ["unit"]
+"#;
+        let task_contract_toml = br#"version = 1
+goal = "Task overlay"
+
+[boundaries]
+forbidden_globs = ["docs/**"]
+"#;
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+        std::fs::write(ws.join(".riff/contract.toml"), contract_toml).unwrap();
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_contract_toml).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec![
+                "add",
+                "src/lib.rs",
+                "docs/guide.md",
+                ".riff/verify.toml",
+                ".riff/contract.toml",
+            ],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        trust_verify_toml(&ws, verify_toml).unwrap();
+        lock_contract_toml(&ws, contract_toml).unwrap();
+        lock_task_contract(&ws, task_contract_toml).unwrap();
+
+        let fake_ssh = std::fs::canonicalize(create_fake_ssh_script(&tools_dir)).unwrap();
+        let fake_riff = tools_dir.join("fake-no-contract-riff.sh");
+        let remote_root = std::fs::canonicalize(&remote_root).unwrap();
+        write_executable_script(
+            &fake_riff,
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then
+    [ -f .riff/verify.toml ] || exit 3
+    [ ! -e .riff/contract.toml ] && [ ! -e .riff/task-contract.toml ] || exit 9
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
+    echo '{"workspaceDigest":"ws-sha256:remote_clean_ok"}'
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "run" ]; then
+    [ ! -e .riff/contract.toml ] && [ ! -e .riff/task-contract.toml ] || exit 9
+    HARNESS_SHA=$(sha256sum .riff/verify.toml | awk '{print $1}')
+    mkdir -p .riff/evidence
+    cat > .riff/evidence/latest.json <<EOF
+{
+  "schemaVersion": 1,
+  "runId": "remote-contract-ok",
+  "timestampUtc": "2027-01-01T12:00:00Z",
+  "timestampUnix": 1800000000,
+  "workspaceRoot": "$PWD",
+  "workspaceDigest": "ws-sha256:remote_clean_ok",
+  "harnessSha256": "$HARNESS_SHA",
+  "riskTier": "standard_code",
+  "verdict": "PASS",
+  "durationMs": 20,
+  "probes": [{"id":"unit","kind":"command","passed":true,"blocked":false,"durationMs":18,"summary":"ok"}]
+}
+EOF
+    cat .riff/evidence/latest.json
+    exit 0
+fi
+exit 2
+"#,
+        );
+        let fake_riff = std::fs::canonicalize(&fake_riff).unwrap();
+        let target = RemoteTarget {
+            host: "corp-pc".into(),
+            remote_riff_bin: fake_riff.to_string_lossy().into_owned(),
+            remote_root_dir: remote_root.to_string_lossy().into_owned(),
+            timeout_secs: 60,
+        };
+        let opts = RemoteRunOptions {
+            ssh_bin: Some(fake_ssh.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        // 1. Pre-seed stale contract files on remote; allowed edit to `src/lib.rs` must PASS
+        //    and remove stale remote contract files before `verify run`.
+        let remote_ws = PathBuf::from(remote_workspace_dir(&remote_root.to_string_lossy(), &ws));
+        std::fs::create_dir_all(remote_ws.join(".riff")).unwrap();
+        std::fs::write(remote_ws.join(".riff/contract.toml"), "stale").unwrap();
+        std::fs::write(remote_ws.join(".riff/task-contract.toml"), "stale").unwrap();
+
+        std::fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        let ok = run_remote_verification(&ws, &target, &opts).unwrap();
+        assert_eq!(ok.receipt.verdict, Verdict::Pass, "{:#?}", ok.receipt);
+        assert!(ok.receipt.contract_violations.is_empty());
+        assert!(!remote_ws.join(".riff/contract.toml").exists());
+        assert!(!remote_ws.join(".riff/task-contract.toml").exists());
+
+        // 2. Tampering locked local `task-contract.toml` fails closed BEFORE SSH!
+        std::fs::write(
+            ws.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"weakened\"\n",
+        )
+        .unwrap();
+        let tamper_err = run_remote_verification(&ws, &target, &opts).unwrap_err();
+        assert!(
+            tamper_err.contains("task-contract.toml"),
+            "expected task-contract tamper error, got: {tamper_err}"
+        );
+        // Restore locked task-contract.toml.
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_contract_toml).unwrap();
+
+        // 3. Editing forbidden `docs/guide.md` is caught locally in step 7 even when remote passed!
+        std::fs::write(ws.join("docs/guide.md"), "# forbidden edit\n").unwrap();
+        let violated = run_remote_verification(&ws, &target, &opts).unwrap();
+        assert_eq!(violated.receipt.verdict, Verdict::Fail);
+        assert!(
+            !violated.receipt.contract_violations.is_empty(),
+            "expected local contract violation for docs/guide.md"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_verify_stages_vault_helpers_preserving_exec_bit_and_skipping_symlinks_and_secrets() {
+        use crate::harness::VAULT_HELPERS_DIRNAME;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("remote-verify-vault-helpers");
+
+        let ws = scratch_dir("remote-ws-vault-helpers");
+        let tools_dir = scratch_dir("remote-tools-vault-helpers");
+        let remote_root = scratch_dir("remote-root-vault-helpers");
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/app.txt"), "hello\n").unwrap();
+
+        let verify_toml =
+            b"version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ncmd = \"sh \\\"${RIFF_HARNESS_DIR}/check.sh\\\"\"\n";
+        let vault_dir = repo_vault_dir(&ws).unwrap();
+        let helpers_dir = vault_dir.join(VAULT_HELPERS_DIRNAME);
+        std::fs::create_dir_all(&helpers_dir).unwrap();
+        std::fs::write(vault_dir.join(VAULT_VERIFY_FILENAME), verify_toml).unwrap();
+
+        let check_sh = helpers_dir.join("check.sh");
+        let smoke_mjs = helpers_dir.join("smoke.mjs");
+        std::fs::write(&check_sh, "#!/bin/sh\necho HELPER_OK\n").unwrap();
+        std::fs::set_permissions(&check_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&smoke_mjs, "export const OK = true;\n").unwrap();
+        std::fs::set_permissions(&smoke_mjs, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(helpers_dir.join(".env"), "SECRET=bad\n").unwrap();
+        symlink("/etc/hosts", helpers_dir.join("escape.mjs")).unwrap();
+
+        trust_verify_toml(&ws, verify_toml).unwrap();
+
+        let fake_ssh = std::fs::canonicalize(create_fake_ssh_script(&tools_dir)).unwrap();
+        let fake_riff = tools_dir.join("fake-helper-riff.sh");
+        let remote_root = std::fs::canonicalize(&remote_root).unwrap();
+        write_executable_script(
+            &fake_riff,
+            r#"#!/bin/sh
+set -e
+if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then exit 0; fi
+if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
+    echo '{"workspaceDigest":"ws-sha256:remote_helper_ok"}'
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "run" ]; then
+    [ -x .riff/check.sh ] || exit 11
+    [ -f .riff/smoke.mjs ] && [ ! -x .riff/smoke.mjs ] || exit 12
+    [ ! -e .riff/.env ] && [ ! -e .riff/escape.mjs ] || exit 13
+    HARNESS_SHA=$(sha256sum .riff/verify.toml | awk '{print $1}')
+    mkdir -p .riff/evidence
+    cat > .riff/evidence/latest.json <<EOF
+{
+  "schemaVersion": 1,
+  "runId": "remote-helper-1",
+  "timestampUtc": "2027-01-01T12:00:00Z",
+  "timestampUnix": 1800000000,
+  "workspaceRoot": "$PWD",
+  "workspaceDigest": "ws-sha256:remote_helper_ok",
+  "harnessSha256": "$HARNESS_SHA",
+  "riskTier": "standard_code",
+  "verdict": "PASS",
+  "durationMs": 15,
+  "probes": [{"id":"unit","kind":"command","passed":true,"blocked":false,"durationMs":12,"summary":"HELPER_OK"}]
+}
+EOF
+    cat .riff/evidence/latest.json
+    exit 0
+fi
+exit 2
+"#,
+        );
+        let fake_riff = std::fs::canonicalize(&fake_riff).unwrap();
+        let target = RemoteTarget {
+            host: "corp-pc".into(),
+            remote_riff_bin: fake_riff.to_string_lossy().into_owned(),
+            remote_root_dir: remote_root.to_string_lossy().into_owned(),
+            timeout_secs: 60,
+        };
+        let opts = RemoteRunOptions {
+            ssh_bin: Some(fake_ssh.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let res = run_remote_verification(&ws, &target, &opts).unwrap();
+        assert_eq!(res.receipt.verdict, Verdict::Pass);
+
+        let remote_ws = PathBuf::from(&res.remote_workspace_dir);
+        let sh_mode = std::fs::metadata(remote_ws.join(".riff/check.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let mjs_mode = std::fs::metadata(remote_ws.join(".riff/smoke.mjs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sh_mode, 0o700, "executable helper must be staged 0700");
+        assert_eq!(mjs_mode, 0o600, "non-executable helper must be staged 0600");
+        assert!(!remote_ws.join(".riff/.env").exists());
+        assert!(!remote_ws.join(".riff/escape.mjs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_verify_tolerates_gitignored_or_cache_outputs_catches_mutation_and_cleans_tar_deletions()
+     {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("remote-verify-digest-tar");
+
+        let ws = scratch_dir("remote-ws-digest-tar");
+        let tools_dir = scratch_dir("remote-tools-digest-tar");
+        let remote_root = scratch_dir("remote-root-digest-tar");
+
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join(".gitignore"), "custom_ignored/\n.coverage\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        std::fs::write(ws.join("src/obsolete.rs"), "// delete me later\n").unwrap();
+        let verify_toml =
+            b"version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ncmd = \"true\"\n";
+        std::fs::write(ws.join(".riff/verify.toml"), verify_toml).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        trust_verify_toml(&ws, verify_toml).unwrap();
+
+        let fake_ssh = std::fs::canonicalize(create_fake_ssh_script(&tools_dir)).unwrap();
+        let remote_root = std::fs::canonicalize(&remote_root).unwrap();
+
+        // A fake remote `riff` whose `verify status` computes a real content-walk
+        // digest and `changedPaths` (matching real `compute_non_git_digest` semantics),
+        // while `verify run` executes `PROBE_ACTION` on `$PWD` before writing `latest.json`.
+        let make_real_walk_riff = |name: &str, probe_action: &str| -> PathBuf {
+            let script = tools_dir.join(name);
+            let body = format!(
+                r#"#!/bin/sh
+set -e
+compute_status() {{
+    python3 - <<'PY'
+import hashlib, json, os
+root = os.getcwd()
+excluded = {{".git", ".riff/evidence", ".riff/tmp", ".workspace", "target", "node_modules", ".pytest_cache", "__pycache__", ".venv"}}
+paths = []
+for dp, dns, fns in os.walk(root):
+    rel_dir = os.path.relpath(dp, root).replace("\\", "/")
+    if rel_dir == ".":
+        rel_dir = ""
+    kept_dns = []
+    for d in sorted(dns):
+        r = f"{{rel_dir}}/{{d}}" if rel_dir else d
+        if r in excluded or d == "__pycache__":
+            continue
+        kept_dns.append(d)
+    dns[:] = kept_dns
+    for f in sorted(fns):
+        r = f"{{rel_dir}}/{{f}}" if rel_dir else f
+        if r in excluded:
+            continue
+        paths.append(r)
+paths.sort()
+h = hashlib.sha256(b"fake-walk\0")
+for p in paths:
+    h.update(p.encode() + b"\0" + open(p, "rb").read() + b"\0")
+print(json.dumps({{"workspaceDigest": "ws-sha256:" + h.hexdigest(), "changedPaths": paths}}))
+PY
+}}
+if [ "$1" = "verify" ] && [ "$2" = "trust" ]; then exit 0; fi
+if [ "$1" = "verify" ] && [ "$2" = "status" ]; then
+    compute_status
+    exit 0
+fi
+if [ "$1" = "verify" ] && [ "$2" = "run" ]; then
+    {probe_action}
+    STATUS_JSON=$(compute_status)
+    POST_DIGEST=$(printf '%s' "$STATUS_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['workspaceDigest'])")
+    HARNESS_SHA=$(sha256sum .riff/verify.toml | awk '{{print $1}}')
+    mkdir -p .riff/evidence
+    cat > .riff/evidence/latest.json <<EOF
+{{
+  "schemaVersion": 1,
+  "runId": "walk-run-1",
+  "timestampUtc": "2027-01-01T12:00:00Z",
+  "timestampUnix": 1800000000,
+  "workspaceRoot": "$PWD",
+  "workspaceDigest": "$POST_DIGEST",
+  "harnessSha256": "$HARNESS_SHA",
+  "riskTier": "standard_code",
+  "verdict": "PASS",
+  "durationMs": 25,
+  "probes": [{{"id":"unit","kind":"command","passed":true,"blocked":false,"durationMs":20,"summary":"ok"}}]
+}}
+EOF
+    cat .riff/evidence/latest.json
+    exit 0
+fi
+exit 2
+"#
+            );
+            write_executable_script(&script, &body);
+            std::fs::canonicalize(&script).unwrap()
+        };
+
+        // Pre-seed a remote `target/` cache to confirm tar cleanup preserves it.
+        let remote_ws = PathBuf::from(remote_workspace_dir(&remote_root.to_string_lossy(), &ws));
+        std::fs::create_dir_all(remote_ws.join("target/release")).unwrap();
+        std::fs::write(remote_ws.join("target/release/cached.o"), "keep-me").unwrap();
+
+        let tar_opts = RemoteRunOptions {
+            ssh_bin: Some(fake_ssh.to_string_lossy().into_owned()),
+            force_tar_sync: true,
+            ..Default::default()
+        };
+
+        // 1. Probe generates `.mypy_cache/`, `.coverage`, and `.gitignore`d `custom_ignored/out.txt`
+        //    without mutating synced files -> MUST PASS (and clean ephemeral files cleanly)!
+        let cache_riff = make_real_walk_riff(
+            "riff-cache-outputs.sh",
+            "mkdir -p .mypy_cache/3.12 custom_ignored; echo x > .mypy_cache/3.12/meta.json; echo c > .coverage; echo r > custom_ignored/out.txt",
+        );
+        let target_cache = RemoteTarget {
+            host: "corp-pc".into(),
+            remote_riff_bin: cache_riff.to_string_lossy().into_owned(),
+            remote_root_dir: remote_root.to_string_lossy().into_owned(),
+            timeout_secs: 60,
+        };
+        let res1 = run_remote_verification(&ws, &target_cache, &tar_opts).unwrap();
+        assert_eq!(res1.receipt.verdict, Verdict::Pass);
+        assert!(remote_ws.join("src/obsolete.rs").is_file());
+        assert!(remote_ws.join("target/release/cached.o").is_file());
+
+        // 2. Delete `src/obsolete.rs` locally and re-run via `tar` sync:
+        //    `src/obsolete.rs` MUST be deleted on remote while `target/` cache survives!
+        std::fs::remove_file(ws.join("src/obsolete.rs")).unwrap();
+        let res2 = run_remote_verification(&ws, &target_cache, &tar_opts).unwrap();
+        assert_eq!(res2.receipt.verdict, Verdict::Pass);
+        assert!(
+            !remote_ws.join("src/obsolete.rs").exists(),
+            "tar sync must remove files deleted locally instead of leaving phantoms"
+        );
+        assert!(
+            remote_ws.join("target/release/cached.o").is_file(),
+            "tar sync cleanup must preserve remote target/ build cache"
+        );
+
+        // 3. Probe creates `.mypy_cache/` AND simultaneously mutates `src/lib.rs` -> MUST FAIL CLOSED!
+        let mutate_riff = make_real_walk_riff(
+            "riff-mutate-source.sh",
+            "mkdir -p .mypy_cache; echo x > .mypy_cache/meta.json; echo '// tampered' >> src/lib.rs",
+        );
+        let target_mutate = RemoteTarget {
+            remote_riff_bin: mutate_riff.to_string_lossy().into_owned(),
+            ..target_cache.clone()
+        };
+        let mut_err = run_remote_verification(&ws, &target_mutate, &tar_opts).unwrap_err();
+        assert!(
+            mut_err.contains("drifted") && mut_err.contains("modified"),
+            "expected drift error when synced source file is mutated alongside cache creation, got: {mut_err}"
+        );
+
+        // 4. Probe creates an unexpected NON-ignored file `src/rogue.rs` -> MUST FAIL CLOSED!
+        let rogue_riff =
+            make_real_walk_riff("riff-rogue-file.sh", "echo '// rogue' > src/rogue.rs");
+        let target_rogue = RemoteTarget {
+            remote_riff_bin: rogue_riff.to_string_lossy().into_owned(),
+            ..target_cache
+        };
+        let rogue_err = run_remote_verification(&ws, &target_rogue, &tar_opts).unwrap_err();
+        assert!(
+            rogue_err.contains("unexpected non-ignored") && rogue_err.contains("src/rogue.rs"),
+            "expected unexpected non-ignored file error, got: {rogue_err}"
+        );
     }
 
     #[cfg(unix)]

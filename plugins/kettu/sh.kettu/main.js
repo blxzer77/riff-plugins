@@ -2762,7 +2762,11 @@ async function buildHealthPage(req) {
 
   /** @type {Record<string, any> | null} */
   let verifyStatus = null
-  if (verifyStatusRes && verifyStatusRes.exitCode === 0 && typeof verifyStatusRes.stdout === 'string') {
+  if (
+    verifyStatusRes &&
+    (verifyStatusRes.exitCode === 0 || verifyStatusRes.exitCode === 1) &&
+    typeof verifyStatusRes.stdout === 'string'
+  ) {
     const trimmed = verifyStatusRes.stdout.trim()
     if (trimmed.startsWith('{')) {
       try {
