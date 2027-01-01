@@ -35,6 +35,7 @@ steps:
     mode: auto
     prompt: |
       Inspect the repository without modifying files or touching live data:
+      - **Complexity-adaptive routing:** keep this read-only discovery pass lightweight — scan routes, scripts, and configs cheaply and reserve deep reasoning for isolation boundaries and throwaway-state setup.
       - Map real user-facing entry points (web routes, roles/auth, Canvas/WebGL views, HTTP APIs, CLI commands), authoritative route definitions for `[route_coverage]`, and `.gitignore` coverage for ephemeral `.riff/` artifacts.
       - Determine how to boot the same-origin build locally on ephemeral loopback ports (`auto_port_var`) against throwaway state (`${RIFF_VERIFY_SCRATCH}`), plus optional `RIFF_TARGET_URL` (`--target-url`) override without disturbing live or interactive dev services.
       Choose `Cannot isolate safely` if the app cannot boot without mutating shared production/team data; otherwise advance under `Isolatable`.

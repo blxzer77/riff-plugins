@@ -34,6 +34,7 @@ steps:
     mode: auto
     prompt: |
       Deliver the feature end to end inside hard mechanical boundaries without unnecessary mid-plan check-ins:
+      - **Complexity-adaptive routing:** fast-path trivial or localized changes (<~100 LOC, 1–2 files) directly in one pass without multi-worker fan-out; use lightweight read-only scans for initial discovery and reserve deep reasoning for cross-module design, edge cases, and behavioral tests.
       - Inspect target modules, callers, config, `.riff/verify.toml`, and any baseline `.riff/contract.toml` first. For multi-file work, frame a concise `.riff/task-contract.toml` (narrow `allowed_globs`, explicit freeze/forbidden globs, anti-weakening flags, observable criteria) and lock it via `riff contract task-lock` (`contract_task`); log reversible forks in `.riff/decisions.tsv`.
       - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions; execute Tier-0/Tier-1 work cleanly.
       - Implement minimal, direct root-cause changes with behavioral regression tests (no speculative abstractions or hollow assertions). When addressing feedback from `review`, verify each finding in source first before editing.

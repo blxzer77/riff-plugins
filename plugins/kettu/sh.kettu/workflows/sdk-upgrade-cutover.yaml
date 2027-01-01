@@ -41,6 +41,7 @@ steps:
     mode: auto
     prompt: |
       Inspect the target SDK/dependency upgrade, every caller, auth/session/database schemas, and all local workarounds/monkey-patches before editing code:
+      - **Complexity-adaptive routing:** use lightweight read-only scans to inventory callers, imports, and shims, reserving deep reasoning for breaking API deltas and auth/schema migration risks.
       - Verify target exports, types, migration notes, and breaking changes from primary sources (local upstream source or `riff web`).
       - Inventory every local shim, `any` cast, monkey-patch, or dual-path fallback that step 2 must delete.
       - Frame `.riff/task-contract.toml` via `framing-acceptance-contracts` and lock it with `riff contract task-lock`.

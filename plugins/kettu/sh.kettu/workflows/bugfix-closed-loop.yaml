@@ -34,6 +34,7 @@ steps:
     mode: auto
     prompt: |
       Reproduce, fix, and mechanically verify the bug in one focused session:
+      - **Complexity-adaptive routing:** fast-path localized single-file fixes directly without multi-worker setup overhead; use lightweight read-only exploration to locate callers/logs and reserve deep reasoning for root-cause proof and minimal fix design.
       - Reproduce the reported symptom first on isolated throwaway state (real browser for UI flows; real CLI/API/test for backend) and prove the exact root-cause `file:line` before editing product code. If non-reproducible after realistic checks, stop temporary processes and choose `Cannot reproduce` with exact commands and missing external state — never ship a speculative patch.
       - Apply the minimal root-cause fix with a red-to-green behavioral regression test (real behavioral assertions, never hollow or presence-only checks). Apply the **Bug-Cluster Whole-Flow Sweep**: if >=2 related defects surface in the same user flow, sweep and batch-fix the cluster before handing off.
       - When addressing feedback from `review`, verify each finding in source first before editing.

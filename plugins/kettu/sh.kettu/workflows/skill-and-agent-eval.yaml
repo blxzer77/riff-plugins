@@ -41,6 +41,7 @@ steps:
     mode: auto
     prompt: |
       Inspect target skill(s), close-call sibling skills, `riff insights` telemetry (cold-skill, rework, and review-resolution hotspots), `capture-failure` seeds, and evaluation checks before editing prose:
+      - **Complexity-adaptive routing:** use lightweight read-only inspection for telemetry and fixture inventory, reserving deep reasoning for oracle validity, cross-skill discrimination, and behavioral lift design (fast-path small localized prose/fixture tweaks directly without fan-out overhead).
       - Confirm mechanical checks separate known-good outputs from realistic bad outputs and leak zero eval-awareness signals (paths, git history, or prompt phrasing).
       - When multi-file boundaries apply, frame `.riff/task-contract.toml` via `framing-acceptance-contracts` and lock it with `riff contract task-lock`.
       Choose `Blocked by missing oracle` only if no objective behavioral criterion can be defined; otherwise advance under `Baseline ready`.
