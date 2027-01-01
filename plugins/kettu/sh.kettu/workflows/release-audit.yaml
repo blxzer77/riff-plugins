@@ -35,6 +35,7 @@ steps:
     mode: auto
     prompt: |
       Audit release and cutover readiness without modifying product code:
+      - **Complexity-adaptive routing:** use lightweight read-only sweeps for topology, log, and route inventory, reserving deep reasoning for rollback verification, auth boundaries, and root-cause triage of real defects.
       - **Live topology & landing hygiene:** apply `landing-changes` and `operating-deployments` invariants — reconcile actual running services, containers, staging/prod storage isolation, and secrets wiring against repo docs (never assume docs match live state), and confirm clean branch/worktree landing state (prune temporary worktrees and delete merged local/remote feature branches).
       - **Verified rollback before prod cutover:** when preparing a deployment or production cutover, verify the exact rollback artifact, image, or command **exists and works** before any production mutation (prefer direct cutover with verified rollback over unrequested canary theater).
       - **Real end-to-end & `--target-url` smoke:** run `riff verify run --full` (pass `--target-url <url>` when auditing a deployed preview/staging/prod target; keep external-target receipts distinct from local diff-bound checks). Inspect `browser-report.md`, `[route_coverage]`, service logs, and failure screenshots directly; reject fake-green `/health` stubs or unverified backup/cron logs without real read-back proof.

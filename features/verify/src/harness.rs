@@ -20,6 +20,12 @@ use crate::browser::{BrowserProfileSpec, FlowStep, ScreenshotPolicy};
 
 pub const VERIFY_REL_PATH: &str = ".riff/verify.toml";
 pub const VAULT_VERIFY_FILENAME: &str = "verify.toml";
+pub const VAULT_HELPERS_DIRNAME: &str = "helpers";
+
+/// Top-level helper script extensions copied from `.riff/` into
+/// `$RIFF_HOME/harnesses/<repo-key>/helpers/` during `riff verify vault sync`.
+pub const SAFE_VAULT_HELPER_EXTENSIONS: &[&str] =
+    &["mjs", "js", "cjs", "ts", "sh", "py", "sql", "tla", "cfg"];
 
 pub fn verify_toml_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(VERIFY_REL_PATH)
@@ -325,6 +331,258 @@ pub fn resolve_verify_toml(workspace_root: &Path) -> Option<ResolvedFile> {
     resolve_workspace_riff_file(workspace_root, VERIFY_REL_PATH, VAULT_VERIFY_FILENAME)
 }
 
+/// Returns `true` iff `name` is a non-secret, single-component top-level helper
+/// script filename eligible for Vault helper sync.
+///
+/// Explicitly rejects hidden dotfiles, `*.env*` files, `*.json`, `*.log`,
+/// path separators, and any extension outside [`SAFE_VAULT_HELPER_EXTENSIONS`].
+pub fn is_safe_vault_helper_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "evidence"
+        || lower == "tmp"
+        || lower.ends_with(".json")
+        || lower.ends_with(".log")
+        || lower.contains(".env")
+        || lower.starts_with("env.")
+    {
+        return false;
+    }
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    SAFE_VAULT_HELPER_EXTENSIONS.contains(&ext_lower.as_str())
+}
+
+/// Atomically writes `bytes` to `dest` with mode `0600` (or `0700` when
+/// `executable` is `true`) on Unix, using an exclusive `O_NOFOLLOW` temp file.
+fn write_private_file_atomic_mode(
+    dest: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("destination `{}` has no parent directory", dest.display()))?;
+    let base_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("helper");
+    let tmp = parent.join(format!(
+        ".{base_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    #[cfg(unix)]
+    let target_mode: u32 = if executable { 0o700 } else { 0o600 };
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(target_mode).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp file {}: {e}", tmp.display()));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(target_mode))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("set permissions on {}: {e}", tmp.display()));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("commit {}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Copies non-secret top-level helper scripts from `<workspace_root>/.riff/`
+/// into `<vault_dir>/helpers/`, preserving the owner executable bit (`0600` or
+/// `0700` on Unix) and skipping `evidence/`, `tmp/`, `*.json`, `*.log`,
+/// `*.env*`, subdirectories, and symlinks.
+///
+/// Prunes stale files in `<vault_dir>/helpers/` that are no longer present in
+/// `.riff/`, and returns the sorted list of synced helper filenames.
+pub fn sync_vault_helpers(workspace_root: &Path, vault_dir: &Path) -> Result<Vec<String>, String> {
+    use std::io::Read;
+
+    let root = resolve_workspace_root(workspace_root);
+    let riff_dir = ensure_no_symlink_components(&root, Path::new(".riff"))?;
+    let mut helpers_to_sync: BTreeMap<String, (Vec<u8>, bool)> = BTreeMap::new();
+
+    if riff_dir.is_dir() {
+        let entries = std::fs::read_dir(&riff_dir)
+            .map_err(|e| format!("cannot read `{}`: {e}", riff_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot inspect `.riff` entry: {e}"))?;
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_safe_vault_helper_filename(&name) {
+                continue;
+            }
+
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = match open_opts.open(&path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let fd_meta = file
+                .metadata()
+                .map_err(|e| format!("cannot stat `{}`: {e}", path.display()))?;
+            if !fd_meta.is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|e| format!("cannot read helper `{}`: {e}", path.display()))?;
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                fd_meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            helpers_to_sync.insert(name, (bytes, executable));
+        }
+    }
+
+    let helpers_dir = vault_dir.join(VAULT_HELPERS_DIRNAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&helpers_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlink vault helpers directory `{}`",
+            helpers_dir.display()
+        ));
+    }
+
+    if helpers_to_sync.is_empty() {
+        if helpers_dir.is_dir()
+            && let Ok(existing) = std::fs::read_dir(&helpers_dir)
+        {
+            for entry in existing.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && (meta.file_type().is_file() || meta.file_type().is_symlink())
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let _ = std::fs::remove_dir(&helpers_dir);
+        }
+        return Ok(Vec::new());
+    }
+
+    riff_core::home::ensure_private_dir(&helpers_dir).map_err(|e| {
+        format!(
+            "cannot create vault helpers dir `{}`: {e}",
+            helpers_dir.display()
+        )
+    })?;
+
+    for (name, (bytes, executable)) in &helpers_to_sync {
+        let dest = helpers_dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&dest);
+        }
+        write_private_file_atomic_mode(&dest, bytes, *executable)?;
+    }
+
+    // Prune stale helper files removed from `.riff/`.
+    if let Ok(existing) = std::fs::read_dir(&helpers_dir) {
+        for entry in existing.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !helpers_to_sync.contains_key(&name)
+                && let Ok(meta) = std::fs::symlink_metadata(&path)
+                && (meta.file_type().is_file() || meta.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    Ok(helpers_to_sync.into_keys().collect())
+}
+
+/// Resolves the `RIFF_HARNESS_DIR` directory exported to probes and services.
+///
+/// - `Local` / `SiblingMain`: parent directory of the resolved `verify.toml`
+///   (i.e. `.riff/`).
+/// - `Vault`: `$RIFF_HOME/harnesses/<repo-key>/helpers` when that non-symlink
+///   directory exists and contains at least one helper file; otherwise the
+///   vault harness parent directory `$RIFF_HOME/harnesses/<repo-key>`.
+pub fn resolve_harness_dir(resolved: &ResolvedFile) -> Option<PathBuf> {
+    let parent = resolved.path.parent()?.to_path_buf();
+    if resolved.source == HarnessSource::Vault {
+        let helpers_dir = parent.join(VAULT_HELPERS_DIRNAME);
+        if let Ok(meta) = std::fs::symlink_metadata(&helpers_dir)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+            && let Ok(mut entries) = std::fs::read_dir(&helpers_dir)
+            && entries.any(|entry| {
+                entry.ok().is_some_and(|e| {
+                    std::fs::symlink_metadata(e.path())
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_file())
+                })
+            })
+        {
+            return Some(helpers_dir);
+        }
+    }
+    Some(parent)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteCoverageSpec {
@@ -494,6 +752,15 @@ pub enum ProbeSpec {
         remediation: Option<String>,
         #[serde(default)]
         max_duration_ms: Option<u64>,
+        /// Opt-in per-probe content-addressed caching (defaults to `false` so
+        /// stateful/impure commands never silently return stale results).
+        #[serde(default)]
+        cache: Option<bool>,
+        /// Explicit file/glob input closure for cache keying. When `cache = true`
+        /// and `inputs` is empty, falls back to `when_changed`, and if both are
+        /// empty, keys on the full `workspace_digest`.
+        #[serde(default)]
+        inputs: Vec<String>,
     },
     Http {
         id: String,
@@ -1077,6 +1344,35 @@ impl ProbeSpec {
         }
     }
 
+    /// Returns `true` iff this probe explicitly opted into content-addressed
+    /// caching (`cache = true` on a `Command` probe).
+    pub fn cache_enabled(&self) -> bool {
+        match self {
+            ProbeSpec::Command { cache, .. } => cache.unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Returns the effective glob/file input closure for cache keying:
+    /// explicit `inputs` if non-empty, otherwise falls back to `when_changed`
+    /// (empty slice means fall back to full `workspace_digest`).
+    pub fn cache_inputs(&self) -> &[String] {
+        match self {
+            ProbeSpec::Command {
+                inputs,
+                when_changed,
+                ..
+            } => {
+                if !inputs.is_empty() {
+                    inputs
+                } else {
+                    when_changed
+                }
+            }
+            _ => &[],
+        }
+    }
+
     pub(crate) fn referenced_env_vars(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         match self {
@@ -1513,12 +1809,26 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
             ));
         }
         match probe {
-            ProbeSpec::Command { cwd, env, id, .. } => {
+            ProbeSpec::Command {
+                cwd,
+                env,
+                id,
+                inputs,
+                ..
+            } => {
                 if let Some(cwd) = cwd {
                     validate_relative_path(cwd, &format!("probe `{id}` cwd"))?;
                 }
                 for key in env.keys() {
                     validate_env_key(key, &format!("probe `{id}` env"))?;
+                }
+                for glob in inputs {
+                    if glob.trim().is_empty() {
+                        return Err(format!(
+                            "probe `{id}` `inputs` cannot contain empty strings"
+                        ));
+                    }
+                    validate_relative_path(glob, &format!("probe `{id}` inputs"))?;
                 }
             }
             ProbeSpec::Mutation {
@@ -1766,6 +2076,7 @@ pub fn validate_env_key(key: &str, scope: &str) -> Result<(), String> {
         "RIFF_HOME",
         "RIFF_VERIFY_SCRATCH",
         "RIFF_WORKSPACE_ROOT",
+        "RIFF_HARNESS_DIR",
         "RIFF_VERIFY_RUN",
         "RIFF_TARGET_URL",
         "RIFF_CHROME_BIN",
@@ -3325,5 +3636,209 @@ heavy = true
         );
         assert_eq!(resolve_verify_toml(&wt1), None);
         assert_eq!(crate::contract::resolve_contract_toml(&wt1), None);
+    }
+
+    #[test]
+    fn command_probe_cache_and_inputs_parse_validate_and_fallback_to_when_changed() {
+        let toml_text = r#"
+version = 1
+
+[[probes]]
+id = "default-cmd"
+kind = "command"
+cmd = "echo default"
+
+[[probes]]
+id = "explicit-inputs"
+kind = "command"
+cmd = "echo explicit"
+cache = true
+inputs = ["src/**", "Cargo.toml"]
+when_changed = ["other/**"]
+
+[[probes]]
+id = "fallback-when-changed"
+kind = "command"
+cmd = "echo fallback"
+cache = true
+when_changed = ["crates/**"]
+
+[[probes]]
+id = "full-digest"
+kind = "command"
+cmd = "echo full"
+cache = true
+
+[[probes]]
+id = "file-probe"
+kind = "file"
+path = "Cargo.toml"
+"#;
+        let parsed = parse_manifest(toml_text).expect("manifest parses cleanly");
+        assert!(!parsed.probes[0].cache_enabled());
+        assert!(parsed.probes[0].cache_inputs().is_empty());
+
+        assert!(parsed.probes[1].cache_enabled());
+        assert_eq!(parsed.probes[1].cache_inputs(), &["src/**", "Cargo.toml"]);
+
+        assert!(parsed.probes[2].cache_enabled());
+        assert_eq!(parsed.probes[2].cache_inputs(), &["crates/**"]);
+
+        assert!(parsed.probes[3].cache_enabled());
+        assert!(parsed.probes[3].cache_inputs().is_empty());
+
+        assert!(!parsed.probes[4].cache_enabled());
+        assert!(parsed.probes[4].cache_inputs().is_empty());
+
+        // Round-trip through JSON with deny_unknown_fields enabled.
+        let as_json = serde_json::to_string(&parsed).unwrap();
+        let from_json: VerifyManifest = serde_json::from_str(&as_json).unwrap();
+        assert_eq!(from_json, parsed);
+
+        // Reject invalid `inputs` entries and reserved `RIFF_HARNESS_DIR` override.
+        for bad in [
+            "version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\ninputs = [\"\"]\n",
+            "version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\ninputs = [\"../escape\"]\n",
+            "version = 1\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\ninputs = [\"/etc/passwd\"]\n",
+            "version = 1\n[env]\nRIFF_HARNESS_DIR = \"/tmp/evil\"\n[[probes]]\nid = \"p\"\nkind = \"command\"\ncmd = \"true\"\n",
+        ] {
+            assert!(parse_manifest(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn vault_helper_sync_filters_preserves_exec_bit_prunes_stale_and_resolves_harness_dir() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("harness-helper-sync");
+
+        for ok in [
+            "smoke.mjs",
+            "check.js",
+            "lib.cjs",
+            "script.ts",
+            "run.sh",
+            "verify.py",
+            "schema.sql",
+            "Spec.tla",
+            "Spec.cfg",
+        ] {
+            assert!(is_safe_vault_helper_filename(ok), "should allow {ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".env",
+            ".env.local",
+            "prod.env",
+            "prod.env.sh",
+            "secrets.env.mjs",
+            "env.sh",
+            ".hidden.sh",
+            "verify.toml",
+            "contract.toml",
+            "state.json",
+            "run.log",
+            "evidence",
+            "tmp",
+            "sub/smoke.mjs",
+        ] {
+            assert!(!is_safe_vault_helper_filename(bad), "should reject {bad}");
+        }
+
+        let ws = scratch_dir("helper-sync-ws");
+        let riff_dir = ws.join(".riff");
+        std::fs::create_dir_all(riff_dir.join("evidence")).unwrap();
+        std::fs::create_dir_all(riff_dir.join("tmp")).unwrap();
+        std::fs::create_dir_all(riff_dir.join("nested")).unwrap();
+
+        std::fs::write(riff_dir.join("verify.toml"), "version = 1\n").unwrap();
+        std::fs::write(riff_dir.join("smoke.mjs"), "console.log('ok');\n").unwrap();
+        std::fs::write(riff_dir.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::write(riff_dir.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(riff_dir.join("prod.env.sh"), "export SECRET=123\n").unwrap();
+        std::fs::write(riff_dir.join("state.json"), "{}\n").unwrap();
+        std::fs::write(riff_dir.join("debug.log"), "log\n").unwrap();
+        std::fs::write(riff_dir.join("evidence/latest.json"), "{}\n").unwrap();
+        std::fs::write(riff_dir.join("tmp/temp.mjs"), "temp\n").unwrap();
+        std::fs::write(riff_dir.join("nested/sub.mjs"), "nested\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(
+                riff_dir.join("run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                riff_dir.join("smoke.mjs"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            symlink("/etc/hosts", riff_dir.join("symlink.mjs")).unwrap();
+        }
+
+        let vault_dir = repo_vault_dir(&ws).expect("vault dir");
+        riff_core::home::ensure_private_dir(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join(VAULT_VERIFY_FILENAME), "version = 1\n").unwrap();
+
+        let synced = sync_vault_helpers(&ws, &vault_dir).unwrap();
+        assert_eq!(synced, vec!["run.sh", "smoke.mjs"]);
+
+        let helpers_dir = vault_dir.join(VAULT_HELPERS_DIRNAME);
+        assert!(helpers_dir.join("smoke.mjs").is_file());
+        assert!(helpers_dir.join("run.sh").is_file());
+        assert!(!helpers_dir.join(".env").exists());
+        assert!(!helpers_dir.join("prod.env.sh").exists());
+        assert!(!helpers_dir.join("state.json").exists());
+        assert!(!helpers_dir.join("debug.log").exists());
+        assert!(!helpers_dir.join("symlink.mjs").exists());
+        assert!(!helpers_dir.join("evidence").exists());
+        assert!(!helpers_dir.join("tmp").exists());
+        assert!(!helpers_dir.join("nested").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sh_mode = std::fs::metadata(helpers_dir.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let mjs_mode = std::fs::metadata(helpers_dir.join("smoke.mjs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sh_mode, 0o700, "executable helper must be 0700");
+            assert_eq!(mjs_mode, 0o600, "non-executable helper must be 0600");
+        }
+
+        // `resolve_harness_dir` points to vault `helpers/` when Vault-hosted and helpers exist.
+        let vault_resolved = ResolvedFile {
+            path: vault_dir.join(VAULT_VERIFY_FILENAME),
+            source: HarnessSource::Vault,
+        };
+        assert_eq!(
+            resolve_harness_dir(&vault_resolved),
+            Some(helpers_dir.clone())
+        );
+
+        let local_resolved = ResolvedFile {
+            path: riff_dir.join("verify.toml"),
+            source: HarnessSource::Local,
+        };
+        assert_eq!(resolve_harness_dir(&local_resolved), Some(riff_dir.clone()));
+
+        // Removing all helper scripts and re-syncing prunes `helpers/` and falls back to vault parent.
+        std::fs::remove_file(riff_dir.join("smoke.mjs")).unwrap();
+        std::fs::remove_file(riff_dir.join("run.sh")).unwrap();
+        let synced_empty = sync_vault_helpers(&ws, &vault_dir).unwrap();
+        assert!(synced_empty.is_empty());
+        assert!(!helpers_dir.exists());
+        assert_eq!(resolve_harness_dir(&vault_resolved), Some(vault_dir));
     }
 }

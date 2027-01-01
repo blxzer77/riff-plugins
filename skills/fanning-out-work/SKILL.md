@@ -15,10 +15,6 @@ races, and multi-writer parallel worktrees trustworthy.
 
 ## Core invariants
 
-- **Match fan-out to task complexity (skip for small edits).** Do not fan out
-  across multiple workers for small, localized edits (e.g., under ~100 LOC
-  across 1–2 files) where worktree setup, briefing, and merge coordination
-  exceed direct single-session implementation time.
 - **Frame shape and coverage contract first.** Pick the mode—**read-only slices**
   (check packages, PRs, commits, or services), **race** (competing attempts with
   a pre-declared selection rule), or **multi-writer parallel worktrees**
@@ -68,6 +64,21 @@ races, and multi-writer parallel worktrees trustworthy.
   `references/cross-repo-and-handoffs.md` when coordinating upstream→downstream
   repo cutovers (`sdk -> kits -> app`), persisting crash/compaction checkpoint
   ledgers, or delegating secret-free `.env` path handoffs.
+
+## Tier-Matched Delegation & Non-LLM Monitoring
+
+- **Fast-path small localized edits in one session.** Handle changes under ~100
+  LOC across 1–2 files directly without multi-worker setup, extra worktrees, or
+  briefing and merge coordination overhead.
+- **Match worker capability to slice complexity.** Reserve highest-reasoning
+  models for architecture, cross-module design, subtle root-cause debugging, and
+  security or concurrency review; assign fast, lightweight models to bounded
+  read-only exploration, formatting, mechanical renames, and doc sync.
+- **Replace periodic LLM stall polling with deterministic checks.** Never spend
+  model turns on recurring timers just to check whether workers stalled. Use a
+  deterministic timestamp and sequence watchdog (checking active worker state,
+  non-`[done]` terminal state, idle threshold, and per-sequence deduplication)
+  and wake only the specific member who can unstick a genuine stall.
 
 ## Consolidation & report
 

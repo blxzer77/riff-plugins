@@ -35,21 +35,44 @@ pub fn gates_dir() -> PathBuf {
 }
 
 pub fn heavy_job_lock_path() -> PathBuf {
-    state_dir().join("heavy-job.lock")
+    heavy_job_slot_lock_path(0)
 }
 
-/// Host-wide exclusive lock (`$RIFF_HOME/state/heavy-job.lock`) that serializes
-/// heavy build/verification workloads across concurrent sessions and worktrees.
-/// Released automatically on drop (or by the OS kernel if the process exits).
+/// Returns the lock path for heavy-job slot `slot` inside `dir`:
+/// slot `0` uses the legacy `heavy-job.lock` filename; slots `1..=7` use
+/// `heavy-job-slot-<slot>.lock`.
+pub fn heavy_job_slot_lock_path_in(dir: &Path, slot: usize) -> PathBuf {
+    if slot == 0 {
+        dir.join("heavy-job.lock")
+    } else {
+        dir.join(format!("heavy-job-slot-{slot}.lock"))
+    }
+}
+
+/// Returns `$RIFF_HOME/state/heavy-job.lock` (slot `0`) or
+/// `$RIFF_HOME/state/heavy-job-slot-<slot>.lock` (slot `>= 1`).
+pub fn heavy_job_slot_lock_path(slot: usize) -> PathBuf {
+    heavy_job_slot_lock_path_in(&state_dir(), slot)
+}
+
+/// Host-wide exclusive lock pool (`$RIFF_HOME/state/heavy-job.lock`, plus
+/// `heavy-job-slot-1.lock` .. `heavy-job-slot-(N-1).lock` when `max_slots > 1`)
+/// that bounds concurrent heavy build/verification workloads across sessions
+/// and worktrees. Released automatically on drop (or by the OS kernel on exit).
 pub struct HeavyJobLock {
     file: File,
     path: PathBuf,
+    slot: usize,
     contended: bool,
 }
 
 impl HeavyJobLock {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
     }
 
     pub fn was_contended(&self) -> bool {
@@ -59,7 +82,71 @@ impl HeavyJobLock {
     /// Acquires `$RIFF_HOME/state/heavy-job.lock`, invoking `on_wait` once if
     /// another process currently holds the lock before blocking until free.
     pub fn acquire(on_wait: impl FnOnce(&Path)) -> std::io::Result<Self> {
-        Self::acquire_at(heavy_job_lock_path(), on_wait)
+        Self::acquire_slot(1, on_wait)
+    }
+
+    /// Acquires one slot from a host-wide pool of `max_slots` (clamped `1..=8`)
+    /// heavy-job locks under `$RIFF_HOME/state/`.
+    ///
+    /// - When `max_slots <= 1`, locks `$RIFF_HOME/state/heavy-job.lock` directly.
+    /// - When `max_slots > 1`, polls non-blocking `try_lock` across slots
+    ///   `0..slots` (`heavy-job.lock`, `heavy-job-slot-1.lock`, ...,
+    ///   `heavy-job-slot-(N-1).lock`), invoking `on_wait` once if all slots are
+    ///   occupied and sleeping 100ms between polls until a slot becomes free.
+    pub fn acquire_slot<F>(max_slots: usize, on_wait: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&Path),
+    {
+        Self::acquire_slot_in(&state_dir(), max_slots, on_wait)
+    }
+
+    /// Directory-scoped variant of [`Self::acquire_slot`], useful for isolated
+    /// pools and deterministic tests.
+    pub fn acquire_slot_in<F>(dir: &Path, max_slots: usize, on_wait: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&Path),
+    {
+        let slots = max_slots.clamp(1, 8);
+        if slots == 1 {
+            return Self::acquire_at(heavy_job_slot_lock_path_in(dir, 0), on_wait);
+        }
+
+        crate::home::ensure_private_dir(dir)?;
+        let mut on_wait = Some(on_wait);
+        let mut contended = false;
+
+        loop {
+            for slot in 0..slots {
+                let path = heavy_job_slot_lock_path_in(dir, slot);
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)?;
+                set_private(&path);
+
+                match file.try_lock() {
+                    Ok(()) => {
+                        return Ok(Self {
+                            file,
+                            path,
+                            slot,
+                            contended,
+                        });
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => continue,
+                    Err(std::fs::TryLockError::Error(err)) => return Err(err),
+                }
+            }
+
+            contended = true;
+            if let Some(cb) = on_wait.take() {
+                let slot0 = heavy_job_slot_lock_path_in(dir, 0);
+                cb(&slot0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     pub fn acquire_at(path: PathBuf, on_wait: impl FnOnce(&Path)) -> std::io::Result<Self> {
@@ -86,6 +173,7 @@ impl HeavyJobLock {
         Ok(Self {
             file,
             path,
+            slot: 0,
             contended,
         })
     }
@@ -709,5 +797,107 @@ Buffers:          512000 kB
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn heavy_job_lock_pool_allows_two_concurrent_slots_and_blocks_third_until_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let dir = crate::test_env::scratch_dir("state-heavy-pool-2");
+
+        // Slot 0 and Slot 1 both acquire immediately without contention.
+        let mut wait0 = false;
+        let guard0 = HeavyJobLock::acquire_slot_in(&dir, 2, |_| wait0 = true).unwrap();
+        assert!(!wait0);
+        assert!(!guard0.was_contended());
+        assert_eq!(guard0.slot(), 0);
+        assert_eq!(guard0.path(), dir.join("heavy-job.lock"));
+
+        let mut wait1 = false;
+        let guard1 = HeavyJobLock::acquire_slot_in(&dir, 2, |_| wait1 = true).unwrap();
+        assert!(!wait1);
+        assert!(!guard1.was_contended());
+        assert_eq!(guard1.slot(), 1);
+        assert_eq!(guard1.path(), dir.join("heavy-job-slot-1.lock"));
+
+        // 3rd holder must block, firing `on_wait` exactly once, until one drops.
+        let wait_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let wait_calls_bg = std::sync::Arc::clone(&wait_calls);
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let dir_bg = dir.clone();
+
+        let third = std::thread::spawn(move || {
+            let guard2 = HeavyJobLock::acquire_slot_in(&dir_bg, 2, |_| {
+                wait_calls_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = wait_tx.send(true);
+            })
+            .unwrap();
+            done_tx
+                .send((
+                    guard2.slot(),
+                    guard2.was_contended(),
+                    guard2.path().to_path_buf(),
+                ))
+                .unwrap();
+            drop(guard2);
+        });
+
+        assert!(
+            wait_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("3rd waiter should report contention")
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "3rd holder must remain blocked while both slots are held"
+        );
+        assert_eq!(
+            wait_calls.load(Ordering::SeqCst),
+            1,
+            "on_wait must fire only once across multiple poll cycles"
+        );
+
+        // Dropping slot 1 unblocks the 3rd holder into slot 1.
+        drop(guard1);
+        let (slot2, contended2, path2) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("3rd holder should acquire slot once slot 1 drops");
+        assert_eq!(slot2, 1);
+        assert!(contended2);
+        assert_eq!(path2, dir.join("heavy-job-slot-1.lock"));
+
+        drop(guard0);
+        third.join().unwrap();
+    }
+
+    #[test]
+    fn heavy_job_lock_clamps_slots_and_preserves_legacy_filename_for_single_slot() {
+        let dir = crate::test_env::scratch_dir("state-heavy-pool-clamp");
+
+        // 0 clamps to 1 -> legacy `heavy-job.lock`
+        let g = HeavyJobLock::acquire_slot_in(&dir, 0, |_| {}).unwrap();
+        assert_eq!(g.slot(), 0);
+        assert_eq!(g.path(), dir.join("heavy-job.lock"));
+        drop(g);
+
+        // 99 clamps to 8 -> holds 8 simultaneous slots (0..=7)
+        let mut guards = Vec::new();
+        for expected_slot in 0..8 {
+            let guard = HeavyJobLock::acquire_slot_in(&dir, 99, |_| {
+                panic!("slot {expected_slot} should be free");
+            })
+            .unwrap();
+            assert_eq!(guard.slot(), expected_slot);
+            assert_eq!(
+                guard.path(),
+                heavy_job_slot_lock_path_in(&dir, expected_slot)
+            );
+            guards.push(guard);
+        }
+        // Verify slot 8 file was never created.
+        assert!(!dir.join("heavy-job-slot-8.lock").exists());
+        drop(guards);
     }
 }

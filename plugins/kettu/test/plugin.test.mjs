@@ -666,6 +666,304 @@ test('verify pane renders Vault/SiblingMain evidence and review-only repos witho
   assert.equal(emptyView.title, 'No .riff/verify.toml Found')
 })
 
+test('evaluateSwarmHealth detects stalls, targets who can unstick, skips working/[done], and deduplicates per headSeq', () => {
+  const harness = createSandboxHarness()
+  const evaluate = harness.exports.evaluateSwarmHealth
+  assert.equal(typeof evaluate, 'function')
+
+  const baseMs = Date.parse('2027-01-01T10:00:00Z')
+  const stallMs = 300_000
+
+  // 1. Healthy working swarm never alerts even past stall threshold
+  const working = evaluate(
+    {
+      roster: [
+        { name: 'coordinator', state: 'waiting' },
+        { name: 'worker-1', state: 'working' },
+      ],
+      messages: [
+        { seq: 5, sender: 'coordinator', ts: '2027-01-01T10:00:00Z', text: '@worker-1 build module' },
+      ],
+    },
+    baseMs + 900_000,
+    stallMs,
+  )
+  assert.equal(working.stalled, false)
+  assert.equal(working.action, 'noop')
+  assert.deepEqual(Array.from(working.activeWorkers), ['worker-1'])
+
+  // 2. [done] finished swarm never alerts
+  const finished = evaluate(
+    {
+      roster: { coordinator: 'waiting', 'worker-1': 'waiting' },
+      messages: [
+        { seq: 8, sender: 'worker-1', ts: '2027-01-01T10:00:00Z', text: '@coordinator [done] all tests pass' },
+      ],
+    },
+    baseMs + 1_200_000,
+    stallMs,
+  )
+  assert.equal(finished.stalled, false)
+  assert.equal(finished.action, 'noop')
+  assert.match(finished.reason, /\[done\]/)
+
+  // 3. Idle below threshold is noop
+  const fresh = evaluate(
+    {
+      roster: { coordinator: 'waiting', 'worker-1': 'waiting' },
+      messages: [
+        { seq: 9, sender: 'worker-1', ts: baseMs, text: 'waiting on follow-up' },
+      ],
+    },
+    baseMs + 120_000,
+    stallMs,
+  )
+  assert.equal(fresh.stalled, false)
+  assert.equal(fresh.action, 'noop')
+  assert.equal(fresh.idleSeconds, 120)
+
+  // 4. Unanswered @mention targets idle worker (ignoring npm scopes and backticked [done] instructions)
+  const mentionStall = evaluate(
+    {
+      roster: { coordinator: 'waiting', verifier: 'waiting' },
+      messages: [
+        {
+          seq: 12,
+          sender: 'coordinator',
+          ts: '2027-01-01T10:00:00Z',
+          text: '@verifier check @kettuai/plugin-api and post `@coordinator [done]` when ready.',
+        },
+      ],
+    },
+    baseMs + 360_000,
+    stallMs,
+  )
+  assert.equal(mentionStall.stalled, true)
+  assert.equal(mentionStall.action, 'nudge')
+  assert.equal(mentionStall.target, '@verifier')
+  assert.equal(mentionStall.headSeq, 12)
+  assert.equal(mentionStall.deduplicated, false)
+
+  // 5. Deduplication on same headSeq suppresses repeat nudge; new headSeq resets it
+  const deduped = evaluate(
+    {
+      roster: { coordinator: 'waiting', verifier: 'waiting' },
+      lastNudgedSeq: 12,
+      messages: [
+        { seq: 12, sender: 'coordinator', ts: '2027-01-01T10:00:00Z', text: '@verifier check build' },
+      ],
+    },
+    baseMs + 600_000,
+    stallMs,
+  )
+  assert.equal(deduped.stalled, true)
+  assert.equal(deduped.action, 'noop')
+  assert.equal(deduped.deduplicated, true)
+
+  const afterNewSeq = evaluate(
+    {
+      roster: { coordinator: 'waiting', verifier: 'killed' },
+      lastNudgedSeq: 12,
+      messages: [
+        { seq: 13, sender: 'worker-2', ts: '2027-01-01T10:00:00Z', text: 'mail dev@example.com; @verifier ping' },
+      ],
+    },
+    baseMs + 400_000,
+    stallMs,
+  )
+  assert.equal(afterNewSeq.stalled, true)
+  assert.equal(afterNewSeq.action, 'nudge')
+  assert.equal(afterNewSeq.target, '@coordinator')
+  assert.equal(afterNewSeq.headSeq, 13)
+  assert.equal(afterNewSeq.deduplicated, false)
+
+  // 6. Empty/null board state is safe noop
+  assert.equal(evaluate(null, baseMs, stallMs).action, 'noop')
+  assert.equal(evaluate({ messages: [] }, baseMs, stallMs).action, 'noop')
+})
+
+test('health view surfaces Vault/local harness, verify.review.mode readiness, doctor bloat warnings, and swarm watchdog', async () => {
+  const doctorWithBloat = [
+    'riff 0.7.2 (/root/.riff)',
+    '  [ok  ] core       config             /root/.riff/config.json (verify.review.mode=advisory)',
+    '  [WARN] hosts      skill_duplicates   claude-code: 3 duplicate skill(s) (~600 wasted tokens/turn)',
+    '  [opt ] hosts      prompt_shadowing   shadowing prompt file(s) may cause duplicate rules: ~/.gemini/GEMINI.md',
+    '  [ok  ] hosts      hook_duplicates    no duplicate global Stop hooks across plugins and user configs',
+  ].join('\n')
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-vault': {
+        '.riff/evidence/review.json': JSON.stringify({ verdict: 'PASS', round: 1, findings: [] }),
+        '.riff/swarm-board.json': JSON.stringify({
+          roster: { coordinator: 'waiting', verifier: 'waiting' },
+          messages: [
+            {
+              seq: 42,
+              sender: 'coordinator',
+              ts: '2027-01-01T10:00:00Z',
+              text: '@verifier inspect vault health patch',
+            },
+          ],
+        }),
+      },
+      'sess-local': {
+        '.riff/verify.toml': 'version = 1\n',
+      },
+    },
+    processRun: ({ args, session }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.7.2\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'doctor') {
+        return { exitCode: 0, stdout: `${doctorWithBloat}\n`, stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'verify' && args?.[1] === 'status') {
+        if (session === 'sess-vault') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              harnessPresent: true,
+              harnessSource: 'vault',
+              harnessTrusted: true,
+            }),
+            stderr: '',
+            timedOut: false,
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            harnessPresent: true,
+            harnessSource: 'local',
+            harnessTrusted: true,
+            reviewMode: 'enforce',
+          }),
+          stderr: '',
+          timedOut: false,
+        }
+      }
+      return { exitCode: 0, stdout: 'OK\n', stderr: '', timedOut: false }
+    },
+  })
+
+  // 1. Vault harness + advisory review mode + bloat warnings + stalled swarm board (EN)
+  const vaultHealth = await harness.hook('view.data', {
+    view: 'health',
+    params: { nowMs: Date.parse('2027-01-01T10:10:00Z'), stallMs: 300_000 },
+    locale: 'en',
+    context: { session: { id: 'sess-vault', projectName: 'demo' } },
+  })
+  assert.equal(vaultHealth.title, 'riff 0.7.2')
+  assert.equal(vaultHealth.badges[0].tone, 'success')
+  assert.ok(vaultHealth.badges.some((b) => b.text === 'Context bloat risk (2)' && b.tone === 'warning'))
+  assert.ok(vaultHealth.badges.some((b) => b.text === 'Vault harness active'))
+  assert.ok(vaultHealth.badges.some((b) => b.text === 'review.mode=advisory'))
+  assert.ok(vaultHealth.badges.some((b) => b.text === 'Swarm stalled -> @verifier' && b.tone === 'warning'))
+  assert.match(
+    vaultHealth.fields.find((f) => f.label === 'Verify Harness')?.value || '',
+    /Host Vault.*trusted/,
+  )
+  assert.match(
+    vaultHealth.fields.find((f) => f.label === 'Review Mode (verify.review.mode)')?.value || '',
+    /advisory.*review\.json: PASS R1/,
+  )
+  assert.ok(vaultHealth.body.includes('Detected context/hook bloat warnings'))
+  assert.ok(vaultHealth.body.includes('skill_duplicates'))
+  assert.ok(vaultHealth.body.includes('scripts/swarm-watchdog.py'))
+
+  // 2. Local .riff/verify.toml + enforce review mode (zh-CN)
+  const localHealthZh = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'zh-CN',
+    context: { session: { id: 'sess-local', projectName: 'demo' } },
+  })
+  assert.ok(localHealthZh.badges.some((b) => b.text === '验证基建就绪'))
+  assert.ok(localHealthZh.badges.some((b) => b.text === 'review.mode=enforce'))
+  assert.match(
+    localHealthZh.fields.find((f) => f.label === '验证基建 (Harness)')?.value || '',
+    /本地 \(\.riff\/verify\.toml\)/,
+  )
+  assert.ok(localHealthZh.body.includes('会话卫生、基建与看门狗建议'))
+
+  // 3. Settings/Marketplace view without project context stays clean and non-throwing
+  const standaloneHealth = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+  })
+  assert.equal(standaloneHealth.title, 'riff 0.7.2')
+  assert.equal(standaloneHealth.badges[0].tone, 'success')
+  assert.ok(standaloneHealth.body.includes('Session Hygiene, Harness & Watchdog Guidance'))
+})
+
+test('health view parses riff verify status --json when exitCode is 1 (dirty/untrusted Vault harness)', async () => {
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-untrusted': {},
+      'sess-dirty-trusted': {},
+    },
+    processRun: ({ args, session }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.8.0\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'doctor') {
+        return { exitCode: 0, stdout: 'riff 0.8.0 (/root/.riff)\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'verify' && args?.[1] === 'status') {
+        if (session === 'sess-untrusted') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              harnessPresent: true,
+              harnessSource: 'vault',
+              harnessTrusted: false,
+              receiptFresh: false,
+            }),
+            stderr: '',
+            timedOut: false,
+          }
+        }
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({
+            harnessPresent: true,
+            harnessSource: 'vault',
+            harnessTrusted: true,
+            receiptFresh: false,
+          }),
+          stderr: '',
+          timedOut: false,
+        }
+      }
+      return { exitCode: 0, stdout: 'OK\n', stderr: '', timedOut: false }
+    },
+  })
+
+  // Untrusted Vault harness (riff verify status intentionally exits 1 with valid JSON)
+  const untrusted = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-untrusted', projectName: 'demo' } },
+  })
+  const untrustedField = untrusted.fields.find((f) => f.label === 'Verify Harness')?.value || ''
+  assert.match(untrustedField, /Host Vault.*untrusted — run riff verify trust/)
+  assert.ok(!untrustedField.includes('No local .riff/verify.toml'))
+
+  // Trusted Vault harness with stale/dirty workspace (riff verify status also exits 1)
+  const dirtyTrusted = await harness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-dirty-trusted', projectName: 'demo' } },
+  })
+  assert.ok(dirtyTrusted.badges.some((b) => b.text === 'Vault harness active'))
+  const dirtyField = dirtyTrusted.fields.find((f) => f.label === 'Verify Harness')?.value || ''
+  assert.match(dirtyField, /Host Vault.*\(trusted\)/)
+})
+
 test('official @kettuai/plugin-api/testing loadPlugin passes when built package and SDK are present', async (t) => {
   let testingMod = null
   try {

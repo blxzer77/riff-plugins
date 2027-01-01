@@ -90,6 +90,20 @@ pub fn ensure_harnesses_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Directory holding host-side content-addressed per-probe verification cache
+/// entries (`$RIFF_HOME/cache/probes/`), shared across Git worktrees of a repository.
+pub fn probe_cache_dir() -> PathBuf {
+    riff_home().join("cache").join("probes")
+}
+
+/// Ensures `$RIFF_HOME/cache/probes/` exists with private permissions (`0700` on Unix)
+/// and returns its path.
+pub fn ensure_probe_cache_dir() -> std::io::Result<PathBuf> {
+    let dir = probe_cache_dir();
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Expands `$RIFF_HOME/…` and `~/…` in a configured path.
 pub fn expand_path(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("$RIFF_HOME/") {
@@ -255,6 +269,24 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "harnesses_dir must be 0700, got {mode:o}");
+        }
+    }
+
+    #[test]
+    fn probe_cache_dir_honors_riff_home_and_creates_private_dir() {
+        let _lock = crate::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = crate::test_env::TempHome::new("home-probe-cache");
+        let dir = ensure_probe_cache_dir().unwrap();
+        assert_eq!(dir, probe_cache_dir());
+        assert_eq!(dir, riff_home().join("cache").join("probes"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "probe_cache_dir must be 0700, got {mode:o}");
         }
     }
 }

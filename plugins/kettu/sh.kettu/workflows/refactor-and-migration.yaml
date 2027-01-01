@@ -41,6 +41,7 @@ steps:
     mode: auto
     prompt: |
       Map every caller and non-symbol consumer (wire serializers, SQL queries, config/env keys, route tables, templates) before restructuring:
+      - **Complexity-adaptive routing:** use lightweight read-only scans for consumer/caller inventory and mechanical search, reserving deep reasoning for public interface seams, concurrent state hazards, and migration invariants.
       - Frame `.riff/task-contract.toml` via `framing-acceptance-contracts` (narrow `allowed_globs`, explicit `forbidden_globs`, anti-weakening flags, and observable criteria) and lock it with `riff contract task-lock`.
       - Add characterization tests (or populated legacy data snapshot tests for migrations) that pass on current code and catch behavioral or backfill regressions.
       - Choose `Unsafe without decision` with a 5-line Tier-2 Escalation Packet only if breaking an external public contract is unavoidable and unapproved; otherwise advance under `Baseline pinned`.

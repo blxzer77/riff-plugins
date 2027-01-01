@@ -780,6 +780,190 @@ fn parse_allowed_host_entry(raw: &str) -> Option<(NormalizedHost, Option<u16>)> 
     Some((host, None))
 }
 
+/// Validates an SSH host target (`host` or `user@host`) using a strict allowlist.
+/// Rejects empty inputs, leading `-` (SSH option injection), whitespace, control
+/// characters, and shell metacharacters (`;|&$`'"<>\`, etc.).
+pub fn validate_ssh_host(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() {
+        return Err("SSH host cannot be empty".into());
+    }
+    if raw.len() > 253 {
+        return Err(format!("SSH host `{raw}` exceeds maximum length (253)"));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(format!(
+            "invalid SSH host `{raw}`: must not contain whitespace or control characters"
+        ));
+    }
+    if raw.starts_with('-') {
+        return Err(format!("invalid SSH host `{raw}`: must not start with `-`"));
+    }
+    let (user_opt, host_part) = match raw.split_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, raw),
+    };
+    if let Some(user) = user_opt {
+        if user.is_empty() || user.starts_with('-') {
+            return Err(format!(
+                "invalid SSH host `{raw}`: user part must be non-empty and not start with `-`"
+            ));
+        }
+        if !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(format!(
+                "invalid SSH host `{raw}`: user part contains disallowed characters"
+            ));
+        }
+    }
+    if host_part.is_empty() || host_part.starts_with('-') {
+        return Err(format!(
+            "invalid SSH host `{raw}`: host part must be non-empty and not start with `-`"
+        ));
+    }
+    if host_part.contains('@') {
+        return Err(format!(
+            "invalid SSH host `{raw}`: must contain at most one `@`"
+        ));
+    }
+    if host_part.contains(':') {
+        let valid_ipv6 = host_part.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+        if !valid_ipv6 {
+            return Err(format!(
+                "invalid SSH host `{raw}`: colons are permitted only for valid IPv6 literals"
+            ));
+        }
+        return Ok(raw);
+    }
+    if host_part == "."
+        || host_part == ".."
+        || host_part.contains("..")
+        || !host_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(format!(
+            "invalid SSH host `{raw}`: contains disallowed characters"
+        ));
+    }
+    Ok(raw)
+}
+
+fn deserialize_ssh_host<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    validate_ssh_host(&raw).map_err(serde::de::Error::custom)?;
+    Ok(raw)
+}
+
+/// Validates a remote path or binary argument configured on [`RemoteRunnerSettings`].
+pub fn validate_remote_path_arg<'a>(
+    field: &str,
+    raw: &'a str,
+    forbid_root: bool,
+) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("`{field}` cannot be empty"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid `{field}` `{trimmed}`: must not start with `-`"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(format!(
+            "invalid `{field}` `{trimmed}`: must not contain whitespace or control characters"
+        ));
+    }
+    let check_body = trimmed.strip_prefix("~/").unwrap_or(trimmed);
+    if !check_body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
+    {
+        return Err(format!(
+            "invalid `{field}` `{trimmed}`: contains disallowed characters"
+        ));
+    }
+    if check_body.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "invalid `{field}` `{trimmed}`: must not contain `..` traversal segments"
+        ));
+    }
+    if forbid_root && (trimmed == "/" || trimmed == "~" || trimmed == "~/") {
+        return Err(format!(
+            "invalid `{field}` `{trimmed}`: must be a dedicated subdirectory, not `/` or `~`"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Configuration for SSH remote verification offload (`verify.remoteRunner`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteRunnerSettings {
+    /// SSH host alias or `[user@]hostname` target (for example `"corp-pc"`).
+    #[serde(deserialize_with = "deserialize_ssh_host")]
+    pub host: String,
+    /// Path or binary name of `riff` on the remote host (default `"~/.local/bin/riff"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_riff_bin: Option<String>,
+    /// Base staging directory on the remote host (default `"/tmp/riff-remote-verify"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_root_dir: Option<String>,
+    /// Overall SSH verification timeout in seconds (default `600`, clamped `30..=3600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl RemoteRunnerSettings {
+    pub const DEFAULT_REMOTE_RIFF_BIN: &'static str = "~/.local/bin/riff";
+    pub const DEFAULT_REMOTE_ROOT_DIR: &'static str = "/tmp/riff-remote-verify";
+    pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+    pub fn host(&self) -> &str {
+        self.host.as_str()
+    }
+
+    pub fn remote_riff_bin(&self) -> &str {
+        self.remote_riff_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_REMOTE_RIFF_BIN)
+    }
+
+    pub fn remote_root_dir(&self) -> &str {
+        self.remote_root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_REMOTE_ROOT_DIR)
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
+            .unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+            .clamp(30, 3_600)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        validate_ssh_host(&self.host)?;
+        validate_remote_path_arg("remoteRiffBin", self.remote_riff_bin(), false)?;
+        validate_remote_path_arg("remoteRootDir", self.remote_root_dir(), true)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(default)]
@@ -797,6 +981,13 @@ pub struct VerifySettings {
     /// Maximum concurrent stateless probes in Phase 1 (clamped to `1..=4`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_parallel_probes: Option<usize>,
+    /// Maximum concurrent heavy verification jobs allowed on this host
+    /// (clamped to `1..=8`, default `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_slots: Option<u32>,
+    /// Optional SSH remote verification offload configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_runner: Option<RemoteRunnerSettings>,
     /// Optional risk-gated independent review settings (default `mode = "off"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewSettings>,
@@ -822,6 +1013,12 @@ impl VerifySettings {
             .unwrap_or(1)
             .min(3);
         self.max_parallel_probes.unwrap_or(default_par).clamp(1, 4)
+    }
+    pub fn heavy_slots(&self) -> usize {
+        self.heavy_slots.unwrap_or(1).clamp(1, 8) as usize
+    }
+    pub fn remote_runner(&self) -> Option<&RemoteRunnerSettings> {
+        self.remote_runner.as_ref()
     }
     pub fn review(&self) -> ReviewSettings {
         self.review.clone().unwrap_or_default()
@@ -1159,5 +1356,191 @@ mod tests {
         );
         assert_eq!(web.search().quorum_deadline_ms(), 1_100);
         assert_eq!(web.search().straggler_grace_ms(), 350);
+    }
+
+    #[test]
+    fn verify_settings_heavy_slots_defaults_clamps_and_parses_camelcase() {
+        let defaults = VerifySettings::default();
+        assert_eq!(defaults.heavy_slots, None);
+        assert_eq!(defaults.heavy_slots(), 1);
+        assert_eq!(defaults.remote_runner(), None);
+
+        let zero = VerifySettings {
+            heavy_slots: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero.heavy_slots(), 1);
+
+        let mid = VerifySettings {
+            heavy_slots: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(mid.heavy_slots(), 4);
+
+        let high = VerifySettings {
+            heavy_slots: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(high.heavy_slots(), 8);
+
+        let cfg: Config = serde_json::from_str(r#"{"verify": {"heavySlots": 3}}"#).unwrap();
+        assert_eq!(cfg.verify.as_ref().unwrap().heavy_slots(), 3);
+    }
+
+    #[test]
+    fn remote_runner_settings_defaults_clamping_validation_and_deny_unknown_fields() {
+        let minimal: Config = serde_json::from_str(
+            r#"{
+                "verify": {
+                    "remoteRunner": {
+                        "host": "corp-pc"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let rr = minimal.verify.as_ref().unwrap().remote_runner().unwrap();
+        assert_eq!(rr.host(), "corp-pc");
+        assert_eq!(rr.remote_riff_bin(), "~/.local/bin/riff");
+        assert_eq!(rr.remote_root_dir(), "/tmp/riff-remote-verify");
+        assert_eq!(rr.timeout_secs(), 600);
+        assert!(rr.validate().is_ok());
+
+        let full: Config = serde_json::from_str(
+            r#"{
+                "verify": {
+                    "heavySlots": 4,
+                    "remoteRunner": {
+                        "host": "dev@10.144.0.9",
+                        "remoteRiffBin": "/usr/local/bin/riff",
+                        "remoteRootDir": "~/riff-staging",
+                        "timeoutSecs": 900
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let v = full.verify.as_ref().unwrap();
+        assert_eq!(v.heavy_slots(), 4);
+        let rr_full = v.remote_runner().unwrap();
+        assert_eq!(rr_full.host(), "dev@10.144.0.9");
+        assert_eq!(rr_full.remote_riff_bin(), "/usr/local/bin/riff");
+        assert_eq!(rr_full.remote_root_dir(), "~/riff-staging");
+        assert_eq!(rr_full.timeout_secs(), 900);
+        assert!(rr_full.validate().is_ok());
+
+        // Clamping timeout_secs to 30..=3600
+        let low = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: None,
+            remote_root_dir: None,
+            timeout_secs: Some(5),
+        };
+        assert_eq!(low.timeout_secs(), 30);
+
+        let high = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: None,
+            remote_root_dir: None,
+            timeout_secs: Some(99_999),
+        };
+        assert_eq!(high.timeout_secs(), 3_600);
+
+        // Unknown fields must be rejected
+        assert!(
+            serde_json::from_str::<Config>(
+                r#"{"verify": {"remoteRunner": {"host": "corp-pc", "extraKey": true}}}"#
+            )
+            .is_err()
+        );
+        // Missing host must be rejected
+        assert!(serde_json::from_str::<Config>(r#"{"verify": {"remoteRunner": {}}}"#).is_err());
+
+        // SSH host validation accepts safe aliases, user@host, IPv4, IPv6
+        for ok_host in [
+            "corp-pc",
+            "nyan_dev.internal",
+            "alice@corp-pc",
+            "deploy-1@10.144.0.2",
+            "2001:db8::1",
+            "user@2001:db8::1",
+        ] {
+            assert!(
+                validate_ssh_host(ok_host).is_ok(),
+                "expected valid SSH host: {ok_host}"
+            );
+        }
+
+        // Rejects leading `-`, empty, whitespace, and shell metacharacters
+        for bad_host in [
+            "",
+            "   ",
+            "-oProxyCommand=id",
+            "-corp-pc",
+            "user@-corp-pc",
+            "-user@corp-pc",
+            "corp pc",
+            "corp\tpc",
+            "corp\nid",
+            "corp;id",
+            "corp|cat",
+            "corp&id",
+            "corp$(id)",
+            "corp`id`",
+            "corp'x",
+            "corp\"x",
+            "corp<x",
+            "corp>x",
+            "corp\\x",
+            "a@b@c",
+            "@corp-pc",
+            "user@",
+            "../etc",
+            "corp:22",
+        ] {
+            assert!(
+                validate_ssh_host(bad_host).is_err(),
+                "expected invalid SSH host to be rejected: {bad_host:?}"
+            );
+            let json = serde_json::json!({"verify": {"remoteRunner": {"host": bad_host}}});
+            assert!(
+                serde_json::from_value::<Config>(json).is_err(),
+                "serde must reject invalid SSH host: {bad_host:?}"
+            );
+        }
+
+        // Rejects unsafe remoteRootDir and remoteRiffBin
+        let root_dir = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: None,
+            remote_root_dir: Some("/".into()),
+            timeout_secs: None,
+        };
+        assert!(root_dir.validate().is_err());
+
+        let traversal_dir = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: None,
+            remote_root_dir: Some("/tmp/../etc".into()),
+            timeout_secs: None,
+        };
+        assert!(traversal_dir.validate().is_err());
+
+        let injected_bin = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: Some("riff;id".into()),
+            remote_root_dir: None,
+            timeout_secs: None,
+        };
+        assert!(injected_bin.validate().is_err());
+
+        // Real-world directory names containing `~` (e.g. `antigravity~5x`) are allowed
+        let tilde_mid_path = RemoteRunnerSettings {
+            host: "corp-pc".into(),
+            remote_riff_bin: Some("/opt/tool~1/bin/riff".into()),
+            remote_root_dir: Some("/tmp/ws~1/remote".into()),
+            timeout_secs: None,
+        };
+        assert!(tilde_mid_path.validate().is_ok());
     }
 }

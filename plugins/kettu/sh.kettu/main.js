@@ -94,6 +94,12 @@ const SHELL_CLAUSE_KEYWORDS = new Set([
 const MAX_RECEIPT_BYTES = 2 * 1024 * 1024
 const READ_CHUNK_BYTES = 262144
 const MAX_REVIEW_ROUNDS = 2
+const DEFAULT_SWARM_STALL_MS = 300000
+const SWARM_ACTIVE_STATES = new Set(['working', 'running', 'busy', 'active'])
+const SWARM_KILLED_STATES = new Set(['killed', 'dead', 'removed', 'exited'])
+const SWARM_DONE_STATES = new Set(['done', 'completed', 'finished', 'closed'])
+const SWARM_LEADING_DONE_RE = /^\s*(?:@[A-Za-z0-9][A-Za-z0-9_-]*[:,]?\s*)*\[done\](?:$|\s|[.,:;!?)])/i
+const SWARM_MENTION_RE = /(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|\/)/g
 
 /**
  * Pick localized text based on the caller's locale.
@@ -2258,6 +2264,444 @@ async function buildVerifyPane(req) {
 }
 
 /**
+ * Parse a Unix-seconds, Unix-milliseconds, or ISO-8601 timestamp into epoch milliseconds.
+ *
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function parseSwarmTimestampMs(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) return null
+    return value >= 1e11 ? value : value * 1000
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed)
+      if (!Number.isFinite(num) || num < 0) return null
+      return num >= 1e11 ? num : num * 1000
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+/**
+ * Extract the first valid timestamp (in epoch ms) from a message or member object.
+ *
+ * @param {Record<string, any> | null | undefined} obj
+ * @returns {number | null}
+ */
+function extractSwarmTimestampMs(obj) {
+  if (!obj || typeof obj !== 'object') return null
+  const keys = [
+    'ts',
+    'timestamp',
+    'created_at',
+    'createdAt',
+    'updated_at',
+    'updatedAt',
+    'time',
+    'last_activity_ts',
+    'lastActivityTs',
+    'last_post_ts',
+    'lastPostTs',
+  ]
+  for (const key of keys) {
+    if (key in obj) {
+      const parsed = parseSwarmTimestampMs(obj[key])
+      if (parsed !== null) return parsed
+    }
+  }
+  return null
+}
+
+/**
+ * Normalize a swarm member name (trim whitespace and strip any leading `@`).
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function cleanSwarmName(raw) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  return trimmed.startsWith('@') ? trimmed.slice(1).trim() : trimmed
+}
+
+/**
+ * Normalize array- or map-shaped swarm roster payloads into a lowercase-keyed Map.
+ *
+ * @param {any} rawRoster
+ * @returns {Map<string, { name: string, state: string, tsMs: number | null }>}
+ */
+function normalizeSwarmRoster(rawRoster) {
+  /** @type {Map<string, { name: string, state: string, tsMs: number | null }>} */
+  const roster = new Map()
+  if (!rawRoster || typeof rawRoster !== 'object') return roster
+
+  if (Array.isArray(rawRoster)) {
+    for (const item of rawRoster) {
+      if (!item || typeof item !== 'object') continue
+      const name = cleanSwarmName(item.name || item.id || item.agent || item.member)
+      if (!name) continue
+      const state = String(item.state || item.status || 'waiting').trim().toLowerCase()
+      roster.set(name.toLowerCase(), { name, state, tsMs: extractSwarmTimestampMs(item) })
+    }
+    return roster
+  }
+
+  for (const containerKey of ['roster', 'members', 'agents', 'workers']) {
+    if (rawRoster[containerKey] && typeof rawRoster[containerKey] === 'object') {
+      return normalizeSwarmRoster(rawRoster[containerKey])
+    }
+  }
+
+  for (const key of Object.keys(rawRoster)) {
+    const name = cleanSwarmName(key)
+    if (!name) continue
+    const val = rawRoster[key]
+    if (typeof val === 'string') {
+      roster.set(name.toLowerCase(), { name, state: val.trim().toLowerCase(), tsMs: null })
+    } else if (val && typeof val === 'object') {
+      const state = String(val.state || val.status || 'waiting').trim().toLowerCase()
+      roster.set(name.toLowerCase(), { name, state, tsMs: extractSwarmTimestampMs(val) })
+    }
+  }
+  return roster
+}
+
+/**
+ * Extract ordered unique `@mention` targets from a board message, ignoring email addresses
+ * and scoped package names (`@scope/pkg`).
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractSwarmMentions(text) {
+  /** @type {string[]} */
+  const ordered = []
+  /** @type {Set<string>} */
+  const seen = new Set()
+  if (typeof text !== 'string' || !text) return ordered
+  SWARM_MENTION_RE.lastIndex = 0
+  let m = SWARM_MENTION_RE.exec(text)
+  while (m !== null) {
+    const raw = m[1]
+    const key = raw.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      ordered.push(raw)
+    }
+    m = SWARM_MENTION_RE.exec(text)
+  }
+  return ordered
+}
+
+/**
+ * Pure, synchronous, zero-token swarm stall evaluator mirroring `scripts/swarm-watchdog.py`.
+ * Exported on `exports.evaluateSwarmHealth` for unit tests and usable inside `Riff Host Health`.
+ *
+ * @param {Record<string, any> | null | undefined} boardState
+ * @param {number} [nowMs]
+ * @param {number} [stallMs]
+ * @returns {{
+ *   stalled: boolean,
+ *   action: 'noop' | 'nudge',
+ *   target: string | null,
+ *   headSeq: number,
+ *   idleMs: number,
+ *   idleSeconds: number,
+ *   activeWorkers: string[],
+ *   deduplicated: boolean,
+ *   reason: string,
+ * }}
+ */
+function evaluateSwarmHealth(boardState, nowMs, stallMs) {
+  const effectiveNowMs =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+  const effectiveStallMs =
+    typeof stallMs === 'number' && Number.isFinite(stallMs) && stallMs >= 0
+      ? stallMs
+      : DEFAULT_SWARM_STALL_MS
+
+  if (!boardState || typeof boardState !== 'object') {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq: 0,
+      idleMs: 0,
+      idleSeconds: 0,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: 'empty board state',
+    }
+  }
+
+  const rawMessages =
+    boardState.messages ?? boardState.board ?? boardState.posts ?? boardState.events ?? []
+  const rawRoster =
+    boardState.roster ??
+    boardState.members ??
+    boardState.agents ??
+    boardState.workers ??
+    (boardState.status && typeof boardState.status === 'object' ? boardState.status : null)
+
+  const roster = normalizeSwarmRoster(rawRoster)
+
+  /** @type {{ seq: number, sender: string, text: string, tsMs: number | null, order: number }[]} */
+  const messages = []
+  if (Array.isArray(rawMessages)) {
+    for (let i = 0; i < rawMessages.length; i += 1) {
+      const item = rawMessages[i]
+      if (!item || typeof item !== 'object') continue
+      const rawSeq = item.seq ?? item.sequence ?? item.id ?? i + 1
+      const seqNum = Number(rawSeq)
+      const seq = Number.isFinite(seqNum) ? Math.floor(seqNum) : i + 1
+      const sender = cleanSwarmName(item.sender || item.author || item.from || item.agent || '')
+      const rawText = item.text ?? item.body ?? item.content ?? item.message ?? ''
+      messages.push({
+        seq,
+        sender,
+        text: String(rawText ?? ''),
+        tsMs: extractSwarmTimestampMs(item),
+        order: i,
+      })
+    }
+  }
+  messages.sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.order - b.order))
+
+  const headSeqRaw = messages.length > 0 ? messages[messages.length - 1].seq : Number(boardState.headSeq ?? boardState.head_seq ?? 0)
+  const headSeq = Number.isFinite(headSeqRaw) ? Math.floor(headSeqRaw) : 0
+
+  /** @type {number[]} */
+  const timestamps = []
+  const topTs = extractSwarmTimestampMs(boardState)
+  if (topTs !== null) timestamps.push(topTs)
+  for (const msg of messages) {
+    if (msg.tsMs !== null) timestamps.push(msg.tsMs)
+  }
+  for (const member of roster.values()) {
+    if (member.tsMs !== null) timestamps.push(member.tsMs)
+  }
+
+  let lastActivityMs = null
+  for (const ts of timestamps) {
+    if (lastActivityMs === null || ts > lastActivityMs) lastActivityMs = ts
+  }
+
+  const idleMs = lastActivityMs !== null ? Math.max(0, effectiveNowMs - lastActivityMs) : 0
+  const idleSeconds = Math.floor(idleMs / 1000)
+
+  /** @type {string[]} */
+  const activeWorkers = []
+  for (const member of roster.values()) {
+    if (SWARM_ACTIVE_STATES.has(member.state)) activeWorkers.push(member.name)
+  }
+  activeWorkers.sort()
+
+  if (activeWorkers.length > 0) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers,
+      deduplicated: false,
+      reason: `active working member(s): ${ activeWorkers.join(', ') }`,
+    }
+  }
+
+  const swarmStatus = typeof boardState.status === 'string' ? boardState.status.trim().toLowerCase() : ''
+  if (boardState.completed === true || boardState.done === true || SWARM_DONE_STATES.has(swarmStatus)) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: 'swarm marked completed',
+    }
+  }
+
+  if (messages.length === 0) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: 'empty board (no messages)',
+    }
+  }
+
+  const lastMsg = messages[messages.length - 1]
+  if (SWARM_LEADING_DONE_RE.test(lastMsg.text)) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: `last board message #${ headSeq } is marked [done]`,
+    }
+  }
+
+  if (lastActivityMs === null) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs: 0,
+      idleSeconds: 0,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: 'no activity timestamp available',
+    }
+  }
+
+  if (idleMs < effectiveStallMs) {
+    return {
+      stalled: false,
+      action: 'noop',
+      target: null,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers: [],
+      deduplicated: false,
+      reason: `idle ${ idleSeconds }s below stall threshold ${ Math.floor(effectiveStallMs / 1000) }s`,
+    }
+  }
+
+  let target = '@coordinator'
+  let targetDetail = 'all workers idle with no unanswered worker @mention; coordinator can unstick'
+  const senderKey = lastMsg.sender.toLowerCase()
+  const mentions = extractSwarmMentions(lastMsg.text)
+
+  for (const rawMention of mentions) {
+    const key = rawMention.toLowerCase()
+    if (key === 'all' || (senderKey && key === senderKey)) continue
+    if (key === 'coordinator') {
+      target = '@coordinator'
+      targetDetail = 'last post addressed @coordinator and went unanswered'
+      break
+    }
+    if (roster.size > 0) {
+      const member = roster.get(key)
+      if (!member || SWARM_KILLED_STATES.has(member.state)) continue
+      target = `@${ member.name }`
+      targetDetail = `unanswered @mention to @${ member.name }`
+      break
+    }
+    target = `@${ rawMention }`
+    targetDetail = `unanswered @mention to @${ rawMention }`
+    break
+  }
+
+  const rawLastNudged = boardState.lastNudgedSeq ?? boardState.last_nudged_seq
+  const lastNudgedSeq =
+    typeof rawLastNudged === 'number' && Number.isFinite(rawLastNudged) ? Math.floor(rawLastNudged) : null
+
+  if (lastNudgedSeq !== null && lastNudgedSeq === headSeq) {
+    return {
+      stalled: true,
+      action: 'noop',
+      target,
+      headSeq,
+      idleMs,
+      idleSeconds,
+      activeWorkers: [],
+      deduplicated: true,
+      reason: `already nudged ${ target } for seq #${ headSeq } (deduplicated)`,
+    }
+  }
+
+  return {
+    stalled: true,
+    action: 'nudge',
+    target,
+    headSeq,
+    idleMs,
+    idleSeconds,
+    activeWorkers: [],
+    deduplicated: false,
+    reason: `stalled ${ idleSeconds }s at seq #${ headSeq } (${ targetDetail })`,
+  }
+}
+
+exports.evaluateSwarmHealth = evaluateSwarmHealth
+
+/**
+ * Parse `riff doctor` text output for session-hygiene / context-bloat signals and review-mode hints.
+ *
+ * @param {string} doctorOutput
+ * @returns {{
+ *   bloatWarnings: string[],
+ *   hasBloatRisk: boolean,
+ *   reviewMode: string | null,
+ * }}
+ */
+function parseDoctorDiagnostics(doctorOutput) {
+  /** @type {string[]} */
+  const bloatWarnings = []
+  /** @type {string | null} */
+  let reviewMode = null
+
+  if (typeof doctorOutput !== 'string' || !doctorOutput.trim()) {
+    return { bloatWarnings, hasBloatRisk: false, reviewMode }
+  }
+
+  const lines = doctorOutput.split(/\r?\n/)
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const lower = line.toLowerCase()
+    const isOk = /^\[ok\s*\]/i.test(line)
+
+    if (lower.includes('skill_duplicates') && !isOk && !lower.includes('no duplicate')) {
+      bloatWarnings.push(line)
+    } else if (lower.includes('prompt_shadowing') && !isOk && !lower.includes('no stray')) {
+      bloatWarnings.push(line)
+    } else if (lower.includes('hook_duplicates') && !isOk && !lower.includes('no duplicate')) {
+      bloatWarnings.push(line)
+    } else if (lower.includes('provider_health') && !isOk && lower.includes('cooldown') && !lower.includes('no active')) {
+      bloatWarnings.push(line)
+    }
+
+    if (reviewMode === null) {
+      const modeMatch = line.match(/(?:verify\.review\.mode|review_mode|review\.mode)\s*[:=]\s*(off|advisory|enforce)\b/i)
+      if (modeMatch) {
+        reviewMode = modeMatch[1].toLowerCase()
+      }
+    }
+  }
+
+  return {
+    bloatWarnings,
+    hasBloatRisk: bloatWarnings.length > 0,
+    reviewMode,
+  }
+}
+
+exports.parseDoctorDiagnostics = parseDoctorDiagnostics
+
+/**
  * Render the `health` view shown on the plugin's page in Settings / Marketplace.
  *
  * @param {import('@kettuai/plugin-api').ViewRequest} req
@@ -2289,35 +2733,303 @@ async function buildHealthPage(req) {
   }
 
   const versionLine = verRes.stdout.trim() || 'riff'
-  const docRes = await kettu
-    .call('process.run', { command: riffBin, args: ['doctor'], timeoutMs: 15000 })
-    .catch((err) => ({ exitCode: 1, stdout: '', stderr: String(err?.message || err), timedOut: false }))
+  const target = resolveTargetPlace(req.context)
+
+  const [docRes, localVerifyFile, reviewFile, swarmBoardFile, verifyStatusRes] = await Promise.all([
+    kettu
+      .call('process.run', { command: riffBin, args: ['doctor'], timeoutMs: 15000 })
+      .catch((err) => ({ exitCode: 1, stdout: '', stderr: String(err?.message || err), timedOut: false })),
+    target ? readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES) : Promise.resolve(null),
+    target ? readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES) : Promise.resolve(null),
+    target ? readFilePaginated(target.place, '.riff/swarm-board.json', READ_CHUNK_BYTES) : Promise.resolve(null),
+    target
+      ? kettu
+          .call(
+            'process.run',
+            Object.assign({}, target.place, {
+              command: riffBin,
+              args: ['verify', 'status', '--json'],
+              timeoutMs: 5000,
+            }),
+          )
+          .catch(() => null)
+      : Promise.resolve(null),
+  ])
 
   const ok = docRes.exitCode === 0
   const doctorOutput = ((docRes.stdout || '') + (docRes.stderr ? `\n${ docRes.stderr }` : '')).trim()
+  const doctorDiag = parseDoctorDiagnostics(doctorOutput)
+
+  /** @type {Record<string, any> | null} */
+  let verifyStatus = null
+  if (
+    verifyStatusRes &&
+    (verifyStatusRes.exitCode === 0 || verifyStatusRes.exitCode === 1) &&
+    typeof verifyStatusRes.stdout === 'string'
+  ) {
+    const trimmed = verifyStatusRes.stdout.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          verifyStatus = parsed
+        }
+      } catch {
+        // Ignore non-JSON output from older binaries or mock harnesses.
+      }
+    }
+  }
+
+  /** @type {ReturnType<typeof summarizeReviewReceipt> | null} */
+  let reviewSummary = null
+  if (reviewFile?.exists && reviewFile.text && !reviewFile.truncated) {
+    try {
+      const parsedReview = JSON.parse(reviewFile.text)
+      if (parsedReview && typeof parsedReview === 'object' && !Array.isArray(parsedReview)) {
+        reviewSummary = summarizeReviewReceipt(parsedReview)
+      }
+    } catch {
+      // Ignore corrupt optional review.json inside health view.
+    }
+  }
+
+  /** @type {Record<string, any> | null} */
+  let swarmBoard = null
+  const paramBoard = /** @type {any} */ (req.params)?.swarmBoard ?? /** @type {any} */ (req.context)?.swarmBoard
+  if (paramBoard && typeof paramBoard === 'object') {
+    swarmBoard = paramBoard
+  } else if (swarmBoardFile?.exists && swarmBoardFile.text && !swarmBoardFile.truncated) {
+    try {
+      const parsedBoard = JSON.parse(swarmBoardFile.text)
+      if (parsedBoard && typeof parsedBoard === 'object') swarmBoard = parsedBoard
+    } catch {
+      // Ignore corrupt optional swarm-board.json.
+    }
+  }
+
+  const swarmNowMs =
+    typeof (/** @type {any} */ (req.params)?.nowMs) === 'number'
+      ? /** @type {any} */ (req.params).nowMs
+      : undefined
+  const swarmStallMs =
+    typeof (/** @type {any} */ (req.params)?.stallMs) === 'number'
+      ? /** @type {any} */ (req.params).stallMs
+      : undefined
+  const swarmHealth = swarmBoard ? evaluateSwarmHealth(swarmBoard, swarmNowMs, swarmStallMs) : null
+
+  // Determine workspace harness readiness (Local `.riff/verify.toml` vs Host Vault vs SiblingMain).
+  /** @type {string | null} */
+  let harnessLabel = null
+  /** @type {'success' | 'info' | 'warning' | 'neutral'} */
+  let harnessTone = 'neutral'
+  if (verifyStatus && typeof verifyStatus.harnessPresent === 'boolean') {
+    if (verifyStatus.harnessPresent) {
+      const src = String(verifyStatus.harnessSource || (localVerifyFile?.exists ? 'local' : 'vault')).toLowerCase()
+      const trusted = verifyStatus.harnessTrusted !== false
+      const srcText =
+        src === 'vault'
+          ? t(locale, 'Host Vault ($RIFF_HOME/harnesses)', 'Host Vault ($RIFF_HOME/harnesses)')
+          : src === 'sibling_main'
+            ? t(locale, '主工作树继承 (SiblingMain)', 'SiblingMain checkout')
+            : t(locale, '本地 (.riff/verify.toml)', 'Local (.riff/verify.toml)')
+      harnessLabel = trusted
+        ? t(locale, `${ srcText } · 已信任`, `${ srcText } (trusted)`)
+        : t(locale, `${ srcText } · 未信任 (运行 riff verify trust)`, `${ srcText } (untrusted — run riff verify trust)`)
+      harnessTone = trusted ? 'success' : 'warning'
+    } else {
+      harnessLabel = t(
+        locale,
+        '未配置（可运行 riff verify init 或 riff verify vault init）',
+        'Not configured (run riff verify init or riff verify vault init)',
+      )
+      harnessTone = 'neutral'
+    }
+  } else if (target) {
+    if (localVerifyFile?.exists) {
+      harnessLabel = t(locale, '本地 (.riff/verify.toml)', 'Local (.riff/verify.toml)')
+      harnessTone = 'info'
+    } else {
+      harnessLabel = t(
+        locale,
+        '未检测到本地 .riff/verify.toml（Vault 状态需运行 riff verify status）',
+        'No local .riff/verify.toml (run riff verify status to check Host Vault)',
+      )
+      harnessTone = 'neutral'
+    }
+  }
+
+  // Surface `verify.review.mode` readiness (`off` default | `advisory` | `enforce`).
+  const rawReviewMode =
+    verifyStatus?.reviewMode ??
+    verifyStatus?.review?.mode ??
+    doctorDiag.reviewMode ??
+    /** @type {any} */ (req.params)?.reviewMode ??
+    null
+  const detectedReviewMode =
+    typeof rawReviewMode === 'string' && rawReviewMode.trim() ? rawReviewMode.trim().toLowerCase() : null
+  let reviewModeField = detectedReviewMode
+    ? detectedReviewMode === 'off'
+      ? t(locale, 'off（默认；高风险改动可按需执行 riff verify review）', 'off (default; run riff verify review on demand)')
+      : detectedReviewMode
+    : t(
+        locale,
+        '默认 off（可在 $RIFF_HOME/config.json 配置 verify.review.mode = advisory | enforce）',
+        'default: off (set verify.review.mode = advisory | enforce in $RIFF_HOME/config.json)',
+      )
+  if (reviewSummary?.verdict) {
+    const rSuffix = reviewSummary.round !== null ? ` R${ reviewSummary.round }` : ''
+    reviewModeField += ` · review.json: ${ reviewSummary.verdict }${ rSuffix }`
+  }
+
+  /** @type {import('@kettuai/plugin-api').ViewBadge[]} */
+  const badges = [
+    {
+      text: ok ? t(locale, '本机就绪', 'Ready') : t(locale, '有诊断提示', 'Needs attention'),
+      tone: ok ? 'success' : 'warning',
+    },
+    {
+      text: protectDefaultBranch
+        ? t(locale, '主干保护已开启', 'Branch guard ON')
+        : t(locale, '主干保护已关闭', 'Branch guard OFF'),
+      tone: protectDefaultBranch ? 'info' : 'neutral',
+    },
+  ]
+
+  if (doctorDiag.hasBloatRisk) {
+    badges.push({
+      text: t(
+        locale,
+        `上下文膨胀风险 (${ doctorDiag.bloatWarnings.length })`,
+        `Context bloat risk (${ doctorDiag.bloatWarnings.length })`,
+      ),
+      tone: 'warning',
+    })
+  }
+  if (harnessLabel && harnessTone === 'success') {
+    const isVault = String(verifyStatus?.harnessSource || '').toLowerCase() === 'vault'
+    badges.push({
+      text: isVault ? t(locale, 'Vault 验证基建就绪', 'Vault harness active') : t(locale, '验证基建就绪', 'Verify harness active'),
+      tone: 'info',
+    })
+  } else if (harnessLabel && harnessTone === 'warning') {
+    badges.push({
+      text: t(locale, '验证基建待信任', 'Harness untrusted'),
+      tone: 'warning',
+    })
+  }
+  if (detectedReviewMode && detectedReviewMode !== 'off') {
+    badges.push({
+      text: `review.mode=${ detectedReviewMode }`,
+      tone: detectedReviewMode === 'enforce' ? 'info' : 'neutral',
+    })
+  }
+  if (swarmHealth) {
+    if (swarmHealth.action === 'nudge') {
+      badges.push({
+        text: t(locale, `Swarm 停滞 → ${ swarmHealth.target }`, `Swarm stalled -> ${ swarmHealth.target }`),
+        tone: 'warning',
+      })
+    } else if (swarmHealth.deduplicated) {
+      badges.push({
+        text: t(locale, `Swarm 停滞（已提醒 #${ swarmHealth.headSeq }）`, `Swarm stalled (deduped #${ swarmHealth.headSeq })`),
+        tone: 'neutral',
+      })
+    } else {
+      badges.push({
+        text: t(locale, 'Swarm 正常', 'Swarm healthy'),
+        tone: 'success',
+      })
+    }
+  }
+
+  /** @type {{ label: string, value: string, mono?: boolean }[]} */
+  const fields = [
+    { label: 'Binary', value: riffBin, mono: true },
+    { label: 'Version', value: versionLine, mono: true },
+  ]
+  if (harnessLabel) {
+    fields.push({
+      label: t(locale, '验证基建 (Harness)', 'Verify Harness'),
+      value: harnessLabel,
+      mono: false,
+    })
+  }
+  fields.push({
+    label: t(locale, '审查门禁 (verify.review.mode)', 'Review Mode (verify.review.mode)'),
+    value: reviewModeField,
+    mono: false,
+  })
+  if (swarmHealth) {
+    fields.push({
+      label: t(locale, 'Swarm 看门狗', 'Swarm Watchdog'),
+      value:
+        swarmHealth.action === 'nudge'
+          ? `${ swarmHealth.target } · ${ swarmHealth.reason }`
+          : swarmHealth.reason,
+      mono: true,
+    })
+  }
+
+  const sections = []
+  if (doctorOutput) {
+    sections.push(`### \`riff doctor\`\n\n\`\`\`text\n${ doctorOutput.slice(0, 12000) }\n\`\`\``)
+  } else {
+    sections.push(t(locale, '`riff doctor` 检查通过。', '`riff doctor` completed with no warnings.'))
+  }
+
+  const hygieneLines = []
+  if (doctorDiag.hasBloatRisk) {
+    hygieneLines.push(
+      t(
+        locale,
+        '- **检测到上下文/钩子膨胀告警（请优先清理）：**',
+        '- **Detected context/hook bloat warnings (clean up first):**',
+      ),
+    )
+    for (const w of doctorDiag.bloatWarnings.slice(0, 6)) {
+      hygieneLines.push(`  - \`${ w.slice(0, 180) }\``)
+    }
+  } else {
+    hygieneLines.push(
+      t(
+        locale,
+        '- **宿主机上下文清洁：** `riff doctor` 未发现重复加载的 Skills、影子提示词或重复 Stop 钩子。',
+        '- **Host context hygiene clean:** `riff doctor` found no duplicate skills, shadowed global prompts, or duplicate Stop hooks.',
+      ),
+    )
+  }
+  hygieneLines.push(
+    t(
+      locale,
+      '- **避免长会话上下文膨胀：** 切换独立任务或在长工具循环后开启新会话/主动压缩，防止历史工具日志稀释指令遵循度。',
+      '- **Prevent session context bloat:** Start a fresh session or compact between unrelated tasks and long tool loops so stale tool logs do not dilute instructions.',
+    ),
+  )
+  hygieneLines.push(
+    t(
+      locale,
+      '- **按复杂度匹配模型与免 Token 看门狗：** 小改动（<~100 LOC、1–2 文件）单会话直出免拆 Swarm；停滞检测使用确定性零 Token 看门狗（`scripts/swarm-watchdog.py` / `evaluateSwarmHealth`）替代定时 LLM 轮询。',
+      '- **Match model tier & zero-token watchdog:** Fast-path small localized edits (<~100 LOC, 1–2 files) in one session; use deterministic zero-token stall detection (`scripts/swarm-watchdog.py` / `evaluateSwarmHealth`) instead of periodic LLM polling.',
+    ),
+  )
+  hygieneLines.push(
+    t(
+      locale,
+      '- **审查门禁就绪 (`verify.review.mode`)：** 默认 `off`（零误杀开销）；高风险仓库可在 `$RIFF_HOME/config.json` 启用 `advisory` 或 `enforce` 并配合本地 `.riff/verify.toml` 或 Host Vault 基建。',
+      '- **Review gate readiness (`verify.review.mode`):** Defaults to `off` (zero false-reject drag); enable `advisory` or `enforce` in `$RIFF_HOME/config.json` alongside local `.riff/verify.toml` or Host Vault harnesses.',
+    ),
+  )
+
+  sections.push(
+    `### ${ t(locale, '会话卫生、基建与看门狗建议', 'Session Hygiene, Harness & Watchdog Guidance') }\n\n${ hygieneLines.join('\n') }`,
+  )
 
   return {
     title: versionLine,
     icon: ok ? 'check' : 'info',
-    badges: [
-      {
-        text: ok ? t(locale, '本机就绪', 'Ready') : t(locale, '有诊断提示', 'Needs attention'),
-        tone: ok ? 'success' : 'warning',
-      },
-      {
-        text: protectDefaultBranch
-          ? t(locale, '主干保护已开启', 'Branch guard ON')
-          : t(locale, '主干保护已关闭', 'Branch guard OFF'),
-        tone: protectDefaultBranch ? 'info' : 'neutral',
-      },
-    ],
-    fields: [
-      { label: 'Binary', value: riffBin, mono: true },
-      { label: 'Version', value: versionLine, mono: true },
-    ],
-    body: doctorOutput
-      ? `### \`riff doctor\`\n\n\`\`\`text\n${ doctorOutput.slice(0, 16000) }\n\`\`\``
-      : t(locale, '`riff doctor` 检查通过。', '`riff doctor` completed with no warnings.'),
+    badges,
+    fields,
+    body: sections.join('\n\n').slice(0, 19500),
     actions: [{ id: 'refresh-health', label: t(locale, '重新运行诊断', 'Run Doctor Again'), icon: 'reload', primary: true }],
   }
 }

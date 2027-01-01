@@ -3,6 +3,7 @@
 //! Chrome CDP DOM), evidence bundles, and diff-bound delivery gates.
 
 pub mod browser;
+pub mod cache;
 pub mod cli;
 pub mod contract;
 pub mod evidence;
@@ -13,6 +14,7 @@ pub mod insights;
 pub mod overlay;
 pub mod probe;
 pub mod process;
+pub mod remote;
 pub mod review;
 pub mod runner;
 pub mod scheduler;
