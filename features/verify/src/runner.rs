@@ -12,7 +12,7 @@ use riff_core::settings::VerifySettings;
 use riff_core::state::{SessionId, unix_now};
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
-    classify_risk_tier_deterministic, compute_digest, diff_against_base,
+    RiskTier, classify_risk_tier_with_diff, compute_digest, diff_against_base,
     ensure_no_symlink_components, resolve_workspace_root, scan_diff_for_test_weakening,
 };
 
@@ -94,7 +94,39 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     }
 
     let pre_snap = compute_digest(&workspace_root).map_err(VerifyRunError::Io)?;
-    let risk_tier = classify_risk_tier_deterministic(&pre_snap.changed_paths);
+    let baseline_risk = classify_risk_tier_with_diff(&pre_snap.changed_paths, "");
+    let mut cached_head_diff: Option<String> = None;
+    let risk_tier = if !pre_snap.changed_paths.is_empty()
+        && !matches!(
+            baseline_risk,
+            RiskTier::TrivialDocs | RiskTier::SecurityOrConcurrency
+        ) {
+        let mut risk_diff = if pre_snap.is_git {
+            match diff_against_base(&workspace_root, "HEAD") {
+                Ok((_, diff)) => {
+                    cached_head_diff = Some(diff.clone());
+                    diff
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if !pre_snap.untracked_paths.is_empty() {
+            crate::review::append_untracked_synthetic_diffs(
+                &workspace_root,
+                &pre_snap.untracked_paths,
+                &mut risk_diff,
+            );
+        }
+        if risk_diff.is_empty() {
+            baseline_risk
+        } else {
+            classify_risk_tier_with_diff(&pre_snap.changed_paths, &risk_diff)
+        }
+    } else {
+        baseline_risk
+    };
 
     let run_id = format!(
         "{}-{}",
@@ -546,24 +578,35 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
             receipt.unmet_criteria = contract_report.unmet_criteria;
             receipt.verdict = Verdict::Fail;
         }
-    } else if post_snap.is_git
-        && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
-    {
-        let weakening = scan_diff_for_test_weakening(&diff_text);
-        if !weakening.is_empty() {
-            let mut has_blocking_skip = false;
-            for w in &weakening {
-                if w.kind != "assertion_reduction" {
-                    has_blocking_skip = true;
-                    receipt.contract_violations.push(format!(
-                        "anti-weakening violation in `{}`: {}",
-                        w.file, w.detail
-                    ));
+    } else if post_snap.is_git {
+        let diff_text = if post_snap.digest == pre_snap.digest {
+            cached_head_diff.take().or_else(|| {
+                diff_against_base(&workspace_root, "HEAD")
+                    .ok()
+                    .map(|(_, d)| d)
+            })
+        } else {
+            diff_against_base(&workspace_root, "HEAD")
+                .ok()
+                .map(|(_, d)| d)
+        };
+        if let Some(diff_text) = diff_text {
+            let weakening = scan_diff_for_test_weakening(&diff_text);
+            if !weakening.is_empty() {
+                let mut has_blocking_skip = false;
+                for w in &weakening {
+                    if w.kind != "assertion_reduction" {
+                        has_blocking_skip = true;
+                        receipt.contract_violations.push(format!(
+                            "anti-weakening violation in `{}`: {}",
+                            w.file, w.detail
+                        ));
+                    }
                 }
-            }
-            receipt.weakening_findings = weakening;
-            if has_blocking_skip {
-                receipt.verdict = Verdict::Fail;
+                receipt.weakening_findings = weakening;
+                if has_blocking_skip {
+                    receipt.verdict = Verdict::Fail;
+                }
             }
         }
     }

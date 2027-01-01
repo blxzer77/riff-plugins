@@ -30,7 +30,7 @@ use riff_core::telemetry::{
     EventKind, ReviewMetrics, TelemetryEvent, record_event, workspace_id, workspace_name,
 };
 use riff_core::workspace::{
-    RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
+    RiskTier, classify_risk_tier_with_diff, compute_digest, diff_against_base,
     ensure_no_symlink_components, is_test_path, resolve_workspace_root,
 };
 
@@ -2193,7 +2193,7 @@ pub fn run_independent_review_with_options(
     // scanned by both the deterministic checklist and any external reviewer.
     append_untracked_synthetic_diffs(&root, &snapshot.untracked_paths, &mut diff_text);
 
-    let risk_tier = classify_risk_tier_deterministic(&changed_paths);
+    let risk_tier = classify_risk_tier_with_diff(&changed_paths, &diff_text);
     let deterministic_findings = scan_high_risk_diff(&diff_text);
 
     // Load optional incoming findings ledger and merge onto prior verified receipt's
@@ -2486,7 +2486,7 @@ fn first_non_empty_snippet(raw: &str) -> Option<String> {
     }
 }
 
-fn append_untracked_synthetic_diffs(
+pub(crate) fn append_untracked_synthetic_diffs(
     root: &Path,
     untracked_paths: &[String],
     diff_text: &mut String,

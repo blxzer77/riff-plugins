@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use riff_core::state::set_private;
 use riff_core::workspace::{
-    RiskTier, WeakeningFinding, classify_risk_tier_deterministic, compute_digest,
+    RiskTier, WeakeningFinding, classify_risk_tier_with_diff, compute_digest, diff_against_base,
     ensure_no_symlink_components, resolve_workspace_root,
 };
 
@@ -453,7 +453,40 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
         warnings: contract_report.warnings,
     };
 
-    let det_risk = classify_risk_tier_deterministic(&snap.changed_paths);
+    let fallback_risk = || -> RiskTier {
+        if let Some(rec) = latest_opt.filter(|r| r.workspace_digest == snap.digest) {
+            return rec.risk_tier;
+        }
+        let baseline = classify_risk_tier_with_diff(&snap.changed_paths, "");
+        if snap.changed_paths.is_empty()
+            || matches!(
+                baseline,
+                RiskTier::TrivialDocs | RiskTier::SecurityOrConcurrency
+            )
+        {
+            return baseline;
+        }
+        let mut risk_diff = if snap.is_git {
+            diff_against_base(&root, "HEAD")
+                .ok()
+                .map(|(_, d)| d)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !snap.untracked_paths.is_empty() {
+            crate::review::append_untracked_synthetic_diffs(
+                &root,
+                &snap.untracked_paths,
+                &mut risk_diff,
+            );
+        }
+        if risk_diff.is_empty() {
+            baseline
+        } else {
+            classify_risk_tier_with_diff(&snap.changed_paths, &risk_diff)
+        }
+    };
     let review = match load_verified_review_receipt(&root) {
         VerifiedReviewReceipt::Valid(rev) => {
             if root.join(REVIEW_RECEIPT_REL).is_file() {
@@ -478,7 +511,7 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
             present: false,
             fresh: false,
             verdict: None,
-            risk_tier: det_risk,
+            risk_tier: fallback_risk(),
             deterministic_findings: 0,
             external_findings: 0,
             ledger_open: 0,
@@ -491,7 +524,7 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
             present: true,
             fresh: false,
             verdict: None,
-            risk_tier: det_risk,
+            risk_tier: fallback_risk(),
             deterministic_findings: 0,
             external_findings: 0,
             ledger_open: 0,

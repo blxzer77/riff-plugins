@@ -1,10 +1,11 @@
 use std::process::Command;
 
-use riff_core::settings::Config;
+use riff_core::settings::{Config, ReviewSettings};
 use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+use riff_core::workspace::{RiskTier, classify_risk_tier_deterministic};
 use riff_verify::cli::{run_contract_cli, run_verify_cli};
 use riff_verify::contract::parse_contract;
-use riff_verify::evidence::{EVIDENCE_DIR_REL, Verdict};
+use riff_verify::evidence::{EVIDENCE_DIR_REL, Verdict, build_verification_bundle};
 use riff_verify::feedback::{CLI_FAILURE_MAX_BYTES, CLI_PASS_MAX_BYTES, render_cli_summary};
 use riff_verify::gate::{
     GateDecision, GateOptions, GateStage, MAX_HOOK_REASON_BYTES, evaluate_gate,
@@ -14,6 +15,7 @@ use riff_verify::harness::parse_manifest;
 use riff_verify::overlay::task_contract_path;
 use riff_verify::review::{
     REVIEW_RECEIPT_REL, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
+    run_independent_review,
 };
 use riff_verify::runner::{RunOptions, VerifyRunError, run_verification};
 use riff_verify::trust::{check_verify_trust, lock_contract_toml, trust_verify_toml};
@@ -1210,4 +1212,141 @@ expect_body_contains = ["ok"]
         2,
         "riff verify run must exit 2 on unknown probe field"
     );
+}
+
+#[test]
+fn diff_aware_risk_tier_elevates_non_obvious_filename_across_verify_pipeline() {
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("verify-diff-aware-risk-tier");
+    let repo = scratch_dir("e2e-diff-aware-risk-tier");
+    let p = repo.as_path();
+
+    git(p, &["init", "-q"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::create_dir_all(p.join(".riff")).unwrap();
+    std::fs::create_dir_all(p.join("billing")).unwrap();
+
+    let verify_toml = r#"
+version = 1
+
+[[probes]]
+id = "ok"
+kind = "command"
+cmd = "echo ok"
+stdout_contains = ["ok"]
+"#;
+    std::fs::write(p.join(".riff/verify.toml"), verify_toml).unwrap();
+    std::fs::write(
+        p.join("billing/calc.py"),
+        "def charge(req, amount):\n    require_auth(req)\n    return amount * 100\n",
+    )
+    .unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-q", "-m", "init"]);
+    trust_verify_toml(p, verify_toml.as_bytes()).unwrap();
+
+    // Sanity check: filename alone is non-obvious (`StandardCode`).
+    assert_eq!(
+        classify_risk_tier_deterministic(&["billing/calc.py".to_string()]),
+        RiskTier::StandardCode
+    );
+
+    let enforce_cfg: Config =
+        serde_json::from_str(r#"{"verify":{"review":{"mode":"enforce"}}}"#).unwrap();
+    riff_core::runtime::set_config(Some(enforce_cfg));
+    let review_settings = ReviewSettings::default();
+
+    // 1. Benign production edit in `billing/calc.py` stays `StandardCode` and passes Enforce gate.
+    std::fs::write(
+        p.join("billing/calc.py"),
+        "def charge(req, amount):\n    require_auth(req)\n    return amount * 100 + 1\n",
+    )
+    .unwrap();
+    let rec_std = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec_std.verdict, Verdict::Pass);
+    assert_eq!(rec_std.risk_tier, RiskTier::StandardCode);
+    assert!(
+        matches!(
+            evaluate_gate(p, GateStage::Stop, Some("risk-std"), false),
+            GateDecision::Allow { .. }
+        ),
+        "benign StandardCode edit in billing/calc.py should not trigger high-risk review gate"
+    );
+    let rev_std = run_independent_review(p, &review_settings).unwrap();
+    assert_eq!(rev_std.risk_tier, RiskTier::StandardCode);
+
+    // 2. Removing `require_auth(req)` in `billing/calc.py` elevates to `SecurityOrConcurrency`
+    //    across runner (`EvidenceReceipt`), bundle (`evidence.rs`), delivery gate (`gate.rs`),
+    //    and independent review (`ReviewReceipt`).
+    let _ = std::fs::remove_file(p.join(REVIEW_RECEIPT_REL));
+    std::fs::write(
+        p.join("billing/calc.py"),
+        "def charge(req, amount):\n    return amount * 100\n",
+    )
+    .unwrap();
+    let bundle_pre_run = build_verification_bundle(p).unwrap();
+    assert_eq!(
+        bundle_pre_run.review.risk_tier,
+        RiskTier::SecurityOrConcurrency,
+        "bundle fallback risk tier must detect diff-elevated security risk before receipt/review exist"
+    );
+
+    let rec_sec = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec_sec.verdict, Verdict::Pass);
+    assert_eq!(
+        rec_sec.risk_tier,
+        RiskTier::SecurityOrConcurrency,
+        "EvidenceReceipt.risk_tier must elevate when require_auth is removed in billing/calc.py"
+    );
+
+    let bundle_post_run = build_verification_bundle(p).unwrap();
+    assert_eq!(
+        bundle_post_run.review.risk_tier,
+        RiskTier::SecurityOrConcurrency
+    );
+
+    let gate_sec = evaluate_gate(p, GateStage::Stop, Some("risk-sec"), false);
+    assert!(
+        matches!(gate_sec, GateDecision::Block { ref reason, .. } if reason.contains("high-risk changes require independent review")),
+        "Enforce gate must block diff-elevated SecurityOrConcurrency edit without review.json, got: {gate_sec:?}"
+    );
+
+    let rev_sec = run_independent_review(p, &review_settings).unwrap();
+    assert_eq!(
+        rev_sec.risk_tier,
+        RiskTier::SecurityOrConcurrency,
+        "ReviewReceipt.risk_tier must elevate when require_auth is removed in billing/calc.py"
+    );
+
+    // 3. Adding DDL (`ALTER TABLE`) in `billing/calc.py` elevates to `StatefulOrMigration`.
+    let _ = std::fs::remove_file(p.join(REVIEW_RECEIPT_REL));
+    std::fs::write(
+        p.join("billing/calc.py"),
+        "def charge(req, amount):\n    require_auth(req)\n    db.execute('ALTER TABLE invoices ADD COLUMN tax_cents INTEGER')\n    return amount * 100\n",
+    )
+    .unwrap();
+    let rec_ddl = run_verification(p, &RunOptions::default()).unwrap();
+    assert_eq!(rec_ddl.verdict, Verdict::Pass);
+    assert_eq!(
+        rec_ddl.risk_tier,
+        RiskTier::StatefulOrMigration,
+        "EvidenceReceipt.risk_tier must elevate to StatefulOrMigration on ALTER TABLE in billing/calc.py"
+    );
+
+    let gate_ddl = evaluate_gate(p, GateStage::Stop, Some("risk-ddl"), false);
+    assert!(
+        matches!(gate_ddl, GateDecision::Block { ref reason, .. } if reason.contains("high-risk changes require independent review")),
+        "Enforce gate must block diff-elevated StatefulOrMigration edit without review.json, got: {gate_ddl:?}"
+    );
+
+    let rev_ddl = run_independent_review(p, &review_settings).unwrap();
+    assert_eq!(
+        rev_ddl.risk_tier,
+        RiskTier::StatefulOrMigration,
+        "ReviewReceipt.risk_tier must elevate to StatefulOrMigration on ALTER TABLE in billing/calc.py"
+    );
+
+    // Reset global test config cleanly.
+    riff_core::runtime::set_config(None);
 }

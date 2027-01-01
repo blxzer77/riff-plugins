@@ -15,9 +15,9 @@ use riff_core::state::{
 };
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
-    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
-    compute_digest, diff_against_base, ensure_no_symlink_components, glob_matches,
-    resolve_workspace_root, scan_diff_for_test_weakening,
+    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_with_diff, compute_digest,
+    diff_against_base, ensure_no_symlink_components, glob_matches, resolve_workspace_root,
+    scan_diff_for_test_weakening,
 };
 
 use crate::contract::{
@@ -346,10 +346,39 @@ pub fn evaluate_gate_with_policy(
             && sibling_locked_contract_sha256(&workspace_root).is_some())
         || task_contract_locked_or_present(&workspace_root);
 
+    let mut cached_head_diff: Option<Option<String>> = None;
+
     let review_settings = riff_core::runtime::config()
         .and_then(|c| c.verify.as_ref().map(|v| v.review()))
         .unwrap_or_default();
-    let risk_tier = classify_risk_tier_deterministic(&snapshot.changed_paths);
+    let baseline_risk = classify_risk_tier_with_diff(&snapshot.changed_paths, "");
+    let risk_tier = if review_settings.mode() != ReviewMode::Off
+        && !snapshot.changed_paths.is_empty()
+        && !matches!(
+            baseline_risk,
+            RiskTier::TrivialDocs | RiskTier::SecurityOrConcurrency
+        )
+        && !review_settings.matches_risk_tier(baseline_risk)
+    {
+        let mut risk_diff =
+            load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
+                .unwrap_or_default()
+                .to_string();
+        if !snapshot.untracked_paths.is_empty() {
+            crate::review::append_untracked_synthetic_diffs(
+                &workspace_root,
+                &snapshot.untracked_paths,
+                &mut risk_diff,
+            );
+        }
+        if risk_diff.is_empty() {
+            baseline_risk
+        } else {
+            classify_risk_tier_with_diff(&snapshot.changed_paths, &risk_diff)
+        }
+    } else {
+        baseline_risk
+    };
     let review_applicable = review_settings.mode() != ReviewMode::Off
         && !snapshot.changed_paths.is_empty()
         && review_settings.matches_risk_tier(risk_tier);
@@ -462,11 +491,10 @@ pub fn evaluate_gate_with_policy(
         && stage != GateStage::Ci
         && !review_applicable
     {
-        if snapshot.is_git
-            && !snapshot.changed_paths.is_empty()
-            && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
+        if let Some(diff_text) =
+            load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
         {
-            let weakening = scan_diff_for_test_weakening(&diff_text);
+            let weakening = scan_diff_for_test_weakening(diff_text);
             let (blocking, advisory) = split_contractless_weakening(&weakening);
             if !blocking.is_empty() {
                 return finalize_failure(
@@ -756,10 +784,10 @@ pub fn evaluate_gate_with_policy(
                 reasons.extend(deduped_unmet);
             }
         }
-    } else if snapshot.is_git
-        && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
+    } else if let Some(diff_text) =
+        load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
     {
-        let weakening = scan_diff_for_test_weakening(&diff_text);
+        let weakening = scan_diff_for_test_weakening(diff_text);
         let (blocking, advisory) = split_contractless_weakening(&weakening);
         if !blocking.is_empty() {
             tags.push("test_weakening".into());
@@ -780,6 +808,7 @@ pub fn evaluate_gate_with_policy(
                 evaluate_review_advisory(
                     &workspace_root,
                     &snapshot,
+                    cached_head_diff.as_ref().and_then(Option::as_deref),
                     &mut advisory_warnings,
                     &mut advisory_tags,
                 );
@@ -877,6 +906,24 @@ pub fn evaluate_gate_with_policy(
     )
 }
 
+fn load_cached_head_diff<'a>(
+    cache: &'a mut Option<Option<String>>,
+    workspace_root: &Path,
+    snapshot: &WorkspaceSnapshot,
+) -> Option<&'a str> {
+    cache
+        .get_or_insert_with(|| {
+            if snapshot.is_git && !snapshot.changed_paths.is_empty() {
+                diff_against_base(workspace_root, "HEAD")
+                    .ok()
+                    .map(|(_, diff)| diff)
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
+
 fn any_probe_when_changed_matches(verify_bytes: Option<&[u8]>, changed_paths: &[String]) -> bool {
     if changed_paths.is_empty() {
         return false;
@@ -906,6 +953,7 @@ fn any_probe_when_changed_matches(verify_bytes: Option<&[u8]>, changed_paths: &[
 fn evaluate_review_advisory(
     workspace_root: &Path,
     snapshot: &WorkspaceSnapshot,
+    cached_head_diff: Option<&str>,
     advisory_warnings: &mut Vec<String>,
     advisory_tags: &mut Vec<String>,
 ) {
@@ -919,14 +967,20 @@ fn evaluate_review_advisory(
         return;
     }
 
-    let mut diff_text = if snapshot.is_git {
+    let mut diff_text = if let Some(diff) = cached_head_diff {
+        diff.to_string()
+    } else if snapshot.is_git {
         diff_against_base(workspace_root, "HEAD")
             .map(|(_, diff)| diff)
             .unwrap_or_default()
     } else {
         String::new()
     };
-    append_untracked_diffs_for_review(workspace_root, &snapshot.untracked_paths, &mut diff_text);
+    crate::review::append_untracked_synthetic_diffs(
+        workspace_root,
+        &snapshot.untracked_paths,
+        &mut diff_text,
+    );
 
     let findings = scan_high_risk_diff(&diff_text);
     if findings.is_empty() {
@@ -1017,51 +1071,6 @@ fn evaluate_review_enforce(
             "review_tampered".into(),
             "high-risk changes require independent review; run `riff verify review` (review receipt is invalid or tampered)".into(),
         )),
-    }
-}
-
-fn append_untracked_diffs_for_review(
-    root: &Path,
-    untracked_paths: &[String],
-    diff_text: &mut String,
-) {
-    const MAX_FILE_BYTES: u64 = 256 * 1024;
-    let mut budget: usize = 512 * 1024;
-    for rel in untracked_paths {
-        if budget == 0 {
-            break;
-        }
-        let Ok(full) = ensure_no_symlink_components(root, Path::new(rel)) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&full) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&full) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        budget = budget.saturating_sub(text.len());
-        let line_count = text.lines().count();
-        if !diff_text.is_empty() && !diff_text.ends_with('\n') {
-            diff_text.push('\n');
-        }
-        diff_text.push_str(&format!(
-            "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
-        ));
-        for line in text.lines() {
-            diff_text.push('+');
-            diff_text.push_str(line);
-            diff_text.push('\n');
-        }
     }
 }
 
