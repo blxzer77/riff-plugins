@@ -66,8 +66,8 @@ class KettuPluginPackageTests(unittest.TestCase):
 
     def test_adaptive_workflow_topologies_and_circuit_breakers(self) -> None:
         expected_steps = {
-            "feature-delivery.yaml": ["deliver", "review"],
-            "bugfix-closed-loop.yaml": ["fix", "review"],
+            "feature-delivery.yaml": ["blind-spec", "deliver", "review"],
+            "bugfix-closed-loop.yaml": ["repro", "fix", "review"],
             "refactor-and-migration.yaml": ["pin", "execute", "verify", "review"],
             "sdk-upgrade-cutover.yaml": ["map-delta", "cutover", "verify-cutover", "review"],
             "bootstrap-verify.yaml": ["survey", "build-harness", "audit-harness"],
@@ -83,14 +83,18 @@ class KettuPluginPackageTests(unittest.TestCase):
             parsed[fname] = data
             self.assertEqual([s["id"] for s in data["steps"]], step_ids, fname)
 
-        # Fast 2-stage frontier loops: single autonomous build/fix+verify stage -> fresh read-only review_of
-        for fname, work_id in (("feature-delivery.yaml", "deliver"), ("bugfix-closed-loop.yaml", "fix")):
+        # Spec-first 3-stage delivery & bugfix loops: upfront contract/test lock -> builder -> fresh read-only review_of
+        for fname, front_id, front_role, work_id in (
+            ("feature-delivery.yaml", "blind-spec", "architect", "deliver"),
+            ("bugfix-closed-loop.yaml", "repro", "verifier", "fix"),
+        ):
             steps = {s["id"]: s for s in parsed[fname]["steps"]}
+            self.assertEqual(steps[front_id]["options"]["role"], front_role, fname)
             self.assertEqual(steps[work_id]["options"]["role"], "builder", fname)
             review = steps["review"]
             self.assertEqual(review["options"]["role"], "reviewer", fname)
             self.assertEqual(review["options"]["permission"], "read-only", fname)
-            self.assertEqual(review["options"]["review_of"], [work_id], fname)
+            self.assertEqual(review["options"]["review_of"], [front_id, work_id], fname)
             branches = {b["label"]: b for b in review["branches"]}
             self.assertEqual(branches["Approved"].get("end"), "done", fname)
             self.assertEqual(branches["Changes needed"].get("to"), work_id, fname)
@@ -113,6 +117,60 @@ class KettuPluginPackageTests(unittest.TestCase):
         eval_text = (WORKFLOWS_DIR / "skill-and-agent-eval.yaml").read_text(encoding="utf-8")
         for needle in ("eval_suite.py", "riff insights", "linux-unshare", "pass^k"):
             self.assertIn(needle, eval_text)
+
+    def test_phase3_blind_spec_observability_visual_and_canary_workflows(self) -> None:
+        # 1. feature-delivery.yaml separates upfront Spec-First Blind Contract & Test Author from Builder
+        feature = yaml.safe_load((WORKFLOWS_DIR / "feature-delivery.yaml").read_text(encoding="utf-8"))
+        feature_steps = {s["id"]: s for s in feature["steps"]}
+        blind_spec = feature_steps["blind-spec"]
+        deliver = feature_steps["deliver"]
+        self.assertEqual(feature["steps"][0]["id"], "blind-spec")
+        self.assertEqual(feature["steps"][1]["id"], "deliver")
+        for needle in (
+            ".riff/task-contract.toml",
+            "riff contract task-lock",
+            "public interfaces",
+            "acceptance tests",
+            "self-authored oracle circularity",
+        ):
+            self.assertIn(needle, blind_spec["prompt"])
+        blind_branches = {b["label"]: b for b in blind_spec["branches"]}
+        self.assertEqual(blind_branches["Contract & tests locked"].get("to"), "deliver")
+        self.assertEqual(blind_branches["Fast-path localized feature"].get("to"), "deliver")
+        self.assertIn("blind-spec", deliver["prompt"])
+        self.assertIn("WITHOUT weakening", deliver["prompt"])
+
+        # 2. bugfix-closed-loop.yaml locks failing repro into .riff/task-contract.toml before fix + adds riff observe & visual checks
+        bugfix = yaml.safe_load((WORKFLOWS_DIR / "bugfix-closed-loop.yaml").read_text(encoding="utf-8"))
+        bugfix_steps = {s["id"]: s for s in bugfix["steps"]}
+        repro = bugfix_steps["repro"]
+        self.assertEqual(bugfix["steps"][0]["id"], "repro")
+        self.assertEqual(bugfix["steps"][1]["id"], "fix")
+        for needle in (
+            ".riff/task-contract.toml",
+            "riff contract task-lock",
+            "riff observe",
+            "HTTP 200",
+            "check_no_overlap",
+            "forbid_stuck_text",
+            "max_request_ms",
+        ):
+            self.assertIn(needle, repro["prompt"])
+        repro_branches = {b["label"]: b for b in repro["branches"]}
+        self.assertEqual(repro_branches["Repro locked"].get("to"), "fix")
+        self.assertEqual(repro_branches["Cannot reproduce"].get("end"), "dropped")
+
+        # 3. release-audit.yaml and sdk-upgrade-cutover.yaml include downstream consumer canary + visual/waterfall checks
+        for fname in ("release-audit.yaml", "sdk-upgrade-cutover.yaml"):
+            text = (WORKFLOWS_DIR / fname).read_text(encoding="utf-8")
+            for needle in (
+                "riff verify canary",
+                "downstream_canaries",
+                "check_no_overlap",
+                "forbid_stuck_text",
+                "max_request_ms",
+            ):
+                self.assertIn(needle, text, f"{fname} missing {needle!r}")
 
     def test_workflows_have_complete_zh_cn_locales_and_no_defensive_workarounds(self) -> None:
         obsolete_workarounds = (

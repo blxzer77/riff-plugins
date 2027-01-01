@@ -3,7 +3,7 @@ name: verifying-changes
 description: Proves edits or claims work live. Use when checking if an edit, config, or claimed fix/ticket really works. Not for authoring verify.toml harnesses, landing PRs/CI setup, tests, reviews, or debugging.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2027-01-01"
 ---
 
 # Verifying changes
@@ -48,14 +48,46 @@ after the final edit and state plainly what you could not exercise.
   failing = insufficient. Exercise implied edges (legacy behavior, limits,
   expected failures, failures that must not be swallowed, and `--dry-run`
   non-mutation).
-- **Opt-in Spec-First Blind Verifier.** For high-stakes changes or verifying
-  another agent's work with an independent worker, give the verifier **only** the
-  acceptance spec/ticket, contract, and running artifact first—before reading the
-  implementation diff—so checks prove intent rather than rationalizing the code.
+- **Spec-First Blind Verifier (anti-circularity).** For high-stakes features or
+  verifying another agent's work independently, separate contract and behavioral
+  test authoring from implementation—give the blind verifier **only** the
+  acceptance spec/ticket, public interfaces, contract, and running artifact
+  before reading the implementation diff—so checks prove intent rather than
+  rationalizing the code.
 - **Honest verdicts and clean teardown.** Label each claim `verified`,
   `not verified` (including stand-in/fake gaps), or `inconclusive` (not a pass).
   Restore the starting branch, leave checked-in fixtures untouched, stop only
   processes you started, and remove temporary worktrees/copies.
+
+## Closing beyond-unit-test oracle gaps
+
+Unit tests and `HTTP 200` smoke checks leave three recurring blind spots; close
+each explicitly whenever the surface applies:
+
+- **UI geometry, stuck loading states, and asset waterfall latency.** Passing
+  DOM selectors miss rendered UX breaks. On web UI changes, verify non-overlapping
+  interactive controls (`check_no_overlap`), unclipped layout
+  (`check_no_clipped_overflow`), absence of post-settle stuck spinners or loading
+  copy (`forbid_stuck_text`), zero broken images or blank placeholder
+  cards/canvases (`forbid_empty_cards`, `check_canvas_non_blank`), and bounded
+  asset/API waterfall latency (`max_request_ms`). Read `browser-report.md`
+  (`visual_findings`, `top_slow_requests`) and failure screenshots directly.
+- **Runtime and structured error logs behind `HTTP 200`.** GraphQL errors,
+  swallowed async rejections, fallback-to-empty handlers, background worker
+  crashes, and failed upstream/LLM calls routinely return `HTTP 200` while
+  logging errors server-side. After exercising a flow, inspect read-only runtime
+  observability—run `riff observe` (built-in `browser_report` plus configured
+  `[[observability]]` log files, commands, or allowlisted HTTP JSON endpoints)
+  or tail service stderr/structured logs—and treat silent server/worker error
+  spikes as real failures.
+- **Downstream consumer canaries before publishing shared libraries/SDKs.**
+  Internal package tests do not catch breaking default configs, missing exports,
+  module-format mismatches, or type regressions in real consumer repos. Before
+  publishing a shared SDK/library or changing shared defaults, pack the
+  candidate artifact and run downstream verification (`riff verify canary` when
+  `[[downstream_canaries]]` is configured, or installing the packed tarball into
+  a throwaway consumer checkout and running its build + behavioral tests) before
+  pushing to any registry.
 
 ## Report
 
@@ -68,6 +100,11 @@ any).
 
 - Passing unit tests prove only what they assert; shipped config files, env vars,
   or DB rows often override code defaults.
+- `HTTP 200` and present DOM nodes do not prove clean server logs or unclipped,
+  non-overlapping, finished UI renders—check runtime logs (`riff observe`) and
+  visual/waterfall browser evidence.
+- Publishing a shared library/SDK with only internal tests green misses breaking
+  defaults and export bugs in consumer repos; run downstream canaries first.
 - "Should work" is a prediction—either run it or list it under `Not verified`.
 - Confirm another author's check actually fails on base before accepting it as
   proof (for your own change, break it once to confirm the check catches it).

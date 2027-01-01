@@ -1,8 +1,8 @@
 format: 2
 name: Pre-Release Full Audit
 short_name: Release Audit
-description: Full pre-release and cutover readiness audit — reconcile live topology and verified rollback, run riff verify --full (or --target-url smoke), repair pure harness drift, and issue a Go/No-Go report with one crisp authorization gate.
-when: Use before merging a release branch, cutting over a production deployment, or running a full multi-role browser, route-coverage, and rollback-readiness audit.
+description: Full pre-release and cutover readiness audit — reconcile live topology and verified rollback, run riff verify --full (with visual/waterfall checks, riff observe, and downstream SDK canaries), repair pure harness drift, and issue a Go/No-Go report with one crisp authorization gate.
+when: Use before merging a release branch, publishing a shared SDK package, cutting over a production deployment, or running a full multi-role browser, visual/waterfall, route-coverage, and rollback-readiness audit.
 limits:
   send_back: 2
   max_rounds: 6
@@ -11,10 +11,10 @@ locales:
   zh-CN:
     name: 上线前全站巡检与发布门禁
     short_name: 发版巡检
-    description: 核对真实线上拓扑与回滚预案，执行全量多角色真浏览器与 --target-url 实跑巡检，在不改业务代码前提下修正纯配置漂移，最终出具 Go/No-Go 报告与单次授权门禁。
-    when: 适用于发版合并或生产切流前，核验整站路由完备性、多角色隔离、真实冒烟探针与可执行回滚方案。
+    description: 核对真实线上拓扑与回滚预案，执行全量多角色真浏览器（含视觉/瀑布流检查）、只读观测、下游 SDK 金丝雀验证与 --target-url 实跑巡检，在不改业务代码前提下修正纯配置漂移，最终出具 Go/No-Go 报告与单次授权门禁。
+    when: 适用于发版合并、共享 SDK 发包或生产切流前，核验整站路由完备性、视觉/加载与瀑布流延迟、下游消费仓金丝雀回归、真实冒烟探针与可执行回滚方案。
     steps:
-      full-audit: 全站实跑、拓扑与回滚核验
+      full-audit: 全站实跑、金丝雀、拓扑与回滚核验
       fix-drift: 修正纯巡检配置漂移
       verdict: Go/No-Go 报告与单次授权门禁
     prefixes:
@@ -30,7 +30,7 @@ locales:
         Harness updated: 已修正配置重新巡检
 steps:
   - id: full-audit
-    name: Full audit, live topology, and rollback check
+    name: Full audit, visual/canary checks, live topology, and rollback
     prefix: 01 Full audit
     mode: auto
     prompt: |
@@ -38,11 +38,12 @@ steps:
       - **Complexity-adaptive routing:** use lightweight read-only sweeps for topology, log, and route inventory, reserving deep reasoning for rollback verification, auth boundaries, and root-cause triage of real defects.
       - **Live topology & landing hygiene:** apply `landing-changes` and `operating-deployments` invariants — reconcile actual running services, containers, staging/prod storage isolation, and secrets wiring against repo docs (never assume docs match live state), and confirm clean branch/worktree landing state (prune temporary worktrees and delete merged local/remote feature branches).
       - **Verified rollback before prod cutover:** when preparing a deployment or production cutover, verify the exact rollback artifact, image, or command **exists and works** before any production mutation (prefer direct cutover with verified rollback over unrequested canary theater).
-      - **Real end-to-end & `--target-url` smoke:** run `riff verify run --full` (pass `--target-url <url>` when auditing a deployed preview/staging/prod target; keep external-target receipts distinct from local diff-bound checks). Inspect `browser-report.md`, `[route_coverage]`, service logs, and failure screenshots directly; reject fake-green `/health` stubs or unverified backup/cron logs without real read-back proof.
+      - **Real end-to-end, Visual/Waterfall Browser Checks, & `--target-url` smoke:** run `riff verify run --full` (pass `--target-url <url>` when auditing a deployed preview/staging/prod target; keep external-target receipts distinct from local diff-bound checks). For web UI releases, verify visual and network-waterfall browser assertions (`check_no_overlap`, `check_no_clipped_overflow`, `forbid_stuck_text`, `forbid_empty_cards`, `max_request_ms`) and inspect `browser-report.md` (including `visual_findings` and slow-request waterfall entries), `[route_coverage]`, read-only `riff observe` runtime/structured error logs (catching silent `HTTP 200` errors), and failure screenshots directly; reject fake-green `/health` stubs or unverified backup/cron logs without real read-back proof.
+      - **Downstream Consumer Canary (`riff verify canary`) before SDK publish:** when releasing a shared library or SDK package (or changing shared defaults), run `riff verify canary` against configured `[[downstream_canaries]]` consumer repos BEFORE publishing to any package registry — catching breaking defaults, export mismatches, or consumer regressions prior to publish.
       - Classify with concrete evidence:
         1. `All checks passed` -> `verdict`.
         2. `Harness drift only` (intentional route/selector rename broke a stale probe while app behavior is healthy) -> `fix-drift`.
-        3. `Product defects found` (runtime JS/HTTP errors, auth boundary breaks, blank Canvas/DOM, lost reload persistence, uncovered routes, missing/broken rollback, or live topology mismatch) -> `verdict`.
+        3. `Product defects found` (runtime JS/HTTP errors, silent error-log spikes via `riff observe`, auth boundary breaks, overlapping controls / stuck loading states / blank cards / slow asset waterfalls, blank Canvas/DOM, lost reload persistence, uncovered routes, failed downstream consumer canaries, missing/broken rollback, or live topology mismatch) -> `verdict`.
       Stop only temporary processes you started.
     branches:
       - label: All checks passed
@@ -63,7 +64,7 @@ steps:
     mode: auto
     prompt: |
       Update `.riff/**` ONLY to align stale selectors, renamed routes, or intentional version bumps identified in `full-audit`.
-      Never weaken assertions, suppress console/HTTP errors, ignore uncovered routes, or edit product code.
+      Never weaken assertions, remove visual/waterfall checks (`check_no_overlap`, `forbid_stuck_text`, `max_request_ms`), skip `[[downstream_canaries]]`, suppress console/HTTP errors, ignore uncovered routes, or edit product code.
       Re-trust (`riff verify trust`) and return to `full-audit` for a clean full rerun (hard cap <=2 drift-fix rounds; escalate as `NO-GO` to human review if drift persists).
     branches:
       - label: Harness updated
@@ -85,9 +86,9 @@ steps:
     prompt: |
       Produce a concise, evidence-backed Pre-Release Report strictly read-only:
       - Lead with a clear `GO` or `NO-GO` verdict distinguishing local isolated build verification from external `--target-url` smoke checks.
-      - Summarize `riff verify bundle` / receipt proof (probe counts, `[route_coverage]`, role & resource isolation, verified rollback artifact/command, and run duration), plus explicit `Not verified` boundaries.
-      - For `NO-GO`, cite each failing route/step, error, failure screenshot path, and one-command `riff verify run --probe <id>` repro.
-      - For `GO` on a release or production cutover, emit **one crisp Tier-2 authorization gate** (blast radius, verified rollback path, post-deploy `--target-url` smoke command, worktree/merged-branch cleanup reminder, and resume command) with zero repetitive lecturing once authorized.
+      - Summarize `riff verify bundle` / receipt proof (probe counts, `[route_coverage]`, visual/waterfall audit summary from `browser-report.md`, runtime error-log status from `riff observe`, downstream consumer canary results from `.riff/evidence/canary.json` / `riff verify canary` when releasing shared packages, role & resource isolation, verified rollback artifact/command, and run duration), plus explicit `Not verified` boundaries.
+      - For `NO-GO`, cite each failing route/step/canary, error, failure screenshot path, and one-command `riff verify run --probe <id>` (or `riff verify canary`) repro.
+      - For `GO` on a release, registry publish, or production cutover, emit **one crisp Tier-2 authorization gate** (blast radius, verified rollback path, post-deploy `--target-url` smoke command, worktree/merged-branch cleanup reminder, and resume command) with zero repetitive lecturing once authorized.
     next: done
     options:
       role: reviewer

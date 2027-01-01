@@ -1,25 +1,31 @@
 format: 2
 name: Feature Delivery
 short_name: Feature
-description: Fast 2-stage frontier delivery loop — high-freedom autonomous build and mechanical self-verification in one session, followed by a single fresh heterogeneous read-only audit.
-when: Use when building a feature or enhancement in a repository with tests or .riff/verify.toml where a frontier agent can frame, build, and mechanically self-verify before independent review.
+description: Spec-first 3-stage delivery loop — isolated blind contract and behavioral test authoring (with a localized fast-path), autonomous build and mechanical self-verification, followed by a fresh heterogeneous read-only audit.
+when: Use when building a feature or enhancement in a repository with tests or .riff/verify.toml where separating spec-first acceptance tests from implementation prevents self-authored oracle circularity while keeping localized edits fast.
 limits:
   send_back: 2
-  max_rounds: 6
+  max_rounds: 8
   max_minutes: 150
 locales:
   zh-CN:
-    name: 功能需求快速无人值守交付
+    name: 规格优先功能无人值守交付
     short_name: 功能交付
-    description: 两阶段前沿快速闭环：单会话高自由度完成定界、编码、回归测试与机械自验，随后由独立异构只读审查把关。
-    when: 适用于日常新功能、接口/页面需求或跨包扩展，在机械验证门禁护航下零中途卡顿跑完交付与独立审查。
+    description: 规格优先三阶段闭环：先由独立角色盲写契约与行为验收测试（小改动走直通快路径），再自主实现与机械自验，最后由独立异构只读审查把关。
+    when: 适用于日常新功能、接口/页面需求或跨包扩展，通过前置盲写契约与测试打破自写自测闭环，同时保持小范围改动轻量直通。
     steps:
-      deliver: 自主定界、实现与机械自验
+      blind-spec: 规格优先盲写契约与验收测试
+      deliver: 自主实现与机械自验
       review: 独立异构只读审查
     prefixes:
-      deliver: 01 实现与自验
-      review: 02 独立审查
+      blind-spec: 01 盲写契约与测试
+      deliver: 02 实现与自验
+      review: 03 独立审查
     branches:
+      blind-spec:
+        Contract & tests locked: 契约与验收测试已锁定
+        Fast-path localized feature: 小改动直通实现
+        Blocked by Tier-2 decision: 二类高风险决策受阻中止
       deliver:
         Ready for audit: 自验通过待审
         Blocked by Tier-2 decision: 二类高风险决策受阻中止
@@ -28,17 +34,42 @@ locales:
         Changes needed: 发现阻断缺陷打回
         Redesign escalation: 两轮未收敛升级重设计
 steps:
-  - id: deliver
-    name: Autonomous build and mechanical self-verification
-    prefix: 01 Build & verify
+  - id: blind-spec
+    name: Spec-first blind contract and acceptance tests
+    prefix: 01 Blind spec & tests
     mode: auto
     prompt: |
-      Deliver the feature end to end inside hard mechanical boundaries without unnecessary mid-plan check-ins:
-      - **Complexity-adaptive routing:** fast-path trivial or localized changes (<~100 LOC, 1–2 files) directly in one pass without multi-worker fan-out; use lightweight read-only scans for initial discovery and reserve deep reasoning for cross-module design, edge cases, and behavioral tests.
-      - Inspect target modules, callers, config, `.riff/verify.toml`, and any baseline `.riff/contract.toml` first. For multi-file work, frame a concise `.riff/task-contract.toml` (narrow `allowed_globs`, explicit freeze/forbidden globs, anti-weakening flags, observable criteria) and lock it via `riff contract task-lock` (`contract_task`); log reversible forks in `.riff/decisions.tsv`.
-      - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions; execute Tier-0/Tier-1 work cleanly.
-      - Implement minimal, direct root-cause changes with behavioral regression tests (no speculative abstractions or hollow assertions). When addressing feedback from `review`, verify each finding in source first before editing.
-      - Iterate fast with `--probe <id>` or `--tier fast`; after the final edit, prove behavior at the real entry point (including live real-browser inspection and Live-App Handoff Preflight when user-facing apps are affected), run `riff verify run` (`verify_run`; use `--tier full` / `--full` when routes, auth, or shared UI changed) and `riff contract check` (`contract_check`), prune any temporary worktrees and merged feature branches on landing, and leave zero stray files or orphan processes.
+      Author the task acceptance contract and behavioral acceptance tests BEFORE implementation begins, breaking self-authored oracle circularity:
+      - **Strict blind isolation:** read ONLY the ticket/requirements, public interfaces/types/routes/schemas, `.riff/verify.toml`, baseline `.riff/contract.toml`, and existing test conventions. Do NOT write or pre-design production implementation internals (the `deliver` builder owns product code).
+      - **Localized fast-path:** for trivial or strictly localized changes (<~100 LOC, 1–2 files) with unambiguous acceptance criteria, skip multi-file test scaffolding, record a concise scope boundary (or minimal `.riff/task-contract.toml` when boundaries help), and take `Fast-path localized feature` directly to `deliver`.
+      - **Spec-first contract & red acceptance tests (default for multi-file or behavioral features):**
+        - Frame `.riff/task-contract.toml` via `framing-acceptance-contracts` (narrow `allowed_globs`, explicit `forbidden_globs`, `forbid_test_skips = true`, `forbid_assertion_reduction = true`, observable behavioral `[[criteria]]`, and explicit unchanged-behavior clauses) and lock it via `riff contract task-lock` (`contract_task`); log reversible spec forks in `.riff/decisions.tsv`.
+        - Write failing (red) behavioral acceptance tests against public interfaces / real entry points asserting observable inputs, outputs, auth/error edges, and durable state (never hollow/presence-only assertions or private implementation hooks).
+      - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural or public-contract forks; otherwise advance under `Contract & tests locked`.
+    branches:
+      - label: Contract & tests locked
+        to: deliver
+      - label: Fast-path localized feature
+        to: deliver
+      - label: Blocked by Tier-2 decision
+        end: dropped
+    options:
+      role: architect
+      tools:
+        mcp: [riff]
+        skills: [framing-acceptance-contracts, writing-tests]
+
+  - id: deliver
+    name: Autonomous build and mechanical self-verification
+    prefix: 02 Build & verify
+    mode: auto
+    prompt: |
+      Implement the feature end to end to satisfy the pre-locked contract and behavioral acceptance tests from `blind-spec` without unnecessary mid-plan check-ins:
+      - **Honor pre-locked oracles:** treat `.riff/task-contract.toml` and the behavioral acceptance tests authored in `blind-spec` as your binding finish line—implement minimal, direct root-cause product changes to turn them green WITHOUT weakening, skipping, or rewriting those pre-locked assertions or contract clauses. (On `Fast-path localized feature`, implement and add focused behavioral regression tests in one clean pass.)
+      - **Complexity-adaptive routing:** use lightweight read-only scans for initial discovery and reserve deep reasoning for cross-module design, edge cases, and behavioral correctness; avoid speculative abstractions or hollow assertions.
+      - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions discovered during implementation; execute Tier-0/Tier-1 work cleanly and log reversible forks in `.riff/decisions.tsv`.
+      - When addressing feedback from `review`, verify each finding in source first before editing.
+      - Iterate fast with `--probe <id>` or `--tier fast`; after the final edit, prove behavior at the real entry point (including live real-browser inspection, visual/overlap/loading/waterfall checks, and Live-App Handoff Preflight when user-facing apps are affected, plus read-only `riff observe` to inspect runtime error logs behind `HTTP 200` responses), run `riff verify run` (`verify_run`; use `--tier full` / `--full` when routes, auth, or shared UI changed) and `riff contract check` (`contract_check`), prune any temporary worktrees and merged feature branches on landing, and leave zero stray files or orphan processes.
     branches:
       - label: Ready for audit
         to: review
@@ -52,13 +83,13 @@ steps:
 
   - id: review
     name: Fresh heterogeneous read-only audit
-    prefix: 02 Independent audit
+    prefix: 03 Independent audit
     mode: auto
     output: document
     prompt: |
       Audit the diff, tests, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` merge-blocker bar:
       - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure screenshots when present.
-      - Trace callers, schemas, `-` removed guards (dropped auth/RBAC, tenant-isolation, rate-limit, timeout, or schema/validation checks), removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
+      - Verify `deliver` satisfied the pre-locked `blind-spec` contract and behavioral acceptance tests without weakening, skipping, or bypassing them; trace callers, schemas, `-` removed guards (dropped auth/RBAC, tenant-isolation, rate-limit, timeout, or schema/validation checks), removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
       - Drop style nits, naming taste, YAGNI abstractions, and speculative hardening — `No issues found.` / `Approved` is the expected clean outcome.
       - **Round 2 scope freeze (<=2 auto-fix rounds hard cap):** Round 1 flags blocking defects only; Round 2 verifies closure of prior `important` findings and fix-diff regressions only (zero new style/refactor nits; never reopen cleared hunks).
       - **Hard 2-round circuit-breaker:** if blocking defects still remain after Round 2, STOP looping and choose `Redesign escalation` with a concise human escalation or structural-redesign brief instead of running more review cycles.
@@ -74,7 +105,7 @@ steps:
     options:
       role: reviewer
       permission: read-only
-      review_of: [deliver]
+      review_of: [blind-spec, deliver]
       tools:
         mcp: [riff]
         skills: [reviewing-code]

@@ -1,49 +1,70 @@
 format: 2
 name: Bugfix Closed Loop
 short_name: Bugfix
-description: Fast 2-stage bugfix loop — reproduce and prove root cause, apply a minimal fix with a behavioral regression test, and mechanically self-verify in one session, followed by a fresh heterogeneous read-only audit.
-when: Use when investigating and fixing a bug, crash, broken UI flow, wrong output, or failing test/CI check without speculative patches or cold-session roundtrips.
+description: Spec-locked 3-stage bugfix loop — reproduce on isolated state with read-only observability and visual checks to lock a failing regression test into .riff/task-contract.toml, apply a minimal root-cause fix, and pass a fresh read-only audit.
+when: Use when investigating and fixing a bug, crash, silent HTTP 200 error, broken UI layout/loading flow, wrong output, or failing test/CI check without speculative patches.
 limits:
   send_back: 2
-  max_rounds: 6
+  max_rounds: 8
   max_minutes: 120
 locales:
   zh-CN:
-    name: 缺陷快速复现与根因修复闭环
+    name: 缺陷锁定复现与根因修复闭环
     short_name: 缺陷修复
-    description: 两阶段快速闭环：单会话完成隔离复现、根因证实、红转绿最小修复与机械自验（无法复现干净中止），再经独立异构只读审查把关。
-    when: 适用于线上/测试报 Bug、页面交互异常、接口报错或测试失败，杜绝未复现瞎猜与冷会话来回空转。
+    description: 三阶段严格闭环：先隔离复现（含只读运行时观测与视觉检查）并将失败复现测试锁定进契约，再执行红转绿最小根因修复与自验，最后经独立异构只读审查把关。
+    when: 适用于线上/测试报 Bug、静默 HTTP 200 报错、页面遮挡/卡死或测试失败，先锁失败复现再改业务代码，杜绝未复现瞎猜与弱化断言。
     steps:
-      fix: 复现定位、根因修复与自验
+      repro: 隔离复现、观测定位与锁定测试
+      fix: 根因最小修复与机械自验
       review: 独立异构只读审查
     prefixes:
-      fix: 01 复现修复自验
-      review: 02 独立审查
+      repro: 01 复现锁契约
+      fix: 02 根因修复自验
+      review: 03 独立审查
     branches:
-      fix:
-        Fix verified: 复现修复并自验通过
+      repro:
+        Repro locked: 失败复现已锁定待修
         Cannot reproduce: 无法复现干净中止
       review:
         Approved: 审查通过
         Changes needed: 发现阻断缺陷打回
         Redesign escalation: 两轮未收敛升级重设计
 steps:
-  - id: fix
-    name: Reproduce, root-cause fix, and self-verify
-    prefix: 01 Reproduce & fix
+  - id: repro
+    name: Reproduce defect, inspect observability, and lock failing test
+    prefix: 01 Repro & lock
     mode: auto
     prompt: |
-      Reproduce, fix, and mechanically verify the bug in one focused session:
-      - **Complexity-adaptive routing:** fast-path localized single-file fixes directly without multi-worker setup overhead; use lightweight read-only exploration to locate callers/logs and reserve deep reasoning for root-cause proof and minimal fix design.
-      - Reproduce the reported symptom first on isolated throwaway state (real browser for UI flows; real CLI/API/test for backend) and prove the exact root-cause `file:line` before editing product code. If non-reproducible after realistic checks, stop temporary processes and choose `Cannot reproduce` with exact commands and missing external state — never ship a speculative patch.
-      - Apply the minimal root-cause fix with a red-to-green behavioral regression test (real behavioral assertions, never hollow or presence-only checks). Apply the **Bug-Cluster Whole-Flow Sweep**: if >=2 related defects surface in the same user flow, sweep and batch-fix the cluster before handing off.
-      - When addressing feedback from `review`, verify each finding in source first before editing.
-      - Re-verify the exact reproduction case plus adjacent unchanged-behavior edges (`--probe <id>` / `--tier fast` while iterating; after the final edit run `riff verify run` and `riff contract check` when configured), pruning any temporary worktrees and merged feature branches on landing and leaving checked-in data, interactive dev servers, and `git status` clean.
+      Reproduce the reported defect on isolated throwaway state and lock the failing reproduction test BEFORE any product-code fix runs:
+      - **Complexity-adaptive routing:** fast-path localized single-file bugs directly without multi-worker setup overhead; use lightweight read-only exploration to locate callers/logs and reserve deep reasoning for root-cause proof.
+      - **Prove the symptom and root cause first (never edit product code here):** reproduce on isolated throwaway state using the real entry point (CLI/API/test for backend; real browser for UI flows) and pinpoint the exact root-cause `file:line`.
+      - **Read-only runtime observability & visual/browser checks:**
+        - For silent `HTTP 200` failures, swallowed async errors, or worker/LLM defects, run read-only `riff observe` (built-in `browser_report` plus configured `[[observability]]` logs/endpoints) or inspect service stderr/structured logs to capture the hidden failure.
+        - For UI defects (overlapping controls, clipped layout, stuck loading spinners, blank cards, or slow asset waterfalls), inspect the live rendered page in a real browser and capture geometry/loading/waterfall evidence (`check_no_overlap`, `forbid_stuck_text`, `forbid_empty_cards`, `max_request_ms`, and `browser-report.md` / screenshots).
+      - If non-reproducible after realistic checks, stop temporary processes you started and choose `Cannot reproduce` with exact commands and missing external state — never ship a speculative patch.
+      - **Lock the failing (red) reproduction test into `.riff/task-contract.toml` BEFORE `fix` runs:** add a minimal behavioral regression test that fails on current base (real assertions, never hollow or presence-only checks), frame `.riff/task-contract.toml` binding that failing reproduction test, anti-weakening rules (`forbid_test_skips = true`, `forbid_assertion_reduction = true`), narrow `allowed_globs`, and an explicit unchanged-behavior clause, and lock it via `riff contract task-lock` (`contract_task`). Advance under `Repro locked`.
     branches:
-      - label: Fix verified
-        to: review
+      - label: Repro locked
+        to: fix
       - label: Cannot reproduce
         end: dropped
+    options:
+      role: verifier
+      tools:
+        mcp: [riff]
+        skills: [debugging-failures, framing-acceptance-contracts, writing-tests, verifying-changes]
+
+  - id: fix
+    name: Minimal root-cause fix and mechanical self-verification
+    prefix: 02 Root-cause fix
+    mode: auto
+    prompt: |
+      Apply the minimal root-cause fix and turn the pre-locked failing reproduction test green without weakening the contract:
+      - Honor the `.riff/task-contract.toml` and failing behavioral reproduction test locked in `repro`—never weaken, skip, or relax those assertions to force a pass.
+      - Apply the **Bug-Cluster Whole-Flow Sweep**: if >=2 related defects surface in the same user flow, sweep and batch-fix the cluster with matching behavioral coverage before handing off.
+      - When addressing feedback from `review`, verify each finding in source first before editing.
+      - Re-verify the exact reproduction case plus adjacent unchanged-behavior edges (`--probe <id>` / `--tier fast` while iterating; after the final edit run `riff verify run`, check read-only `riff observe` when silent runtime errors were involved, and run `riff contract check` when configured), pruning any temporary worktrees and merged feature branches on landing and leaving checked-in data, interactive dev servers, and `git status` clean.
+    next: review
     options:
       role: builder
       tools:
@@ -52,13 +73,13 @@ steps:
 
   - id: review
     name: Fresh heterogeneous read-only audit
-    prefix: 02 Independent audit
+    prefix: 03 Independent audit
     mode: auto
     output: document
     prompt: |
-      Audit the root-cause fix, regression test, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` bar:
+      Audit the root-cause fix, locked regression test, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` bar:
       - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure logs when present.
-      - Confirm the fix eliminates the root cause (not symptom masking), the regression test verifies real behavior without weakening existing checks, `-` removed lines did not drop auth, tenant-isolation, rate-limit, timeout, or schema/validation guards, and no race, leak, or security regression was introduced.
+      - Confirm the fix eliminates the root cause (not symptom masking), the pre-locked reproduction test from `repro` turned green without weakening existing checks, `-` removed lines did not drop auth, tenant-isolation, rate-limit, timeout, or schema/validation guards, and no race, leak, visual/loading regression, or security regression was introduced.
       - Drop style nits, naming taste, and speculative abstractions — `No issues found.` / `Approved` is the expected clean outcome.
       - **Round 2 scope freeze (<=2 auto-fix rounds hard cap):** Round 1 flags blocking defects only; Round 2 verifies closure of prior `important` findings and fix-diff regressions only (zero new style/refactor nits).
       - **Hard 2-round circuit-breaker:** if blocking defects still remain after Round 2, STOP looping and choose `Redesign escalation` with a concise human escalation or structural-redesign brief instead of looping.
@@ -74,7 +95,7 @@ steps:
     options:
       role: reviewer
       permission: read-only
-      review_of: [fix]
+      review_of: [repro, fix]
       tools:
         mcp: [riff]
         skills: [reviewing-code, writing-tests]
