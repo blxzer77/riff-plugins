@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -26,7 +26,7 @@ use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{
     HarnessSource, ProbeTier, VERIFY_REL_PATH, VerifyManifest, is_loopback_host, parse_manifest,
-    read_resolved_file, record_url_secret_components, resolve_verify_toml,
+    read_resolved_file, record_url_secret_components, resolve_harness_dir, resolve_verify_toml,
 };
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
@@ -57,6 +57,7 @@ pub struct RunOptions {
     pub host_override: Option<String>,
     pub model_override: Option<String>,
     pub force_full: bool,
+    pub no_cache: bool,
     pub tier: Option<ProbeTier>,
     pub target_url: Option<String>,
     pub browser_mode_override: Option<riff_core::settings::BrowserMode>,
@@ -166,6 +167,13 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         "RIFF_WORKSPACE_ROOT".into(),
         workspace_root.to_string_lossy().into_owned(),
     );
+    let resolved_harness_dir = resolve_harness_dir(&resolved_verify);
+    if let Some(ref harness_dir) = resolved_harness_dir {
+        base_vars.insert(
+            "RIFF_HARNESS_DIR".into(),
+            harness_dir.to_string_lossy().into_owned(),
+        );
+    }
     let shared_secrets: Mutex<Vec<String>> = Mutex::new(Vec::new());
     if let Some(ref target) = opts.target_url {
         let trimmed = target.trim();
@@ -285,6 +293,11 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     let required_service_set: BTreeSet<&str> =
         plan.required_services.iter().map(String::as_str).collect();
 
+    // Snapshot `base_vars` BEFORE injecting random ephemeral `auto_port_var`
+    // bindings so Phase 1 cached probes (which never depend on managed service
+    // ports) compute stable env fingerprints even when services are declared.
+    let cache_base_vars = base_vars.clone();
+
     // Allocate collision-free ephemeral loopback ports only for required,
     // non-skipped services so static-only and external-target runs pay zero port overhead.
     for svc in &manifest.services {
@@ -311,6 +324,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         browser_reports,
         browser_backend,
         browser_version,
+        cache_hits,
     } = execute_plan(
         &manifest,
         &plan,
@@ -318,6 +332,10 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         &workspace_root,
         &scratch_dir,
         &run_id,
+        &pre_snap.digest,
+        &cache_base_vars,
+        resolved_harness_dir.as_deref(),
+        opts.no_cache,
         &vars,
         &shared_secrets,
         &contacted_non_loopback_flag,
@@ -688,6 +706,9 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
         tags.push("incremental:true".into());
         tags.push(format!("skipped:{}", receipt.skipped_count()));
     }
+    if cache_hits > 0 {
+        tags.push(format!("cache_hits:{cache_hits}"));
+    }
     if let Some(tier) = receipt.tier {
         tags.push(format!("tier:{}", tier.as_str()));
     }
@@ -752,6 +773,7 @@ struct ProbeRunOutput {
     browser_reports: Vec<BrowserProbeReport>,
     browser_backend: Option<String>,
     browser_version: Option<String>,
+    cache_hits: usize,
 }
 
 fn collect_probe_outputs(
@@ -776,6 +798,10 @@ fn execute_plan(
     workspace_root: &Path,
     scratch_dir: &Path,
     run_id: &str,
+    workspace_digest: &str,
+    cache_base_vars: &BTreeMap<String, String>,
+    harness_dir: Option<&Path>,
+    no_cache: bool,
     vars: &BTreeMap<String, String>,
     shared_secrets: &Mutex<Vec<String>>,
     contacted_non_loopback: &AtomicBool,
@@ -792,7 +818,59 @@ fn execute_plan(
 
     // Phase 1 (`StaticParallel`): run stateless probes in bounded parallel
     // topological waves BEFORE starting any services.
+    let cache_hits = AtomicUsize::new(0);
     let mut receipts_by_idx = execute_phase1_waves(&plan.phase1_waves, max_parallel, |idx| {
+        let probe = &manifest.probes[idx];
+        let cache_key = if !no_cache && probe.cache_enabled() {
+            serde_json::to_string(probe).ok().and_then(|spec_json| {
+                let env_fp = crate::cache::build_env_fingerprint(
+                    probe,
+                    &manifest.env,
+                    cache_base_vars,
+                    harness_dir,
+                );
+                crate::cache::probe_cache_key(
+                    workspace_root,
+                    &spec_json,
+                    probe.cache_inputs(),
+                    workspace_digest,
+                    &env_fp,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+
+        if let Some(ref key) = cache_key
+            && let Some(hit) = crate::cache::lookup(workspace_root, probe.id(), key)
+        {
+            cache_hits.fetch_add(1, Ordering::Relaxed);
+            let summary = if hit.summary.starts_with("[cached] ") {
+                hit.summary
+            } else {
+                format!("[cached] {}", hit.summary)
+            };
+            return (
+                ProbeReceipt {
+                    id: probe.id().to_string(),
+                    kind: probe.kind_name().to_string(),
+                    passed: true,
+                    blocked: false,
+                    skipped: false,
+                    skip_reason: None,
+                    duration_ms: 0,
+                    summary,
+                    stderr_excerpt: None,
+                    artifacts: Vec::new(),
+                    remediation: None,
+                    max_duration_ms: probe.max_duration_ms(),
+                    latency_budget_exceeded: false,
+                },
+                None,
+            );
+        }
+
         let mut empty_services = BTreeMap::new();
         let mut empty_cookie_jars = BTreeMap::new();
         let mut ctx = ProbeContext {
@@ -810,8 +888,21 @@ fn execute_plan(
             contacted_non_loopback: Some(contacted_non_loopback),
             default_timeout,
         };
-        execute_probe_with_raw_output(&manifest.probes[idx], &mut ctx)
+        let (receipt, raw) = execute_probe_with_raw_output(probe, &mut ctx);
+        if let Some(ref key) = cache_key
+            && receipt.passed
+            && !receipt.blocked
+            && !receipt.skipped
+        {
+            let secrets_snapshot = shared_secrets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = crate::cache::store(workspace_root, key, &receipt, &secrets_snapshot);
+        }
+        (receipt, raw)
     });
+    let phase1_cache_hits = cache_hits.into_inner();
 
     // Record skipped probes at their exact manifest positions.
     // Probes skipped by explicit `--tier fast` are recorded with `passed = false`
@@ -882,6 +973,7 @@ fn execute_plan(
                         browser_reports: Vec::new(),
                         browser_backend: None,
                         browser_version: None,
+                        cache_hits: phase1_cache_hits,
                     };
                 }
             };
@@ -910,6 +1002,7 @@ fn execute_plan(
                     browser_reports: Vec::new(),
                     browser_backend: None,
                     browser_version: None,
+                    cache_hits: phase1_cache_hits,
                 };
             }
             services.insert(svc_spec.name.clone(), svc);
@@ -971,6 +1064,7 @@ fn execute_plan(
         browser_reports,
         browser_backend,
         browser_version,
+        cache_hits: phase1_cache_hits,
     }
 }
 
@@ -1999,5 +2093,236 @@ cmd = "grep -q PASS src/app.rs"
             "{:?}",
             bad.contract_violations
         );
+    }
+
+    #[test]
+    fn probe_cache_hits_across_runs_and_sibling_worktree_busts_on_edit_and_never_caches_failures() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-probe-cache");
+
+        let main_wt = scratch_dir("runner-cache-main");
+        let wt_parent = scratch_dir("runner-cache-wts");
+        let wt1 = wt_parent.join("feat-cache");
+        let counter_dir = scratch_dir("runner-cache-counter");
+        let counter_file = counter_dir.join("runs.log");
+        let uncached_counter = counter_dir.join("uncached.log");
+
+        init_git_repo(&main_wt);
+        std::fs::create_dir_all(main_wt.join("src")).unwrap();
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(
+            main_wt.join("src/lib.rs"),
+            "pub const STATE: &str = \"GOOD_V1\";\n",
+        )
+        .unwrap();
+        std::fs::write(main_wt.join("README.md"), "# initial\n").unwrap();
+
+        let verify_toml = format!(
+            r#"version = 1
+
+[[probes]]
+id = "cached-unit"
+kind = "command"
+cmd = "printf 'x\n' >> '{}' && grep -q 'GOOD' src/lib.rs && echo unit-ok"
+cache = true
+inputs = ["src/**"]
+always_run = true
+stdout_contains = ["unit-ok"]
+
+[[probes]]
+id = "uncached-check"
+kind = "command"
+cmd = "printf 'u\n' >> '{}' && echo uncached-ok"
+always_run = true
+stdout_contains = ["uncached-ok"]
+"#,
+            counter_file.display(),
+            uncached_counter.display()
+        );
+        let contract_toml = r#"version = 1
+goal = "Cached probe receipts must satisfy contract criteria"
+
+[[criteria]]
+id = "C1"
+requirement = "cached-unit passes"
+probes = ["cached-unit"]
+"#;
+        std::fs::write(main_wt.join(".riff/verify.toml"), &verify_toml).unwrap();
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_toml).unwrap();
+        git(&main_wt, &["add", "."]);
+        git(&main_wt, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&main_wt, verify_toml.as_bytes()).unwrap();
+        lock_contract_toml(&main_wt, contract_toml.as_bytes()).unwrap();
+
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/cache",
+                &wt1.to_string_lossy(),
+            ],
+        );
+        trust_verify_toml(&wt1, verify_toml.as_bytes()).unwrap();
+
+        let count_lines = |p: &Path| -> usize {
+            std::fs::read_to_string(p)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 1. Cold run in main_wt: executes both commands and caches `cached-unit`.
+        let r1 = run_verification(&main_wt, &RunOptions::default()).unwrap();
+        assert_eq!(r1.verdict, Verdict::Pass, "{r1:#?}");
+        assert!(r1.contract_violations.is_empty());
+        assert!(r1.unmet_criteria.is_empty());
+        assert_eq!(count_lines(&counter_file), 1);
+        assert_eq!(count_lines(&uncached_counter), 1);
+        assert!(!r1.probes[0].summary.starts_with("[cached] "));
+
+        // 2. Second run in main_wt: `cached-unit` hits cache (<50ms, "[cached] "),
+        //    never re-spawns command, and still satisfies contract criteria!
+        //    `uncached-check` (cache omitted -> default false) MUST re-execute!
+        let r2 = run_verification(&main_wt, &RunOptions::default()).unwrap();
+        assert_eq!(r2.verdict, Verdict::Pass, "{r2:#?}");
+        assert!(r2.contract_violations.is_empty());
+        assert!(r2.unmet_criteria.is_empty());
+        assert_eq!(count_lines(&counter_file), 1, "cached-unit must not re-run");
+        assert_eq!(
+            count_lines(&uncached_counter),
+            2,
+            "uncached-check must always re-run"
+        );
+        assert!(
+            r2.probes[0].duration_ms < 50,
+            "expected <50ms cache hit, got {}ms",
+            r2.probes[0].duration_ms
+        );
+        assert_eq!(r2.probes[0].duration_ms, 0);
+        assert!(
+            r2.probes[0].summary.starts_with("[cached] "),
+            "got summary: {}",
+            r2.probes[0].summary
+        );
+
+        // 3. Sibling git worktree with README.md edited (src/** unchanged):
+        //    `cached-unit` STILL hits the shared host repo cache!
+        std::fs::write(
+            wt1.join("README.md"),
+            "# docs changed in sibling worktree\n",
+        )
+        .unwrap();
+        let r_wt = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(r_wt.verdict, Verdict::Pass, "{r_wt:#?}");
+        assert_eq!(
+            count_lines(&counter_file),
+            1,
+            "sibling worktree with identical src/** must hit shared probe cache"
+        );
+        assert!(r_wt.probes[0].duration_ms < 50);
+        assert!(r_wt.probes[0].summary.starts_with("[cached] "));
+
+        // 4. Edit 1 byte in `wt1/src/lib.rs`: busts cache immediately and re-executes!
+        std::fs::write(
+            wt1.join("src/lib.rs"),
+            "pub const STATE: &str = \"GOOD_V2\";\n",
+        )
+        .unwrap();
+        let r_bust = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(r_bust.verdict, Verdict::Pass, "{r_bust:#?}");
+        assert_eq!(
+            count_lines(&counter_file),
+            2,
+            "1-byte edit in src/** must bust cache and re-run"
+        );
+        assert!(!r_bust.probes[0].summary.starts_with("[cached] "));
+
+        // 5. `--no-cache` (`no_cache: true`) bypasses cache and re-executes!
+        let r_nocache = run_verification(
+            &wt1,
+            &RunOptions {
+                no_cache: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_nocache.verdict, Verdict::Pass, "{r_nocache:#?}");
+        assert_eq!(
+            count_lines(&counter_file),
+            3,
+            "--no-cache must bypass cache and re-run"
+        );
+        assert!(!r_nocache.probes[0].summary.starts_with("[cached] "));
+
+        // 6. Failing probe is NEVER cached (re-runs on every invocation).
+        std::fs::write(
+            wt1.join("src/lib.rs"),
+            "pub const STATE: &str = \"BROKEN\";\n",
+        )
+        .unwrap();
+        let f1 = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(f1.verdict, Verdict::Fail);
+        assert_eq!(count_lines(&counter_file), 4);
+        let f2 = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(f2.verdict, Verdict::Fail);
+        assert_eq!(
+            count_lines(&counter_file),
+            5,
+            "failing probes must NEVER be cached"
+        );
+    }
+
+    #[test]
+    fn probe_cache_empty_inputs_falls_back_to_full_workspace_digest() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-cache-ws-fallback");
+        let ws = scratch_dir("runner-cache-ws-fallback-repo");
+        let counter_dir = scratch_dir("runner-cache-ws-fallback-cnt");
+        let counter_file = counter_dir.join("runs.log");
+        init_git_repo(&ws);
+
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("README.md"), "# v1\n").unwrap();
+        let verify_toml = format!(
+            r#"version = 1
+
+[[probes]]
+id = "full-key-probe"
+kind = "command"
+cmd = "printf 'x\n' >> '{}' && echo ok"
+cache = true
+stdout_contains = ["ok"]
+"#,
+            counter_file.display()
+        );
+        std::fs::write(ws.join(".riff/verify.toml"), &verify_toml).unwrap();
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+
+        let count_lines = || {
+            std::fs::read_to_string(&counter_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        let r1 = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(r1.verdict, Verdict::Pass);
+        assert_eq!(count_lines(), 1);
+
+        // Unchanged workspace -> cache hit!
+        let r2 = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(r2.verdict, Verdict::Pass);
+        assert_eq!(count_lines(), 1);
+        assert!(r2.probes[0].summary.starts_with("[cached] "));
+
+        // Any non-excluded file change (README.md) alters workspace_digest -> busts cache!
+        std::fs::write(ws.join("README.md"), "# v2\n").unwrap();
+        let r3 = run_verification(&ws, &RunOptions::default()).unwrap();
+        assert_eq!(r3.verdict, Verdict::Pass);
+        assert_eq!(count_lines(), 2);
+        assert!(!r3.probes[0].summary.starts_with("[cached] "));
     }
 }

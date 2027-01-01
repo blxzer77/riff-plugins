@@ -26,9 +26,9 @@ use crate::gate::{
     evaluate_gate_with_attribution, install_git_pre_commit_hook,
 };
 use crate::harness::{
-    HarnessSource, ProbeTier, VAULT_VERIFY_FILENAME, VERIFY_REL_PATH, detect_starter_manifest,
-    parse_manifest, read_resolved_file, repo_vault_dir, repo_vault_key, resolve_verify_toml,
-    sibling_main_workspace_root, verify_toml_path,
+    HarnessSource, ProbeTier, VAULT_HELPERS_DIRNAME, VAULT_VERIFY_FILENAME, VERIFY_REL_PATH,
+    detect_starter_manifest, parse_manifest, read_resolved_file, repo_vault_dir, repo_vault_key,
+    resolve_verify_toml, sibling_main_workspace_root, sync_vault_helpers, verify_toml_path,
 };
 use crate::insights::{
     InsightsOptions, TelemetryBundle, build_insights_with_options, export_telemetry_bundle,
@@ -62,11 +62,13 @@ Subcommands:
   init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
   vault              Manage host-side harness vault (`sync`, `status`, `path`)
+  cache              Inspect or clear per-probe verification cache (`status`, `clear`)
   install-git-hook   Install `riff verify gate --stage pre-commit` into `.git/hooks/pre-commit`
 
 Options:
   --tier <fast|full> Select probe tier (`fast`: fast probes + deps; `full`: all probes)
   --full             Disable incremental skipping and run all probes & services
+  --no-cache         Bypass per-probe cache and re-execute cached command probes
   --probe <id>       Run only one named probe (does not overwrite `latest.json`)
   --target-url <url> Export `RIFF_TARGET_URL` to target an already-running app URL
   --findings-json <p> Merge multi-round review findings JSON file (or `-` for stdin) on `review`
@@ -92,12 +94,27 @@ pub const VERIFY_VAULT_HELP: &str = "\
 Usage: riff verify vault <sync|status|path> [options]
 
 Subcommands:
-  sync               Copy local `.riff/verify.toml` (and `.riff/contract.toml` if present)
-                     into `$RIFF_HOME/harnesses/<repo-key>/`, trust it in `$RIFF_HOME`,
+  sync               Copy local `.riff/verify.toml` (plus `.riff/contract.toml` and safe
+                     top-level helper scripts inside `.riff/` if present) into
+                     `$RIFF_HOME/harnesses/<repo-key>/`, trust it in `$RIFF_HOME`,
                      and print the vault directory path
   status             Show active resolution source (`local`, `vault`, `sibling_main`, or `none`)
                      and paths for `verify.toml` and `contract.toml`
   path               Print the repository's host-side vault directory path
+
+Options:
+  --dir <dir>        Target workspace directory (alias: `--cwd <dir>`)
+  --cwd <dir>        Target workspace directory (defaults to current working directory)
+  --json             Emit machine-readable JSON
+  --help, -h         Print this help
+";
+
+pub const VERIFY_CACHE_HELP: &str = "\
+Usage: riff verify cache <status|clear> [options]
+
+Subcommands:
+  status             Show repository probe cache directory, cached entry count, and total bytes
+  clear              Remove all cached probe entries for this repository
 
 Options:
   --dir <dir>        Target workspace directory (alias: `--cwd <dir>`)
@@ -284,6 +301,9 @@ pub fn run_verify_cli(args: Vec<String>) -> i32 {
     let _ = load_optional_config();
     if args.first().map(String::as_str) == Some("vault") {
         return cmd_verify_vault(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("cache") {
+        return cmd_verify_cache(&args[1..]);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{VERIFY_HELP}");
@@ -954,6 +974,7 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
         host_override: flags.host.clone(),
         model_override: flags.model.clone(),
         force_full: flags.full,
+        no_cache: flags.no_cache,
         tier: flags.tier,
         target_url: flags.target_url.clone(),
         browser_mode_override: flags.browser_mode_override(),
@@ -1739,6 +1760,15 @@ fn cmd_verify_vault_sync(cwd: &Path, as_json: bool) -> i32 {
         }
     }
 
+    let helpers_synced = match sync_vault_helpers(&root, &vault_dir) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("riff verify vault sync: failed to sync helper scripts: {e}");
+            return 1;
+        }
+    };
+    let helpers_dir = (!helpers_synced.is_empty()).then(|| vault_dir.join(VAULT_HELPERS_DIRNAME));
+
     if as_json {
         println!(
             "{}",
@@ -1751,6 +1781,8 @@ fn cmd_verify_vault_sync(cwd: &Path, as_json: bool) -> i32 {
                 "contractSynced": contract_synced,
                 "contractPath": vault_contract_path.as_ref().map(|p| p.display().to_string()),
                 "contractLocked": contract_locked,
+                "helpersSynced": helpers_synced,
+                "helpersDir": helpers_dir.as_ref().map(|p| p.display().to_string()),
             }))
             .unwrap()
         );
@@ -1758,6 +1790,76 @@ fn cmd_verify_vault_sync(cwd: &Path, as_json: bool) -> i32 {
         println!("{}", vault_dir.display());
     }
     0
+}
+
+fn cmd_verify_cache(args: &[String]) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{VERIFY_CACHE_HELP}");
+        return 0;
+    }
+    let sub = args[0].as_str();
+    let (cwd, as_json) = match parse_vault_flags(&args[1..]) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("riff verify cache {sub}: {msg}");
+            return 2;
+        }
+    };
+
+    match sub {
+        "status" => match crate::cache::cache_status(&cwd) {
+            Ok(st) => {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                } else {
+                    println!("Workspace: {}", st.workspace_root);
+                    println!("Cache dir: {}", st.cache_dir);
+                    println!("Entries:   {}", st.entry_count);
+                    println!("Size:      {} bytes", st.total_bytes);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("riff verify cache status: {e}");
+                1
+            }
+        },
+        "clear" => match crate::cache::clear_repo_cache(&cwd) {
+            Ok((cache_dir, removed, freed)) => {
+                let root = resolve_workspace_root(&cwd);
+                let repo_key = repo_vault_key(&root);
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "cleared": true,
+                            "workspaceRoot": root.display().to_string(),
+                            "repoKey": repo_key,
+                            "cacheDir": cache_dir.display().to_string(),
+                            "removedEntries": removed,
+                            "freedBytes": freed,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "cleared {removed} cached probe {} ({freed} bytes) in {}",
+                        if removed == 1 { "entry" } else { "entries" },
+                        cache_dir.display()
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("riff verify cache clear: {e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("riff verify cache: unknown subcommand `{other}`\n\n{VERIFY_CACHE_HELP}");
+            2
+        }
+    }
 }
 
 fn cmd_install_git_hook(cwd: &Path, force: bool) -> i32 {
@@ -1861,6 +1963,7 @@ pub fn mcp_verify_run_with_target_url(
             host_override: None,
             model_override: None,
             force_full,
+            no_cache: false,
             tier: None,
             target_url: target_url
                 .map(str::trim)
@@ -2029,6 +2132,7 @@ struct CommonFlags {
     tier: Option<ProbeTier>,
     json: bool,
     full: bool,
+    no_cache: bool,
     headed: bool,
     headless: bool,
     verbose: bool,
@@ -2069,6 +2173,7 @@ impl CommonFlags {
             match a {
                 "--json" => self.json = true,
                 "--full" => self.full = true,
+                "--no-cache" => self.no_cache = true,
                 "--headed" => self.headed = true,
                 "--headless" => self.headless = true,
                 "--verbose" => self.verbose = true,
@@ -3067,5 +3172,243 @@ stdout_contains = ["sneaky-vault-edit"]
                 "{label} must reject tampered Vault contract.toml: {rep:?}"
             );
         }
+    }
+
+    #[test]
+    fn verify_cache_cli_status_clear_and_no_cache_flag_end_to_end() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-cache-e2e");
+
+        let ws = scratch_dir("cli-cache-ws");
+        let counter_dir = scratch_dir("cli-cache-counter");
+        let counter_file = counter_dir.join("runs.log");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let verify_toml = format!(
+            r#"version = 1
+
+[[probes]]
+id = "cached-cli-probe"
+kind = "command"
+cmd = "printf 'run\n' >> '{}' && echo cli-ok"
+cache = true
+inputs = ["src/**"]
+stdout_contains = ["cli-ok"]
+"#,
+            counter_file.display()
+        );
+        std::fs::write(ws.join(".riff/verify.toml"), &verify_toml).unwrap();
+        trust_verify_toml(&ws, verify_toml.as_bytes()).unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let count_runs = || {
+            std::fs::read_to_string(&counter_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        assert!(VERIFY_HELP.contains("cache"));
+        assert!(VERIFY_HELP.contains("--no-cache"));
+        assert_eq!(run_verify_cli(vec!["cache".into(), "--help".into()]), 0);
+        assert_eq!(run_verify_cli(vec!["cache".into(), "bogus".into()]), 2);
+
+        // 1. Before any run: cache status reports 0 entries.
+        assert_eq!(
+            run_verify_cli(vec![
+                "cache".into(),
+                "status".into(),
+                "--dir".into(),
+                ws_str.clone(),
+            ]),
+            0
+        );
+        assert_eq!(crate::cache::cache_status(&ws).unwrap().entry_count, 0);
+
+        // 2. First `riff verify run` populates cache; second hits cache!
+        assert_eq!(
+            run_verify_cli(vec!["run".into(), "--cwd".into(), ws_str.clone()]),
+            0
+        );
+        assert_eq!(count_runs(), 1);
+        let st1 = crate::cache::cache_status(&ws).unwrap();
+        assert_eq!(st1.entry_count, 1);
+        assert!(st1.total_bytes > 0);
+        assert_eq!(
+            run_verify_cli(vec![
+                "cache".into(),
+                "status".into(),
+                "--cwd".into(),
+                ws_str.clone(),
+                "--json".into(),
+            ]),
+            0
+        );
+
+        assert_eq!(
+            run_verify_cli(vec!["run".into(), "--cwd".into(), ws_str.clone()]),
+            0
+        );
+        assert_eq!(count_runs(), 1, "second run must hit cache");
+
+        // 3. `riff verify --no-cache` (default subcommand) AND `riff verify run --no-cache` bypass cache!
+        assert_eq!(
+            run_verify_cli(vec!["--no-cache".into(), "--cwd".into(), ws_str.clone(),]),
+            0
+        );
+        assert_eq!(count_runs(), 2, "--no-cache must bypass cache");
+
+        // 4. `riff verify cache clear` removes cached entries cleanly.
+        assert_eq!(
+            run_verify_cli(vec![
+                "cache".into(),
+                "clear".into(),
+                "--dir".into(),
+                ws_str.clone(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let st_cleared = crate::cache::cache_status(&ws).unwrap();
+        assert_eq!(st_cleared.entry_count, 0);
+        assert_eq!(st_cleared.total_bytes, 0);
+
+        // 5. Next `riff verify run` misses cache and re-executes command.
+        assert_eq!(
+            run_verify_cli(vec!["run".into(), "--cwd".into(), ws_str]),
+            0
+        );
+        assert_eq!(count_runs(), 3);
+        assert_eq!(crate::cache::cache_status(&ws).unwrap().entry_count, 1);
+    }
+
+    #[test]
+    fn vault_sync_copies_safe_helpers_ignores_secrets_and_exports_riff_harness_dir_in_worktree() {
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-vault-helpers");
+
+        let main_wt = scratch_dir("cli-vault-helpers-main");
+        let wt_parent = scratch_dir("cli-vault-helpers-wts");
+        let wt1 = wt_parent.join("wt-helper");
+
+        std::fs::create_dir_all(main_wt.join("src")).unwrap();
+        std::fs::write(main_wt.join("src/app.txt"), "hello\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "src/app.txt"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(main_wt.join(".git/info/exclude"), ".riff/\n").unwrap();
+
+        let riff_dir = main_wt.join(".riff");
+        std::fs::create_dir_all(riff_dir.join("evidence")).unwrap();
+        std::fs::create_dir_all(riff_dir.join("tmp")).unwrap();
+        std::fs::write(
+            riff_dir.join("smoke.mjs"),
+            "// safe helper script\nexport const OK = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            riff_dir.join("check.sh"),
+            "#!/bin/sh\nset -e\ntest -n \"$RIFF_HARNESS_DIR\"\ntest -f \"$RIFF_HARNESS_DIR/smoke.mjs\"\necho \"HARNESS_HELPER_OK:$RIFF_HARNESS_DIR\"\n",
+        )
+        .unwrap();
+        std::fs::write(riff_dir.join(".env"), "API_KEY=supersecret\n").unwrap();
+        std::fs::write(riff_dir.join("local.env.sh"), "export SECRET=1\n").unwrap();
+        std::fs::write(riff_dir.join("state.json"), "{}\n").unwrap();
+        std::fs::write(riff_dir.join("debug.log"), "secret log\n").unwrap();
+        std::fs::write(riff_dir.join("evidence/latest.json"), "{}\n").unwrap();
+        std::fs::write(riff_dir.join("tmp/scratch.mjs"), "tmp\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(
+                riff_dir.join("check.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            symlink("/etc/hosts", riff_dir.join("link.mjs")).unwrap();
+        }
+
+        let verify_toml = r#"version = 1
+
+[[probes]]
+id = "helper-probe"
+kind = "command"
+cmd = "sh \"${RIFF_HARNESS_DIR}/check.sh\""
+stdout_contains = ["HARNESS_HELPER_OK:"]
+"#;
+        std::fs::write(riff_dir.join("verify.toml"), verify_toml).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/helpers",
+                    &wt1.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let main_str = main_wt.to_string_lossy().into_owned();
+        assert_eq!(
+            run_verify_cli(vec![
+                "vault".into(),
+                "sync".into(),
+                "--dir".into(),
+                main_str,
+                "--json".into(),
+            ]),
+            0
+        );
+
+        let vault_dir = repo_vault_dir(&main_wt).expect("vault dir");
+        let helpers_dir = vault_dir.join(VAULT_HELPERS_DIRNAME);
+        assert!(helpers_dir.join("smoke.mjs").is_file());
+        assert!(helpers_dir.join("check.sh").is_file());
+        assert!(!helpers_dir.join(".env").exists());
+        assert!(!helpers_dir.join("local.env.sh").exists());
+        assert!(!helpers_dir.join("state.json").exists());
+        assert!(!helpers_dir.join("debug.log").exists());
+        assert!(!helpers_dir.join("evidence").exists());
+        assert!(!helpers_dir.join("tmp").exists());
+        assert!(!helpers_dir.join("link.mjs").exists());
+
+        // Delete local `.riff/` from main checkout completely so `wt1` runs purely from Vault!
+        std::fs::remove_dir_all(&riff_dir).unwrap();
+        assert!(!main_wt.join(".riff").exists());
+        assert!(!wt1.join(".riff").exists());
+
+        let rec = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass, "{rec:#?}");
+        assert_eq!(rec.probes.len(), 1);
+        assert!(rec.probes[0].passed);
+        assert!(
+            rec.probes[0]
+                .summary
+                .contains(&helpers_dir.to_string_lossy().into_owned()),
+            "expected RIFF_HARNESS_DIR pointing to vault helpers dir in summary: {}",
+            rec.probes[0].summary
+        );
     }
 }

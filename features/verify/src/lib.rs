@@ -3,6 +3,7 @@
 //! Chrome CDP DOM), evidence bundles, and diff-bound delivery gates.
 
 pub mod browser;
+pub mod cache;
 pub mod cli;
 pub mod contract;
 pub mod evidence;
