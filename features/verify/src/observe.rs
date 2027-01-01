@@ -718,84 +718,87 @@ fn query_browser_report_source(
         {
             raw_lines.push(format!("[cleanup_error] probe={probe_label} {err}"));
         }
-        for finding in &probe.visual_findings {
-            visual_count += 1;
-            raw_lines.push(format!("[visual_finding] probe={probe_label} {finding}"));
-        }
-        for slow in &probe.slow_requests {
-            slow_req_count += 1;
-            raw_lines.push(format_slow_line("slow_request", probe_label, None, slow));
-        }
 
-        for route in &probe.routes {
-            let route_label = if !route.route.is_empty() {
-                route.route.as_str()
-            } else if !route.url.is_empty() {
-                route.url.as_str()
-            } else {
-                "/"
-            };
-            for msg in &route.console_errors {
-                console_count += 1;
-                raw_lines.push(format!(
-                    "[console_error] probe={probe_label} route={route_label} {msg}"
-                ));
-            }
-            for err in route.http_errors.iter().filter(|h| h.status >= 400) {
-                http_err_count += 1;
-                let method = if err.method.is_empty() {
-                    "GET"
-                } else {
-                    err.method.as_str()
-                };
-                raw_lines.push(format!(
-                    "[http_error] probe={probe_label} route={route_label} {} {method} {}",
-                    err.status, err.url
-                ));
-            }
-            for req in &route.failed_requests {
-                failed_req_count += 1;
-                raw_lines.push(format!(
-                    "[failed_request] probe={probe_label} route={route_label} {} ({})",
-                    req.url, req.error_text
-                ));
-            }
-            for slow in &route.slow_requests {
-                slow_req_count += 1;
-                raw_lines.push(format_slow_line(
-                    "slow_request",
-                    probe_label,
-                    Some(route_label),
-                    slow,
-                ));
-            }
-            for finding in &route.visual_findings {
+        if probe.routes.is_empty() {
+            for finding in &probe.visual_findings {
                 visual_count += 1;
-                raw_lines.push(format!(
-                    "[visual_finding] probe={probe_label} route={route_label} {finding}"
-                ));
+                raw_lines.push(format!("[visual_finding] probe={probe_label} {finding}"));
             }
-            if !route.passed {
-                for failure in &route.failures {
-                    raw_lines.push(format!(
-                        "[route_failure] probe={probe_label} route={route_label} {failure}"
-                    ));
+            for slow in &probe.slow_requests {
+                slow_req_count += 1;
+                raw_lines.push(format_slow_line("slow_request", probe_label, None, slow));
+            }
+            if probe.slow_requests.is_empty() {
+                for top in probe.top_slow_requests.iter().take(3) {
+                    raw_lines.push(format_slow_line("top_slow_request", probe_label, None, top));
                 }
             }
-            if route.slow_requests.is_empty() {
-                for top in route.top_slow_requests.iter().take(3) {
+        } else {
+            for route in &probe.routes {
+                let route_label = if !route.route.is_empty() {
+                    route.route.as_str()
+                } else if !route.url.is_empty() {
+                    route.url.as_str()
+                } else {
+                    "/"
+                };
+                for msg in &route.console_errors {
+                    console_count += 1;
+                    raw_lines.push(format!(
+                        "[console_error] probe={probe_label} route={route_label} {msg}"
+                    ));
+                }
+                for err in route.http_errors.iter().filter(|h| h.status >= 400) {
+                    http_err_count += 1;
+                    let method = if err.method.is_empty() {
+                        "GET"
+                    } else {
+                        err.method.as_str()
+                    };
+                    raw_lines.push(format!(
+                        "[http_error] probe={probe_label} route={route_label} {} {method} {}",
+                        err.status, err.url
+                    ));
+                }
+                for req in &route.failed_requests {
+                    failed_req_count += 1;
+                    raw_lines.push(format!(
+                        "[failed_request] probe={probe_label} route={route_label} {} ({})",
+                        req.url, req.error_text
+                    ));
+                }
+                for slow in &route.slow_requests {
+                    slow_req_count += 1;
                     raw_lines.push(format_slow_line(
-                        "top_slow_request",
+                        "slow_request",
                         probe_label,
                         Some(route_label),
-                        top,
+                        slow,
                     ));
                 }
-            }
-        }
-        if probe.slow_requests.is_empty() {
-            for top in probe.top_slow_requests.iter().take(3) {
-                raw_lines.push(format_slow_line("top_slow_request", probe_label, None, top));
+                for finding in &route.visual_findings {
+                    visual_count += 1;
+                    raw_lines.push(format!(
+                        "[visual_finding] probe={probe_label} route={route_label} {finding}"
+                    ));
+                }
+                if !route.passed {
+                    for failure in &route.failures {
+                        raw_lines.push(format!(
+                            "[route_failure] probe={probe_label} route={route_label} {failure}"
+                        ));
+                    }
+                }
+                if route.slow_requests.is_empty() {
+                    for top in route.top_slow_requests.iter().take(3) {
+                        raw_lines.push(format_slow_line(
+                            "top_slow_request",
+                            probe_label,
+                            Some(route_label),
+                            top,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1705,6 +1708,118 @@ mod tests {
         assert!(rendered.contains("Observability Report"), "{rendered}");
         assert!(rendered.contains("browser_report"), "{rendered}");
         assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    #[test]
+    fn browser_report_deduplicates_sweep_aggregated_fields_while_preserving_flow_fields() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("observe-sweep-dedup");
+        let ws = scratch_dir("observe-sweep-dedup-ws");
+        std::fs::create_dir_all(ws.join(".riff/evidence")).unwrap();
+
+        let report_json = serde_json::json!({
+            "runId": "dedup-run-1",
+            "probes": [
+                {
+                    "probeId": "sweep-ui",
+                    "kind": "browser_sweep",
+                    "profile": "default",
+                    "passed": false,
+                    "totalRoutes": 1,
+                    "passedRoutes": 0,
+                    "failedRoutes": 1,
+                    "slowRequests": [
+                        {"url": "http://127.0.0.1:3000/slow.glb", "method": "GET", "status": 200, "durationMs": 600}
+                    ],
+                    "topSlowRequests": [
+                        {"url": "http://127.0.0.1:3000/slow.glb", "method": "GET", "status": 200, "durationMs": 600}
+                    ],
+                    "visualFindings": [
+                        "[/studio] ui_overlap: button#a overlaps button#b"
+                    ],
+                    "routes": [{
+                        "route": "/studio",
+                        "url": "http://127.0.0.1:3000/studio",
+                        "passed": false,
+                        "durationMs": 700,
+                        "slowRequests": [
+                            {"url": "http://127.0.0.1:3000/slow.glb", "method": "GET", "status": 200, "durationMs": 600}
+                        ],
+                        "topSlowRequests": [
+                            {"url": "http://127.0.0.1:3000/slow.glb", "method": "GET", "status": 200, "durationMs": 600}
+                        ],
+                        "visualFindings": [
+                            "ui_overlap: button#a overlaps button#b"
+                        ]
+                    }]
+                },
+                {
+                    "probeId": "flow-ui",
+                    "kind": "browser_flow",
+                    "profile": "default",
+                    "passed": false,
+                    "routes": [],
+                    "slowRequests": [
+                        {"url": "http://127.0.0.1:3000/api/save", "method": "POST", "status": 200, "durationMs": 800}
+                    ],
+                    "visualFindings": [
+                        "stuck_text: Saving..."
+                    ]
+                }
+            ]
+        });
+        std::fs::write(
+            ws.join(".riff/evidence/browser-report.json"),
+            serde_json::to_vec_pretty(&report_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = query_observability(&ws, &ObserveOptions::default()).unwrap();
+        let src = &report.sources[0];
+        assert_eq!(src.status, ObserveSourceStatus::Ok);
+        // Exactly 2 slow_requests (1 from sweep route + 1 from flow) and 2 visual_findings (1 + 1), NOT 3!
+        assert!(
+            src.summary.contains("slow_requests=2 visual_findings=2"),
+            "unexpected summary counts: {}",
+            src.summary
+        );
+        let slow_lines: Vec<_> = src
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("[slow_request]"))
+            .collect();
+        let vis_lines: Vec<_> = src
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("[visual_finding]"))
+            .collect();
+        assert_eq!(
+            slow_lines.len(),
+            2,
+            "duplicate slow_request lines: {slow_lines:?}"
+        );
+        assert_eq!(
+            vis_lines.len(),
+            2,
+            "duplicate visual_finding lines: {vis_lines:?}"
+        );
+        assert!(
+            slow_lines[0].contains("route=/studio") && slow_lines[0].contains("/slow.glb"),
+            "{slow_lines:?}"
+        );
+        assert!(
+            slow_lines[1].contains("probe=flow-ui") && slow_lines[1].contains("/api/save"),
+            "{slow_lines:?}"
+        );
+        assert!(
+            vis_lines[0].contains("route=/studio") && vis_lines[0].contains("ui_overlap"),
+            "{vis_lines:?}"
+        );
+        assert!(
+            vis_lines[1].contains("probe=flow-ui")
+                && vis_lines[1].contains("stuck_text: Saving..."),
+            "{vis_lines:?}"
+        );
     }
 
     #[test]

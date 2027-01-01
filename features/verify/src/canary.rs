@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use riff_core::home::{ensure_private_dir, expand_path, riff_home};
+use riff_core::home::{ensure_private_dir, home_dir, riff_home};
 use riff_core::workspace::{
     compute_digest, ensure_no_symlink_components, glob_matches, resolve_workspace_root,
 };
@@ -314,7 +314,25 @@ fn execute_single_canary(
     );
 
     let raw_repo_dir = interpolate_with_secrets(&spec.repo_dir, &canary_env, secrets);
-    let resolved_repo = resolve_downstream_repo_dir(upstream_root, &raw_repo_dir);
+    let resolved_repo = match resolve_downstream_repo_dir(upstream_root, &raw_repo_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            return CanaryResult {
+                name: spec.name.clone(),
+                repo_dir: raw_repo_dir,
+                passed: false,
+                skipped: false,
+                skip_reason: None,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                summary: err,
+                pack_duration_ms: None,
+                stdout_tail: None,
+                stderr_tail: None,
+            };
+        }
+    };
     if !resolved_repo.is_dir() {
         return CanaryResult {
             name: spec.name.clone(),
@@ -503,16 +521,42 @@ fn execute_single_canary(
     }
 }
 
-fn resolve_downstream_repo_dir(upstream_root: &Path, raw: &str) -> PathBuf {
+fn resolve_downstream_repo_dir(upstream_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("downstream `repo_dir` cannot contain NUL bytes after interpolation".into());
+    }
     let trimmed = raw.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("$RIFF_HOME/") {
-        return expand_path(trimmed);
+    if trimmed.is_empty() {
+        return Err(
+            "downstream `repo_dir` expanded to empty string after interpolation (check env fallback)"
+                .into(),
+        );
+    }
+    if trimmed.contains("${") {
+        return Err(format!(
+            "downstream `repo_dir` `{trimmed}` contains unresolved `${{...}}` placeholder"
+        ));
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        let Some(home) = home_dir() else {
+            return Err(format!(
+                "cannot expand `~` in downstream `repo_dir` `{trimmed}`: HOME/USERPROFILE is unset"
+            ));
+        };
+        return Ok(if trimmed == "~" {
+            home
+        } else {
+            home.join(&trimmed[2..])
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("$RIFF_HOME/") {
+        return Ok(riff_home().join(rest));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        path.to_path_buf()
+        Ok(path.to_path_buf())
     } else {
-        upstream_root.join(path)
+        Ok(upstream_root.join(path))
     }
 }
 
@@ -858,5 +902,70 @@ timeout_ms = 150
         let rendered = render_canary_report(&report);
         assert!(rendered.contains("FAIL"), "{rendered}");
         assert!(rendered.contains("breaking default error"), "{rendered}");
+    }
+
+    #[test]
+    fn canary_rejects_empty_unresolved_or_unexpandable_home_repo_dir_without_running_in_upstream() {
+        use riff_core::test_env::EnvVarGuard;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("canary-bad-repo-dir");
+        let _unset_consumer = EnvVarGuard::unset("RIFF_TEST_UNSET_CONSUMER_DIR");
+
+        let upstream = scratch_dir("canary-bad-repo-dir-upstream");
+        std::fs::create_dir_all(upstream.join(".riff")).unwrap();
+        let sentinel = upstream.join("SHOULD_NOT_BE_CREATED");
+
+        let manifest = r#"
+version = 1
+[[probes]]
+id = "unit"
+kind = "command"
+cmd = "true"
+
+[[downstream_canaries]]
+name = "empty-env-fallback"
+repo_dir = "${env:RIFF_TEST_UNSET_CONSUMER_DIR:-}"
+cmd = "touch SHOULD_NOT_BE_CREATED"
+
+[[downstream_canaries]]
+name = "unresolved-placeholder"
+repo_dir = "${env:RIFF_TEST_UNSET_CONSUMER_DIR}/app"
+cmd = "touch SHOULD_NOT_BE_CREATED"
+
+[[downstream_canaries]]
+name = "tilde-without-home"
+repo_dir = "~/missing-consumer"
+cmd = "touch SHOULD_NOT_BE_CREATED"
+"#;
+        std::fs::write(upstream.join(".riff/verify.toml"), manifest).unwrap();
+        crate::trust::trust_verify_toml(&upstream, manifest.as_bytes()).unwrap();
+
+        let _unset_home = EnvVarGuard::unset("HOME");
+        let _unset_userprofile = EnvVarGuard::unset("USERPROFILE");
+
+        let report = run_downstream_canaries(&upstream, &CanaryOptions::default()).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.failed, 3);
+        assert!(
+            !sentinel.exists(),
+            "canary must NEVER execute inside upstream_root when repo_dir expands to empty/unresolved"
+        );
+        assert!(
+            report.results[0].summary.contains("empty string"),
+            "{:?}",
+            report.results[0]
+        );
+        assert!(
+            report.results[1].summary.contains("unresolved"),
+            "{:?}",
+            report.results[1]
+        );
+        assert!(
+            report.results[2].summary.contains("HOME/USERPROFILE"),
+            "{:?}",
+            report.results[2]
+        );
     }
 }

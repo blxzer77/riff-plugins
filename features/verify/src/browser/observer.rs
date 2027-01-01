@@ -26,9 +26,18 @@ pub const WEBGL_WATCH_INIT_SCRIPT: &str = r#"(() => {
   if (window.__riffWebglHooked) return;
   window.__riffWebglHooked = true;
   window.__riffWebglLost = [];
+  window.__riffWebglLostEls = typeof WeakSet === 'function' ? new WeakSet() : null;
+  window.__riffWebglLostElCount = 0;
   window.addEventListener('webglcontextlost', (e) => {
-    const id = e && e.target && e.target.id ? e.target.id : 'canvas';
+    const target = e && e.target ? e.target : null;
+    const id = target && target.id ? target.id : 'canvas';
     window.__riffWebglLost.push(String(id));
+    if (target && window.__riffWebglLostEls) {
+      try {
+        window.__riffWebglLostEls.add(target);
+        window.__riffWebglLostElCount += 1;
+      } catch (_err) {}
+    }
   }, true);
 })();"#;
 

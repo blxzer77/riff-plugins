@@ -94,7 +94,7 @@ with optional `timeout_secs`, `max_parallel_probes`, `min_free_mem_gb`, `[env]`)
 | `[[probes]]` (common) | `id`, `kind`, `uses_services`, `depends_on`, `when_changed`, `tier` (`"fast"` / `"full"`), `heavy` (optional: `always_run`, `parallel`, `remediation`, `max_duration_ms`) |
 | `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env`, `timeout_ms`, `cache`, `inputs` (`[...]`) |
 | `kind = "http"` | `url`, `method`, `headers`, `body`, `form`, `expect_status`, `body_contains` (`[...]`), `body_not_contains`, `json_pointer_equals`, `timeout_ms` |
-| `browser_sweep` / `browser_flow` (visual & waterfall) | `check_canvas_non_blank`, `check_no_overlap`, `check_no_clipped_overflow`, `forbid_stuck_text`, `forbid_empty_cards`, `max_request_ms`, `visual_check_cmd` |
+| `browser_sweep` / `browser_flow` (visual & waterfall) | Shared: `check_no_overlap`, `check_no_clipped_overflow`, `forbid_stuck_text`, `forbid_empty_cards`, `max_request_ms`, `visual_check_cmd`; `browser_sweep` only: `check_canvas_non_blank` (`browser_flow` uses step `{ action = "assert_canvas_non_blank" }`) |
 | `[[observability]]` | `id`, `kind` (`"browser_report"` / `"log_file"` / `"command"` / `"http_json"`), `path`, `cmd`, `url`, `auth_header`, `auth_env`, `timeout_ms`, `max_bytes` |
 | `[[downstream_canaries]]` | `name`, `repo_dir`, `cmd`, `pack_cmd`, `env`, `when_changed`, `timeout_ms` |
 

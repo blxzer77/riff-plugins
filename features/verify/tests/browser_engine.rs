@@ -3004,6 +3004,94 @@ fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles(
                                     html,
                                 );
                             }
+                            "/visual/aria-hidden-drawer" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px;overflow-x:hidden">
+  <main>
+    <h1>Drawer Page</h1>
+    <button id="open-drawer" style="width:120px;height:36px">Open Menu</button>
+  </main>
+  <aside aria-hidden="true" style="position:fixed;top:0;left:0;width:240px;height:100vh;transform:translateX(-100%)">
+    <button id="drawer-a" style="position:absolute;top:12px;left:12px;width:120px;height:32px">Drawer A</button>
+    <button id="drawer-b" style="position:absolute;top:12px;left:12px;width:120px;height:32px">Drawer B</button>
+  </aside>
+  <section inert style="position:fixed;top:0;left:-300px;width:200px;height:100px">
+    <button id="inert-btn" style="width:120px;height:32px">Inert Action</button>
+  </section>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/idless-webgl-lost" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <main>
+    <h1>Id-less WebGL Canvases</h1>
+    <canvas data-testid="lost-canvas" width="120" height="80" style="width:120px;height:80px;display:block"></canvas>
+    <canvas data-testid="healthy-canvas" width="120" height="80" style="width:120px;height:80px;display:block;margin-top:12px"></canvas>
+    <script>
+      const canvases = document.querySelectorAll('canvas');
+      for (const c of canvases) {
+        const orig = c.getContext.bind(c);
+        try { orig('webgl'); } catch (_e) {}
+        c.getContext = (kind) => kind === '2d' ? null : orig(kind);
+      }
+      canvases[0].dispatchEvent(new Event('webglcontextlost'));
+    </script>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/scrolled-fixed-nav" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <nav style="position:fixed;top:0;left:0;right:0;height:56px;background:#eee;z-index:10;display:flex;align-items:center;padding:0 16px">
+    <button id="nav-home" style="width:120px;height:36px">Home</button>
+  </nav>
+  <main style="padding:80px 16px 16px">
+    <h1>Scrollable Page</h1>
+    <button id="flow-top" style="width:120px;height:36px;display:block">Top Action</button>
+    <div style="height:1400px">Spacer</div>
+    <button id="flow-bottom" style="width:140px;height:36px;display:block">Bottom Action</button>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/fixed-nav-bug-at-zero" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <nav style="position:fixed;top:0;left:0;right:0;height:56px;background:#eee;z-index:10;display:flex;align-items:center;padding:0 16px">
+    <button id="nav-bug" style="width:120px;height:36px">Home</button>
+  </nav>
+  <main style="padding:10px 16px">
+    <button id="covered-at-zero" style="width:120px;height:36px">Covered Button</button>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
                             _ => {
                                 write_resp(&mut stream, "404 Not Found", "text/plain", &[], "nope")
                             }
@@ -3469,7 +3557,7 @@ fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles(
                 ..VisualAuditConfig::default()
             },
             screenshot_on: ScreenshotPolicy::Failure,
-            viewport: vp,
+            viewport: vp.clone(),
             timeout: Duration::from_secs(15),
             workspace_root: p,
             run_id: "vis-run-1",
@@ -3506,7 +3594,207 @@ fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles(
     );
     assert_eq!(flow_vis_arts.len(), 1, "failure screenshot must be saved");
 
-    // 8. Persist BrowserAuditReport and verify both JSON and Markdown render waterfall + visual findings cleanly!
+    // 8. Regression checks for Round-2 visual audit accuracy:
+    //    (a) Closed off-screen aria-hidden/inert drawers do NOT false-positive overlap or clipped_overflow.
+    let drawer_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-aria-hidden-drawer",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/aria-hidden-drawer".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                check_no_clipped_overflow: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: drawer_rep, ..
+    } = drawer_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        drawer_rep.passed,
+        "aria-hidden/inert off-screen drawers must not false-positive: {drawer_rep:#?}"
+    );
+
+    //    (b) Id-less WebGL canvas firing webglcontextlost is caught element-accurately by `forbid_empty_cards`
+    //        without flagging a healthy sibling id-less canvas!
+    let webgl_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-idless-webgl-lost",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/idless-webgl-lost".into()],
+            concurrency: 1,
+            wait_ms: 50,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                forbid_empty_cards: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: webgl_rep, ..
+    } = webgl_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(!webgl_rep.passed, "id-less webglcontextlost must FAIL");
+    assert_eq!(
+        webgl_rep.routes[0].visual_findings.len(),
+        1,
+        "must flag ONLY the lost id-less canvas, not the healthy sibling: {:?}",
+        webgl_rep.routes[0].visual_findings
+    );
+    assert!(
+        webgl_rep.routes[0].visual_findings[0].contains("webglcontextlost")
+            && webgl_rep.routes[0].visual_findings[0].contains("lost-canvas"),
+        "{:?}",
+        webgl_rep.routes[0].visual_findings
+    );
+
+    //    (c) Scrolled browser_flow with fixed navbar skips fixed-vs-flow collisions when scrollY > 0,
+    //        while scrollY == 0 still catches a fixed navbar covering normal-flow buttons!
+    let flow_scrolled_out = run_browser_flow(
+        &mut pool,
+        &FlowRequest {
+            probe_id: "vis-flow-scrolled-nav",
+            base_url: Some(&base_url),
+            profile: None,
+            fresh_context: true,
+            steps: &[
+                FlowStep::Goto {
+                    url: "/visual/scrolled-fixed-nav".into(),
+                    wait_ms: Some(30),
+                    network_idle_ms: Some(50),
+                    timeout_ms: Some(5_000),
+                },
+                FlowStep::Eval {
+                    // Scroll so `#flow-top` collides directly behind fixed `#nav-home` in viewport coords!
+                    js: "(() => { const r = document.getElementById('flow-top').getBoundingClientRect(); window.scrollTo(0, Math.max(1, r.top - 10)); return String(window.scrollY > 0); })()".into(),
+                    expect_contains: Some("true".into()),
+                    expect_equals: None,
+                },
+            ],
+            cleanup_steps: &[],
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let FlowOutcome::Executed {
+        report: flow_scrolled_rep,
+        ..
+    } = flow_scrolled_out
+    else {
+        panic!("expected executed flow");
+    };
+    assert!(
+        flow_scrolled_rep.passed,
+        "scrolled fixed navbar over normal-flow content must not false-positive: {flow_scrolled_rep:#?}"
+    );
+
+    let fixed_bug_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-fixed-nav-bug-at-zero",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/fixed-nav-bug-at-zero".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp,
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: fixed_bug_rep,
+        ..
+    } = fixed_bug_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        !fixed_bug_rep.passed,
+        "fixed navbar covering button at scrollY=0 must still FAIL: {fixed_bug_rep:#?}"
+    );
+
+    // 9. Persist BrowserAuditReport and verify both JSON and Markdown render waterfall + visual findings cleanly!
     let audit = BrowserAuditReport {
         run_id: "vis-run-1".into(),
         browser_backend: Some("headless".into()),

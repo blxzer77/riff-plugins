@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use riff_core::home::ensure_private_dir;
+use riff_core::home::{ensure_private_dir, riff_home};
 use riff_core::workspace::ensure_no_symlink_components;
 
 use crate::browser::cdp::{CdpConn, decode_base64};
@@ -1586,15 +1586,36 @@ pub async fn run_dom_visual_audit(
             }}
           }}
 
+          function isInertOrAriaHidden(el) {{
+            return Boolean(
+              el && typeof el.closest === 'function' && el.closest('[aria-hidden="true"], [inert]')
+            );
+          }}
+
+          function hasFixedOrStickyLayer(el) {{
+            let cur = el;
+            while (cur && cur.nodeType === 1 && cur !== document.documentElement) {{
+              const st = window.getComputedStyle(cur);
+              if (st && (st.position === 'fixed' || st.position === 'sticky')) {{
+                return true;
+              }}
+              cur = cur.parentElement;
+            }}
+            return false;
+          }}
+
           const overlaps = [];
           let omittedOverlaps = 0;
           if (checkOverlap) {{
+            const pageScrolled =
+              (window.scrollY || window.pageYOffset || 0) > 0 ||
+              (window.scrollX || window.pageXOffset || 0) > 0;
             const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="tab"]';
             const nodes = Array.from(document.querySelectorAll(sel));
             const items = [];
             for (const el of nodes) {{
               if (items.length >= 300) break;
-              if (!cssVisible(el)) continue;
+              if (!cssVisible(el) || isInertOrAriaHidden(el)) continue;
               const raw = el.getBoundingClientRect();
               if (raw.width < 8 || raw.height < 8) continue;
               const vis = clippedRect(el);
@@ -1603,6 +1624,7 @@ pub async fn run_dom_visual_audit(
                 el,
                 r: vis,
                 modal: el.closest('dialog[open], [aria-modal="true"]'),
+                fixedLayer: hasFixedOrStickyLayer(el),
               }});
             }}
             for (let i = 0; i < items.length; i++) {{
@@ -1610,6 +1632,7 @@ pub async fn run_dom_visual_audit(
               for (let j = i + 1; j < items.length; j++) {{
                 const b = items[j];
                 if (a.modal !== b.modal) continue;
+                if (pageScrolled && a.fixedLayer !== b.fixedLayer) continue;
                 if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
                 const iw = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
                 const ih = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
@@ -1648,7 +1671,7 @@ pub async fn run_dom_visual_audit(
             let scanned = 0;
             for (const el of nodes) {{
               if (scanned >= 300) break;
-              if (!cssVisible(el)) continue;
+              if (!cssVisible(el) || isInertOrAriaHidden(el)) continue;
               const tag = (el.tagName || '').toLowerCase();
               if (tag === 'span' && el.parentElement) {{
                 const pt = (el.parentElement.tagName || '').toLowerCase();
@@ -1741,6 +1764,11 @@ pub async fn run_dom_visual_audit(
             // 2. Zero-size or all-transparent / blank visible <canvas>
             const blankCanvases = new Set();
             const lostIds = Array.isArray(window.__riffWebglLost) ? window.__riffWebglLost : [];
+            const lostEls =
+              window.__riffWebglLostEls && typeof window.__riffWebglLostEls.has === 'function'
+                ? window.__riffWebglLostEls
+                : null;
+            const lostElCount = Number(window.__riffWebglLostElCount || 0);
             for (const canvas of Array.from(document.querySelectorAll('canvas'))) {{
               if (!cssVisible(canvas)) continue;
               const cr = canvas.getBoundingClientRect();
@@ -1798,7 +1826,11 @@ pub async fn run_dom_visual_audit(
                 }} catch (_e) {{
                   // Cross-origin tainted 2D canvas already has drawn content; do not falsely flag.
                 }}
-              }} else if (canvas.id && lostIds.includes(canvas.id)) {{
+              }} else if (
+                (lostEls && lostEls.has(canvas)) ||
+                (canvas.id && lostIds.includes(canvas.id)) ||
+                (!canvas.id && lostElCount === 0 && lostIds.includes('canvas'))
+              ) {{
                 blankCanvases.add(canvas);
                 pushEmpty({{
                   kind: 'webgl_lost_canvas',
@@ -1989,6 +2021,30 @@ pub async fn run_dom_visual_audit(
     Ok(findings)
 }
 
+struct TempDirCleanup(std::path::PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_visual_tmp_dir(prefix: &str) -> Result<TempDirCleanup, String> {
+    let base = riff_home().join("tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&base)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlinked visual check tmp base {}",
+            base.display()
+        ));
+    }
+    let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+    ensure_private_dir(&dir)
+        .map_err(|e| format!("cannot create visual check tmp dir {}: {e}", dir.display()))?;
+    Ok(TempDirCleanup(dir))
+}
+
 /// Runs an optional bounded external visual/VLM critic command with
 /// `RIFF_SCREENSHOT_PATH`, `RIFF_ROUTE_URL` (redacted), and `RIFF_PROBE_ID`.
 ///
@@ -2007,27 +2063,24 @@ pub fn run_visual_check_cmd(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let log_dir = workspace_root.join(".riff/tmp/visual-check");
-    ensure_private_dir(&log_dir).map_err(|e| {
-        format!(
-            "cannot create visual check tmp dir {}: {e}",
-            log_dir.display()
-        )
-    })?;
+    let log_dir_guard = create_private_visual_tmp_dir("visual-check-log")?;
 
     let mut envs = BTreeMap::new();
     envs.insert(
         "RIFF_SCREENSHOT_PATH".into(),
         screenshot_path.to_string_lossy().into_owned(),
     );
-    envs.insert("RIFF_ROUTE_URL".into(), redact_url(route_url));
+    envs.insert(
+        "RIFF_ROUTE_URL".into(),
+        scrub_text(&redact_url(route_url), extra_secrets),
+    );
     envs.insert("RIFF_PROBE_ID".into(), probe_id.to_string());
 
     let outcome = run_command_bounded(
         trimmed,
         workspace_root,
         &envs,
-        &log_dir,
+        &log_dir_guard.0,
         &format!("visual-{probe_id}"),
         timeout,
     )?;
@@ -2074,7 +2127,8 @@ pub fn run_visual_check_cmd(
 
 /// Runs `visual_check_cmd` asynchronously (offloading the blocking child-process
 /// wait to a Tokio blocking thread) against already-captured `png_bytes`,
-/// managing a private temporary PNG file that is always cleaned up.
+/// managing a private temporary PNG file under `$RIFF_HOME/tmp/` that is
+/// always cleaned up on drop.
 pub async fn evaluate_visual_check_cmd_async(
     cmd: String,
     png_bytes: Vec<u8>,
@@ -2085,16 +2139,10 @@ pub async fn evaluate_visual_check_cmd_async(
     extra_secrets: Vec<String>,
 ) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
-        let tmp_dir = workspace_root.join(".riff/tmp/visual-check");
-        ensure_private_dir(&tmp_dir).map_err(|e| {
-            format!(
-                "cannot create visual check tmp dir {}: {e}",
-                tmp_dir.display()
-            )
-        })?;
-        let tmp_png = tmp_dir.join(format!("shot-{}.png", uuid::Uuid::new_v4().simple()));
+        let tmp_dir_guard = create_private_visual_tmp_dir("visual-check-shot")?;
+        let tmp_png = tmp_dir_guard.0.join("shot.png");
         write_private_file_atomic(&tmp_png, &png_bytes)?;
-        let res = run_visual_check_cmd(
+        run_visual_check_cmd(
             &cmd,
             &tmp_png,
             &route_url,
@@ -2102,9 +2150,7 @@ pub async fn evaluate_visual_check_cmd_async(
             &workspace_root,
             timeout,
             &extra_secrets,
-        );
-        let _ = std::fs::remove_file(&tmp_png);
-        res
+        )
     })
     .await
     .map_err(|e| format!("visual_check_cmd worker panicked: {e}"))?
@@ -2171,6 +2217,10 @@ mod tests {
 
     #[test]
     fn visual_check_cmd_supports_pass_fail_timeout_and_secret_scrubbing() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("visual-check-cmd-home");
         let ws = scratch_dir("visual-check-cmd");
         let shot = ws.join("shot.png");
         std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
@@ -2235,6 +2285,70 @@ mod tests {
             start.elapsed() < Duration::from_secs(3),
             "timeout took too long: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn visual_check_cmd_isolates_tmp_from_workspace_symlinks_and_scrubs_extra_secrets_in_route_url()
+    {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("visual-check-symlink-and-url");
+        let base = scratch_dir("visual-check-symlink-ws");
+        let ws = base.join("workspace");
+        let escape_target = base.join("outside-target");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(&escape_target).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&escape_target, ws.join(".riff/tmp")).unwrap();
+        }
+
+        let extra_secrets = vec![
+            "PATH_SECRET_VAL_8899".to_string(),
+            "QUERY_SECRET_VAL_7766".to_string(),
+        ];
+        let route_url = "http://127.0.0.1:3000/tenant/PATH_SECRET_VAL_8899/studio?k=QUERY_SECRET_VAL_7766&mode=3d";
+
+        let cmd = r#"test -f "$RIFF_SCREENSHOT_PATH" && printf '%s' "$RIFF_ROUTE_URL" | grep -vq "PATH_SECRET_VAL_8899" && printf '%s' "$RIFF_ROUTE_URL" | grep -vq "QUERY_SECRET_VAL_7766" && printf '%s' "$RIFF_ROUTE_URL" | grep -q "\[REDACTED\]""#;
+        let res = riff_core::runtime::block_on(evaluate_visual_check_cmd_async(
+            cmd.to_string(),
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            route_url.to_string(),
+            "p-vis-sec".to_string(),
+            ws.clone(),
+            Duration::from_secs(5),
+            extra_secrets,
+        ))
+        .unwrap();
+        assert_eq!(
+            res, None,
+            "RIFF_ROUTE_URL must scrub extra_secrets from path and non-standard query params"
+        );
+
+        // Symlinked `.riff/tmp` target outside workspace must stay completely empty!
+        let outside_entries: Vec<_> = std::fs::read_dir(&escape_target)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            outside_entries.is_empty(),
+            "visual_check_cmd must never follow workspace `.riff/tmp` symlink: {outside_entries:?}"
+        );
+
+        // Private per-call dirs under `$RIFF_HOME/tmp/` must be cleaned up on drop!
+        let tmp_base = riff_home().join("tmp");
+        let leaked: Vec<_> = std::fs::read_dir(&tmp_base)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("visual-check-"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "per-call visual-check tmp dirs must be cleaned up: {leaked:?}"
         );
     }
 }
