@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use riff_core::redact::{is_credential_key, is_credential_path, redact_text};
+use riff_core::settings::BrowserSettings;
 use riff_core::workspace::{
     ensure_no_symlink_components, resolve_git_common_dir, resolve_git_worktree_rel_path,
     resolve_workspace_root, sha256_hex,
@@ -607,6 +609,69 @@ impl RouteCoverageSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservabilitySourceKind {
+    BrowserReport,
+    LogFile,
+    Command,
+    HttpJson,
+}
+
+impl ObservabilitySourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObservabilitySourceKind::BrowserReport => "browser_report",
+            ObservabilitySourceKind::LogFile => "log_file",
+            ObservabilitySourceKind::Command => "command",
+            ObservabilitySourceKind::HttpJson => "http_json",
+        }
+    }
+}
+
+impl fmt::Display for ObservabilitySourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilitySourceSpec {
+    pub id: String,
+    pub kind: ObservabilitySourceKind,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub cmd: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub auth_env: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownstreamCanarySpec {
+    pub name: String,
+    pub repo_dir: String,
+    pub cmd: String,
+    #[serde(default)]
+    pub pack_cmd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub when_changed: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyManifest {
@@ -627,6 +692,10 @@ pub struct VerifyManifest {
     pub browser_profiles: Vec<BrowserProfileSpec>,
     #[serde(default)]
     pub route_coverage: Option<RouteCoverageSpec>,
+    #[serde(default)]
+    pub observability: Vec<ObservabilitySourceSpec>,
+    #[serde(default)]
+    pub downstream_canaries: Vec<DownstreamCanarySpec>,
     #[serde(default)]
     pub probes: Vec<ProbeSpec>,
 }
@@ -992,6 +1061,18 @@ pub enum ProbeSpec {
         #[serde(default)]
         check_canvas_non_blank: Option<bool>,
         #[serde(default)]
+        max_request_ms: Option<u64>,
+        #[serde(default)]
+        forbid_stuck_text: Vec<String>,
+        #[serde(default)]
+        check_no_overlap: bool,
+        #[serde(default)]
+        check_no_clipped_overflow: bool,
+        #[serde(default)]
+        forbid_empty_cards: bool,
+        #[serde(default)]
+        visual_check_cmd: Option<String>,
+        #[serde(default)]
         screenshot_on: Option<ScreenshotPolicy>,
         #[serde(default)]
         viewport_width: Option<u32>,
@@ -1040,6 +1121,18 @@ pub enum ProbeSpec {
         forbid_failed_requests: Option<bool>,
         #[serde(default)]
         ignore_url_patterns: Vec<String>,
+        #[serde(default)]
+        max_request_ms: Option<u64>,
+        #[serde(default)]
+        forbid_stuck_text: Vec<String>,
+        #[serde(default)]
+        check_no_overlap: bool,
+        #[serde(default)]
+        check_no_clipped_overflow: bool,
+        #[serde(default)]
+        forbid_empty_cards: bool,
+        #[serde(default)]
+        visual_check_cmd: Option<String>,
         #[serde(default)]
         screenshot_on: Option<ScreenshotPolicy>,
         #[serde(default)]
@@ -1489,6 +1582,8 @@ impl ProbeSpec {
                 ignore_url_patterns,
                 forbid_text,
                 expect_contains,
+                forbid_stuck_text,
+                visual_check_cmd,
                 ..
             } => {
                 if let Some(b) = base_url {
@@ -1500,11 +1595,15 @@ impl ProbeSpec {
                 if let Some(sel) = wait_for_selector {
                     extract_placeholder_vars(sel, &mut out);
                 }
+                if let Some(cmd) = visual_check_cmd {
+                    extract_placeholder_vars(cmd, &mut out);
+                }
                 for s in routes
                     .iter()
                     .chain(ignore_url_patterns)
                     .chain(forbid_text)
                     .chain(expect_contains)
+                    .chain(forbid_stuck_text)
                 {
                     extract_placeholder_vars(s, &mut out);
                 }
@@ -1514,12 +1613,17 @@ impl ProbeSpec {
                 steps,
                 cleanup_steps,
                 ignore_url_patterns,
+                forbid_stuck_text,
+                visual_check_cmd,
                 ..
             } => {
                 if let Some(b) = base_url {
                     extract_placeholder_vars(b, &mut out);
                 }
-                for s in ignore_url_patterns {
+                if let Some(cmd) = visual_check_cmd {
+                    extract_placeholder_vars(cmd, &mut out);
+                }
+                for s in ignore_url_patterns.iter().chain(forbid_stuck_text) {
                     extract_placeholder_vars(s, &mut out);
                 }
                 for step in steps.iter().chain(cleanup_steps) {
@@ -1901,6 +2005,9 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 timeout_ms,
                 forbid_text,
                 expect_contains,
+                max_request_ms,
+                forbid_stuck_text,
+                visual_check_cmd,
                 ..
             } => {
                 if let Some(prof_name) = profile
@@ -1921,6 +2028,11 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 if matches!(per_route_timeout_ms, Some(0)) || matches!(timeout_ms, Some(0)) {
                     return Err(format!("browser_sweep probe `{id}` timeouts must be > 0"));
                 }
+                if matches!(max_request_ms, Some(0)) {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` `max_request_ms` must be > 0"
+                    ));
+                }
                 if expect_contains.iter().any(String::is_empty) {
                     return Err(format!(
                         "browser_sweep probe `{id}` cannot contain empty strings in `expect_contains`"
@@ -1929,6 +2041,19 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 if forbid_text.iter().any(String::is_empty) {
                     return Err(format!(
                         "browser_sweep probe `{id}` cannot contain empty strings in `forbid_text`"
+                    ));
+                }
+                if forbid_stuck_text.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` cannot contain empty strings in `forbid_stuck_text`"
+                    ));
+                }
+                if visual_check_cmd
+                    .as_deref()
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(format!(
+                        "browser_sweep probe `{id}` `visual_check_cmd` cannot be empty"
                     ));
                 }
                 if routes.is_empty() && routes_file.is_none() {
@@ -1943,6 +2068,9 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 steps,
                 cleanup_steps,
                 timeout_ms,
+                max_request_ms,
+                forbid_stuck_text,
+                visual_check_cmd,
                 ..
             } => {
                 if let Some(prof_name) = profile
@@ -1954,6 +2082,24 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
                 }
                 if matches!(timeout_ms, Some(0)) {
                     return Err(format!("browser_flow probe `{id}` timeout_ms must be > 0"));
+                }
+                if matches!(max_request_ms, Some(0)) {
+                    return Err(format!(
+                        "browser_flow probe `{id}` `max_request_ms` must be > 0"
+                    ));
+                }
+                if forbid_stuck_text.iter().any(String::is_empty) {
+                    return Err(format!(
+                        "browser_flow probe `{id}` cannot contain empty strings in `forbid_stuck_text`"
+                    ));
+                }
+                if visual_check_cmd
+                    .as_deref()
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(format!(
+                        "browser_flow probe `{id}` `visual_check_cmd` cannot be empty"
+                    ));
                 }
                 if steps.is_empty() {
                     return Err(format!(
@@ -2002,6 +2148,311 @@ pub fn validate_manifest(manifest: &VerifyManifest) -> Result<(), String> {
         }
     }
     detect_depends_on_cycle(&manifest.probes, &id_to_idx)?;
+
+    let mut obs_ids = BTreeSet::new();
+    for src in &manifest.observability {
+        validate_observability_source(src)?;
+        if !obs_ids.insert(src.id.as_str()) {
+            return Err(format!("duplicate observability source id `{}`", src.id));
+        }
+    }
+
+    let mut canary_names = BTreeSet::new();
+    for canary in &manifest.downstream_canaries {
+        validate_downstream_canary(canary)?;
+        if !canary_names.insert(canary.name.as_str()) {
+            return Err(format!(
+                "duplicate downstream canary name `{}`",
+                canary.name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns `true` iff `name` is a valid RFC 7230 HTTP header name (token chars only).
+pub fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns `true` iff `name` is a strict POSIX environment variable identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Rejects observability commands that attempt to interpolate host secrets,
+/// embed literal credentials, dump environment tables, or read credential files.
+pub fn validate_observability_command(cmd: &str, scope: &str) -> Result<(), String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{scope} `cmd` cannot be empty"));
+    }
+    if trimmed.contains("${env:") {
+        return Err(format!(
+            "{scope} `cmd` cannot use `${{env:...}}` interpolation (prevents shell/env secret leakage)"
+        ));
+    }
+    if redact_text(trimmed) != trimmed {
+        return Err(format!(
+            "{scope} `cmd` appears to embed a literal credential or secret"
+        ));
+    }
+
+    static ENV_DUMP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let env_dump_re = ENV_DUMP_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:(?:^|[;&|(]\s*)(?:printenv|(?:export|declare)\s+-[px]|env(?:\s*$|\s*[;&|)>]))|/proc/[^/\s]+/environ)",
+        )
+        .expect("observability env-dump regex")
+    });
+    if env_dump_re.is_match(trimmed) {
+        return Err(format!(
+            "{scope} `cmd` cannot dump process environment variables"
+        ));
+    }
+
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '=')
+    }) {
+        let cleaned = token.trim_matches(|c| matches!(c, '\'' | '"'));
+        if !cleaned.is_empty() && is_credential_path(cleaned) {
+            return Err(format!(
+                "{scope} `cmd` references credential-bearing path `{cleaned}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Static URL validation for `[[observability]]` `http_json` sources at manifest
+/// parse time (before host-side `verify.browser.allowedHosts` is consulted).
+pub fn validate_observability_url_static(raw: &str, scope: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{scope} `url` cannot be empty"));
+    }
+    if redact_text(trimmed) != trimmed {
+        return Err(format!(
+            "{scope} `url` appears to embed a literal credential or secret (use `auth_env` instead)"
+        ));
+    }
+    if trimmed.contains("${") {
+        // Disallow `${env:...}` inside query parameters or URL userinfo.
+        if let Some((_, query)) = trimmed.split_once('?')
+            && query.contains("${env:")
+        {
+            return Err(format!(
+                "{scope} `url` cannot interpolate `${{env:...}}` into query parameters (use `auth_env` header instead)"
+            ));
+        }
+        return Ok(());
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|e| format!("{scope} has invalid URL `{raw}`: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "{scope} URL `{raw}` uses unsupported scheme `{other}` (only http/https allowed)"
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("{scope} URL `{raw}` has no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{scope} URL `{raw}` must not embed credentials in userinfo (use `auth_env` instead)"
+        ));
+    }
+    for (k, _) in parsed.query_pairs() {
+        if is_credential_key(&k) {
+            return Err(format!(
+                "{scope} URL `{raw}` must not pass credential query parameter `{k}` (use `auth_env` header instead)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Runtime URL validator for read-only `http_json` observability sources.
+///
+/// Enforces:
+/// - `http` or `https` scheme only
+/// - no embedded URL userinfo credentials or credential query parameters
+/// - target host must be loopback (`127.0.0.1`, `localhost`, `[::1]`) OR
+///   explicitly listed in host-side `$RIFF_HOME/config.json` `verify.browser.allowedHosts`
+pub fn validate_observability_url(raw: &str, settings: &BrowserSettings) -> Result<Url, String> {
+    validate_observability_url_static(raw, "observability http_json")?;
+    let trimmed = raw.trim();
+    if trimmed.contains("${") {
+        return Err(format!(
+            "observability http_json URL `{raw}` contains unresolved placeholder"
+        ));
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|e| format!("invalid observability URL `{raw}`: {e}"))?;
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("observability URL `{raw}` has no host"));
+    };
+    if is_loopback_host(host) {
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default();
+    if !settings.is_host_allowed(host, port) {
+        return Err(format!(
+            "observability URL `{raw}` targets non-loopback host `{host}` (port {port:?}) not listed in `$RIFF_HOME/config.json` `verify.browser.allowedHosts`"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn validate_observability_source(src: &ObservabilitySourceSpec) -> Result<(), String> {
+    if src.id.trim().is_empty() {
+        return Err("observability source `id` cannot be empty".into());
+    }
+    let scope = format!("observability source `{}` ({})", src.id, src.kind);
+    if matches!(src.timeout_ms, Some(0)) {
+        return Err(format!("{scope} `timeout_ms` must be > 0"));
+    }
+    if matches!(src.max_bytes, Some(0)) {
+        return Err(format!("{scope} `max_bytes` must be > 0"));
+    }
+    if let Some(ref header) = src.auth_header {
+        if src.kind != ObservabilitySourceKind::HttpJson {
+            return Err(format!(
+                "{scope} cannot set `auth_header` (only supported for `http_json`)"
+            ));
+        }
+        if !is_valid_http_header_name(header) {
+            return Err(format!(
+                "{scope} has invalid `auth_header` `{header}` (must be a bare HTTP header name such as `Authorization`, never a header value or secret)"
+            ));
+        }
+    }
+    if let Some(ref env_name) = src.auth_env {
+        if src.kind != ObservabilitySourceKind::HttpJson {
+            return Err(format!(
+                "{scope} cannot set `auth_env` (only supported for `http_json`)"
+            ));
+        }
+        if !is_valid_env_var_name(env_name) {
+            return Err(format!(
+                "{scope} has invalid `auth_env` `{env_name}` (must be a bare env var identifier `[A-Za-z_][A-Za-z0-9_]*`)"
+            ));
+        }
+        validate_env_key(env_name, &format!("{scope} auth_env"))?;
+    }
+
+    match src.kind {
+        ObservabilitySourceKind::BrowserReport => {
+            if src.cmd.is_some() || src.url.is_some() {
+                return Err(format!("{scope} cannot set `cmd` or `url`"));
+            }
+            if let Some(ref rel) = src.path {
+                if rel.trim().is_empty() {
+                    return Err(format!("{scope} `path` cannot be empty"));
+                }
+                validate_relative_path(rel, &format!("{scope} path"))?;
+                if is_credential_path(rel) {
+                    return Err(format!("{scope} refuses credential-bearing path `{rel}`"));
+                }
+            }
+        }
+        ObservabilitySourceKind::LogFile => {
+            if src.cmd.is_some() || src.url.is_some() {
+                return Err(format!("{scope} cannot set `cmd` or `url`"));
+            }
+            let Some(ref rel) = src.path else {
+                return Err(format!("{scope} requires `path`"));
+            };
+            if rel.trim().is_empty() {
+                return Err(format!("{scope} `path` cannot be empty"));
+            }
+            validate_relative_path(rel, &format!("{scope} path"))?;
+            if is_credential_path(rel) {
+                return Err(format!("{scope} refuses credential-bearing path `{rel}`"));
+            }
+        }
+        ObservabilitySourceKind::Command => {
+            if src.path.is_some() || src.url.is_some() {
+                return Err(format!("{scope} cannot set `path` or `url`"));
+            }
+            let Some(ref cmd) = src.cmd else {
+                return Err(format!("{scope} requires `cmd`"));
+            };
+            validate_observability_command(cmd, &scope)?;
+        }
+        ObservabilitySourceKind::HttpJson => {
+            if src.path.is_some() || src.cmd.is_some() {
+                return Err(format!("{scope} cannot set `path` or `cmd`"));
+            }
+            let Some(ref url) = src.url else {
+                return Err(format!("{scope} requires `url`"));
+            };
+            validate_observability_url_static(url, &scope)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_downstream_canary(canary: &DownstreamCanarySpec) -> Result<(), String> {
+    if canary.name.trim().is_empty() {
+        return Err("downstream canary `name` cannot be empty".into());
+    }
+    let scope = format!("downstream canary `{}`", canary.name);
+    if canary.repo_dir.trim().is_empty() || canary.repo_dir.contains('\0') {
+        return Err(format!("{scope} `repo_dir` cannot be empty or contain NUL"));
+    }
+    if canary.cmd.trim().is_empty() {
+        return Err(format!("{scope} `cmd` cannot be empty"));
+    }
+    if canary
+        .pack_cmd
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(format!("{scope} `pack_cmd` cannot be empty"));
+    }
+    if matches!(canary.timeout_ms, Some(0)) {
+        return Err(format!("{scope} `timeout_ms` must be > 0"));
+    }
+    for key in canary.env.keys() {
+        validate_env_key(key, &format!("{scope} env"))?;
+    }
+    if canary.when_changed.iter().any(|g| g.trim().is_empty()) {
+        return Err(format!(
+            "{scope} `when_changed` cannot contain empty strings"
+        ));
+    }
     Ok(())
 }
 
@@ -2082,6 +2533,9 @@ pub fn validate_env_key(key: &str, scope: &str) -> Result<(), String> {
         "RIFF_CHROME_BIN",
         "RIFF_BROWSER_MODE",
         "RIFF_CDP_URL",
+        "RIFF_CANARY_PACKAGE_DIR",
+        "RIFF_UPSTREAM_ROOT",
+        "RIFF_OBSERVE_READONLY",
         "TLA2TOOLS",
     ];
     if upper.starts_with("LD_")
@@ -2266,8 +2720,14 @@ pub fn interpolate_with_secrets(
 
 /// Auto-detects the repository stack and generates a starter `.riff/verify.toml`.
 pub fn detect_starter_manifest(workspace_root: &Path) -> String {
+    detect_starter_manifest_with_options(workspace_root, false)
+}
+
+/// Auto-detects the repository stack and generates a starter `.riff/verify.toml`,
+/// optionally appending deterministic stack-appropriate architecture-fitness probes.
+pub fn detect_starter_manifest_with_options(workspace_root: &Path, with_fitness: bool) -> String {
     if workspace_root.join("Cargo.toml").exists() {
-        return r#"version = 1
+        let mut out = r#"version = 1
 timeout_secs = 180
 
 [[probes]]
@@ -2277,9 +2737,34 @@ cmd = "cargo test --workspace -j 4 -- --test-threads=4"
 expect_exit = 0
 "#
         .to_string();
+        if with_fitness {
+            out.push_str(
+                r#"
+[[probes]]
+id = "arch-rust-fmt"
+kind = "command"
+cmd = "cargo fmt --all --check"
+expect_exit = 0
+when_changed = ["**/*.rs", "Cargo.toml"]
+parallel = true
+tier = "fast"
+remediation = "Run `cargo fmt --all` to restore canonical Rust formatting."
+
+[[probes]]
+id = "arch-rust-workspace"
+kind = "command"
+cmd = "cargo check --workspace --all-targets"
+expect_exit = 0
+when_changed = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+tier = "fast"
+remediation = "Fix workspace dependency cycles or broken compilation targets reported by `cargo check --workspace --all-targets`."
+"#,
+            );
+        }
+        return out;
     }
     if workspace_root.join("go.mod").exists() {
-        return r#"version = 1
+        let mut out = r#"version = 1
 timeout_secs = 120
 
 [[probes]]
@@ -2289,12 +2774,28 @@ cmd = "go test ./..."
 expect_exit = 0
 "#
         .to_string();
+        if with_fitness {
+            out.push_str(
+                r#"
+[[probes]]
+id = "arch-go-vet"
+kind = "command"
+cmd = "go vet ./..."
+expect_exit = 0
+when_changed = ["**/*.go", "go.mod"]
+parallel = true
+tier = "fast"
+remediation = "Fix static analysis and package-boundary issues reported by `go vet ./...`."
+"#,
+            );
+        }
+        return out;
     }
     if workspace_root.join("pyproject.toml").exists()
         || workspace_root.join("pytest.ini").exists()
         || workspace_root.join("setup.py").exists()
     {
-        return r#"version = 1
+        let mut out = r#"version = 1
 timeout_secs = 120
 
 [[probes]]
@@ -2304,9 +2805,13 @@ cmd = "python3 -m pytest -q"
 expect_exit = 0
 "#
         .to_string();
+        if with_fitness {
+            out.push_str(&detect_python_fitness_probes(workspace_root));
+        }
+        return out;
     }
     if workspace_root.join("package.json").exists() {
-        return r#"version = 1
+        let mut out = r#"version = 1
 timeout_secs = 120
 
 [[probes]]
@@ -2316,6 +2821,10 @@ cmd = "npm test"
 expect_exit = 0
 "#
         .to_string();
+        if with_fitness {
+            out.push_str(&detect_node_fitness_probes(workspace_root));
+        }
+        return out;
     }
     r#"version = 1
 timeout_secs = 60
@@ -2325,6 +2834,183 @@ id = "smoke"
 kind = "command"
 cmd = "echo 'configure real verification probes in .riff/verify.toml'"
 expect_exit = 0
+"#
+    .to_string()
+}
+
+fn detect_python_fitness_probes(workspace_root: &Path) -> String {
+    let pyproject_text = std::fs::read_to_string(workspace_root.join("pyproject.toml"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let has_import_linter = workspace_root.join(".importlinter").exists()
+        || pyproject_text.contains("[tool.importlinter]")
+        || pyproject_text.contains("import-linter")
+        || pyproject_text.contains("import_linter");
+    let has_ruff = workspace_root.join("ruff.toml").exists()
+        || workspace_root.join(".ruff.toml").exists()
+        || pyproject_text.contains("[tool.ruff]")
+        || pyproject_text.contains("ruff");
+
+    let mut out = String::new();
+    if has_ruff || !has_import_linter {
+        out.push_str(
+            r#"
+[[probes]]
+id = "arch-python-ruff"
+kind = "command"
+cmd = "ruff check ."
+expect_exit = 0
+when_changed = ["**/*.py", "pyproject.toml"]
+parallel = true
+tier = "fast"
+remediation = "Fix lint and import-hygiene violations reported by `ruff check .`."
+"#,
+        );
+    }
+    if has_import_linter {
+        out.push_str(
+            r#"
+[[probes]]
+id = "arch-python-import-linter"
+kind = "command"
+cmd = "lint-imports"
+expect_exit = 0
+when_changed = ["**/*.py", "pyproject.toml", ".importlinter"]
+parallel = true
+tier = "fast"
+remediation = "Fix layer-boundary violations reported by `lint-imports`."
+"#,
+        );
+    }
+    out
+}
+
+fn detect_node_fitness_probes(workspace_root: &Path) -> String {
+    let pm = if workspace_root.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if workspace_root.join("yarn.lock").exists() {
+        "yarn"
+    } else if workspace_root.join("bun.lock").exists() || workspace_root.join("bun.lockb").exists()
+    {
+        "bun"
+    } else {
+        "npm"
+    };
+
+    let pkg_json: Option<serde_json::Value> =
+        std::fs::read_to_string(workspace_root.join("package.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+    let scripts = pkg_json
+        .as_ref()
+        .and_then(|v| v.get("scripts"))
+        .and_then(|v| v.as_object());
+
+    for candidate in [
+        "fitness",
+        "lint:architecture",
+        "lint:arch",
+        "arch",
+        "depcruise",
+        "check:deps",
+    ] {
+        if scripts.is_some_and(|s| s.contains_key(candidate)) {
+            let cmd = if pm == "pnpm" && candidate == "fitness" {
+                "pnpm fitness".to_string()
+            } else {
+                format!("{pm} run {candidate}")
+            };
+            return format!(
+                r#"
+[[probes]]
+id = "arch-node-fitness"
+kind = "command"
+cmd = "{cmd}"
+expect_exit = 0
+when_changed = ["src/**", "package.json"]
+parallel = true
+tier = "fast"
+remediation = "Fix architecture-fitness violations reported by `{cmd}`."
+"#
+            );
+        }
+    }
+
+    let depcruise_config = [
+        ".dependency-cruiser.js",
+        ".dependency-cruiser.cjs",
+        ".dependency-cruiser.mjs",
+        ".dependency-cruiser.json",
+    ]
+    .into_iter()
+    .find(|name| workspace_root.join(name).exists());
+
+    let has_depcruise_dep = pkg_json.as_ref().is_some_and(|v| {
+        ["devDependencies", "dependencies"].iter().any(|section| {
+            v.get(*section)
+                .and_then(|m| m.as_object())
+                .is_some_and(|m| m.contains_key("dependency-cruiser"))
+        })
+    });
+
+    if let Some(cfg) = depcruise_config {
+        return format!(
+            r#"
+[[probes]]
+id = "arch-node-depcruise"
+kind = "command"
+cmd = "npx --no-install depcruise --config {cfg} src"
+expect_exit = 0
+when_changed = ["src/**", "{cfg}", "package.json"]
+parallel = true
+tier = "fast"
+remediation = "Fix module dependency or cycle violations reported by `depcruise`."
+"#
+        );
+    }
+
+    if has_depcruise_dep {
+        return r#"
+[[probes]]
+id = "arch-node-depcruise"
+kind = "command"
+cmd = "npx --no-install depcruise --validate src"
+expect_exit = 0
+when_changed = ["src/**", "package.json"]
+parallel = true
+tier = "fast"
+remediation = "Fix module dependency or cycle violations reported by `depcruise`."
+"#
+        .to_string();
+    }
+
+    if workspace_root.join("tsconfig.json").exists() {
+        return r#"
+[[probes]]
+id = "arch-node-depcruise"
+kind = "command"
+cmd = "npx --no-install tsc --noEmit"
+expect_exit = 0
+when_changed = ["src/**", "tsconfig.json", "package.json"]
+parallel = true
+tier = "fast"
+remediation = "Fix TypeScript boundary/type errors (or install `dependency-cruiser` and configure a `fitness` script)."
+"#
+        .to_string();
+    }
+
+    r#"
+[[probes]]
+id = "arch-node-depcruise"
+kind = "command"
+cmd = "npx --no-install depcruise src"
+expect_exit = 0
+when_changed = ["src/**", "package.json"]
+parallel = true
+tier = "fast"
+remediation = "Install `dependency-cruiser` or add a `fitness` script in `package.json` to enforce module boundaries."
 "#
     .to_string()
 }
@@ -3058,6 +3744,38 @@ kind = "browser_flow"
 steps = [{ action = "click", selector = "#submit", wait_after_ms = 100 }]
 "##,
             ),
+            (
+                "observability_source_spec",
+                "unknown_obs_key",
+                r#"
+version = 1
+[[observability]]
+id = "logs"
+kind = "log_file"
+path = "logs/app.log"
+unknown_obs_key = true
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
+            (
+                "downstream_canary_spec",
+                "unknown_canary_key",
+                r#"
+version = 1
+[[downstream_canaries]]
+name = "app"
+repo_dir = "../app"
+cmd = "npm test"
+unknown_canary_key = true
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true"
+"#,
+            ),
         ];
 
         for (label, bad_field, toml_src) in cases {
@@ -3238,6 +3956,12 @@ ignore_url_patterns = ["favicon.ico"]
 forbid_text = ["404"]
 expect_contains = ["Home"]
 check_canvas_non_blank = false
+max_request_ms = 1500
+forbid_stuck_text = ["Loading..."]
+check_no_overlap = true
+check_no_clipped_overflow = true
+forbid_empty_cards = true
+visual_check_cmd = "echo visual-ok"
 screenshot_on = "failure"
 viewport_width = 1280
 viewport_height = 720
@@ -3260,6 +3984,12 @@ cleanup_steps = [
 forbid_console_errors = true
 forbid_http_status_gte = 400
 forbid_failed_requests = true
+max_request_ms = 2000
+forbid_stuck_text = ["Please wait"]
+check_no_overlap = true
+check_no_clipped_overflow = true
+forbid_empty_cards = true
+visual_check_cmd = "echo flow-visual-ok"
 screenshot_on = "never"
 viewport_width = 1280
 viewport_height = 720
@@ -3840,5 +4570,309 @@ path = "Cargo.toml"
         assert!(synced_empty.is_empty());
         assert!(!helpers_dir.exists());
         assert_eq!(resolve_harness_dir(&vault_resolved), Some(vault_dir));
+    }
+
+    #[test]
+    fn browser_visual_fields_observability_and_downstream_canaries_parse_and_validate() {
+        let valid = r#"
+version = 1
+
+[[observability]]
+id = "browser"
+kind = "browser_report"
+
+[[observability]]
+id = "api-log"
+kind = "log_file"
+path = "logs/api.log"
+max_bytes = 4096
+
+[[observability]]
+id = "journal"
+kind = "command"
+cmd = "tail -n 20 logs/api.log"
+timeout_ms = 3000
+
+[[observability]]
+id = "langfuse"
+kind = "http_json"
+url = "http://127.0.0.1:3000/api/public/v2/observations"
+auth_header = "Authorization"
+auth_env = "LANGFUSE_AUTH_HEADER"
+timeout_ms = 5000
+max_bytes = 6000
+
+[[downstream_canaries]]
+name = "web-app"
+repo_dir = "../web-app"
+pack_cmd = "pnpm pack --pack-destination \"$RIFF_CANARY_PACKAGE_DIR\""
+cmd = "pnpm test"
+when_changed = ["packages/sdk/**"]
+timeout_ms = 120000
+
+[downstream_canaries.env]
+CI = "1"
+
+[[probes]]
+id = "sweep"
+kind = "browser_sweep"
+routes = ["/"]
+max_request_ms = 1500
+forbid_stuck_text = ["Loading...", "正在读取三维文件"]
+check_no_overlap = true
+check_no_clipped_overflow = true
+forbid_empty_cards = true
+visual_check_cmd = "node scripts/check-visual.mjs"
+
+[[probes]]
+id = "flow"
+kind = "browser_flow"
+steps = [{ action = "goto", url = "/" }]
+max_request_ms = 2000
+forbid_stuck_text = ["Spinner"]
+check_no_overlap = true
+check_no_clipped_overflow = false
+forbid_empty_cards = true
+visual_check_cmd = "node scripts/check-flow.mjs"
+"#;
+        let parsed = parse_manifest(valid).expect("valid Phase 3 manifest");
+        assert_eq!(parsed.observability.len(), 4);
+        assert_eq!(
+            parsed.observability[0].kind,
+            ObservabilitySourceKind::BrowserReport
+        );
+        assert_eq!(
+            parsed.observability[1].kind,
+            ObservabilitySourceKind::LogFile
+        );
+        assert_eq!(
+            parsed.observability[2].kind,
+            ObservabilitySourceKind::Command
+        );
+        assert_eq!(
+            parsed.observability[3].kind,
+            ObservabilitySourceKind::HttpJson
+        );
+        assert_eq!(parsed.downstream_canaries.len(), 1);
+        assert_eq!(parsed.downstream_canaries[0].name, "web-app");
+
+        // JSON round-trip with deny_unknown_fields.
+        let as_json = serde_json::to_string(&parsed).unwrap();
+        let from_json: VerifyManifest = serde_json::from_str(&as_json).unwrap();
+        assert_eq!(from_json, parsed);
+
+        // Validate security & schema rejections.
+        let invalid_cases = [
+            // Browser visual field errors
+            r#"version = 1
+[[probes]]
+id = "s"
+kind = "browser_sweep"
+routes = ["/"]
+max_request_ms = 0"#,
+            r#"version = 1
+[[probes]]
+id = "s"
+kind = "browser_sweep"
+routes = ["/"]
+forbid_stuck_text = [""]"#,
+            r#"version = 1
+[[probes]]
+id = "f"
+kind = "browser_flow"
+steps = [{ action = "goto", url = "/" }]
+visual_check_cmd = "   ""#,
+            // Observability secret / shell leakage rejections
+            r#"version = 1
+[[observability]]
+id = "bad-cmd-env"
+kind = "command"
+cmd = "echo ${env:SECRET_TOKEN}"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-cmd-dump"
+kind = "command"
+cmd = "printenv"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-cmd-dotenv"
+kind = "command"
+cmd = "cat .env"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-log-cred"
+kind = "log_file"
+path = ".env.local"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-http-userinfo"
+kind = "http_json"
+url = "http://user:supersecret@127.0.0.1:3000/api"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-http-query-secret"
+kind = "http_json"
+url = "http://127.0.0.1:3000/api?api_key=abc12345"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-auth-header"
+kind = "http_json"
+url = "http://127.0.0.1:3000/api"
+auth_header = "Authorization: Bearer rawsecret"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[observability]]
+id = "bad-auth-env"
+kind = "http_json"
+url = "http://127.0.0.1:3000/api"
+auth_env = "BAD=VALUE"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            // Downstream canary validation errors
+            r#"version = 1
+[[downstream_canaries]]
+name = "c1"
+repo_dir = "../c1"
+cmd = "true"
+[downstream_canaries.env]
+RIFF_CANARY_PACKAGE_DIR = "/tmp/hijack"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+            r#"version = 1
+[[downstream_canaries]]
+name = "dup"
+repo_dir = "../a"
+cmd = "true"
+[[downstream_canaries]]
+name = "dup"
+repo_dir = "../b"
+cmd = "true"
+[[probes]]
+id = "p"
+kind = "command"
+cmd = "true""#,
+        ];
+
+        for bad in invalid_cases {
+            assert!(
+                parse_manifest(bad).is_err(),
+                "expected validation error for:\n{bad}"
+            );
+        }
+
+        // Runtime URL allowlist checks.
+        let default_settings = BrowserSettings::default();
+        assert!(
+            validate_observability_url("http://127.0.0.1:3000/health", &default_settings).is_ok()
+        );
+        assert!(
+            validate_observability_url("https://langfuse.internal:3000/api", &default_settings)
+                .is_err()
+        );
+        let allowlisted = BrowserSettings {
+            allowed_hosts: Some(vec!["langfuse.internal:3000".into()]),
+            ..BrowserSettings::default()
+        };
+        assert!(
+            validate_observability_url("https://langfuse.internal:3000/api", &allowlisted).is_ok()
+        );
+        assert!(
+            validate_observability_url("https://langfuse.internal:9999/api", &allowlisted).is_err()
+        );
+    }
+
+    #[test]
+    fn detect_starter_manifest_with_options_preserves_default_and_scaffolds_fitness_probes() {
+        use riff_core::test_env::scratch_dir;
+
+        // 1. Rust stack
+        let rust_ws = scratch_dir("starter-rust");
+        std::fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let rust_plain = detect_starter_manifest(&rust_ws);
+        assert_eq!(
+            rust_plain,
+            detect_starter_manifest_with_options(&rust_ws, false)
+        );
+        assert_eq!(parse_manifest(&rust_plain).unwrap().probes.len(), 1);
+        let rust_fit = detect_starter_manifest_with_options(&rust_ws, true);
+        let rust_parsed = parse_manifest(&rust_fit).unwrap();
+        assert_eq!(rust_parsed.probes.len(), 3);
+        assert!(rust_fit.contains("cargo fmt --all --check"));
+        assert!(rust_fit.contains("cargo check --workspace --all-targets"));
+
+        // 2. Node/TS with pnpm + fitness script
+        let node_pnpm = scratch_dir("starter-node-pnpm");
+        std::fs::write(node_pnpm.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            node_pnpm.join("package.json"),
+            r#"{"name":"app","scripts":{"test":"vitest","fitness":"depcruise src"}}"#,
+        )
+        .unwrap();
+        let node_pnpm_fit = detect_starter_manifest_with_options(&node_pnpm, true);
+        let parsed = parse_manifest(&node_pnpm_fit).unwrap();
+        assert_eq!(parsed.probes.len(), 2);
+        assert!(node_pnpm_fit.contains("pnpm fitness"), "{node_pnpm_fit}");
+
+        // 3. Node/TS with .dependency-cruiser.cjs
+        let node_dc = scratch_dir("starter-node-depcruise");
+        std::fs::write(node_dc.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            node_dc.join(".dependency-cruiser.cjs"),
+            "module.exports = {};",
+        )
+        .unwrap();
+        let node_dc_fit = detect_starter_manifest_with_options(&node_dc, true);
+        let parsed = parse_manifest(&node_dc_fit).unwrap();
+        assert_eq!(parsed.probes.len(), 2);
+        assert!(
+            node_dc_fit.contains("npx --no-install depcruise --config .dependency-cruiser.cjs src"),
+            "{node_dc_fit}"
+        );
+
+        // 4. Python with ruff + import-linter
+        let py_ws = scratch_dir("starter-python");
+        std::fs::write(
+            py_ws.join("pyproject.toml"),
+            "[tool.ruff]\nline-length = 100\n[tool.importlinter]\nroot_package = \"app\"\n",
+        )
+        .unwrap();
+        let py_plain = detect_starter_manifest(&py_ws);
+        assert_eq!(parse_manifest(&py_plain).unwrap().probes.len(), 1);
+        let py_fit = detect_starter_manifest_with_options(&py_ws, true);
+        let parsed = parse_manifest(&py_fit).unwrap();
+        assert_eq!(parsed.probes.len(), 3);
+        assert!(py_fit.contains("ruff check ."), "{py_fit}");
+        assert!(py_fit.contains("lint-imports"), "{py_fit}");
     }
 }
