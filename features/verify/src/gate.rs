@@ -15,18 +15,21 @@ use riff_core::state::{
 };
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{
-    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_deterministic,
-    compute_digest, diff_against_base, ensure_no_symlink_components, glob_matches,
-    resolve_workspace_root, scan_diff_for_test_weakening,
+    RiskTier, WeakeningFinding, WorkspaceSnapshot, classify_risk_tier_with_diff, compute_digest,
+    diff_against_base, ensure_no_symlink_components, glob_matches, resolve_workspace_root,
+    scan_diff_for_test_weakening,
 };
 
 use crate::contract::{
-    HOOK_INLINE_CMD_BUDGET, InlineCmdPolicy, contract_allows_trivial_docs_fast_path,
-    contract_toml_path, evaluate_contract_with_policy,
+    CONTRACT_REL_PATH, HOOK_INLINE_CMD_BUDGET, InlineCmdPolicy,
+    contract_allows_trivial_docs_fast_path, evaluate_contract_with_policy, resolve_contract_toml,
 };
 use crate::evidence::{Verdict, VerifiedReceipt, load_verified_latest_receipt};
 use crate::feedback::{FailurePacket, build_failure_packet, render_hook_reason};
-use crate::harness::{ProbeTier, VERIFY_REL_PATH, parse_manifest, verify_toml_path};
+use crate::harness::{
+    HarnessSource, ProbeTier, VERIFY_REL_PATH, parse_manifest, read_resolved_file,
+    resolve_verify_toml,
+};
 use crate::overlay::task_contract_locked_or_present;
 use crate::review::{
     ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
@@ -36,8 +39,8 @@ use crate::session_mutations::{
     read_session_telemetry_context, record_gate_outcome_in_session, resolve_telemetry_context,
 };
 use crate::trust::{
-    TrustError, check_contract_lock, check_verify_trust, sibling_trusted_harness_sha256,
-    trusted_harness_sha256,
+    TrustError, check_contract_lock, check_verify_trust, sibling_locked_contract_sha256,
+    sibling_trusted_harness_sha256, trusted_harness_sha256,
 };
 
 /// Maximum UTF-8 byte length for hook-facing `Stop` / `PreCommit` reason strings
@@ -296,8 +299,24 @@ pub fn evaluate_gate_with_policy(
         }
     };
 
-    let verify_path = verify_toml_path(&workspace_root);
-    let verify_bytes = std::fs::read(&verify_path).ok();
+    let local_verify_symlink_err =
+        ensure_no_symlink_components(&workspace_root, Path::new(VERIFY_REL_PATH)).err();
+    let resolved_verify = if local_verify_symlink_err.is_none() {
+        resolve_verify_toml(&workspace_root)
+    } else {
+        None
+    };
+    let verify_source = resolved_verify.as_ref().map(|r| r.source);
+    let (verify_bytes, verify_read_err) = match (&local_verify_symlink_err, &resolved_verify) {
+        (Some(err), _) => (None, Some(err.clone())),
+        (None, Some(resolved)) => {
+            match read_resolved_file(&workspace_root, VERIFY_REL_PATH, resolved) {
+                Ok(bytes) => (Some(bytes), None),
+                Err(err) => (None, Some(err)),
+            }
+        }
+        (None, None) => (None, None),
+    };
     let prior_trusted_sha = trusted_harness_sha256(&workspace_root).or_else(|| {
         if verify_bytes.is_none() && snapshot.changed_paths.iter().any(|p| p == VERIFY_REL_PATH) {
             sibling_trusted_harness_sha256(&workspace_root)
@@ -305,16 +324,61 @@ pub fn evaluate_gate_with_policy(
             None
         }
     });
-    let contract_path = contract_toml_path(&workspace_root);
-    let contract_bytes = std::fs::read(&contract_path).ok();
-    let contract_locked_or_present = contract_bytes.is_some()
+
+    let local_contract_symlink =
+        ensure_no_symlink_components(&workspace_root, Path::new(CONTRACT_REL_PATH)).is_err();
+    let resolved_contract = if !local_contract_symlink {
+        resolve_contract_toml(&workspace_root)
+    } else {
+        None
+    };
+    let contract_source = resolved_contract.as_ref().map(|r| r.source);
+    let contract_bytes = resolved_contract
+        .as_ref()
+        .and_then(|r| read_resolved_file(&workspace_root, CONTRACT_REL_PATH, r).ok());
+    let contract_locked_or_present = local_contract_symlink
+        || contract_bytes.is_some()
         || check_contract_lock(&workspace_root, None).is_err()
+        || (snapshot
+            .changed_paths
+            .iter()
+            .any(|p| p == CONTRACT_REL_PATH)
+            && sibling_locked_contract_sha256(&workspace_root).is_some())
         || task_contract_locked_or_present(&workspace_root);
+
+    let mut cached_head_diff: Option<Option<String>> = None;
 
     let review_settings = riff_core::runtime::config()
         .and_then(|c| c.verify.as_ref().map(|v| v.review()))
         .unwrap_or_default();
-    let risk_tier = classify_risk_tier_deterministic(&snapshot.changed_paths);
+    let baseline_risk = classify_risk_tier_with_diff(&snapshot.changed_paths, "");
+    let risk_tier = if review_settings.mode() != ReviewMode::Off
+        && !snapshot.changed_paths.is_empty()
+        && !matches!(
+            baseline_risk,
+            RiskTier::TrivialDocs | RiskTier::SecurityOrConcurrency
+        )
+        && !review_settings.matches_risk_tier(baseline_risk)
+    {
+        let mut risk_diff =
+            load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
+                .unwrap_or_default()
+                .to_string();
+        if !snapshot.untracked_paths.is_empty() {
+            crate::review::append_untracked_synthetic_diffs(
+                &workspace_root,
+                &snapshot.untracked_paths,
+                &mut risk_diff,
+            );
+        }
+        if risk_diff.is_empty() {
+            baseline_risk
+        } else {
+            classify_risk_tier_with_diff(&snapshot.changed_paths, &risk_diff)
+        }
+    } else {
+        baseline_risk
+    };
     let review_applicable = review_settings.mode() != ReviewMode::Off
         && !snapshot.changed_paths.is_empty()
         && review_settings.matches_risk_tier(risk_tier);
@@ -324,47 +388,64 @@ pub fn evaluate_gate_with_policy(
     //   hooks (avoiding nagging users/agents to blindly trust untrusted repos).
     // - Once trusted, modifying or deleting `.riff/verify.toml` keeps the gate active
     //   so deleting the harness cannot silently disable delivery verification.
-    let (verify_active, verify_trust_violation, expected_harness_sha) = match (
-        verify_bytes.as_deref(),
-        prior_trusted_sha,
-    ) {
-        (Some(bytes), prior_sha) => match check_verify_trust(&workspace_root, bytes) {
-            Ok(sha) => (true, None, Some(sha)),
-            Err(TrustError::UntrustedHarness { actual }) => {
-                if let Some(trusted) = prior_sha {
-                    if actual != trusted {
+    let source_suffix = |src: Option<HarnessSource>| -> String {
+        match src {
+            Some(s) if s != HarnessSource::Local => format!(" (source: {})", s.as_str()),
+            _ => String::new(),
+        }
+    };
+    let (verify_active, verify_trust_violation, expected_harness_sha) = if let Some(read_err) =
+        verify_read_err
+    {
+        (true, Some(read_err), None)
+    } else {
+        match (verify_bytes.as_deref(), prior_trusted_sha) {
+            (Some(bytes), prior_sha) => match check_verify_trust(&workspace_root, bytes) {
+                Ok(sha) => (true, None, Some(sha)),
+                Err(TrustError::UntrustedHarness { actual }) => {
+                    if let Some(trusted) = prior_sha {
+                        if actual != trusted {
+                            (
+                                true,
+                                Some(format!(
+                                    "{}{}",
+                                    TrustError::ModifiedHarness { trusted, actual },
+                                    source_suffix(verify_source)
+                                )),
+                                None,
+                            )
+                        } else {
+                            (true, None, Some(trusted))
+                        }
+                    } else if require_harness || stage == GateStage::Ci {
                         (
                             true,
-                            Some(TrustError::ModifiedHarness { trusted, actual }.to_string()),
+                            Some(format!(
+                                "`.riff/verify.toml` is not trusted yet{}; inspect it and run `riff verify trust`",
+                                source_suffix(verify_source)
+                            )),
                             None,
                         )
                     } else {
-                        (true, None, Some(trusted))
+                        (false, None, None)
                     }
-                } else if require_harness || stage == GateStage::Ci {
-                    (
-                        true,
-                        Some(
-                            "`.riff/verify.toml` is not trusted yet; inspect it and run `riff verify trust`"
-                                .to_string(),
-                        ),
-                        None,
-                    )
-                } else {
-                    (false, None, None)
                 }
-            }
-            Err(err) => (true, Some(err.to_string()), None),
-        },
-        (None, Some(trusted_sha)) => (
-            true,
-            Some(format!(
-                "previously trusted `.riff/verify.toml` (sha256={}) was deleted from workspace",
-                &trusted_sha[..trusted_sha.len().min(12)]
-            )),
-            Some(trusted_sha),
-        ),
-        (None, None) => (false, None, None),
+                Err(err) => (
+                    true,
+                    Some(format!("{err}{}", source_suffix(verify_source))),
+                    None,
+                ),
+            },
+            (None, Some(trusted_sha)) => (
+                true,
+                Some(format!(
+                    "previously trusted `.riff/verify.toml` (sha256={}) was deleted from workspace",
+                    &trusted_sha[..trusted_sha.len().min(12)]
+                )),
+                Some(trusted_sha),
+            ),
+            (None, None) => (false, None, None),
+        }
     };
 
     // Read-only session attribution: on `Stop` ONLY, when this session performed
@@ -410,11 +491,10 @@ pub fn evaluate_gate_with_policy(
         && stage != GateStage::Ci
         && !review_applicable
     {
-        if snapshot.is_git
-            && !snapshot.changed_paths.is_empty()
-            && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
+        if let Some(diff_text) =
+            load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
         {
-            let weakening = scan_diff_for_test_weakening(&diff_text);
+            let weakening = scan_diff_for_test_weakening(diff_text);
             let (blocking, advisory) = split_contractless_weakening(&weakening);
             if !blocking.is_empty() {
                 return finalize_failure(
@@ -446,8 +526,10 @@ pub fn evaluate_gate_with_policy(
         }
         return GateDecision::Allow {
             note: if verify_bytes.is_some() {
-                "`.riff/verify.toml` is untrusted; Stop gate inactive until `riff verify trust`"
-                    .into()
+                format!(
+                    "`.riff/verify.toml`{} is untrusted; Stop gate inactive until `riff verify trust`",
+                    source_suffix(verify_source)
+                )
             } else {
                 "no `.riff/verify.toml` or `.riff/contract.toml` in workspace".into()
             },
@@ -513,6 +595,16 @@ pub fn evaluate_gate_with_policy(
     let mut reasons = Vec::new();
     let mut non_verdict_reasons = Vec::new();
     let mut tags = Vec::new();
+    if let Some(src) = verify_source
+        && src != HarnessSource::Local
+    {
+        tags.push(format!("harness_source:{}", src.as_str()));
+    }
+    if let Some(src) = contract_source
+        && src != HarnessSource::Local
+    {
+        tags.push(format!("contract_source:{}", src.as_str()));
+    }
     let mut advisory_warnings = Vec::new();
     let mut advisory_tags = Vec::new();
 
@@ -577,7 +669,13 @@ pub fn evaluate_gate_with_policy(
             VerifiedReceipt::Missing => {
                 reported_missing_receipt = true;
                 tags.push("missing_evidence".into());
-                let msg = "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing".to_string();
+                let msg = match verify_source {
+                    Some(src) if src != HarnessSource::Local => format!(
+                        "no verification receipt at `.riff/evidence/latest.json` (active harness from `{}`); run `riff verify` before finishing or committing",
+                        src.as_str()
+                    ),
+                    _ => "no verification receipt at `.riff/evidence/latest.json`; run `riff verify` before finishing or committing".to_string(),
+                };
                 non_verdict_reasons.push(msg.clone());
                 reasons.push(msg);
             }
@@ -686,10 +784,10 @@ pub fn evaluate_gate_with_policy(
                 reasons.extend(deduped_unmet);
             }
         }
-    } else if snapshot.is_git
-        && let Ok((_, diff_text)) = diff_against_base(&workspace_root, "HEAD")
+    } else if let Some(diff_text) =
+        load_cached_head_diff(&mut cached_head_diff, &workspace_root, &snapshot)
     {
-        let weakening = scan_diff_for_test_weakening(&diff_text);
+        let weakening = scan_diff_for_test_weakening(diff_text);
         let (blocking, advisory) = split_contractless_weakening(&weakening);
         if !blocking.is_empty() {
             tags.push("test_weakening".into());
@@ -710,6 +808,7 @@ pub fn evaluate_gate_with_policy(
                 evaluate_review_advisory(
                     &workspace_root,
                     &snapshot,
+                    cached_head_diff.as_ref().and_then(Option::as_deref),
                     &mut advisory_warnings,
                     &mut advisory_tags,
                 );
@@ -754,6 +853,20 @@ pub fn evaluate_gate_with_policy(
                 advisory_tags,
             );
         }
+        let mut allow_tags = vec![format!("stage:{}", stage.as_str())];
+        let mut inherited_parts = Vec::new();
+        if let Some(src) = verify_source
+            && src != HarnessSource::Local
+        {
+            allow_tags.push(format!("harness_source:{}", src.as_str()));
+            inherited_parts.push(format!("harness: {}", src.as_str()));
+        }
+        if let Some(src) = contract_source
+            && src != HarnessSource::Local
+        {
+            allow_tags.push(format!("contract_source:{}", src.as_str()));
+            inherited_parts.push(format!("contract: {}", src.as_str()));
+        }
         record_gate_event(
             &workspace_root,
             &snapshot.digest,
@@ -761,12 +874,17 @@ pub fn evaluate_gate_with_policy(
             &sid,
             attr,
             "ALLOW",
-            vec![format!("stage:{}", stage.as_str())],
+            allow_tags,
             None,
         );
+        let inherited_note = if inherited_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", inherited_parts.join(", "))
+        };
         return GateDecision::Allow {
             note: format!(
-                "fresh PASS verification receipt matches `{}`",
+                "fresh PASS verification receipt matches `{}`{inherited_note}",
                 short_digest(&snapshot.digest)
             ),
         };
@@ -786,6 +904,24 @@ pub fn evaluate_gate_with_policy(
         failure_packet.as_ref(),
         tags,
     )
+}
+
+fn load_cached_head_diff<'a>(
+    cache: &'a mut Option<Option<String>>,
+    workspace_root: &Path,
+    snapshot: &WorkspaceSnapshot,
+) -> Option<&'a str> {
+    cache
+        .get_or_insert_with(|| {
+            if snapshot.is_git && !snapshot.changed_paths.is_empty() {
+                diff_against_base(workspace_root, "HEAD")
+                    .ok()
+                    .map(|(_, diff)| diff)
+            } else {
+                None
+            }
+        })
+        .as_deref()
 }
 
 fn any_probe_when_changed_matches(verify_bytes: Option<&[u8]>, changed_paths: &[String]) -> bool {
@@ -817,6 +953,7 @@ fn any_probe_when_changed_matches(verify_bytes: Option<&[u8]>, changed_paths: &[
 fn evaluate_review_advisory(
     workspace_root: &Path,
     snapshot: &WorkspaceSnapshot,
+    cached_head_diff: Option<&str>,
     advisory_warnings: &mut Vec<String>,
     advisory_tags: &mut Vec<String>,
 ) {
@@ -830,14 +967,20 @@ fn evaluate_review_advisory(
         return;
     }
 
-    let mut diff_text = if snapshot.is_git {
+    let mut diff_text = if let Some(diff) = cached_head_diff {
+        diff.to_string()
+    } else if snapshot.is_git {
         diff_against_base(workspace_root, "HEAD")
             .map(|(_, diff)| diff)
             .unwrap_or_default()
     } else {
         String::new()
     };
-    append_untracked_diffs_for_review(workspace_root, &snapshot.untracked_paths, &mut diff_text);
+    crate::review::append_untracked_synthetic_diffs(
+        workspace_root,
+        &snapshot.untracked_paths,
+        &mut diff_text,
+    );
 
     let findings = scan_high_risk_diff(&diff_text);
     if findings.is_empty() {
@@ -928,51 +1071,6 @@ fn evaluate_review_enforce(
             "review_tampered".into(),
             "high-risk changes require independent review; run `riff verify review` (review receipt is invalid or tampered)".into(),
         )),
-    }
-}
-
-fn append_untracked_diffs_for_review(
-    root: &Path,
-    untracked_paths: &[String],
-    diff_text: &mut String,
-) {
-    const MAX_FILE_BYTES: u64 = 256 * 1024;
-    let mut budget: usize = 512 * 1024;
-    for rel in untracked_paths {
-        if budget == 0 {
-            break;
-        }
-        let Ok(full) = ensure_no_symlink_components(root, Path::new(rel)) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&full) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&full) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        budget = budget.saturating_sub(text.len());
-        let line_count = text.lines().count();
-        if !diff_text.is_empty() && !diff_text.ends_with('\n') {
-            diff_text.push('\n');
-        }
-        diff_text.push_str(&format!(
-            "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
-        ));
-        for line in text.lines() {
-            diff_text.push('+');
-            diff_text.push_str(line);
-            diff_text.push('\n');
-        }
     }
 }
 

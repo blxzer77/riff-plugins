@@ -77,9 +77,9 @@ steps:
     output: document
     prompt: |
       Audit `.riff/verify.toml`, `.riff/evidence/`, and `browser-report.md` strictly read-only:
-      - Confirm checked-in data and product code stayed untouched, `git status` contains only `.riff/**` / `.gitignore`, and zero orphan processes remain.
+      - Confirm checked-in data and product code stayed untouched, `git status` contains only `.riff/**` / `.gitignore`, and zero temporary worktrees or orphan processes remain.
       - Confirm probes exercise real entry points and real Chrome (not `curl` 200 proxies), isolate roles in separate browser contexts, avoid blanket error suppression, verify reload persistence on mutations, and enforce `[route_coverage]` and `when_changed` validly.
-      Choose `Gaps found` with line-level fixes on any vacuous or leaky check; choose `Approved` with a concise verification readiness summary when solid.
+      Choose `Gaps found` with line-level fixes on any vacuous or leaky check (hard cap <=2 auto-fix rounds; escalate to the user if unresolved after Round 2); choose `Approved` with a concise verification readiness summary when solid.
     branches:
       - label: Approved
         end: done

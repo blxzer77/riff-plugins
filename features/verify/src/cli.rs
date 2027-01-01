@@ -10,9 +10,11 @@ use riff_core::state::unix_now;
 use riff_core::telemetry::{EventKind, TelemetryEvent, record_event, workspace_id, workspace_name};
 use riff_core::workspace::{compute_digest, ensure_no_symlink_components, resolve_workspace_root};
 
+use crate::browser::write_private_file_atomic;
 use crate::contract::{
-    CONTRACT_REL_PATH, contract_toml_path, evaluate_contract_with_receipt_error, parse_contract,
-    starter_contract, validate_contract_probe_refs,
+    CONTRACT_REL_PATH, VAULT_CONTRACT_FILENAME, contract_toml_path,
+    evaluate_contract_with_receipt_error, parse_contract, resolve_contract_toml, starter_contract,
+    validate_contract_probe_refs,
 };
 use crate::evidence::{
     EvidenceReceipt, Verdict, VerifiedReceipt, build_verification_bundle,
@@ -24,7 +26,9 @@ use crate::gate::{
     evaluate_gate_with_attribution, install_git_pre_commit_hook,
 };
 use crate::harness::{
-    ProbeTier, VERIFY_REL_PATH, detect_starter_manifest, parse_manifest, verify_toml_path,
+    HarnessSource, ProbeTier, VAULT_VERIFY_FILENAME, VERIFY_REL_PATH, detect_starter_manifest,
+    parse_manifest, read_resolved_file, repo_vault_dir, repo_vault_key, resolve_verify_toml,
+    sibling_main_workspace_root, verify_toml_path,
 };
 use crate::insights::{
     InsightsOptions, TelemetryBundle, build_insights_with_options, export_telemetry_bundle,
@@ -40,7 +44,7 @@ use crate::review::{
 use crate::runner::{RunOptions, VerifyRunError, run_verification};
 use crate::session_mutations::{read_session_telemetry_context, resolve_telemetry_context};
 use crate::trust::{
-    check_contract_lock, check_task_contract_lock, check_verify_trust,
+    check_contract_lock, check_task_contract_lock, check_verify_trust, is_contract_human_locked,
     is_retired_globs_human_approved, is_task_contract_locked, lock_contract_toml,
     lock_contract_toml_with_retirement_approval, lock_task_contract, trust_verify_toml,
     unlock_contract_toml,
@@ -57,6 +61,7 @@ Subcommands:
   gate               Check delivery gate (`--stage stop|pre-commit|ci`)
   init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
+  vault              Manage host-side harness vault (`sync`, `status`, `path`)
   install-git-hook   Install `riff verify gate --stage pre-commit` into `.git/hooks/pre-commit`
 
 Options:
@@ -79,6 +84,24 @@ Options:
   --session <id>     Explicit session identifier
   --host <name>      Explicit host identifier for telemetry attribution (default $RIFF_HOST)
   --model <name>     Explicit model identifier for telemetry attribution (default $RIFF_MODEL)
+  --json             Emit machine-readable JSON
+  --help, -h         Print this help
+";
+
+pub const VERIFY_VAULT_HELP: &str = "\
+Usage: riff verify vault <sync|status|path> [options]
+
+Subcommands:
+  sync               Copy local `.riff/verify.toml` (and `.riff/contract.toml` if present)
+                     into `$RIFF_HOME/harnesses/<repo-key>/`, trust it in `$RIFF_HOME`,
+                     and print the vault directory path
+  status             Show active resolution source (`local`, `vault`, `sibling_main`, or `none`)
+                     and paths for `verify.toml` and `contract.toml`
+  path               Print the repository's host-side vault directory path
+
+Options:
+  --dir <dir>        Target workspace directory (alias: `--cwd <dir>`)
+  --cwd <dir>        Target workspace directory (defaults to current working directory)
   --json             Emit machine-readable JSON
   --help, -h         Print this help
 ";
@@ -131,10 +154,18 @@ pub struct VerifyStatusPayload {
     pub workspace_digest: String,
     pub changed_paths: Vec<String>,
     pub harness_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_source: Option<HarnessSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_path: Option<String>,
     pub harness_trusted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness_trust_error: Option<String>,
     pub contract_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_source: Option<HarnessSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_path: Option<String>,
     pub receipt_fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_error: Option<String>,
@@ -145,17 +176,76 @@ pub struct VerifyStatusPayload {
 pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
     let root = resolve_workspace_root(cwd);
     let snap = compute_digest(&root)?;
-    let vpath = verify_toml_path(&root);
-    let harness_bytes = std::fs::read(&vpath).ok();
-    let (harness_present, harness_trusted, harness_trust_error, expected_harness_sha) =
-        match harness_bytes {
-            None => (false, false, None, None),
-            Some(bytes) => match check_verify_trust(&root, &bytes) {
-                Ok(sha) => (true, true, None, Some(sha)),
-                Err(e) => (true, false, Some(e.to_string()), None),
-            },
+    let local_verify_symlink_err =
+        ensure_no_symlink_components(&root, Path::new(VERIFY_REL_PATH)).err();
+    let resolved_verify = if local_verify_symlink_err.is_none() {
+        resolve_verify_toml(&root)
+    } else {
+        None
+    };
+    let (
+        harness_present,
+        harness_source,
+        harness_path,
+        harness_trusted,
+        harness_trust_error,
+        expected_harness_sha,
+    ) = if let Some(err) = local_verify_symlink_err {
+        (
+            true,
+            Some(HarnessSource::Local),
+            None,
+            false,
+            Some(err),
+            None,
+        )
+    } else {
+        match resolved_verify {
+            None => (false, None, None, false, None, None),
+            Some(resolved) => {
+                let path_str = resolved.path.display().to_string();
+                match read_resolved_file(&root, VERIFY_REL_PATH, &resolved) {
+                    Err(e) => (
+                        true,
+                        Some(resolved.source),
+                        Some(path_str),
+                        false,
+                        Some(e),
+                        None,
+                    ),
+                    Ok(bytes) => match check_verify_trust(&root, &bytes) {
+                        Ok(sha) => (
+                            true,
+                            Some(resolved.source),
+                            Some(path_str),
+                            true,
+                            None,
+                            Some(sha),
+                        ),
+                        Err(e) => (
+                            true,
+                            Some(resolved.source),
+                            Some(path_str),
+                            false,
+                            Some(e.to_string()),
+                            None,
+                        ),
+                    },
+                }
+            }
+        }
+    };
+    let resolved_contract =
+        if ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH)).is_ok() {
+            resolve_contract_toml(&root)
+        } else {
+            None
         };
-    let contract_present = contract_toml_path(&root).is_file()
+    let contract_source = resolved_contract.as_ref().map(|r| r.source);
+    let contract_path = resolved_contract
+        .as_ref()
+        .map(|r| r.path.display().to_string());
+    let contract_present = resolved_contract.is_some()
         || check_contract_lock(&root, None).is_err()
         || task_contract_locked_or_present(&root);
     let (latest, receipt_error) = match load_verified_latest_receipt(&root) {
@@ -177,9 +267,13 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
         workspace_digest: snap.digest,
         changed_paths: snap.changed_paths,
         harness_present,
+        harness_source,
+        harness_path,
         harness_trusted,
         harness_trust_error,
         contract_present,
+        contract_source,
+        contract_path,
         receipt_fresh,
         receipt_error,
         latest_receipt: latest,
@@ -188,6 +282,9 @@ pub fn build_verify_status(cwd: &Path) -> Result<VerifyStatusPayload, String> {
 
 pub fn run_verify_cli(args: Vec<String>) -> i32 {
     let _ = load_optional_config();
+    if args.first().map(String::as_str) == Some("vault") {
+        return cmd_verify_vault(&args[1..]);
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{VERIFY_HELP}");
         return 0;
@@ -286,11 +383,23 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             0
         }
         "lock" => {
-            let path = contract_toml_path(&root);
-            let bytes = match std::fs::read(&path) {
+            if let Err(e) = ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH)) {
+                eprintln!("riff contract lock: {e}");
+                return 1;
+            }
+            let Some(resolved) = resolve_contract_toml(&root) else {
+                let path = contract_toml_path(&root);
+                eprintln!(
+                    "riff contract lock: cannot read {}: No such file or directory",
+                    path.display()
+                );
+                return 1;
+            };
+            let path = resolved.path.clone();
+            let bytes = match read_resolved_file(&root, CONTRACT_REL_PATH, &resolved) {
                 Ok(b) => b,
                 Err(e) => {
-                    eprintln!("riff contract lock: cannot read {}: {e}", path.display());
+                    eprintln!("riff contract lock: {e}");
                     return 1;
                 }
             };
@@ -496,16 +605,31 @@ pub fn run_contract_cli(args: Vec<String>) -> i32 {
             } else if !report.present {
                 println!("contract: none (`.riff/contract.toml` not present)");
             } else if report.passed {
+                let src_label = match report.contract_source {
+                    Some(src) if src != HarnessSource::Local => {
+                        format!(" [from {}]", src.as_str())
+                    }
+                    _ => String::new(),
+                };
                 if report.warnings.is_empty() {
-                    println!("contract: PASS");
+                    println!("contract: PASS{src_label}");
                 } else {
-                    println!("contract: PASS ({} warning(s))", report.warnings.len());
+                    println!(
+                        "contract: PASS{src_label} ({} warning(s))",
+                        report.warnings.len()
+                    );
                     for w in &report.warnings {
                         println!("    - {w}");
                     }
                 }
             } else {
-                println!("contract: FAIL");
+                let src_label = match report.contract_source {
+                    Some(src) if src != HarnessSource::Local => {
+                        format!(" [from {}]", src.as_str())
+                    }
+                    _ => String::new(),
+                };
+                println!("contract: FAIL{src_label}");
                 if !report.violations.is_empty() {
                     println!("  violations:");
                     for v in &report.violations {
@@ -840,6 +964,15 @@ fn cmd_verify_run(cwd: &Path, flags: &CommonFlags) -> i32 {
             if flags.json {
                 println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
             } else {
+                if let Some(resolved) = resolve_verify_toml(&root)
+                    && resolved.source != HarnessSource::Local
+                {
+                    println!(
+                        "riff verify: inherited harness from {} ({})",
+                        resolved.source.as_str(),
+                        resolved.path.display()
+                    );
+                }
                 print!("{}", render_cli_summary(&receipt, Some(&root)));
             }
             match receipt.verdict {
@@ -897,11 +1030,17 @@ fn compact_verify_status_json(st: &VerifyStatusPayload) -> Value {
     map.insert("workspaceDigest".into(), json!(st.workspace_digest));
     map.insert("changedPathCount".into(), json!(st.changed_paths.len()));
     map.insert("harnessPresent".into(), json!(st.harness_present));
+    if let Some(src) = st.harness_source {
+        map.insert("harnessSource".into(), json!(src));
+    }
     map.insert("harnessTrusted".into(), json!(st.harness_trusted));
     if let Some(ref err) = st.harness_trust_error {
         map.insert("harnessTrustError".into(), json!(err));
     }
     map.insert("contractPresent".into(), json!(st.contract_present));
+    if let Some(src) = st.contract_source {
+        map.insert("contractSource".into(), json!(src));
+    }
     map.insert("receiptFresh".into(), json!(st.receipt_fresh));
     if let Some(ref err) = st.receipt_error {
         map.insert("receiptError".into(), json!(err));
@@ -950,18 +1089,38 @@ fn cmd_verify_status(cwd: &Path, as_json: bool, verbose: bool) -> i32 {
             } else {
                 println!("Workspace: {}", st.workspace_root);
                 println!("Digest:    {}", st.workspace_digest);
+                let harness_source_note = match st.harness_source {
+                    Some(src) if src != HarnessSource::Local => {
+                        format!(" (from {})", src.as_str())
+                    }
+                    _ => String::new(),
+                };
                 println!(
                     "Harness:   {}",
                     if !st.harness_present {
-                        "missing (`.riff/verify.toml`)"
+                        "missing (`.riff/verify.toml`)".to_string()
                     } else if st.harness_trusted {
-                        "present & trusted"
+                        format!("present & trusted{harness_source_note}")
                     } else {
-                        "present (UNTRUSTED — run `riff verify trust`)"
+                        format!(
+                            "present{harness_source_note} (UNTRUSTED — run `riff verify trust`)"
+                        )
                     }
                 );
+                if verbose && let Some(ref path) = st.harness_path {
+                    println!("  path:    {path}");
+                }
                 if st.contract_present {
-                    println!("Contract:  present");
+                    let contract_source_note = match st.contract_source {
+                        Some(src) if src != HarnessSource::Local => {
+                            format!(" (from {})", src.as_str())
+                        }
+                        _ => String::new(),
+                    };
+                    println!("Contract:  present{contract_source_note}");
+                    if verbose && let Some(ref path) = st.contract_path {
+                        println!("  path:    {path}");
+                    }
                 }
                 match &st.latest_receipt {
                     None => println!("Evidence:  none (run `riff verify`)"),
@@ -1203,11 +1362,23 @@ fn cmd_verify_init(cwd: &Path, flags: &CommonFlags) -> i32 {
 
 fn cmd_verify_trust(cwd: &Path, as_json: bool) -> i32 {
     let root = resolve_workspace_root(cwd);
-    let path = verify_toml_path(&root);
-    let bytes = match std::fs::read(&path) {
+    if let Err(e) = ensure_no_symlink_components(&root, Path::new(VERIFY_REL_PATH)) {
+        eprintln!("riff verify trust: {e}");
+        return 1;
+    }
+    let Some(resolved) = resolve_verify_toml(&root) else {
+        let path = verify_toml_path(&root);
+        eprintln!(
+            "riff verify trust: cannot read {}: No such file or directory",
+            path.display()
+        );
+        return 3;
+    };
+    let path = resolved.path.clone();
+    let bytes = match read_resolved_file(&root, VERIFY_REL_PATH, &resolved) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("riff verify trust: cannot read {}: {e}", path.display());
+            eprintln!("riff verify trust: {e}");
             return 3;
         }
     };
@@ -1229,13 +1400,20 @@ fn cmd_verify_trust(cwd: &Path, as_json: bool) -> i32 {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "trusted": true,
+                        "source": resolved.source.as_str(),
                         "path": path.display().to_string(),
                         "sha256": sha,
                     }))
                     .unwrap()
                 );
-            } else {
+            } else if resolved.source == HarnessSource::Local {
                 println!("trusted {} (sha256={sha})", path.display());
+            } else {
+                println!(
+                    "trusted {} [{}] (sha256={sha})",
+                    path.display(),
+                    resolved.source.as_str()
+                );
             }
             0
         }
@@ -1244,6 +1422,342 @@ fn cmd_verify_trust(cwd: &Path, as_json: bool) -> i32 {
             1
         }
     }
+}
+
+fn parse_vault_flags(args: &[String]) -> Result<(PathBuf, bool), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--dir" | "--cwd" => {
+                let flag = args[i].as_str();
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(format!("`{flag}` requires a directory path"));
+                };
+                dir = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--dir=") => {
+                dir = Some(PathBuf::from(&other["--dir=".len()..]));
+            }
+            other if other.starts_with("--cwd=") => {
+                dir = Some(PathBuf::from(&other["--cwd=".len()..]));
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let cwd = dir
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((cwd, as_json))
+}
+
+fn cmd_verify_vault(args: &[String]) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{VERIFY_VAULT_HELP}");
+        return 0;
+    }
+    let sub = args[0].as_str();
+    let (cwd, as_json) = match parse_vault_flags(&args[1..]) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("riff verify vault {sub}: {msg}");
+            return 2;
+        }
+    };
+
+    match sub {
+        "sync" => cmd_verify_vault_sync(&cwd, as_json),
+        "status" => cmd_verify_vault_status(&cwd, as_json),
+        "path" => cmd_verify_vault_path(&cwd, as_json),
+        other => {
+            eprintln!("riff verify vault: unknown subcommand `{other}`\n\n{VERIFY_VAULT_HELP}");
+            2
+        }
+    }
+}
+
+fn cmd_verify_vault_path(cwd: &Path, as_json: bool) -> i32 {
+    let root = resolve_workspace_root(cwd);
+    let (Some(vault_key), Some(vault_dir)) = (repo_vault_key(&root), repo_vault_dir(&root)) else {
+        eprintln!(
+            "riff verify vault path: cannot compute vault key for {}",
+            root.display()
+        );
+        return 1;
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "workspaceRoot": root.display().to_string(),
+                "vaultKey": vault_key,
+                "vaultDir": vault_dir.display().to_string(),
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{}", vault_dir.display());
+    }
+    0
+}
+
+fn cmd_verify_vault_status(cwd: &Path, as_json: bool) -> i32 {
+    let root = resolve_workspace_root(cwd);
+    let vault_key = repo_vault_key(&root);
+    let vault_dir = repo_vault_dir(&root);
+
+    let verify_resolved = if ensure_no_symlink_components(&root, Path::new(VERIFY_REL_PATH)).is_ok()
+    {
+        resolve_verify_toml(&root)
+    } else {
+        None
+    };
+    let verify_trusted = verify_resolved.as_ref().is_some_and(|r| {
+        read_resolved_file(&root, VERIFY_REL_PATH, r)
+            .ok()
+            .is_some_and(|bytes| check_verify_trust(&root, &bytes).is_ok())
+    });
+
+    let contract_resolved =
+        if ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH)).is_ok() {
+            resolve_contract_toml(&root)
+        } else {
+            None
+        };
+    let contract_locked = contract_resolved.as_ref().is_some_and(|r| {
+        read_resolved_file(&root, CONTRACT_REL_PATH, r)
+            .ok()
+            .is_some_and(|bytes| is_contract_human_locked(&root, &bytes))
+    });
+
+    let verify_source = verify_resolved
+        .as_ref()
+        .map(|r| r.source.as_str())
+        .unwrap_or("none");
+    let contract_source = contract_resolved
+        .as_ref()
+        .map(|r| r.source.as_str())
+        .unwrap_or("none");
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "workspaceRoot": root.display().to_string(),
+                "vaultKey": vault_key,
+                "vaultDir": vault_dir.as_ref().map(|p| p.display().to_string()),
+                "verify": {
+                    "source": verify_source,
+                    "path": verify_resolved.as_ref().map(|r| r.path.display().to_string()),
+                    "trusted": verify_trusted,
+                },
+                "contract": {
+                    "source": contract_source,
+                    "path": contract_resolved.as_ref().map(|r| r.path.display().to_string()),
+                    "locked": contract_locked,
+                },
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("Workspace:     {}", root.display());
+        if let Some(ref dir) = vault_dir {
+            println!("Vault:         {}", dir.display());
+        }
+        match &verify_resolved {
+            Some(r) => println!(
+                "verify.toml:   {} ({}{})",
+                r.source.as_str(),
+                r.path.display(),
+                if verify_trusted { "" } else { ", UNTRUSTED" }
+            ),
+            None => println!("verify.toml:   none"),
+        }
+        match &contract_resolved {
+            Some(r) => println!(
+                "contract.toml: {} ({}{})",
+                r.source.as_str(),
+                r.path.display(),
+                if contract_locked { ", locked" } else { "" }
+            ),
+            None => println!("contract.toml: none"),
+        }
+    }
+    0
+}
+
+fn cmd_verify_vault_sync(cwd: &Path, as_json: bool) -> i32 {
+    let root = resolve_workspace_root(cwd);
+    let local_verify = match ensure_no_symlink_components(&root, Path::new(VERIFY_REL_PATH)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("riff verify vault sync: {e}");
+            return 1;
+        }
+    };
+    let verify_bytes = match std::fs::read(&local_verify) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "riff verify vault sync: missing local {} (create `.riff/verify.toml` first or pass `--dir` pointing to the checkout that has it)",
+                local_verify.display()
+            );
+            return 3;
+        }
+        Err(e) => {
+            eprintln!(
+                "riff verify vault sync: cannot read {}: {e}",
+                local_verify.display()
+            );
+            return 1;
+        }
+    };
+    let verify_text = match String::from_utf8(verify_bytes.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("riff verify vault sync: invalid UTF-8 in `.riff/verify.toml`: {e}");
+            return 2;
+        }
+    };
+    if let Err(e) = parse_manifest(&verify_text) {
+        eprintln!("riff verify vault sync: {e}");
+        return 2;
+    }
+
+    let local_contract = match ensure_no_symlink_components(&root, Path::new(CONTRACT_REL_PATH)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("riff verify vault sync: {e}");
+            return 1;
+        }
+    };
+    let contract_payload: Option<(Vec<u8>, bool)> = match std::fs::read(&local_contract) {
+        Ok(bytes) => {
+            if let Err(e) = check_contract_lock(&root, Some(&bytes)) {
+                eprintln!("riff verify vault sync: {e}");
+                return 4;
+            }
+            let text = match String::from_utf8(bytes.clone()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!(
+                        "riff verify vault sync: invalid UTF-8 in `.riff/contract.toml`: {e}"
+                    );
+                    return 2;
+                }
+            };
+            if let Err(e) = parse_contract(&text) {
+                eprintln!("riff verify vault sync: {e}");
+                return 2;
+            }
+            let was_locked = is_contract_human_locked(&root, &bytes);
+            Some((bytes, was_locked))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "riff verify vault sync: cannot read {}: {e}",
+                local_contract.display()
+            );
+            return 1;
+        }
+    };
+
+    let (Some(vault_key), Some(vault_dir)) = (repo_vault_key(&root), repo_vault_dir(&root)) else {
+        eprintln!(
+            "riff verify vault sync: cannot compute vault key for {}",
+            root.display()
+        );
+        return 1;
+    };
+    if let Err(e) = riff_core::home::ensure_harnesses_dir()
+        .and_then(|_| riff_core::home::ensure_private_dir(&vault_dir))
+    {
+        eprintln!(
+            "riff verify vault sync: cannot create vault dir {}: {e}",
+            vault_dir.display()
+        );
+        return 1;
+    }
+
+    let vault_verify_path = vault_dir.join(VAULT_VERIFY_FILENAME);
+    if let Err(e) = write_private_file_atomic(&vault_verify_path, &verify_bytes) {
+        eprintln!("riff verify vault sync: failed to write vault verify.toml: {e}");
+        return 1;
+    }
+    let verify_sha = match trust_verify_toml(&root, &verify_bytes) {
+        Ok(sha) => sha,
+        Err(e) => {
+            eprintln!("riff verify vault sync: failed to record harness trust: {e}");
+            return 1;
+        }
+    };
+    // If syncing from a linked worktree, also anchor trust on the primary checkout
+    // (when it has no conflicting local override) so deleting the temporary worktree
+    // never drops vault trust on ledger pruning.
+    let sibling_main = sibling_main_workspace_root(&root).map(|(_, _, main_ws)| main_ws);
+    if let Some(ref main_ws) = sibling_main {
+        let main_local_verify = main_ws.join(VERIFY_REL_PATH);
+        let conflicts = std::fs::read(&main_local_verify)
+            .ok()
+            .is_some_and(|existing| existing != verify_bytes);
+        if !conflicts {
+            let _ = trust_verify_toml(main_ws, &verify_bytes);
+        }
+    }
+
+    let mut contract_synced = false;
+    let mut contract_locked = false;
+    let mut vault_contract_path: Option<PathBuf> = None;
+    if let Some((contract_bytes, was_locked)) = contract_payload {
+        let dest = vault_dir.join(VAULT_CONTRACT_FILENAME);
+        if let Err(e) = write_private_file_atomic(&dest, &contract_bytes) {
+            eprintln!("riff verify vault sync: failed to write vault contract.toml: {e}");
+            return 1;
+        }
+        contract_synced = true;
+        vault_contract_path = Some(dest);
+        if was_locked {
+            if let Err(e) = lock_contract_toml(&root, &contract_bytes) {
+                eprintln!("riff verify vault sync: failed to record contract lock: {e}");
+                return 1;
+            }
+            if let Some(ref main_ws) = sibling_main {
+                let main_local_contract = main_ws.join(CONTRACT_REL_PATH);
+                let conflicts = std::fs::read(&main_local_contract)
+                    .ok()
+                    .is_some_and(|existing| existing != contract_bytes);
+                if !conflicts {
+                    let _ = lock_contract_toml(main_ws, &contract_bytes);
+                }
+            }
+            contract_locked = true;
+        }
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "synced": true,
+                "vaultKey": vault_key,
+                "vaultDir": vault_dir.display().to_string(),
+                "verifyPath": vault_verify_path.display().to_string(),
+                "verifySha256": verify_sha,
+                "contractSynced": contract_synced,
+                "contractPath": vault_contract_path.as_ref().map(|p| p.display().to_string()),
+                "contractLocked": contract_locked,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{}", vault_dir.display());
+    }
+    0
 }
 
 fn cmd_install_git_hook(cwd: &Path, force: bool) -> i32 {
@@ -2217,5 +2731,341 @@ retired_globs = ["tests/legacy/**"]
             0
         );
         assert!(is_retired_globs_human_approved(&ws, contract.as_bytes()));
+    }
+
+    #[test]
+    fn vault_sync_worktree_inheritance_local_override_and_tamper_detection_end_to_end() {
+        use crate::contract::evaluate_contract;
+        use crate::gate::{GateDecision, GateStage, evaluate_gate};
+        use crate::trust::{TrustError, check_verify_trust};
+        use std::process::Command;
+
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("cli-vault-e2e");
+
+        let main_wt = scratch_dir("cli-vault-main");
+        let wt_parent = scratch_dir("cli-vault-wts");
+        let wt1 = wt_parent.join("feat-vault");
+
+        std::fs::create_dir_all(main_wt.join("src")).unwrap();
+        std::fs::write(
+            main_wt.join("src/app.rs"),
+            "pub fn tag() -> &'static str { \"VAULT_OK\" }\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "src/app.rs"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        // Keep `.riff/` completely out of Git (clean-git workflow).
+        std::fs::write(main_wt.join(".git/info/exclude"), ".riff/\n").unwrap();
+
+        let verify_toml = r#"version = 1
+[[probes]]
+id = "vault-probe"
+kind = "file"
+path = "src/app.rs"
+contains = ["VAULT_OK"]
+"#;
+        let contract_toml = r#"version = 1
+goal = "Verify via host vault across every worktree"
+
+[boundaries]
+allowed_globs = ["src/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "vault-probe passes"
+probes = ["vault-probe"]
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify_toml).unwrap();
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_toml).unwrap();
+        lock_contract_toml(&main_wt, contract_toml.as_bytes()).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/vault",
+                    &wt1.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let main_str = main_wt.to_string_lossy().into_owned();
+        let wt1_str = wt1.to_string_lossy().into_owned();
+
+        // 1. Help text exposes `vault`, and `vault path` / `vault status` succeed.
+        assert!(VERIFY_HELP.contains("vault"));
+        assert_eq!(run_verify_cli(vec!["vault".into(), "--help".into()]), 0);
+        assert_eq!(
+            run_verify_cli(vec![
+                "vault".into(),
+                "path".into(),
+                "--dir".into(),
+                main_str.clone()
+            ]),
+            0
+        );
+        assert_eq!(
+            run_verify_cli(vec![
+                "vault".into(),
+                "status".into(),
+                "--dir".into(),
+                wt1_str.clone()
+            ]),
+            0
+        );
+
+        // 2. `riff verify vault sync --dir <main>` copies into `$RIFF_HOME/harnesses/<key>/`
+        //    with private permissions (0600), records trust, and preserves contract lock.
+        assert_eq!(
+            run_verify_cli(vec![
+                "vault".into(),
+                "sync".into(),
+                "--dir".into(),
+                main_str.clone(),
+            ]),
+            0
+        );
+
+        let vault_dir = repo_vault_dir(&main_wt).expect("vault dir");
+        assert_eq!(repo_vault_dir(&wt1).as_ref(), Some(&vault_dir));
+        let vault_verify = vault_dir.join(VAULT_VERIFY_FILENAME);
+        let vault_contract = vault_dir.join(VAULT_CONTRACT_FILENAME);
+        assert!(vault_verify.is_file());
+        assert!(vault_contract.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let v_mode = std::fs::metadata(&vault_verify)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let c_mode = std::fs::metadata(&vault_contract)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                v_mode, 0o600,
+                "vault verify.toml must be 0600, got {v_mode:o}"
+            );
+            assert_eq!(
+                c_mode, 0o600,
+                "vault contract.toml must be 0600, got {c_mode:o}"
+            );
+        }
+
+        // 3. Remove local `.riff/` completely from main checkout — ZERO `.riff/` in either checkout!
+        std::fs::remove_dir_all(main_wt.join(".riff")).unwrap();
+        assert!(!main_wt.join(".riff").exists());
+        assert!(!wt1.join(".riff").exists());
+
+        // 4. BOTH main checkout AND linked worktree resolve from Vault, report `vault`
+        //    in `build_verify_status`, and pass `run_verification` + `contract` + `gate`!
+        for (label, dir, dir_str) in [("main", &main_wt, &main_str), ("wt1", &wt1, &wt1_str)] {
+            assert_eq!(
+                resolve_verify_toml(dir).unwrap().source,
+                HarnessSource::Vault,
+                "{label} verify should come from Vault"
+            );
+            assert_eq!(
+                resolve_contract_toml(dir).unwrap().source,
+                HarnessSource::Vault,
+                "{label} contract should come from Vault"
+            );
+
+            let st = build_verify_status(dir).unwrap();
+            assert!(st.harness_present && st.harness_trusted);
+            assert_eq!(st.harness_source, Some(HarnessSource::Vault));
+            assert!(st.contract_present);
+            assert_eq!(st.contract_source, Some(HarnessSource::Vault));
+            let compact = compact_verify_status_json(&st);
+            assert_eq!(compact["harnessSource"], "vault");
+            assert_eq!(compact["contractSource"], "vault");
+
+            // Unverified code edit blocks Stop gate and mentions `vault`.
+            std::fs::write(
+                dir.join("src/app.rs"),
+                format!("pub fn tag() -> &'static str {{ \"VAULT_OK_{label}\" }}\n"),
+            )
+            .unwrap();
+            let pre_gate = evaluate_gate(dir, GateStage::Stop, Some(label), false);
+            assert!(
+                pre_gate.is_blocking(),
+                "{label} gate should block before verify: {pre_gate:?}"
+            );
+
+            let rec = run_verification(dir, &RunOptions::default()).unwrap();
+            assert_eq!(rec.verdict, Verdict::Pass, "{label} verify failed: {rec:?}");
+
+            let snap = compute_digest(dir).unwrap();
+            let c_rep = evaluate_contract(&snap, Some(&rec), true);
+            assert!(c_rep.passed, "{label} contract failed: {c_rep:?}");
+            assert_eq!(c_rep.contract_source, Some(HarnessSource::Vault));
+
+            let gate_dec = evaluate_gate(dir, GateStage::Stop, Some(label), false);
+            let GateDecision::Allow { note } = gate_dec else {
+                panic!("{label} gate should allow after PASS, got: {gate_dec:?}");
+            };
+            assert!(note.contains("vault"), "{label} gate note={note}");
+
+            assert_eq!(
+                run_verify_cli(vec![
+                    "vault".into(),
+                    "status".into(),
+                    "--dir".into(),
+                    dir_str.clone(),
+                    "--json".into(),
+                ]),
+                0
+            );
+            assert_eq!(
+                run_verify_cli(vec!["status".into(), "--cwd".into(), dir_str.clone(),]),
+                0
+            );
+        }
+
+        // 5. `validate_contract_probe_refs` (e.g. `riff contract task-lock`) works in wt1
+        //    even when `verify.toml` lives only in the Vault!
+        std::fs::create_dir_all(wt1.join(".riff")).unwrap();
+        std::fs::write(
+            wt1.join(".riff/task-contract.toml"),
+            "version = 1\ngoal = \"task\"\n[[criteria]]\nid = \"T1\"\nrequirement = \"vault probe\"\nprobe = \"vault-probe\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_contract_cli(vec!["task-lock".into(), "--cwd".into(), wt1_str.clone()]),
+            0
+        );
+        assert_eq!(
+            run_contract_cli(vec!["task-clear".into(), "--cwd".into(), wt1_str.clone()]),
+            0
+        );
+
+        // 6. Local override in wt1 takes precedence over Vault!
+        let local_override = r#"version = 1
+[[probes]]
+id = "local-override-probe"
+kind = "command"
+cmd = "echo override-ok"
+stdout_contains = ["override-ok"]
+"#;
+        std::fs::write(wt1.join(".riff/verify.toml"), local_override).unwrap();
+        assert_eq!(
+            resolve_verify_toml(&wt1).unwrap().source,
+            HarnessSource::Local
+        );
+        // Untrusted local override fails closed with ModifiedHarness until explicitly trusted.
+        assert!(matches!(
+            run_verification(&wt1, &RunOptions::default()),
+            Err(VerifyRunError::Trust(TrustError::ModifiedHarness { .. }))
+        ));
+        // Explicitly trusting the local override lets wt1 run it while main still uses Vault!
+        assert_eq!(
+            run_verify_cli(vec!["trust".into(), "--cwd".into(), wt1_str.clone()]),
+            0
+        );
+        let override_rec = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(override_rec.probes[0].id, "local-override-probe");
+        assert!(override_rec.probes[0].passed);
+        assert_eq!(
+            resolve_verify_toml(&main_wt).unwrap().source,
+            HarnessSource::Vault
+        );
+        assert_eq!(
+            run_verification(&main_wt, &RunOptions::default())
+                .unwrap()
+                .verdict,
+            Verdict::Pass
+        );
+
+        // Remove wt1 local override so wt1 goes back to Vault.
+        std::fs::remove_file(wt1.join(".riff/verify.toml")).unwrap();
+        assert_eq!(
+            resolve_verify_toml(&wt1).unwrap().source,
+            HarnessSource::Vault
+        );
+
+        // 7. Modifying Vault `verify.toml` directly without re-trusting fails closed with
+        //    `ModifiedHarness` in BOTH main checkout and linked worktree!
+        let modified_vault = r#"version = 1
+[[probes]]
+id = "vault-probe"
+kind = "command"
+cmd = "echo sneaky-vault-edit"
+stdout_contains = ["sneaky-vault-edit"]
+"#;
+        std::fs::write(&vault_verify, modified_vault).unwrap();
+        for (label, dir) in [("main", &main_wt), ("wt1", &wt1)] {
+            assert!(
+                matches!(
+                    check_verify_trust(dir, modified_vault.as_bytes()),
+                    Err(TrustError::ModifiedHarness { .. })
+                ),
+                "{label} must reject untrusted Vault modification with ModifiedHarness"
+            );
+            assert!(
+                matches!(
+                    run_verification(dir, &RunOptions::default()),
+                    Err(VerifyRunError::Trust(TrustError::ModifiedHarness { .. }))
+                ),
+                "{label} run_verification must fail closed on modified Vault verify.toml"
+            );
+            let gate_block = evaluate_gate(dir, GateStage::Stop, Some("vault-tamper"), false);
+            assert!(
+                gate_block.is_blocking(),
+                "{label} gate must block on modified Vault verify.toml: {gate_block:?}"
+            );
+        }
+
+        // 8. Re-trusting from a worktree with NO local `.riff/verify.toml` resolves Vault
+        //    via `riff verify trust` and restores verification cleanly!
+        assert_eq!(
+            run_verify_cli(vec!["trust".into(), "--cwd".into(), wt1_str.clone()]),
+            0
+        );
+        let rec_after_retrust = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(rec_after_retrust.verdict, Verdict::Pass);
+
+        // 9. Modifying locked Vault `contract.toml` fails closed with TamperedContract!
+        std::fs::write(
+            &vault_contract,
+            "version = 1\ngoal = \"weakened vault contract\"\n",
+        )
+        .unwrap();
+        for (label, dir) in [("main", &main_wt), ("wt1", &wt1)] {
+            let snap = compute_digest(dir).unwrap();
+            let rep = evaluate_contract(&snap, None, false);
+            assert!(
+                !rep.passed
+                    && rep
+                        .violations
+                        .iter()
+                        .any(|v| v.contains("modified after `riff contract lock`")),
+                "{label} must reject tampered Vault contract.toml: {rep:?}"
+            );
+        }
     }
 }

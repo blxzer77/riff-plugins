@@ -3,7 +3,9 @@
 //! Combines:
 //! 1. A zero-token deterministic high-risk diff checklist (`scan_high_risk_diff`)
 //!    detecting high-signal security, concurrency, and data-loss hazards on added
-//!    production lines without false positives on normal code, docs, or test fixtures.
+//!    production lines as well as hunk-paired removed auth, tenant-isolation,
+//!    security, and timeout/error guards without false positives on normal code,
+//!    refactors, docs, or test fixtures.
 //! 2. An optional fresh-process external verifier command configured via
 //!    `$RIFF_HOME/config.json` (`verify.review.command`), receiving a redacted,
 //!    byte-capped JSON payload on stdin and returning a structured `PASS`/`WARN`/`FAIL`
@@ -11,7 +13,7 @@
 //! 3. Digest-bound receipt persistence at `.riff/evidence/review.json` (`0600`,
 //!    symlink-safe) authenticated against `$RIFF_HOME/state/trusted_harnesses.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -28,7 +30,7 @@ use riff_core::telemetry::{
     EventKind, ReviewMetrics, TelemetryEvent, record_event, workspace_id, workspace_name,
 };
 use riff_core::workspace::{
-    RiskTier, classify_risk_tier_deterministic, compute_digest, diff_against_base,
+    RiskTier, classify_risk_tier_with_diff, compute_digest, diff_against_base,
     ensure_no_symlink_components, is_test_path, resolve_workspace_root,
 };
 
@@ -39,6 +41,7 @@ pub const REVIEW_RECEIPT_REL: &str = ".riff/evidence/review.json";
 pub const MAX_FINDING_MESSAGE_CHARS: usize = 160;
 pub const MAX_DIFF_PAYLOAD_BYTES: usize = 16 * 1024;
 pub const MAX_REVIEW_SUMMARY_BYTES: usize = 1_200;
+pub const MAX_RECOMMENDED_REVIEW_ROUNDS: u32 = 2;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_UNTRACKED_TOTAL_BYTES: usize = 512 * 1024;
 
@@ -193,6 +196,10 @@ pub struct ReviewReceipt {
     /// Multi-round review findings ledger (`open` / `resolved` / `dismissed` / `wontfix`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<ReviewLedgerFinding>,
+    /// True when the review ledger exceeded [`MAX_RECOMMENDED_REVIEW_ROUNDS`]
+    /// while unresolved findings still remain.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub round_cap_exceeded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +249,14 @@ impl ReviewReceipt {
 
     pub fn total_findings(&self) -> usize {
         self.deterministic_findings.len() + self.external_findings.len()
+    }
+
+    pub fn max_ledger_round(&self) -> u32 {
+        self.findings
+            .iter()
+            .filter_map(|f| f.round)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn ledger_status_counts(&self) -> (usize, usize, usize, usize) {
@@ -312,80 +327,209 @@ struct AddedHunkLine<'a> {
     text: &'a str,
 }
 
-/// Scans added lines (`+`) of a unified diff for high-signal security,
-/// concurrency, and data-loss hazards.
+struct RemovedHunkLine<'a> {
+    line_no: Option<u32>,
+    text: &'a str,
+}
+
+/// Scans added (`+`) and hunk-paired removed (`-`) lines of a unified diff for
+/// high-signal security, concurrency, data-loss, and removed-guard hazards.
 ///
 /// Documentation files (`.md`, `.txt`, `.rst`, `docs/**`), test files
 /// ([`is_test_path`]), test fixture directories (`fixtures/`, `testdata/`,
 /// `__fixtures__/`, `evals/`, `mocks/`), and comment-only lines are excluded
 /// to keep false positives at zero on normal codebases.
 ///
+/// Removed guards are paired against added lines in the same contiguous diff
+/// change block so renames and refactors that preserve the guard category emit
+/// zero findings.
+///
 /// Every returned [`ReviewFinding::message`] is redacted, single-line, and
 /// strictly bounded to `<= 160` characters.
 pub fn scan_high_risk_diff(diff_text: &str) -> Vec<ReviewFinding> {
     let mut findings = Vec::new();
+    let mut old_file: Option<String> = None;
     let mut current_file: Option<String> = None;
-    let mut current_line: Option<u32> = None;
+    let mut current_old_line: Option<u32> = None;
+    let mut current_new_line: Option<u32> = None;
     let mut hunk_added: Vec<AddedHunkLine<'_>> = Vec::new();
+    let mut hunk_removed: Vec<RemovedHunkLine<'_>> = Vec::new();
 
     for line in diff_text.lines() {
-        if line.starts_with("--- ") {
-            flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+        if line.starts_with("diff --git ") {
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
             hunk_added.clear();
+            hunk_removed.clear();
+            old_file = None;
             current_file = None;
-            current_line = None;
+            current_old_line = None;
+            current_new_line = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
+            hunk_added.clear();
+            hunk_removed.clear();
+            old_file = Some(parse_diff_header_path(rest));
+            current_file = None;
+            current_old_line = None;
+            current_new_line = None;
+            continue;
+        }
+        if line
+            .strip_prefix("--- ")
+            .is_some_and(|r| parse_diff_header_path(r) == "/dev/null")
+            || (line.starts_with("--- ")
+                && current_old_line.is_none()
+                && current_new_line.is_none())
+        {
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
+            hunk_added.clear();
+            hunk_removed.clear();
+            old_file = None;
+            current_file = None;
+            current_old_line = None;
+            current_new_line = None;
             continue;
         }
         if let Some(rest) = line.strip_prefix("+++ b/") {
-            flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
             hunk_added.clear();
-            current_file = Some(rest.trim().to_string());
-            current_line = None;
+            hunk_removed.clear();
+            old_file = None;
+            current_file = Some(parse_diff_header_path(rest));
+            current_old_line = None;
+            current_new_line = None;
             continue;
         }
-        if line.starts_with("+++ ") {
-            flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+        if line
+            .strip_prefix("+++ ")
+            .is_some_and(|r| parse_diff_header_path(r) == "/dev/null")
+        {
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
             hunk_added.clear();
+            hunk_removed.clear();
+            // Whole-file deletion: retain the original path from `--- a/<path>` so
+            // deleted production guard files are scanned while deleted test/doc/fixture
+            // files are filtered out by `is_excluded_scan_path`.
+            current_file = old_file.take();
+            current_old_line = None;
+            current_new_line = None;
+            continue;
+        }
+        if line.starts_with("+++ ") && current_old_line.is_none() && current_new_line.is_none() {
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
+            hunk_added.clear();
+            hunk_removed.clear();
+            old_file = None;
             current_file = None;
-            current_line = None;
+            current_old_line = None;
+            current_new_line = None;
             continue;
         }
         if line.starts_with("@@ ") {
-            flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
             hunk_added.clear();
-            current_line = parse_hunk_new_start(line);
+            hunk_removed.clear();
+            let (old_start, new_start) = parse_hunk_starts(line);
+            current_old_line = old_start;
+            current_new_line = new_start;
             continue;
         }
         if let Some(added) = line.strip_prefix('+') {
             hunk_added.push(AddedHunkLine {
-                line_no: current_line,
+                line_no: current_new_line,
                 text: added,
             });
-            if let Some(n) = current_line {
-                current_line = Some(n.saturating_add(1));
+            if let Some(n) = current_new_line {
+                current_new_line = Some(n.saturating_add(1));
+            }
+        } else if let Some(removed) = line.strip_prefix('-') {
+            hunk_removed.push(RemovedHunkLine {
+                line_no: current_old_line,
+                text: removed,
+            });
+            if let Some(n) = current_old_line {
+                current_old_line = Some(n.saturating_add(1));
             }
         } else if line.starts_with(' ') {
-            flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+            flush_hunk_block(
+                current_file.as_deref(),
+                &hunk_removed,
+                &hunk_added,
+                &mut findings,
+            );
             hunk_added.clear();
-            if let Some(n) = current_line {
-                current_line = Some(n.saturating_add(1));
+            hunk_removed.clear();
+            if let Some(n) = current_old_line {
+                current_old_line = Some(n.saturating_add(1));
+            }
+            if let Some(n) = current_new_line {
+                current_new_line = Some(n.saturating_add(1));
             }
         }
-        // Removed lines (`-`) and `\ No newline at end of file` are ignored.
+        // `\ No newline at end of file` and diff metadata lines are ignored without flushing.
     }
 
-    flush_hunk_added(current_file.as_deref(), &hunk_added, &mut findings);
+    flush_hunk_block(
+        current_file.as_deref(),
+        &hunk_removed,
+        &hunk_added,
+        &mut findings,
+    );
     findings
 }
 
-fn parse_hunk_new_start(header: &str) -> Option<u32> {
+fn parse_diff_header_path(raw: &str) -> String {
+    raw.split('\t').next().unwrap_or(raw).trim().to_string()
+}
+
+fn parse_hunk_starts(header: &str) -> (Option<u32>, Option<u32>) {
     static HUNK_RE: OnceLock<Regex> = OnceLock::new();
     let re = HUNK_RE.get_or_init(|| {
-        Regex::new(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@").expect("hunk regex")
+        Regex::new(r"^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@").expect("hunk regex")
     });
-    re.captures(header)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<u32>().ok())
+    let Some(caps) = re.captures(header) else {
+        return (None, None);
+    };
+    let old_start = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
+    let new_start = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
+    (old_start, new_start)
 }
 
 fn is_excluded_scan_path(path: &str) -> bool {
@@ -423,15 +567,75 @@ fn is_excluded_scan_path(path: &str) -> bool {
     false
 }
 
-fn is_comment_only_line(trimmed: &str) -> bool {
-    trimmed.is_empty()
+fn file_extension_lower(file: &str) -> String {
+    Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_slash_only_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "go"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "java"
+            | "kt"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+    )
+}
+
+fn is_hash_only_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "py" | "pyi"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "rb"
+            | "pl"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "cfg"
+    )
+}
+
+fn is_comment_only_line_for_file(trimmed: &str, file: &str) -> bool {
+    if trimmed.is_empty()
         || trimmed.starts_with("//")
         || trimmed.starts_with("/*")
         || trimmed.starts_with("* ")
         || trimmed == "*"
         || trimmed.starts_with("*/")
-        || trimmed.starts_with('#')
         || trimmed.starts_with("--")
+    {
+        return true;
+    }
+    if trimmed.starts_with('#') {
+        let ext = file_extension_lower(file);
+        if is_slash_only_ext(&ext) {
+            return false;
+        }
+        if is_hash_only_ext(&ext) {
+            return true;
+        }
+        return !trimmed.starts_with("#[") && !trimmed.starts_with("#![");
+    }
+    false
 }
 
 /// Removes double-quoted string literal contents and trailing `//` comments
@@ -473,45 +677,12 @@ fn strip_strings_and_slash_comments(line: &str) -> String {
 /// URLs like `"https://example.com#frag"`), Rust lifetimes (`'a`), and Rust/C
 /// preprocessor or attribute syntax (`#[cfg(...)]`, `#include`).
 fn strip_unquoted_inline_comments<'a>(line: &'a str, file: &str) -> &'a str {
-    let ext = Path::new(file)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let ext_str = ext.as_deref().unwrap_or("");
+    let ext = file_extension_lower(file);
+    let ext_str = ext.as_str();
     let is_rust = ext_str == "rs";
-    let is_slash_only = matches!(
-        ext_str,
-        "rs" | "go"
-            | "js"
-            | "jsx"
-            | "ts"
-            | "tsx"
-            | "mjs"
-            | "cjs"
-            | "java"
-            | "kt"
-            | "swift"
-            | "c"
-            | "cc"
-            | "cpp"
-            | "h"
-            | "hpp"
-            | "cs"
-    );
-    let is_hash_only = matches!(
-        ext_str,
-        "py" | "pyi"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "rb"
-            | "pl"
-            | "yml"
-            | "yaml"
-            | "toml"
-            | "ini"
-            | "cfg"
-    );
+    let is_sql = ext_str == "sql";
+    let is_slash_only = is_slash_only_ext(ext_str);
+    let is_hash_only = is_hash_only_ext(ext_str);
     let strip_hash = !is_slash_only;
     let strip_slash = !is_hash_only;
 
@@ -573,6 +744,9 @@ fn strip_unquoted_inline_comments<'a>(line: &'a str, file: &str) -> &'a str {
             }
             b'#' if strip_hash => return &line[..i],
             b'/' if strip_slash && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                return &line[..i];
+            }
+            b'-' if is_sql && i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                 return &line[..i];
             }
             _ => i += 1,
@@ -645,7 +819,7 @@ fn is_verify_false_call_hazard(
     // to locate an enclosing unclosed `(`, excluding multi-line `def`/`class` headers.
     for prev in prev_added.iter().rev().take(6) {
         let prev_trim = prev.text.trim();
-        if is_comment_only_line(prev_trim) {
+        if is_comment_only_line_for_file(prev_trim, file) {
             continue;
         }
         let prev_code = strip_unquoted_inline_comments(prev_trim, file).trim_end();
@@ -658,15 +832,28 @@ fn is_verify_false_call_hazard(
     false
 }
 
-fn flush_hunk_added(
+fn flush_hunk_block(
     file: Option<&str>,
+    removed_lines: &[RemovedHunkLine<'_>],
     added_lines: &[AddedHunkLine<'_>],
     out: &mut Vec<ReviewFinding>,
 ) {
     let Some(file) = file else {
         return;
     };
-    if added_lines.is_empty() || is_excluded_scan_path(file) {
+    if (added_lines.is_empty() && removed_lines.is_empty()) || is_excluded_scan_path(file) {
+        return;
+    }
+    if !added_lines.is_empty() {
+        flush_hunk_added(file, added_lines, out);
+    }
+    if !removed_lines.is_empty() {
+        flush_hunk_removed(file, removed_lines, added_lines, out);
+    }
+}
+
+fn flush_hunk_added(file: &str, added_lines: &[AddedHunkLine<'_>], out: &mut Vec<ReviewFinding>) {
+    if added_lines.is_empty() {
         return;
     }
 
@@ -795,7 +982,7 @@ fn flush_hunk_added(
 
     for (idx, item) in added_lines.iter().enumerate() {
         let trimmed = item.text.trim();
-        if is_comment_only_line(trimmed) {
+        if is_comment_only_line_for_file(trimmed, file) {
             continue;
         }
 
@@ -860,7 +1047,7 @@ fn flush_hunk_added(
                     .iter()
                     .skip(idx + 1)
                     .map(|next| next.text.trim())
-                    .find(|t| !is_comment_only_line(t))
+                    .find(|t| !is_comment_only_line_for_file(t, file))
                     .is_some_and(|t| {
                         strip_unquoted_inline_comments(t, file)
                             .trim()
@@ -922,7 +1109,7 @@ fn flush_hunk_added(
                 // Peek up to 3 contiguous added lines in the same hunk for a multi-line `WHERE`.
                 for next in added_lines.iter().skip(idx + 1).take(3) {
                     let next_trim = next.text.trim();
-                    if is_comment_only_line(next_trim) {
+                    if is_comment_only_line_for_file(next_trim, file) {
                         continue;
                     }
                     let next_code = next_trim
@@ -991,7 +1178,7 @@ fn flush_hunk_added(
             let win_end = (idx + 7).min(added_lines.len());
             let paired_with_creds = added_lines[win_start..win_end].iter().any(|cand| {
                 let ct = cand.text.trim();
-                !is_comment_only_line(ct)
+                !is_comment_only_line_for_file(ct, file)
                     && cors_credentials_re
                         .is_match(strip_unquoted_inline_comments(ct, file).trim_end())
             });
@@ -1021,6 +1208,727 @@ fn flush_hunk_added(
                 "unsafe YAML deserialization (`yaml.unsafe_load`) — use `yaml.safe_load` instead"
                     .into(),
             );
+        }
+    }
+}
+
+/// Strips quoted string literals (`"..."`, `'...'` in non-Rust files, `` `...` ``
+/// in slash-comment languages, and Rust char literals `'a'`/`'\n'` without breaking
+/// Rust lifetimes `'a`/`'static`) after inline comments have already been removed.
+fn strip_quoted_strings(line: &str, file: &str) -> String {
+    let ext = file_extension_lower(file);
+    let ext_str = ext.as_str();
+    let is_rust = ext_str == "rs";
+    let is_slash_only = is_slash_only_ext(ext_str);
+
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && (q != b'`' || ext_str != "go") {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                quote = Some(b'"');
+                out.push(' ');
+                i += 1;
+            }
+            b'`' if is_slash_only => {
+                quote = Some(b'`');
+                out.push(' ');
+                i += 1;
+            }
+            b'\'' => {
+                if is_rust {
+                    let rest = &line[i + 1..];
+                    let mut chars = rest.char_indices();
+                    let char_lit_end = match chars.next() {
+                        Some((_, '\\')) => chars
+                            .next()
+                            .and_then(|_| chars.next())
+                            .and_then(|(end_off, ch)| (ch == '\'').then_some(i + 1 + end_off + 1)),
+                        Some((_, _)) => chars
+                            .next()
+                            .and_then(|(end_off, ch)| (ch == '\'').then_some(i + 1 + end_off + 1)),
+                        None => None,
+                    };
+                    if let Some(next_i) = char_lit_end {
+                        out.push(' ');
+                        i = next_i;
+                    } else {
+                        out.push('\'');
+                        i += 1;
+                    }
+                } else if bytes[i + 1..].contains(&b'\'') {
+                    quote = Some(b'\'');
+                    out.push(' ');
+                    i += 1;
+                } else {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = line[i..].chars().next().expect("valid utf8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    out
+}
+
+fn is_import_only_line(code_line: &str) -> bool {
+    static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = IMPORT_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:pub(?:\s*\([^)]*\))?\s+)?use\s+|^import\s+|^from\s+\S+\s+import\s+|^#include\b|^(?:const|let|var)\s+\{[^}]*\}\s*=\s*require\s*\(",
+        )
+        .expect("import regex")
+    });
+    re.is_match(code_line)
+}
+
+fn is_disabled_guard_rhs(after_match: &str) -> bool {
+    static DISABLED_RHS_RE: OnceLock<Regex> = OnceLock::new();
+    let trimmed = after_match.trim_start();
+    if trimmed.starts_with("==") {
+        return false;
+    }
+    let re = DISABLED_RHS_RE.get_or_init(|| {
+        Regex::new(r"^(?::|=)\s*(?:false|False|0|None|null|nil)\b").expect("disabled rhs regex")
+    });
+    re.is_match(trimmed)
+}
+
+fn is_bool_type_annotation_rhs(after_match: &str) -> bool {
+    static BOOL_TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    let trimmed = after_match.trim_start();
+    let re = BOOL_TYPE_RE.get_or_init(|| {
+        Regex::new(r"^:\s*(?:bool|boolean|Option\s*<\s*bool\s*>)\b").expect("bool type regex")
+    });
+    re.is_match(trimmed)
+}
+
+struct CleanedHunkLine<'a> {
+    line_no: Option<u32>,
+    code_line: &'a str,
+    code_no_strings: String,
+    is_import: bool,
+}
+
+fn clean_hunk_lines<'a, I>(lines: I, file: &str) -> Vec<CleanedHunkLine<'a>>
+where
+    I: IntoIterator<Item = (Option<u32>, &'a str)>,
+{
+    lines
+        .into_iter()
+        .filter_map(|(line_no, raw)| {
+            let trimmed = raw.trim();
+            if is_comment_only_line_for_file(trimmed, file) {
+                return None;
+            }
+            let code_line = strip_unquoted_inline_comments(trimmed, file).trim();
+            if code_line.is_empty() {
+                return None;
+            }
+            let is_import = is_import_only_line(code_line);
+            let code_no_strings = strip_quoted_strings(code_line, file);
+            Some(CleanedHunkLine {
+                line_no,
+                code_line,
+                code_no_strings,
+                is_import,
+            })
+        })
+        .collect()
+}
+
+fn find_active_auth_guard(code_no_strings: &str) -> Option<String> {
+    static AUTH_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = AUTH_GUARD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \b(?i:
+                requires?_?(?:auth|admin|roles?|permissions?|scopes?|session|login|token|jwt|user_?auth) |
+                ensure_?(?:auth|authenticated|authorized|admin|roles?|permissions?|scopes?|session) |
+                check_?(?:auth|authenticated|authorized|admin|roles?|permissions?|rbac|access|session|token|jwt) |
+                assert_?(?:auth|authenticated|authorized|admin|permissions?|roles?) |
+                enforce_?(?:auth|rbac|permissions?|policy|roles?|access) |
+                verify_?(?:auth|token|jwt|session|bearer|api_?key|credentials|signature) |
+                validate_?(?:auth|token|jwt|session|bearer|api_?key|credentials|permissions?) |
+                is_?(?:authenticated|authorized|admin) |
+                has_?(?:permissions?|roles?|scopes?) |
+                can_?access |
+                login_?required |
+                permission_?required |
+                auth_?(?:middleware|guard|required) |
+                rbac_?(?:guard|middleware|check) |
+                session_?guard |
+                active_agent_session_env |
+                pre_?authorize |
+                roles_?allowed
+            )(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b |
+            \b(?i:authorize|authenticate)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\s*\( |
+            @(?i:authorize|authenticate|pre_?authorize|roles_?allowed|secured)\b
+            ",
+        )
+        .expect("auth guard regex")
+    });
+
+    for m in re.find_iter(code_no_strings) {
+        let after = &code_no_strings[m.end()..];
+        if is_disabled_guard_rhs(after) || is_bool_type_annotation_rhs(after) {
+            continue;
+        }
+        let token = m.as_str().trim_end_matches('(').trim();
+        return Some(normalize_single_line(token));
+    }
+    None
+}
+
+fn canonical_isolation_id(raw: &str) -> Option<&'static str> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match compact.as_str() {
+        "tenantid" => Some("tenant_id"),
+        "orgid" => Some("org_id"),
+        "organizationid" => Some("organization_id"),
+        "workspaceid" => Some("workspace_id"),
+        "ownerid" => Some("owner_id"),
+        _ => None,
+    }
+}
+
+fn isolation_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:tenant_?id|org_?id|organization_?id|workspace_?id|owner_?id)\b")
+            .expect("isolation id regex")
+    })
+}
+
+fn extract_removed_isolation_predicates(
+    code_line: &str,
+    code_no_strings: &str,
+) -> Vec<(&'static str, String)> {
+    static SQL_KEYWORD_RE: OnceLock<Regex> = OnceLock::new();
+    let sql_keyword_re =
+        SQL_KEYWORD_RE.get_or_init(|| Regex::new(r"(?i)\b(?:WHERE|AND)\b").expect("sql kw regex"));
+
+    static SQL_PREDICATE_RE: OnceLock<Regex> = OnceLock::new();
+    let sql_predicate_re = SQL_PREDICATE_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?ix)
+            \b(?:tenant_?id|org_?id|organization_?id|workspace_?id|owner_?id)\b["`\]]?\s*(?:=|!=|<>|\bIN\s*\(|\bIS\b) |
+            (?:=|!=|<>)\s*["`\[]?(?:[A-Za-z_]\w*\.)?(?:tenant_?id|org_?id|organization_?id|workspace_?id|owner_?id)\b
+            "#,
+        )
+        .expect("sql predicate regex")
+    });
+
+    static SQL_PLACEHOLDER_RE: OnceLock<Regex> = OnceLock::new();
+    let sql_placeholder_re = SQL_PLACEHOLDER_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:tenant_?id|org_?id|organization_?id|workspace_?id|owner_?id)\b["`\]]?\s*(?:=|!=|<>)\s*(?:\$\d+|\?|:[A-Za-z_]\w*|@[A-Za-z_]\w*)"#,
+        )
+        .expect("sql placeholder regex")
+    });
+
+    static ORM_FILTER_RE: OnceLock<Regex> = OnceLock::new();
+    let orm_filter_re = ORM_FILTER_RE.get_or_init(|| {
+        Regex::new(r"\.(?:eq|ne|filter|filter_by|where|where_eq|and_where)\s*\(")
+            .expect("orm filter regex")
+    });
+
+    static CODE_CMP_RE: OnceLock<Regex> = OnceLock::new();
+    let code_cmp_re = CODE_CMP_RE.get_or_init(|| Regex::new(r"===|!==|==|!=").expect("cmp regex"));
+
+    let id_re = isolation_id_regex();
+    let sql_or_orm_hit = (sql_keyword_re.is_match(code_line)
+        && sql_predicate_re.is_match(code_line))
+        || sql_placeholder_re.is_match(code_line)
+        || (orm_filter_re.is_match(code_line) && id_re.is_match(code_line));
+    let code_cmp_hit = code_cmp_re.is_match(code_no_strings) && id_re.is_match(code_no_strings);
+
+    if !sql_or_orm_hit && !code_cmp_hit {
+        return Vec::new();
+    }
+
+    let source = if sql_or_orm_hit {
+        code_line
+    } else {
+        code_no_strings
+    };
+    let mut seen = BTreeSet::new();
+    let mut hits = Vec::new();
+    for m in id_re.find_iter(source) {
+        if let Some(canon) = canonical_isolation_id(m.as_str())
+            && seen.insert(canon)
+        {
+            hits.push((canon, m.as_str().to_string()));
+        }
+    }
+    hits
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SecurityGuardKind {
+    RateLimit,
+    CsrfOrOrigin,
+    SsrfOrHost,
+    BodySizeCap,
+    PathOrSymlink,
+    StrictSchema,
+    AntiWeakening,
+}
+
+impl SecurityGuardKind {
+    const ALL: [Self; 7] = [
+        Self::RateLimit,
+        Self::CsrfOrOrigin,
+        Self::SsrfOrHost,
+        Self::BodySizeCap,
+        Self::PathOrSymlink,
+        Self::StrictSchema,
+        Self::AntiWeakening,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate-limit",
+            Self::CsrfOrOrigin => "CSRF/origin",
+            Self::SsrfOrHost => "SSRF/host",
+            Self::BodySizeCap => "body-size cap",
+            Self::PathOrSymlink => "path/symlink",
+            Self::StrictSchema => "strict-schema",
+            Self::AntiWeakening => "anti-weakening",
+        }
+    }
+}
+
+fn find_active_regex_guard(re: &Regex, text: &str) -> Option<String> {
+    for m in re.find_iter(text) {
+        let after = &text[m.end()..];
+        if is_disabled_guard_rhs(after) || is_bool_type_annotation_rhs(after) {
+            continue;
+        }
+        return Some(normalize_single_line(m.as_str()));
+    }
+    None
+}
+
+fn match_security_guard(
+    kind: SecurityGuardKind,
+    code_line: &str,
+    code_no_strings: &str,
+) -> Option<String> {
+    match kind {
+        SecurityGuardKind::RateLimit => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r"\b(?i:(?:(?:check|enforce|apply|require)_?)?rate_?limit(?:er|ing|s)?|governor_?layer|tower_governor)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b",
+                )
+                .expect("rate limit regex")
+            });
+            find_active_regex_guard(re, code_no_strings)
+        }
+        SecurityGuardKind::CsrfOrOrigin => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r"\b(?i:(?:check|verify|validate|require|enforce)_?csrf|csrf_?(?:protect|guard|middleware|validator|check|token)|(?:check|verify|validate|enforce)_?(?:cors_?)?origin|is_?allowed_?origin|allowed_?origins|cors_?allowlist|origin_?allowlist)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b",
+                )
+                .expect("csrf/origin regex")
+            });
+            find_active_regex_guard(re, code_no_strings)
+        }
+        SecurityGuardKind::SsrfOrHost => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r"\b(?i:validate_?browser_?url|is_?loopback_?host|(?:check|validate|verify|enforce|guard)_?ssrf|ssrf_?(?:guard|check|filter|protection)|(?:validate|check|verify)_?(?:target|redirect|callback|webhook|outbound|fetch)_?url|is_?safe_?url|is_?private_?ip|is_?internal_?ip|(?:reject|block)_?private_?ip|(?:check|require|allow)_?loopback)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b",
+                )
+                .expect("ssrf/host regex")
+            });
+            find_active_regex_guard(re, code_no_strings)
+        }
+        SecurityGuardKind::BodySizeCap => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r"\b(?i:max_?(?:body|payload|request|upload|content)_?(?:size|bytes|len|length)|(?:default_?|request_?)?(?:body|payload|content_?length)_?limit|max_?bytes_?reader|limit_?body_?size)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b",
+                )
+                .expect("body size cap regex")
+            });
+            find_active_regex_guard(re, code_no_strings)
+        }
+        SecurityGuardKind::PathOrSymlink => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r"\b(?i:ensure_?no_?symlink_?components|(?:reject|forbid|deny|block|check|no)_?symlinks?|(?:check|prevent|guard|reject)_?path_?traversal|safe_?join|canonicalize_?within|ensure_?within_?root|is_?within_?root|validate_?safe_?path|sanitize_?path)(?-i:(?:_[A-Za-z0-9_]+|[A-Z0-9][A-Za-z0-9_]*)?)\b",
+                )
+                .expect("path/symlink regex")
+            });
+            find_active_regex_guard(re, code_no_strings)
+        }
+        SecurityGuardKind::StrictSchema => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(
+                    r#"(?ix)
+                    \bdeny_unknown_fields\b |
+                    \bDisallowUnknownFields\b |
+                    ["']?additionalProperties["']?\s*:\s*false\b |
+                    \badditional_properties\s*[:=]\s*false\b |
+                    \bextra\s*=\s*["']forbid["']
+                    "#,
+                )
+                .expect("strict schema regex")
+            });
+            re.find(code_line)
+                .map(|m| normalize_single_line(m.as_str()))
+        }
+        SecurityGuardKind::AntiWeakening => {
+            static CODE_RE: OnceLock<Regex> = OnceLock::new();
+            let code_re = CODE_RE.get_or_init(|| {
+                Regex::new(
+                    r"(?i)\b(?:forbid_assertion_reduction|forbid_test_skips|forbid_hollow_tests)\b",
+                )
+                .expect("anti-weakening code regex")
+            });
+            if let Some(tok) = find_active_regex_guard(code_re, code_no_strings) {
+                return Some(tok);
+            }
+            static JSON_RE: OnceLock<Regex> = OnceLock::new();
+            let json_re = JSON_RE.get_or_init(|| {
+                Regex::new(
+                    r#"(?i)["'](?:forbid_assertion_reduction|forbid_test_skips|forbid_hollow_tests)["']\s*:\s*true\b"#,
+                )
+                .expect("anti-weakening json regex")
+            });
+            json_re
+                .find(code_line)
+                .map(|m| normalize_single_line(m.as_str()))
+        }
+    }
+}
+
+fn find_removed_timeout_wrapper(code_no_strings: &str) -> Option<String> {
+    static WRAPPER_RE: OnceLock<Regex> = OnceLock::new();
+    let wrapper_re = WRAPPER_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \b(?i:with_?timeout|with_?deadline|timeout_at)\s*\( |
+            \b(?:tokio::time::)?timeout\s*\( |
+            \.(?i:timeout|read_?timeout|connect_?timeout|write_?timeout|set_?timeout|set_?deadline|set_?read_?deadline|set_?write_?deadline)\s*\( |
+            \bAbortSignal\.timeout\s*\( |
+            \basyncio\.wait_for\s*\( |
+            \bcontext\.With(?:Timeout|Deadline)\s*\(
+            ",
+        )
+        .expect("timeout wrapper regex")
+    });
+    if let Some(m) = wrapper_re.find(code_no_strings) {
+        return Some(normalize_single_line(m.as_str().trim_end_matches('(')));
+    }
+
+    static CALL_KWARG_RE: OnceLock<Regex> = OnceLock::new();
+    let kwarg_re = CALL_KWARG_RE.get_or_init(|| {
+        Regex::new(r"\b(?:timeout|deadline)\s*[:=]\s*[^,\)\}\s]").expect("timeout kwarg regex")
+    });
+    static FN_SIG_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let fn_sig_prefix_re = FN_SIG_PREFIX_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:(?:async\s+)?def|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn|func|function)\b",
+        )
+        .expect("fn sig prefix regex")
+    });
+    if let Some(m) = kwarg_re.find(code_no_strings) {
+        let before = &code_no_strings[..m.start()];
+        if net_paren_depth(before) > 0 && !fn_sig_prefix_re.is_match(before.trim_start()) {
+            return Some(normalize_single_line(m.as_str()));
+        }
+    }
+    None
+}
+
+fn flush_hunk_removed(
+    file: &str,
+    removed_lines: &[RemovedHunkLine<'_>],
+    added_lines: &[AddedHunkLine<'_>],
+    out: &mut Vec<ReviewFinding>,
+) {
+    let cleaned_removed = clean_hunk_lines(removed_lines.iter().map(|r| (r.line_no, r.text)), file);
+    if cleaned_removed.is_empty() {
+        return;
+    }
+    let cleaned_added = clean_hunk_lines(added_lines.iter().map(|a| (a.line_no, a.text)), file);
+
+    // 1. `removed_auth_guard` (High)
+    let added_has_auth = cleaned_added
+        .iter()
+        .any(|a| !a.is_import && find_active_auth_guard(&a.code_no_strings).is_some());
+    if !added_has_auth {
+        for r in &cleaned_removed {
+            if r.is_import {
+                continue;
+            }
+            if let Some(token) = find_active_auth_guard(&r.code_no_strings) {
+                push_deterministic_finding(
+                    out,
+                    file,
+                    r.line_no,
+                    "removed_auth_guard",
+                    FindingSeverity::High,
+                    format!(
+                        "removed auth/permission guard (`{token}`) without equivalent replacement in hunk"
+                    ),
+                );
+                break;
+            }
+        }
+    }
+
+    // 2. `removed_tenant_isolation` (High)
+    let id_re = isolation_id_regex();
+    let mut added_isolation_ids = BTreeSet::new();
+    for a in &cleaned_added {
+        if a.is_import {
+            continue;
+        }
+        for m in id_re.find_iter(a.code_line) {
+            if let Some(canon) = canonical_isolation_id(m.as_str()) {
+                added_isolation_ids.insert(canon);
+            }
+        }
+    }
+    let mut reported_isolation_ids = BTreeSet::new();
+    for r in &cleaned_removed {
+        if r.is_import {
+            continue;
+        }
+        for (canon, display) in
+            extract_removed_isolation_predicates(r.code_line, &r.code_no_strings)
+        {
+            if !added_isolation_ids.contains(canon) && reported_isolation_ids.insert(canon) {
+                push_deterministic_finding(
+                    out,
+                    file,
+                    r.line_no,
+                    "removed_tenant_isolation",
+                    FindingSeverity::High,
+                    format!(
+                        "removed tenant/ownership isolation filter (`{display}`) without preserving `{canon}` in hunk"
+                    ),
+                );
+            }
+        }
+    }
+
+    // 3. `removed_security_guard` (High) — tracked per security sub-category so
+    //    same-category refactors produce 0 findings while cross-category removals still fire.
+    let mut added_security_kinds = BTreeSet::new();
+    for a in &cleaned_added {
+        if a.is_import {
+            continue;
+        }
+        for kind in SecurityGuardKind::ALL {
+            if !added_security_kinds.contains(&kind)
+                && match_security_guard(kind, a.code_line, &a.code_no_strings).is_some()
+            {
+                added_security_kinds.insert(kind);
+            }
+        }
+    }
+    let mut reported_security_kinds = BTreeSet::new();
+    for r in &cleaned_removed {
+        if r.is_import {
+            continue;
+        }
+        for kind in SecurityGuardKind::ALL {
+            if added_security_kinds.contains(&kind) || reported_security_kinds.contains(&kind) {
+                continue;
+            }
+            if let Some(token) = match_security_guard(kind, r.code_line, &r.code_no_strings) {
+                reported_security_kinds.insert(kind);
+                push_deterministic_finding(
+                    out,
+                    file,
+                    r.line_no,
+                    "removed_security_guard",
+                    FindingSeverity::High,
+                    format!(
+                        "removed {} guard (`{token}`) without equivalent replacement in hunk",
+                        kind.label()
+                    ),
+                );
+            }
+        }
+    }
+
+    // 4. `removed_error_or_timeout_guard` (Medium) — narrow checks to avoid refactor noise.
+    let added_has_call = cleaned_added
+        .iter()
+        .any(|a| !a.is_import && a.code_no_strings.contains('('));
+
+    // 4a. Timeout / deadline wrapper removed in favor of an unguarded call in the same hunk.
+    if added_has_call {
+        static TIMEOUT_PRESENT_RE: OnceLock<Regex> = OnceLock::new();
+        let timeout_present_re = TIMEOUT_PRESENT_RE
+            .get_or_init(|| Regex::new(r"(?i)timeout|deadline|wait_for").expect("timeout present"));
+        let added_has_timeout = cleaned_added
+            .iter()
+            .any(|a| !a.is_import && timeout_present_re.is_match(&a.code_no_strings));
+        if !added_has_timeout {
+            for r in &cleaned_removed {
+                if r.is_import {
+                    continue;
+                }
+                if let Some(token) = find_removed_timeout_wrapper(&r.code_no_strings) {
+                    push_deterministic_finding(
+                        out,
+                        file,
+                        r.line_no,
+                        "removed_error_or_timeout_guard",
+                        FindingSeverity::Medium,
+                        format!(
+                            "removed timeout/deadline guard (`{token}`) in favor of unguarded call in hunk"
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4b. Rust `#[must_use]` removed while leaving the annotated item intact.
+    static MUST_USE_RE: OnceLock<Regex> = OnceLock::new();
+    let must_use_re = MUST_USE_RE.get_or_init(|| Regex::new(r"#\[must_use\b").expect("must_use"));
+    static ITEM_DECL_RE: OnceLock<Regex> = OnceLock::new();
+    let item_decl_re = ITEM_DECL_RE.get_or_init(|| {
+        Regex::new(r"\b(?:fn|struct|enum|trait|type)\s+[A-Za-z_]").expect("item decl regex")
+    });
+    let added_has_must_use = cleaned_added
+        .iter()
+        .any(|a| must_use_re.is_match(a.code_line));
+    if !added_has_must_use {
+        let removed_whole_item = cleaned_added.is_empty()
+            && cleaned_removed
+                .iter()
+                .any(|r| item_decl_re.is_match(&r.code_no_strings));
+        if !removed_whole_item
+            && let Some(r) = cleaned_removed
+                .iter()
+                .find(|r| must_use_re.is_match(r.code_line))
+        {
+            push_deterministic_finding(
+                out,
+                file,
+                r.line_no,
+                "removed_error_or_timeout_guard",
+                FindingSeverity::Medium,
+                "removed `#[must_use]` guard without preserving it in hunk".into(),
+            );
+        }
+    }
+
+    // 4c. Non-empty validation guard replaced with an unguarded call in the same hunk.
+    if added_has_call {
+        static VALIDATION_PRESENT_RE: OnceLock<Regex> = OnceLock::new();
+        let validation_present_re = VALIDATION_PRESENT_RE.get_or_init(|| {
+            Regex::new(
+                r"(?i)\b(?:[a-z0-9_]*(?:is_?empty|non_?empty|validate|ensure|check_?empty|sanitize|verify)[a-z0-9_]*|bail|raise|throw)\b|\bErr\s*\(|\blen\s*\(|\.length\b|\.trim\s*\(",
+            )
+            .expect("validation present regex")
+        });
+        let added_has_validation = cleaned_added
+            .iter()
+            .any(|a| !a.is_import && validation_present_re.is_match(&a.code_no_strings));
+        if !added_has_validation {
+            static EXPLICIT_NON_EMPTY_RE: OnceLock<Regex> = OnceLock::new();
+            let explicit_non_empty_re = EXPLICIT_NON_EMPTY_RE.get_or_init(|| {
+                Regex::new(r"(?i)\b(?:require|ensure|validate|assert|check)_?non_?empty\s*\(")
+                    .expect("explicit non-empty regex")
+            });
+            static EMPTY_CHECK_RE: OnceLock<Regex> = OnceLock::new();
+            let empty_check_re = EMPTY_CHECK_RE.get_or_init(|| {
+                Regex::new(
+                    r#"\bis_empty\s*\(|\bnot\s+[A-Za-z_][\w.]*\.strip\s*\(\s*\)|\.trim\s*\(\s*\)\s*==\s*""|TrimSpace\s*\([^)]*\)\s*==\s*"""#,
+                )
+                .expect("empty check regex")
+            });
+            static ERROR_RETURN_RE: OnceLock<Regex> = OnceLock::new();
+            let error_return_re = ERROR_RETURN_RE.get_or_init(|| {
+                Regex::new(
+                    r"\bErr\s*\(|\bbail!\s*\(|\bensure!\s*\(|\braise\s+|\bthrow\s+|\bErrorf\s*\(|\bStatusCode::BAD_REQUEST\b",
+                )
+                .expect("error return regex")
+            });
+
+            if let Some((line_no, token)) = cleaned_removed.iter().find_map(|r| {
+                if r.is_import {
+                    return None;
+                }
+                explicit_non_empty_re.find(&r.code_no_strings).map(|m| {
+                    (
+                        r.line_no,
+                        normalize_single_line(m.as_str().trim_end_matches('(')),
+                    )
+                })
+            }) {
+                push_deterministic_finding(
+                    out,
+                    file,
+                    line_no,
+                    "removed_error_or_timeout_guard",
+                    FindingSeverity::Medium,
+                    format!(
+                        "removed non-empty validation guard (`{token}`) in favor of unguarded call in hunk"
+                    ),
+                );
+            } else {
+                let empty_check_line = cleaned_removed
+                    .iter()
+                    .find(|r| !r.is_import && empty_check_re.is_match(r.code_line));
+                let has_error_return = cleaned_removed
+                    .iter()
+                    .any(|r| !r.is_import && error_return_re.is_match(&r.code_no_strings));
+                if let Some(r) = empty_check_line
+                    && has_error_return
+                {
+                    push_deterministic_finding(
+                        out,
+                        file,
+                        r.line_no,
+                        "removed_error_or_timeout_guard",
+                        FindingSeverity::Medium,
+                        "removed non-empty validation guard (`is_empty`) in favor of unguarded call in hunk"
+                            .into(),
+                    );
+                }
+            }
         }
     }
 }
@@ -1285,7 +2193,7 @@ pub fn run_independent_review_with_options(
     // scanned by both the deterministic checklist and any external reviewer.
     append_untracked_synthetic_diffs(&root, &snapshot.untracked_paths, &mut diff_text);
 
-    let risk_tier = classify_risk_tier_deterministic(&changed_paths);
+    let risk_tier = classify_risk_tier_with_diff(&changed_paths, &diff_text);
     let deterministic_findings = scan_high_risk_diff(&diff_text);
 
     // Load optional incoming findings ledger and merge onto prior verified receipt's
@@ -1335,6 +2243,12 @@ pub fn run_independent_review_with_options(
         ReviewVerdict::Warn
     };
 
+    let max_round = findings.iter().filter_map(|f| f.round).max().unwrap_or(0);
+    let has_unresolved = has_open_ledger
+        || (verdict != ReviewVerdict::Pass
+            && (!deterministic_findings.is_empty() || !external_findings.is_empty()));
+    let round_cap_exceeded = max_round > MAX_RECOMMENDED_REVIEW_ROUNDS && has_unresolved;
+
     let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let receipt = ReviewReceipt {
         schema_version: 1,
@@ -1349,6 +2263,7 @@ pub fn run_independent_review_with_options(
         deterministic_findings,
         external_findings,
         findings,
+        round_cap_exceeded,
         external_command,
         external_exit_code,
         external_summary,
@@ -1571,7 +2486,7 @@ fn first_non_empty_snippet(raw: &str) -> Option<String> {
     }
 }
 
-fn append_untracked_synthetic_diffs(
+pub(crate) fn append_untracked_synthetic_diffs(
     root: &Path,
     untracked_paths: &[String],
     diff_text: &mut String,
@@ -1681,6 +2596,15 @@ pub fn render_review_summary(receipt: &ReviewReceipt) -> String {
         };
         let line = format!(
             "ledger: {resolved} resolved, {open} open, {dismissed} dismissed, {wontfix} wontfix{rate_str}\n"
+        );
+        if out.len() + line.len() <= MAX_REVIEW_SUMMARY_BYTES {
+            out.push_str(&line);
+        }
+    }
+
+    if receipt.round_cap_exceeded {
+        let line = format!(
+            "escalation: review round cap ({MAX_RECOMMENDED_REVIEW_ROUNDS}) exceeded: escalate remaining disputes or redesign instead of looping\n"
         );
         if out.len() + line.len() <= MAX_REVIEW_SUMMARY_BYTES {
             out.push_str(&line);
@@ -2300,6 +3224,7 @@ mod tests {
             deterministic_findings: findings,
             external_findings: Vec::new(),
             findings: Vec::new(),
+            round_cap_exceeded: false,
             external_command: None,
             external_exit_code: None,
             external_summary: Some("外部独立验证器摘要：存在多处高风险变更".into()),
@@ -2442,5 +3367,596 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("resolution 50%"), "{summary}");
+    }
+
+    #[test]
+    fn scan_high_risk_diff_catches_removed_auth_guards_and_allows_refactors() {
+        let removed_diff = "\
+--- a/src/routes.rs
++++ b/src/routes.rs
+@@ -10,4 +10,3 @@
+ fn delete_account(req: &Request) -> Result<()> {
+-    require_auth(req)?;
+     purge_account(req)
+ }
+@@ -30,4 +29,3 @@
+ fn admin_panel(user: &User) -> Result<()> {
+-    if !user.is_admin() { return Err(Forbidden); }
+     render_panel()
+ }
+@@ -50,4 +48,3 @@
+ fn session_check() -> bool {
+-    active_agent_session_env().is_some()
++    false
+ }
+--- a/app/api.py
++++ b/app/api.py
+@@ -12,4 +12,4 @@
+ def edit_doc(req):
+-    verify_jwt(req.token)
++    # verify_jwt(req.token)
+     return save_doc(req)
+@@ -40,4 +40,4 @@
+ def route_cfg():
+-    require_auth = True
++    require_auth = False
+--- a/src/rbac.rs
++++ b/src/rbac.rs
+@@ -1,9 +1,9 @@
+ fn endpoint_a(req: &Request) {
+-    check_permission(req, \"write\");
+     mutate(req);
+ }
+ fn endpoint_b(req: &Request) {
++    check_permission(req, \"read\");
+     read(req);
+ }
+";
+        let findings = scan_high_risk_diff(removed_diff);
+        assert_eq!(
+            findings.len(),
+            6,
+            "expected all 6 removed auth guards to fire: {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.category, "removed_auth_guard", "{f:?}");
+            assert_eq!(f.severity, FindingSeverity::High, "{f:?}");
+            assert_eq!(f.source, "deterministic");
+            assert!(
+                f.message.chars().count() <= MAX_FINDING_MESSAGE_CHARS,
+                "message too long: {}",
+                f.message
+            );
+            assert!(f.line.is_some(), "expected old line number on {f:?}");
+        }
+        assert_eq!(findings[0].file, "src/routes.rs");
+        assert_eq!(findings[0].line, Some(11));
+        assert_eq!(findings[1].line, Some(31));
+        assert_eq!(findings[2].line, Some(51));
+        assert_eq!(findings[3].file, "app/api.py");
+        assert_eq!(findings[3].line, Some(13));
+        assert_eq!(findings[5].file, "src/rbac.rs");
+        assert_eq!(findings[5].line, Some(2));
+
+        // Refactors, renames, unused imports, comments, logs, and bool struct fields -> 0 findings!
+        let refactor_diff = "\
+--- a/src/routes.rs
++++ b/src/routes.rs
+@@ -1,5 +1,4 @@
+-use crate::auth::require_auth;
+ use crate::auth::authenticate_request;
+@@ -10,4 +9,4 @@
+ fn handler_a(req: &Request) -> Result<()> {
+-    require_auth(req)?;
++    authenticate_request(req)?;
+     ok()
+ }
+@@ -20,4 +19,4 @@
+ fn handler_b(req: &Request) -> Result<()> {
+-    require_auth(req)?;
++    require_auth_v2(req, Scope::Admin)?;
+     ok()
+ }
+@@ -30,5 +29,2 @@
+-// Old note: call require_auth(req)
+-log::info!(\"require_auth completed\");
+-pub is_admin: bool,
+-let require_auth = false;
++let ok = true;
+";
+        let refactor_findings = scan_high_risk_diff(refactor_diff);
+        assert!(
+            refactor_findings.is_empty(),
+            "auth refactors/renames/imports/logs must produce 0 findings: {refactor_findings:?}"
+        );
+    }
+
+    #[test]
+    fn scan_high_risk_diff_catches_removed_tenant_isolation_and_allows_refactors() {
+        let removed_diff = "\
+--- a/queries/invoices.sql
++++ b/queries/invoices.sql
+@@ -1,4 +1,3 @@
+ SELECT * FROM invoices
+ WHERE id = $1
+-AND tenant_id = $2
+ ORDER BY created_at DESC;
+@@ -10,3 +9,3 @@
+ SELECT * FROM projects
+-WHERE tenant_id = $1 AND org_id = $2
++WHERE tenant_id = $1
+ ORDER BY id;
+@@ -20,3 +19,3 @@
+ SELECT * FROM keys
+-WHERE id = $1 AND tenant_id = $2
++WHERE id = $1 -- AND tenant_id = $2
+--- a/src/repo.rs
++++ b/src/repo.rs
+@@ -15,5 +15,2 @@
+ fn get_doc(ctx: &Ctx, doc: &Doc) -> Result<()> {
+-    if doc.workspace_id != ctx.workspace_id {
+-        return Err(Forbidden);
+-    }
+     Ok(())
+ }
+--- a/src/repo.ts
++++ b/src/repo.ts
+@@ -8,4 +8,3 @@
+ const rows = await db.from('notes')
+   .eq('id', noteId)
+-  .eq('owner_id', ctx.ownerId);
++  ;
+";
+        let findings = scan_high_risk_diff(removed_diff);
+        assert_eq!(
+            findings.len(),
+            5,
+            "expected all 5 removed tenant/ownership isolation filters to fire: {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.category, "removed_tenant_isolation", "{f:?}");
+            assert_eq!(f.severity, FindingSeverity::High, "{f:?}");
+            assert!(f.message.chars().count() <= MAX_FINDING_MESSAGE_CHARS);
+        }
+        assert_eq!(findings[0].file, "queries/invoices.sql");
+        assert_eq!(findings[0].line, Some(3));
+        assert!(findings[1].message.contains("org_id"), "{:?}", findings[1]);
+        assert_eq!(findings[2].line, Some(21));
+        assert_eq!(findings[3].file, "src/repo.rs");
+        assert_eq!(findings[3].line, Some(16));
+        assert_eq!(findings[4].file, "src/repo.ts");
+        assert_eq!(findings[4].line, Some(10));
+
+        // Refactors preserving the isolation identifier and benign non-guard lines -> 0 findings!
+        let refactor_diff = "\
+--- a/queries/invoices.sql
++++ b/queries/invoices.sql
+@@ -1,3 +1,3 @@
+ SELECT * FROM invoices
+-WHERE tenant_id = $1
++WHERE tenant_id = $1 AND deleted_at IS NULL
+ ORDER BY created_at DESC;
+--- a/src/repo.rs
++++ b/src/repo.rs
+@@ -10,6 +10,3 @@
+-if doc.tenant_id != ctx.tenant_id {
+-    return Err(Forbidden);
+-}
++ensure_same_tenant(doc.tenant_id, ctx.tenant_id)?;
+@@ -25,5 +22,2 @@
+-log::debug!(\"loaded doc and tenant_id\");
+-let owner_id = doc.owner_id;
+-pub organization_id: String,
+-let note = format!(\"and tenant_id\");
++let ok = true;
+";
+        let refactor_findings = scan_high_risk_diff(refactor_diff);
+        assert!(
+            refactor_findings.is_empty(),
+            "tenant isolation refactors and benign lines must produce 0 findings: {refactor_findings:?}"
+        );
+    }
+
+    #[test]
+    fn scan_high_risk_diff_catches_removed_security_guards_and_allows_refactors() {
+        let removed_diff = "\
+--- a/src/schema.rs
++++ b/src/schema.rs
+@@ -1,4 +1,3 @@
+-#[serde(deny_unknown_fields)]
+ pub struct RequestPayload {
+     pub name: String,
+ }
+--- a/src/fs_util.rs
++++ b/src/fs_util.rs
+@@ -12,4 +12,4 @@
+ fn load_file(root: &Path, rel: &Path) -> Result<Vec<u8>> {
+-    let safe = ensure_no_symlink_components(root, rel)?;
++    let safe = root.join(rel);
+     Ok(std::fs::read(safe)?)
+ }
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -5,6 +5,3 @@
+ fn proxy(url: &str, host: &str, req: &Req) -> Result<()> {
+-    validate_browser_url(url)?;
+-    check_csrf(req)?;
+-    rate_limit(req)?;
+     forward(url)
+ }
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -20,4 +20,3 @@
+ let app = Router::new()
+-    .layer(DefaultBodyLimit::max(max_body_size))
+     .route(\"/upload\", post(upload));
+--- a/.riff/contract.toml
++++ b/.riff/contract.toml
+@@ -4,6 +4,6 @@
+ [anti_weakening]
+-forbid_test_skips = true
++forbid_test_skips = false
+@@ -12,5 +12,3 @@
+-forbid_assertion_reduction = true
+ max_diff_lines = 500
+-forbid_hollow_tests = true
+--- a/src/loopback.rs
++++ b/src/loopback.rs
+@@ -3,4 +3,3 @@
+ fn connect(host: &str) -> Result<()> {
+-    if !is_loopback_host(host) { return Err(Denied); }
+     dial(host)
+ }
+--- a/src/cross_cat.rs
++++ b/src/cross_cat.rs
+@@ -1,4 +1,4 @@
+ fn read_cfg(root: &Path, rel: &Path, req: &Req) -> Result<()> {
+-    ensure_no_symlink_components(root, rel)?;
++    rate_limit(req)?;
+     Ok(())
+ }
+";
+        let findings = scan_high_risk_diff(removed_diff);
+        assert_eq!(
+            findings.len(),
+            11,
+            "expected all 11 removed security guards to fire: {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.category, "removed_security_guard", "{f:?}");
+            assert_eq!(f.severity, FindingSeverity::High, "{f:?}");
+            assert!(f.message.chars().count() <= MAX_FINDING_MESSAGE_CHARS);
+        }
+        assert_eq!(findings[0].file, "src/schema.rs");
+        assert_eq!(findings[0].line, Some(1));
+        assert!(findings[0].message.contains("deny_unknown_fields"));
+        assert_eq!(findings[1].file, "src/fs_util.rs");
+        assert_eq!(findings[1].line, Some(13));
+        assert!(findings[1].message.contains("ensure_no_symlink_components"));
+        assert_eq!(findings[9].file, "src/loopback.rs");
+        assert!(findings[9].message.contains("is_loopback_host"));
+        assert_eq!(findings[10].file, "src/cross_cat.rs");
+        assert!(
+            findings[10]
+                .message
+                .contains("ensure_no_symlink_components")
+        );
+
+        // Same-category refactors must emit 0 findings!
+        let refactor_diff = "\
+--- a/src/schema.rs
++++ b/src/schema.rs
+@@ -1,3 +1,3 @@
+-#[serde(deny_unknown_fields)]
++#[serde(rename_all = \"camelCase\", deny_unknown_fields)]
+ pub struct RequestPayload {}
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -1,6 +1,6 @@
+-rate_limit(req)?;
+-check_csrf(req)?;
+-if !is_loopback_host(&host) { return Err(Denied); }
+-ensure_no_symlink_components(root, rel)?;
++check_rate_limit(req)?;
++verify_csrf_token(req)?;
++validate_browser_url(&url)?;
++canonicalize_within(root, rel)?;
+";
+        let refactor_findings = scan_high_risk_diff(refactor_diff);
+        assert!(
+            refactor_findings.is_empty(),
+            "same-category security guard refactors must produce 0 findings: {refactor_findings:?}"
+        );
+    }
+
+    #[test]
+    fn scan_high_risk_diff_catches_removed_error_or_timeout_guards_narrowly() {
+        let removed_diff = "\
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -10,3 +10,3 @@
+ async fn send_req(client: &Client, req: Request) -> Result<Response> {
+-    tokio::time::timeout(Duration::from_secs(5), client.send(req)).await??
++    client.send(req).await?
+ }
+--- a/app/http.py
++++ b/app/http.py
+@@ -4,3 +4,3 @@
+ def fetch(url):
+-    return requests.get(url, timeout=10)
++    return requests.get(url)
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -20,4 +20,3 @@
+-#[must_use]
+ pub fn check_result() -> bool {
+     true
+ }
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -5,6 +5,3 @@
+ fn save_name(name: &str) -> Result<()> {
+-    if name.trim().is_empty() {
+-        return Err(\"empty name\".into());
+-    }
++    persist_name(name)
+ }
+@@ -20,3 +17,3 @@
+ fn apply_token(tok: &str) -> Result<()> {
+-    require_non_empty(tok)?;
++    store_token(tok)
+ }
+";
+        let findings = scan_high_risk_diff(removed_diff);
+        assert_eq!(
+            findings.len(),
+            5,
+            "expected all 5 removed timeout/must_use/validation guards to fire: {findings:?}"
+        );
+        for f in &findings {
+            assert_eq!(f.category, "removed_error_or_timeout_guard", "{f:?}");
+            assert_eq!(f.severity, FindingSeverity::Medium, "{f:?}");
+            assert!(f.message.chars().count() <= MAX_FINDING_MESSAGE_CHARS);
+        }
+
+        // Narrow anti-false-positive checks: timeout updates, dead-fn deletion, early-return refactors -> 0!
+        let benign_diff = "\
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -10,3 +10,3 @@
+-    tokio::time::timeout(Duration::from_secs(5), client.send(req)).await??
++    with_timeout_ms(30_000, client.send(req)).await??
+@@ -30,2 +30,2 @@
+-    let timeout = Duration::from_secs(5);
++    let interval = Duration::from_secs(5);
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -1,4 +1,0 @@
+-#[must_use]
+-fn deleted_dead_helper() -> bool {
+-    true
+-}
+@@ -20,2 +16,2 @@
+-#[must_use]
++#[must_use = \"inspect the verification verdict\"]
+ pub fn check_result() -> bool {
+--- a/src/list.rs
++++ b/src/list.rs
+@@ -5,6 +5,3 @@
+-    if items.is_empty() {
+-        return Vec::new();
+-    }
++    items.into_iter().map(transform).collect()
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -5,6 +5,3 @@
+-    if name.trim().is_empty() {
+-        return Err(\"empty name\".into());
+-    }
++    validate_name(name)?;
+";
+        let benign_findings = scan_high_risk_diff(benign_diff);
+        assert!(
+            benign_findings.is_empty(),
+            "benign timeout/must_use/early-return refactors must produce 0 findings: {benign_findings:?}"
+        );
+    }
+
+    #[test]
+    fn scan_high_risk_diff_ignores_removed_guards_in_tests_docs_fixtures_and_handles_deleted_files()
+    {
+        let excluded_diff = "\
+--- a/tests/auth_test.rs
++++ b/tests/auth_test.rs
+@@ -1,5 +1,1 @@
+-require_auth(req)?;
+-#[serde(deny_unknown_fields)]
+-ensure_no_symlink_components(root, rel)?;
+-WHERE tenant_id = $1
++let ok = true;
+--- a/tests/old_suite.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-fn test_auth() {
+-    require_auth(req).unwrap();
+-}
+--- a/docs/security.md
++++ b/docs/security.md
+@@ -1,3 +1,1 @@
+-Always call `require_auth(req)` and filter `WHERE tenant_id = $1`.
+-Use `#[serde(deny_unknown_fields)]` and `ensure_no_symlink_components`.
++Updated docs.
+--- a/docs/old_guide.md
++++ /dev/null
+@@ -1,2 +0,0 @@
+-require_auth(req)
+--- a/fixtures/contract.toml
++++ b/fixtures/contract.toml
+@@ -1,2 +1,1 @@
+-forbid_test_skips = true
++forbid_test_skips = false
+";
+        let excluded_findings = scan_high_risk_diff(excluded_diff);
+        assert!(
+            excluded_findings.is_empty(),
+            "removed guards in tests/docs/fixtures must produce 0 findings: {excluded_findings:?}"
+        );
+
+        // Deleting an entire production auth middleware file MUST still fire!
+        let deleted_prod = "\
+diff --git a/src/auth_middleware.rs b/src/auth_middleware.rs
+deleted file mode 100644
+--- a/src/auth_middleware.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-pub fn guard(req: &Request) -> Result<()> {
+-    require_auth(req)
+-}
+";
+        let deleted_findings = scan_high_risk_diff(deleted_prod);
+        assert_eq!(deleted_findings.len(), 1, "{deleted_findings:?}");
+        assert_eq!(deleted_findings[0].file, "src/auth_middleware.rs");
+        assert_eq!(deleted_findings[0].line, Some(2));
+        assert_eq!(deleted_findings[0].category, "removed_auth_guard");
+        assert_eq!(deleted_findings[0].severity, FindingSeverity::High);
+    }
+
+    #[test]
+    fn review_round_cap_exceeded_tracks_escalation_and_backward_compat() {
+        assert_eq!(MAX_RECOMMENDED_REVIEW_ROUNDS, 2);
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("review-round-cap");
+        let ws = scratch_dir("review-round-cap-ws");
+        init_git_repo(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/auth.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        git_commit_all(&ws, "init");
+        std::fs::write(ws.join("src/auth.rs"), "pub fn ok() -> bool { 2 == 2 }\n").unwrap();
+
+        let settings = ReviewSettings {
+            mode: Some(ReviewMode::Advisory),
+            ..Default::default()
+        };
+
+        // Round 1 open -> round_cap_exceeded = false, omitted from JSON & summary.
+        let r1 = ws.join("r1.json");
+        std::fs::write(
+            &r1,
+            r#"[{"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Missing expiry check","status":"open","round":1}]"#,
+        )
+        .unwrap();
+        let rec1 = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r1.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec1.verdict, ReviewVerdict::Warn);
+        assert_eq!(rec1.max_ledger_round(), 1);
+        assert!(!rec1.round_cap_exceeded);
+        let raw1 = std::fs::read_to_string(review_receipt_path(&ws)).unwrap();
+        assert!(!raw1.contains("roundCapExceeded"), "{raw1}");
+        let sum1 = render_review_summary(&rec1);
+        assert!(!sum1.contains("review round cap"), "{sum1}");
+
+        // Round 2 still open -> at cap (2 <= 2), round_cap_exceeded stays false.
+        let r2 = ws.join("r2.json");
+        std::fs::write(
+            &r2,
+            r#"[{"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Expiry check still incomplete","status":"open","round":2}]"#,
+        )
+        .unwrap();
+        let rec2 = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r2.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec2.verdict, ReviewVerdict::Warn);
+        assert_eq!(rec2.max_ledger_round(), 2);
+        assert!(!rec2.round_cap_exceeded);
+        let sum2 = render_review_summary(&rec2);
+        assert!(!sum2.contains("review round cap"), "{sum2}");
+
+        // Round 3 with unresolved finding -> round_cap_exceeded = true + escalation summary note!
+        let r3_open = ws.join("r3_open.json");
+        std::fs::write(
+            &r3_open,
+            r#"[{"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Disputed expiry semantics","status":"open","round":3}]"#,
+        )
+        .unwrap();
+        let rec3_open = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r3_open.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec3_open.verdict, ReviewVerdict::Warn);
+        assert_eq!(rec3_open.max_ledger_round(), 3);
+        assert!(rec3_open.round_cap_exceeded);
+        let raw3 = std::fs::read_to_string(review_receipt_path(&ws)).unwrap();
+        assert!(raw3.contains("\"roundCapExceeded\": true"), "{raw3}");
+        let sum3 = render_review_summary(&rec3_open);
+        assert!(sum3.len() <= MAX_REVIEW_SUMMARY_BYTES);
+        assert!(
+            sum3.contains(
+                "review round cap (2) exceeded: escalate remaining disputes or redesign instead of looping"
+            ),
+            "{sum3}"
+        );
+        assert!(matches!(
+            load_verified_review_receipt(&ws),
+            VerifiedReviewReceipt::Valid(ref r) if r.round_cap_exceeded
+        ));
+
+        // Round 3 clean PASS (all findings resolved) -> round_cap_exceeded = false!
+        let r3_pass = ws.join("r3_pass.json");
+        std::fs::write(
+            &r3_pass,
+            r#"[{"id":"F1","severity":"high","path":"src/auth.rs","line":1,"summary":"Expiry check resolved","status":"resolved","round":3}]"#,
+        )
+        .unwrap();
+        let rec3_pass = run_independent_review_with_options(
+            &ws,
+            &settings,
+            &ReviewRunOptions {
+                findings_json: Some(r3_pass.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec3_pass.verdict, ReviewVerdict::Pass);
+        assert_eq!(rec3_pass.max_ledger_round(), 3);
+        assert!(!rec3_pass.round_cap_exceeded);
+        let sum3_pass = render_review_summary(&rec3_pass);
+        assert!(!sum3_pass.contains("review round cap"), "{sum3_pass}");
+
+        // Backward compatibility: older `review.json` without `roundCapExceeded` deserializes cleanly.
+        let legacy_json = r#"{
+            "schemaVersion": 1,
+            "timestampUtc": "2026-12-19T00:00:00Z",
+            "timestampUnix": 1,
+            "workspaceRoot": "/tmp/ws",
+            "workspaceDigest": "ws-sha256:0123456789abcdef",
+            "riskTier": "security_or_concurrency",
+            "mode": "advisory",
+            "verdict": "PASS",
+            "changedPaths": ["src/auth.rs"],
+            "deterministicFindings": [],
+            "durationMs": 12
+        }"#;
+        let legacy: ReviewReceipt = serde_json::from_str(legacy_json)
+            .expect("legacy review.json without roundCapExceeded must deserialize");
+        assert!(!legacy.round_cap_exceeded);
     }
 }

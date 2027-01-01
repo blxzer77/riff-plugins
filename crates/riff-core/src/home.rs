@@ -76,6 +76,20 @@ pub fn config_path() -> PathBuf {
     riff_home().join("config.json")
 }
 
+/// Directory holding host-side synced verification harnesses and contracts
+/// (`$RIFF_HOME/harnesses/`), shared across Git worktrees of a repository.
+pub fn harnesses_dir() -> PathBuf {
+    riff_home().join("harnesses")
+}
+
+/// Ensures `$RIFF_HOME/harnesses/` exists with private permissions (`0700` on Unix)
+/// and returns its path.
+pub fn ensure_harnesses_dir() -> std::io::Result<PathBuf> {
+    let dir = harnesses_dir();
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Expands `$RIFF_HOME/…` and `~/…` in a configured path.
 pub fn expand_path(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("$RIFF_HOME/") {
@@ -224,5 +238,23 @@ mod tests {
         );
         assert_eq!(expand_path("/abs/key"), PathBuf::from("/abs/key"));
         set_home_override(None);
+    }
+
+    #[test]
+    fn harnesses_dir_honors_riff_home_and_creates_private_dir() {
+        let _lock = crate::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = crate::test_env::TempHome::new("home-harnesses");
+        let dir = ensure_harnesses_dir().unwrap();
+        assert_eq!(dir, harnesses_dir());
+        assert_eq!(dir, riff_home().join("harnesses"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "harnesses_dir must be 0700, got {mode:o}");
+        }
     }
 }

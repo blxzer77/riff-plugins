@@ -33,7 +33,7 @@ locales:
       review:
         Approved: 审查通过
         Changes needed: 发现过拟合或规范问题打回
-        Redesign escalation: 三轮未收敛升级重设计
+        Redesign escalation: 两轮未收敛升级重设计
 steps:
   - id: baseline
     name: Inspect riff insights baseline and validate oracles
@@ -63,7 +63,7 @@ steps:
       Author or refine target skill(s), references/scripts, and evaluation fixtures with terse outcome+invariant guidance (zero step choreography or tutorial bloat; verify any audit feedback in source first):
       - Keep `SKILL.md` vendor-neutral, under 500 lines, third-person `Use when ...` description (<= 200 chars strict target, <= 300 max), and ISO `metadata.verified-on`.
       - Verify external claims against primary sources via `riff web`, promote repeatable checks into mechanical scripts/unit tests rather than prose, and test both known-good and known-bad fixtures.
-      - After the final edit, run `scripts/validate.py --strict`, `scripts/gen-manifests.py --check`, `unittest` check tests, and `riff verify run` / `riff contract check` when configured.
+      - After the final edit, run `scripts/validate.py --strict`, `scripts/gen-manifests.py --check`, `unittest` check tests, and `riff verify run` / `riff contract check` when configured; prune temporary worktrees and merged feature branches on landing.
     next: benchmark
     options:
       role: builder
@@ -100,7 +100,7 @@ steps:
     prompt: |
       Audit skill prose, eval checks, and benchmark results strictly read-only:
       - Inspect `verify_status`, `contract_check`, and `eval_suite.py` / `riff insights` outputs FIRST; check for fixture overfitting, weakened checks, eval-awareness leaks, vendor strings, or catalog/manifest drift.
-      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean), Round 2+ scope freeze, and the 3-round circuit-breaker (`Redesign escalation`).
+      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean), Round 2 scope freeze (verify prior fixes + regressions only; zero new nits), and the **hard 2-round circuit-breaker** (<=2 auto-fix rounds; STOP looping and choose `Redesign escalation` if blocking defects remain after Round 2).
     branches:
       - label: Approved
         end: done

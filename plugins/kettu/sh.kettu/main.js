@@ -93,6 +93,7 @@ const SHELL_CLAUSE_KEYWORDS = new Set([
 ])
 const MAX_RECEIPT_BYTES = 2 * 1024 * 1024
 const READ_CHUNK_BYTES = 262144
+const MAX_REVIEW_ROUNDS = 2
 
 /**
  * Pick localized text based on the caller's locale.
@@ -1609,6 +1610,163 @@ function classifyProbeStatus(p) {
 }
 
 /**
+ * Return true when a review finding severity represents a blocking High/Critical severity.
+ * @param {unknown} severity
+ * @returns {boolean}
+ */
+function isHighSeverity(severity) {
+  if (typeof severity !== 'string') return false
+  const norm = severity.trim().toLowerCase()
+  return norm === 'high' || norm === 'critical' || norm === 'error'
+}
+
+/**
+ * Return true when a review finding category or id signals a removed-guard alert.
+ * @param {unknown} category
+ * @param {unknown} [id]
+ * @returns {boolean}
+ */
+function isRemovedGuardFinding(category, id) {
+  const cat = typeof category === 'string' ? category.trim().toLowerCase() : ''
+  if (cat.startsWith('removed_') || cat.includes('removed_guard') || cat.includes('removed-guard')) {
+    return true
+  }
+  const fid = typeof id === 'string' ? id.trim().toLowerCase() : ''
+  return fid.startsWith('removed_') || fid.includes('removed-guard')
+}
+
+/**
+ * Parse and summarize `.riff/evidence/review.json` into verdict, round, `roundCapExceeded`,
+ * and deduplicated High-severity findings (including removed-guard alerts).
+ *
+ * @param {Record<string, any>} review
+ * @returns {{
+ *   verdict: string | null,
+ *   round: number | null,
+ *   roundCapExceeded: boolean,
+ *   riskTier: string | null,
+ *   highFindings: { file: string, line: number | null, category: string | null, message: string, removedGuard: boolean }[],
+ *   removedGuardCount: number,
+ * }}
+ */
+function summarizeReviewReceipt(review) {
+  const rawVerdict = typeof review?.verdict === 'string' ? review.verdict.trim().toUpperCase() : ''
+  const verdict = rawVerdict || null
+
+  const rawRisk = review?.riskTier ?? review?.risk_tier
+  const riskTier = typeof rawRisk === 'string' && rawRisk.trim() ? rawRisk.trim() : null
+
+  /** @type {any[]} */
+  const detFindings = Array.isArray(review?.deterministicFindings)
+    ? review.deterministicFindings
+    : Array.isArray(review?.deterministic_findings)
+      ? review.deterministic_findings
+      : []
+  /** @type {any[]} */
+  const extFindings = Array.isArray(review?.externalFindings)
+    ? review.externalFindings
+    : Array.isArray(review?.external_findings)
+      ? review.external_findings
+      : []
+  /** @type {any[]} */
+  const ledgerFindings = Array.isArray(review?.findings) ? review.findings : []
+
+  /** @type {number | null} */
+  let round = null
+  const directRound = review?.round ?? review?.reviewRound ?? review?.review_round
+  if (typeof directRound === 'number' && Number.isFinite(directRound) && directRound > 0) {
+    round = Math.floor(directRound)
+  } else {
+    let maxLedgerRound = 0
+    for (const f of ledgerFindings) {
+      if (typeof f?.round === 'number' && Number.isFinite(f.round) && f.round > maxLedgerRound) {
+        maxLedgerRound = Math.floor(f.round)
+      }
+    }
+    if (maxLedgerRound > 0) round = maxLedgerRound
+  }
+
+  const explicitCapTrue = review?.roundCapExceeded === true || review?.round_cap_exceeded === true
+  const explicitCapFalse = review?.roundCapExceeded === false || review?.round_cap_exceeded === false
+  const roundCapExceeded =
+    explicitCapTrue ||
+    (!explicitCapFalse && round !== null && round > MAX_REVIEW_ROUNDS && verdict !== 'PASS')
+
+  /** @type {{ file: string, line: number | null, category: string | null, message: string, removedGuard: boolean }[]} */
+  const highFindings = []
+  /** @type {Set<string>} */
+  const seen = new Set()
+
+  /**
+   * @param {string} file
+   * @param {number | null} line
+   * @param {string | null} category
+   * @param {string} message
+   * @param {boolean} removedGuard
+   */
+  const pushFinding = (file, line, category, message, removedGuard) => {
+    const cleanFile = file || 'unknown'
+    const cleanMsg = String(message || '')
+      .replace(/\r?\n/g, ' ')
+      .trim()
+      .slice(0, 200)
+    const dedupKey = `${ cleanFile }|${ line ?? '' }|${ cleanMsg }`
+    if (seen.has(dedupKey)) return
+    seen.add(dedupKey)
+    highFindings.push({
+      file: cleanFile,
+      line,
+      category,
+      message: cleanMsg,
+      removedGuard,
+    })
+  }
+
+  for (const f of detFindings.concat(extFindings)) {
+    if (!f || typeof f !== 'object') continue
+    if (!isHighSeverity(f.severity)) continue
+    const file = typeof f.file === 'string' ? f.file : typeof f.path === 'string' ? f.path : ''
+    const line = typeof f.line === 'number' && Number.isFinite(f.line) ? f.line : null
+    const category = typeof f.category === 'string' && f.category.trim() ? f.category.trim() : null
+    const msg = typeof f.message === 'string' ? f.message : typeof f.summary === 'string' ? f.summary : ''
+    pushFinding(file, line, category, msg, isRemovedGuardFinding(category))
+  }
+
+  for (const f of ledgerFindings) {
+    if (!f || typeof f !== 'object') continue
+    const status = typeof f.status === 'string' ? f.status.trim().toLowerCase() : 'open'
+    if (status && status !== 'open') continue
+    if (!isHighSeverity(f.severity)) continue
+    const file = typeof f.path === 'string' ? f.path : typeof f.file === 'string' ? f.file : ''
+    const line = typeof f.line === 'number' && Number.isFinite(f.line) ? f.line : null
+    const category =
+      typeof f.category === 'string' && f.category.trim()
+        ? f.category.trim()
+        : typeof f.id === 'string' && f.id.trim()
+          ? f.id.trim()
+          : null
+    const msg = typeof f.summary === 'string' ? f.summary : typeof f.message === 'string' ? f.message : ''
+    pushFinding(file, line, category, msg, isRemovedGuardFinding(f.category, f.id))
+  }
+
+  let removedGuardCount = 0
+  for (const f of highFindings) {
+    if (f.removedGuard) removedGuardCount += 1
+  }
+
+  return {
+    verdict,
+    round,
+    roundCapExceeded,
+    riskTier,
+    highFindings,
+    removedGuardCount,
+  }
+}
+
+exports.summarizeReviewReceipt = summarizeReviewReceipt
+
+/**
  * Strip `ws-sha256:` / `sha256:` prefix from workspace digests before display truncation.
  * @param {unknown} raw
  * @returns {string}
@@ -1648,12 +1806,13 @@ async function buildVerifyPane(req) {
     }
   }
 
-  const [gitStatus, verifyFile, contractFile, taskContractFile, latestFile] = await Promise.all([
+  const [gitStatus, verifyFile, contractFile, taskContractFile, latestFile, reviewFile] = await Promise.all([
     kettu.call('git.status', target.place).catch(() => null),
     readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES),
     readFilePaginated(target.place, '.riff/contract.toml', READ_CHUNK_BYTES),
     readFilePaginated(target.place, '.riff/task-contract.toml', READ_CHUNK_BYTES),
     readFilePaginated(target.place, '.riff/evidence/latest.json', MAX_RECEIPT_BYTES),
+    readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES),
   ])
 
   const branch = gitStatus?.branch || (gitStatus?.detached ? 'detached' : 'unknown')
@@ -1677,7 +1836,7 @@ async function buildVerifyPane(req) {
     })
   }
 
-  if (!verifyFile.exists) {
+  if (!verifyFile.exists && !latestFile.exists && !reviewFile.exists) {
     badges.unshift({
       text: t(locale, '未初始化', 'No verify.toml'),
       tone: 'neutral',
@@ -1790,10 +1949,70 @@ async function buildVerifyPane(req) {
     })
   }
 
+  /** @type {ReturnType<typeof summarizeReviewReceipt> | null} */
+  let reviewSummary = null
+  /** @type {string | null} */
+  let reviewParseErr = null
+  if (reviewFile.exists) {
+    if (reviewFile.error || reviewFile.truncated || !reviewFile.text) {
+      reviewParseErr =
+        reviewFile.error || (reviewFile.truncated ? 'review.json exceeds 2 MiB limit' : 'empty review.json')
+    } else {
+      try {
+        const parsedReview = JSON.parse(reviewFile.text)
+        if (parsedReview && typeof parsedReview === 'object' && !Array.isArray(parsedReview)) {
+          reviewSummary = summarizeReviewReceipt(parsedReview)
+        } else {
+          reviewParseErr = 'review.json must be a JSON object'
+        }
+      } catch (err) {
+        reviewParseErr = String(/** @type {any} */ (err)?.message || err)
+      }
+    }
+  }
+
+  if (reviewSummary) {
+    if (reviewSummary.verdict) {
+      const revTone =
+        reviewSummary.verdict === 'PASS'
+          ? 'success'
+          : reviewSummary.verdict === 'FAIL'
+            ? 'danger'
+            : 'warning'
+      badges.push({
+        text: t(locale, `审查 ${ reviewSummary.verdict }`, `Review ${ reviewSummary.verdict }`),
+        tone: revTone,
+      })
+    }
+    if (reviewSummary.roundCapExceeded) {
+      const roundLabel = reviewSummary.round !== null ? `R${ reviewSummary.round }` : `>${ MAX_REVIEW_ROUNDS }`
+      badges.push({
+        text: t(locale, `轮次超限 (${ roundLabel })`, `Round Cap Exceeded (${ roundLabel })`),
+        tone: 'warning',
+      })
+    }
+    if (reviewSummary.removedGuardCount > 0) {
+      badges.push({
+        text: t(
+          locale,
+          `移除守卫告警 ×${ reviewSummary.removedGuardCount }`,
+          `Removed Guard ×${ reviewSummary.removedGuardCount }`,
+        ),
+        tone: 'danger',
+      })
+    }
+  } else if (reviewParseErr) {
+    badges.push({
+      text: t(locale, '审查回执异常', 'Review JSON error'),
+      tone: 'warning',
+    })
+  }
+
   /** @type {{ label: string, value: string, mono?: boolean }[]} */
   const fields = [{ label: t(locale, '分支', 'Branch'), value: branch, mono: true }]
 
   let bodyMd = ''
+  let browserReportMd = ''
   if (receipt) {
     /** @type {Record<string, any>[]} */
     const probes = Array.isArray(receipt.probes) ? receipt.probes : []
@@ -1916,10 +2135,10 @@ async function buildVerifyPane(req) {
         }
       }
       if (browserReport.exists && browserReport.text) {
-        bodyMd += `\n---\n\n${ browserReport.text.slice(0, 12000) }`
+        browserReportMd = `\n---\n\n${ browserReport.text.slice(0, 12000) }`
       }
     }
-  } else {
+  } else if (verifyFile.exists) {
     bodyMd = t(
       locale,
       '检测到 `.riff/verify.toml`，但尚未生成 `.riff/evidence/latest.json` 本地回执。点击下方按钮可直接运行验证。',
@@ -1927,12 +2146,110 @@ async function buildVerifyPane(req) {
     )
   }
 
+  if (reviewSummary) {
+    if (reviewSummary.verdict) {
+      fields.push({
+        label: t(locale, '审查结论', 'Review Verdict'),
+        value: reviewSummary.verdict,
+        mono: true,
+      })
+    }
+    if (reviewSummary.round !== null) {
+      fields.push({
+        label: t(locale, '审查轮次', 'Review Round'),
+        value: reviewSummary.roundCapExceeded
+          ? t(
+              locale,
+              `${ reviewSummary.round } / ${ MAX_REVIEW_ROUNDS } (超限)`,
+              `${ reviewSummary.round } / ${ MAX_REVIEW_ROUNDS } (cap exceeded)`,
+            )
+          : `${ reviewSummary.round } / ${ MAX_REVIEW_ROUNDS }`,
+        mono: true,
+      })
+    }
+
+    let reviewMd = `### ${ t(locale, '代码审查 (Code Review)', 'Code Review') }\n\n`
+    if (reviewSummary.roundCapExceeded) {
+      const roundLabel = reviewSummary.round !== null ? String(reviewSummary.round) : `>${ MAX_REVIEW_ROUNDS }`
+      reviewMd += `${ t(
+        locale,
+        `> **警告 (roundCapExceeded)：** 当前已达第 ${ roundLabel } 轮审查，超过 ${ MAX_REVIEW_ROUNDS } 轮自动修复上限 — 请停止循环，升级人工裁决或重新设计。`,
+        `> **WARNING (roundCapExceeded):** Review reached round ${ roundLabel }, exceeding the ${ MAX_REVIEW_ROUNDS }-round auto-fix cap — stop looping and escalate to human review or re-architect.`,
+      ) }\n\n`
+    }
+
+    /** @type {string[]} */
+    const metaParts = []
+    if (reviewSummary.verdict) {
+      metaParts.push(`${ t(locale, '结论', 'Verdict') }: **${ reviewSummary.verdict }**`)
+    }
+    if (reviewSummary.round !== null) {
+      metaParts.push(`${ t(locale, '轮次', 'Round') }: \`${ reviewSummary.round }/${ MAX_REVIEW_ROUNDS }\``)
+    }
+    if (reviewSummary.riskTier) {
+      metaParts.push(`${ t(locale, '风险等级', 'Risk') }: \`${ reviewSummary.riskTier }\``)
+    }
+    metaParts.push(
+      t(
+        locale,
+        `高危发现: ${ reviewSummary.highFindings.length }`,
+        `High findings: ${ reviewSummary.highFindings.length }`,
+      ),
+    )
+    reviewMd += `${ metaParts.join(' · ') }\n\n`
+
+    if (reviewSummary.highFindings.length > 0) {
+      reviewMd += `#### ${ t(
+        locale,
+        `高危发现与移除守卫告警 (${ reviewSummary.highFindings.length })`,
+        `High Severity Findings (${ reviewSummary.highFindings.length })`,
+      ) }\n\n`
+      const findingLines = reviewSummary.highFindings.slice(0, 20).map((f) => {
+        const loc = f.line !== null ? `${ f.file }:${ f.line }` : f.file
+        const guardTag = f.removedGuard
+          ? ` **${ t(locale, '[移除守卫告警]', '[REMOVED GUARD]') }**`
+          : ''
+        const catTag = f.category ? ` (\`${ f.category }\`)` : ''
+        const msg = f.message ? ` — ${ f.message }` : ''
+        return `- **HIGH**${ guardTag } \`${ loc }\`${ catTag }${ msg }`
+      })
+      reviewMd += `${ findingLines.join('\n') }\n`
+    }
+
+    bodyMd = bodyMd ? `${ bodyMd.trimEnd() }\n\n${ reviewMd }` : reviewMd
+  } else if (reviewParseErr) {
+    const errMd = `### ${ t(locale, '代码审查 (Code Review)', 'Code Review') }\n\n${ t(
+      locale,
+      `> 无法解析 \`.riff/evidence/review.json\`：${ reviewParseErr }`,
+      `> Could not parse \`.riff/evidence/review.json\`: ${ reviewParseErr }`,
+    ) }\n`
+    bodyMd = bodyMd ? `${ bodyMd.trimEnd() }\n\n${ errMd }` : errMd
+  }
+
+  if (browserReportMd) {
+    bodyMd += browserReportMd
+  }
+
+  const paneTitle = verdict
+    ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
+    : !verifyFile.exists && reviewSummary?.verdict
+      ? `${ t(locale, '代码审查', 'Code Review') }: ${ reviewSummary.verdict }`
+      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run')
+  const paneIcon =
+    verdict === 'PASS'
+      ? 'check'
+      : verdict
+        ? 'alert'
+        : !verifyFile.exists && reviewSummary?.verdict === 'PASS'
+          ? 'check'
+          : !verifyFile.exists && reviewSummary?.verdict
+            ? 'alert'
+            : 'play'
+
   return {
     scope: [target.label],
-    title: verdict
-      ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
-      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run'),
-    icon: verdict === 'PASS' ? 'check' : verdict ? 'alert' : 'play',
+    title: paneTitle,
+    icon: paneIcon,
     badges,
     fields,
     body: bodyMd.slice(0, 19500),

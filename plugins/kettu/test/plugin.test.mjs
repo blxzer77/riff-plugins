@@ -357,6 +357,315 @@ test('verify pane paginates >256 KiB latest.json and renders SKIP, BLOCKED, PASS
   assert.deepEqual(searchRes, { open: { view: 'verify' } })
 })
 
+test('verify pane renders review.json verdict, round, roundCapExceeded banner, and High severity / removed-guard alerts', async () => {
+  const latest = {
+    verdict: 'PASS',
+    runId: '20270101T100000Z-feedbeef',
+    durationMs: 420,
+    workspaceDigest: 'ws-sha256:00112233445566778899',
+    probes: [{ id: 'unit_tests', kind: 'command', passed: true, summary: 'all green' }],
+  }
+  const reviewFailExceeded = {
+    schemaVersion: 1,
+    verdict: 'FAIL',
+    riskTier: 'security_or_concurrency',
+    round: 3,
+    roundCapExceeded: true,
+    deterministicFindings: [
+      {
+        file: 'src/api/orders.rs',
+        line: 42,
+        category: 'removed_auth_guard',
+        severity: 'high',
+        source: 'deterministic',
+        message: 'Removed require_auth(req) without replacement guard in hunk',
+      },
+      {
+        file: 'src/db/invoices.rs',
+        line: 91,
+        category: 'removed_tenant_isolation',
+        severity: 'high',
+        source: 'deterministic',
+        message: 'Removed tenant_id filter in SQL query without equivalent guard',
+      },
+      {
+        file: 'src/util/http.rs',
+        line: 15,
+        category: 'removed_error_or_timeout_guard',
+        severity: 'medium',
+        source: 'deterministic',
+        message: 'Removed request timeout wrapper',
+      },
+    ],
+    externalFindings: [
+      {
+        file: 'src/auth/jwt.rs',
+        line: 108,
+        category: 'token_validation',
+        severity: 'High',
+        source: 'external',
+        message: 'Signature verification skipped when alg is none',
+      },
+    ],
+    findings: [
+      {
+        id: 'F-1',
+        severity: 'high',
+        path: 'src/api/orders.rs',
+        line: 42,
+        summary: 'Removed require_auth(req) without replacement guard in hunk',
+        status: 'open',
+        round: 3,
+      },
+      {
+        id: 'F-2',
+        severity: 'high',
+        path: 'src/api/billing.rs',
+        line: 17,
+        summary: 'Already fixed in round 2',
+        status: 'resolved',
+        round: 2,
+      },
+      {
+        id: 'removed_security_guard-3',
+        severity: 'high',
+        path: 'src/config/schema.rs',
+        line: 29,
+        summary: 'Deleted deny_unknown_fields attribute',
+        status: 'open',
+        round: 3,
+      },
+    ],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-rev-1': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': JSON.stringify(reviewFailExceeded),
+      },
+    },
+    gitStatus: { branch: 'feat/auth-refactor', detached: false, changes: { files: 0 } },
+  })
+
+  const ctx = {
+    session: { id: 'sess-rev-1', projectName: 'demo', title: 'Auth Refactor' },
+    project: { projectKey: 'proj-demo', projectName: 'demo' },
+  }
+
+  // English locale assertions
+  const viewEn = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: ctx,
+  })
+  assert.equal(viewEn.badges[0].text, 'PASS')
+  assert.ok(viewEn.badges.some((b) => b.text === 'Review FAIL' && b.tone === 'danger'))
+  assert.ok(viewEn.badges.some((b) => b.text === 'Round Cap Exceeded (R3)' && b.tone === 'warning'))
+  assert.ok(viewEn.badges.some((b) => b.text === 'Removed Guard ×3' && b.tone === 'danger'))
+  assert.equal(viewEn.fields.find((f) => f.label === 'Review Verdict')?.value, 'FAIL')
+  assert.equal(viewEn.fields.find((f) => f.label === 'Review Round')?.value, '3 / 2 (cap exceeded)')
+  assert.ok(viewEn.body.includes('WARNING (roundCapExceeded)'))
+  assert.ok(viewEn.body.includes('High Severity Findings (4)'))
+  assert.ok(viewEn.body.includes('[REMOVED GUARD]'))
+  assert.ok(viewEn.body.includes('`src/api/orders.rs:42` (`removed_auth_guard`)'))
+  assert.ok(viewEn.body.includes('`src/db/invoices.rs:91` (`removed_tenant_isolation`)'))
+  assert.ok(viewEn.body.includes('`src/auth/jwt.rs:108` (`token_validation`)'))
+  assert.ok(viewEn.body.includes('`src/config/schema.rs:29` (`removed_security_guard-3`)'))
+  // Resolved ledger findings and medium-only findings must not pollute the High severity list.
+  assert.ok(!viewEn.body.includes('Already fixed in round 2'))
+  assert.ok(!viewEn.body.includes('Removed request timeout wrapper'))
+
+  // zh-CN locale assertions
+  const viewZh = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'zh-CN',
+    context: ctx,
+  })
+  assert.ok(viewZh.badges.some((b) => b.text === '审查 FAIL' && b.tone === 'danger'))
+  assert.ok(viewZh.badges.some((b) => b.text === '轮次超限 (R3)' && b.tone === 'warning'))
+  assert.ok(viewZh.badges.some((b) => b.text === '移除守卫告警 ×3' && b.tone === 'danger'))
+  assert.equal(viewZh.fields.find((f) => f.label === '审查结论')?.value, 'FAIL')
+  assert.equal(viewZh.fields.find((f) => f.label === '审查轮次')?.value, '3 / 2 (超限)')
+  assert.ok(viewZh.body.includes('警告 (roundCapExceeded)'))
+  assert.ok(viewZh.body.includes('[移除守卫告警]'))
+})
+
+test('verify pane handles clean PASS review.json, inferred >2 WARN round cap, and corrupt review.json gracefully', async () => {
+  const latest = {
+    verdict: 'PASS',
+    runId: '20270101T100500Z-11223344',
+    durationMs: 120,
+    workspaceDigest: 'ws-sha256:aabbccddeeff0011',
+    probes: [{ id: 'tests', kind: 'command', passed: true, summary: 'ok' }],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-pass': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': JSON.stringify({
+          verdict: 'PASS',
+          round: 2,
+          deterministicFindings: [],
+          findings: [],
+        }),
+      },
+      'sess-warn-inferred': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': JSON.stringify({
+          verdict: 'WARN',
+          findings: [
+            {
+              id: 'W-1',
+              severity: 'high',
+              path: 'src/rate_limit.rs',
+              line: 55,
+              summary: 'Rate limiter bypassed on retry path',
+              status: 'open',
+              round: 4,
+            },
+          ],
+        }),
+      },
+      'sess-corrupt': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': '{not valid json',
+      },
+    },
+    gitStatus: { branch: 'feat/cleanup', detached: false, changes: { files: 0 } },
+  })
+
+  // 1. Clean PASS at round 2 -> no roundCapExceeded banner, no High findings block
+  const passView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-pass', projectName: 'demo' } },
+  })
+  assert.ok(passView.badges.some((b) => b.text === 'Review PASS' && b.tone === 'success'))
+  assert.ok(!passView.badges.some((b) => b.text.includes('Round Cap Exceeded')))
+  assert.equal(passView.fields.find((f) => f.label === 'Review Round')?.value, '2 / 2')
+  assert.ok(!passView.body.includes('roundCapExceeded'))
+  assert.ok(!passView.body.includes('High Severity Findings'))
+
+  // 2. Older review.json with WARN + ledger round 4 (no root roundCapExceeded) -> infers cap exceeded
+  const warnView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-warn-inferred', projectName: 'demo' } },
+  })
+  assert.ok(warnView.badges.some((b) => b.text === 'Review WARN' && b.tone === 'warning'))
+  assert.ok(warnView.badges.some((b) => b.text === 'Round Cap Exceeded (R4)' && b.tone === 'warning'))
+  assert.equal(warnView.fields.find((f) => f.label === 'Review Round')?.value, '4 / 2 (cap exceeded)')
+  assert.ok(warnView.body.includes('WARNING (roundCapExceeded)'))
+  assert.ok(warnView.body.includes('`src/rate_limit.rs:55` (`W-1`)'))
+
+  // 3. Corrupt review.json preserves main latest.json verify pane cleanly
+  const corruptView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-corrupt', projectName: 'demo' } },
+  })
+  assert.equal(corruptView.badges[0].text, 'PASS')
+  assert.ok(corruptView.badges.some((b) => b.text === 'Review JSON error' && b.tone === 'warning'))
+  assert.ok(corruptView.body.includes('**PASS** `tests`'))
+  assert.ok(corruptView.body.includes('Could not parse `.riff/evidence/review.json`'))
+})
+
+test('verify pane renders Vault/SiblingMain evidence and review-only repos without local .riff/verify.toml', async () => {
+  const latest = {
+    verdict: 'PASS',
+    runId: '20270101T110000Z-a1b2c3d4',
+    durationMs: 310,
+    workspaceDigest: 'ws-sha256:1234567890abcdef',
+    probes: [{ id: 'vault_unit', kind: 'command', passed: true, summary: 'passed via vault' }],
+  }
+  const reviewFail = {
+    schemaVersion: 1,
+    verdict: 'FAIL',
+    riskTier: 'security_or_concurrency',
+    round: 3,
+    roundCapExceeded: true,
+    deterministicFindings: [
+      {
+        file: 'billing/calc.py',
+        line: 12,
+        category: 'removed_auth_guard',
+        severity: 'high',
+        source: 'deterministic',
+        message: 'Removed require_auth(req) without replacement guard',
+      },
+    ],
+    findings: [],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      // Vault / SiblingMain worktree: NO local .riff/verify.toml, has latest.json + review.json
+      'sess-vault-wt': {
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': JSON.stringify(reviewFail),
+      },
+      // Review-only workspace: NO local .riff/verify.toml and NO latest.json, ONLY review.json
+      'sess-review-only': {
+        '.riff/evidence/review.json': JSON.stringify(reviewFail),
+      },
+      // Truly unconfigured repo: none of the three files exist
+      'sess-empty': {},
+    },
+    gitStatus: { branch: 'feat/vault-wt', detached: false, changes: { files: 1 } },
+  })
+
+  // 1. Vault / SiblingMain worktree renders probes, review FAIL, roundCapExceeded, and [REMOVED GUARD]
+  const vaultView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-vault-wt', projectName: 'demo' } },
+  })
+  assert.equal(vaultView.title, 'Verification: PASS')
+  assert.equal(vaultView.badges[0].text, 'PASS')
+  assert.ok(vaultView.badges.some((b) => b.text === 'Review FAIL' && b.tone === 'danger'))
+  assert.ok(vaultView.badges.some((b) => b.text === 'Round Cap Exceeded (R3)' && b.tone === 'warning'))
+  assert.ok(vaultView.badges.some((b) => b.text === 'Removed Guard ×1' && b.tone === 'danger'))
+  assert.ok(vaultView.body.includes('**PASS** `vault_unit`'))
+  assert.ok(vaultView.body.includes('[REMOVED GUARD]'))
+  assert.ok(vaultView.body.includes('`billing/calc.py:12`'))
+  assert.ok(Array.isArray(vaultView.actions) && vaultView.actions.length > 0)
+
+  // 2. Review-only repo surfaces review.json without falsely claiming `.riff/verify.toml` exists
+  const reviewOnlyView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-review-only', projectName: 'demo' } },
+  })
+  assert.equal(reviewOnlyView.title, 'Code Review: FAIL')
+  assert.equal(reviewOnlyView.icon, 'alert')
+  assert.ok(reviewOnlyView.badges.some((b) => b.text === 'Review FAIL' && b.tone === 'danger'))
+  assert.ok(reviewOnlyView.body.includes('WARNING (roundCapExceeded)'))
+  assert.ok(reviewOnlyView.body.includes('[REMOVED GUARD]'))
+  assert.ok(!reviewOnlyView.body.includes('Detected `.riff/verify.toml`'))
+
+  // 3. Truly unconfigured repo still shows "No .riff/verify.toml Found"
+  const emptyView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-empty', projectName: 'demo' } },
+  })
+  assert.equal(emptyView.title, 'No .riff/verify.toml Found')
+})
+
 test('official @kettuai/plugin-api/testing loadPlugin passes when built package and SDK are present', async (t) => {
   let testingMod = null
   try {

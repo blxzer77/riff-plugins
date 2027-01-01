@@ -15,17 +15,34 @@ use riff_core::workspace::{
 };
 
 use crate::evidence::{EvidenceReceipt, Verdict};
-use crate::harness::{parse_manifest, verify_toml_path};
-use crate::overlay::{TASK_CONTRACT_REL_PATH, load_effective_contract};
+use crate::harness::{
+    HarnessSource, ResolvedFile, is_path_tracked_in_index_or_head, parse_manifest,
+    read_resolved_file, resolve_verify_toml, resolve_workspace_riff_file,
+};
+use crate::overlay::{
+    EffectiveContractError, EffectiveContractState, TASK_CONTRACT_REL_PATH, merge_contracts,
+    parse_task_contract,
+};
 use crate::probe::strip_ansi;
 use crate::process::run_command_bounded;
+use crate::trust::{
+    TrustError, check_contract_lock, check_task_contract_lock, is_contract_human_locked,
+    is_retired_globs_human_approved, is_task_contract_locked, sibling_locked_contract_sha256,
+};
 
 pub use crate::overlay::clear_task_contract;
 
 pub const CONTRACT_REL_PATH: &str = ".riff/contract.toml";
+pub const VAULT_CONTRACT_FILENAME: &str = "contract.toml";
 
 pub fn contract_toml_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(CONTRACT_REL_PATH)
+}
+
+/// Resolves the active `contract.toml` for `workspace_root` using strict
+/// precedence: Local > Vault > SiblingMain.
+pub fn resolve_contract_toml(workspace_root: &Path) -> Option<ResolvedFile> {
+    resolve_workspace_riff_file(workspace_root, CONTRACT_REL_PATH, VAULT_CONTRACT_FILENAME)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,21 +262,19 @@ pub fn validate_contract_probe_refs(
         return Ok(());
     }
 
-    let verify_path = verify_toml_path(workspace_root);
-    let raw = match std::fs::read_to_string(&verify_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let (first_cid, first_probe) = &referenced[0];
-            return Err(format!(
-                "criterion `{first_cid}` references probe `{first_probe}`, but `.riff/verify.toml` does not exist; create `.riff/verify.toml` (`riff verify init`) or replace `probe`/`probes` with an inline `cmd = \"...\"` in `[[criteria]]`"
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "cannot read `.riff/verify.toml` to validate criterion probes: {e}"
-            ));
-        }
+    ensure_no_symlink_components(workspace_root, Path::new(crate::harness::VERIFY_REL_PATH))?;
+    let Some(resolved) = resolve_verify_toml(workspace_root) else {
+        let (first_cid, first_probe) = &referenced[0];
+        return Err(format!(
+            "criterion `{first_cid}` references probe `{first_probe}`, but `.riff/verify.toml` does not exist; create `.riff/verify.toml` (`riff verify init`) or replace `probe`/`probes` with an inline `cmd = \"...\"` in `[[criteria]]`"
+        ));
     };
+    let bytes = read_resolved_file(workspace_root, crate::harness::VERIFY_REL_PATH, &resolved)
+        .map_err(|e| {
+            format!("cannot read `.riff/verify.toml` to validate criterion probes: {e}")
+        })?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| format!("`.riff/verify.toml` is not valid UTF-8: {e}"))?;
     let manifest = parse_manifest(&raw)?;
     let mut declared: BTreeSet<&str> = manifest.probes.iter().map(|p| p.id()).collect();
     if manifest.route_coverage.is_some() {
@@ -289,6 +304,8 @@ fn is_false(v: &bool) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct ContractCheckReport {
     pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_source: Option<HarnessSource>,
     pub locked_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub task_overlay_present: bool,
@@ -303,6 +320,156 @@ pub struct ContractCheckReport {
     pub hollow_test_findings: Vec<WeakeningFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+fn read_local_task_contract_optional(workspace_root: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = ensure_no_symlink_components(workspace_root, Path::new(TASK_CONTRACT_REL_PATH))?;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read `{TASK_CONTRACT_REL_PATH}`: {e}")),
+    }
+}
+
+/// Loads, lock-verifies, parses, and monotonically merges the resolved baseline
+/// `contract.toml` (Local > Vault > SiblingMain) with any local ephemeral
+/// `.riff/task-contract.toml` overlay for `workspace_root`.
+pub(crate) fn load_effective_contract_resolved(
+    workspace_root: &Path,
+) -> Result<(EffectiveContractState, Option<HarnessSource>), EffectiveContractError> {
+    let mut violations = Vec::new();
+
+    // 1. Baseline `contract.toml` (Local > Vault > SiblingMain)
+    let mut baseline_present = false;
+    let mut baseline_source: Option<HarnessSource> = None;
+    let mut baseline_sha256: Option<String> = None;
+    let mut baseline_human_locked = false;
+    let mut baseline_retired_globs_approved = false;
+    let mut baseline_spec: Option<ContractSpec> = None;
+
+    let baseline_read: Result<Option<(Vec<u8>, HarnessSource)>, String> =
+        match ensure_no_symlink_components(workspace_root, Path::new(CONTRACT_REL_PATH)) {
+            Err(err) => Err(err),
+            Ok(_) => match resolve_contract_toml(workspace_root) {
+                None => Ok(None),
+                Some(resolved) => read_resolved_file(workspace_root, CONTRACT_REL_PATH, &resolved)
+                    .map(|bytes| Some((bytes, resolved.source))),
+            },
+        };
+
+    match baseline_read {
+        Err(err) => {
+            baseline_present = true;
+            violations.push(err);
+        }
+        Ok(resolved_pair) => {
+            let (raw_bytes, src) = match resolved_pair {
+                Some((bytes, src)) => (Some(bytes), Some(src)),
+                None => (None, None),
+            };
+            baseline_source = src;
+            match check_contract_lock(workspace_root, raw_bytes.as_deref()) {
+                Err(err) => {
+                    baseline_present = true;
+                    violations.push(err.to_string());
+                }
+                Ok(sha) => {
+                    baseline_sha256 = sha;
+                    if let Some(bytes) = raw_bytes {
+                        baseline_present = true;
+                        baseline_human_locked = is_contract_human_locked(workspace_root, &bytes);
+                        baseline_retired_globs_approved =
+                            is_retired_globs_human_approved(workspace_root, &bytes);
+                        match String::from_utf8(bytes) {
+                            Err(e) => violations
+                                .push(format!("`{CONTRACT_REL_PATH}` is not valid UTF-8: {e}")),
+                            Ok(text) => match parse_contract(&text) {
+                                Ok(spec) => baseline_spec = Some(spec),
+                                Err(e) => violations.push(e),
+                            },
+                        }
+                    } else if is_path_tracked_in_index_or_head(workspace_root, CONTRACT_REL_PATH)
+                        && let Some(expected) = sibling_locked_contract_sha256(workspace_root)
+                    {
+                        baseline_present = true;
+                        violations.push(
+                            TrustError::TamperedContract {
+                                locked: expected,
+                                actual: "<deleted>".into(),
+                            }
+                            .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Ephemeral task overlay `.riff/task-contract.toml` (strictly local per-worktree)
+    let mut task_overlay_present = false;
+    let mut task_sha256: Option<String> = None;
+    let mut task_locked = false;
+    let mut task_spec: Option<ContractSpec> = None;
+
+    match read_local_task_contract_optional(workspace_root) {
+        Err(err) => {
+            task_overlay_present = true;
+            violations.push(err);
+        }
+        Ok(raw_bytes) => match check_task_contract_lock(workspace_root, raw_bytes.as_deref()) {
+            Err(err) => {
+                task_overlay_present = true;
+                violations.push(err.to_string());
+            }
+            Ok(sha) => {
+                task_sha256 = sha;
+                if let Some(bytes) = raw_bytes {
+                    task_overlay_present = true;
+                    task_locked = is_task_contract_locked(workspace_root, &bytes);
+                    match String::from_utf8(bytes) {
+                        Err(e) => violations.push(format!(
+                            "`{TASK_CONTRACT_REL_PATH}` is not valid UTF-8: {e}"
+                        )),
+                        Ok(text) => match parse_task_contract(&text) {
+                            Ok(spec) => task_spec = Some(spec),
+                            Err(e) => violations.push(e),
+                        },
+                    }
+                }
+            }
+        },
+    }
+
+    if !violations.is_empty() {
+        return Err(EffectiveContractError {
+            baseline_present,
+            baseline_sha256,
+            task_overlay_present,
+            task_sha256,
+            violations,
+        });
+    }
+
+    let effective = match (baseline_spec, task_spec) {
+        (Some(base), Some(task)) => Some(merge_contracts(&base, &task)),
+        (Some(base), None) => Some(base),
+        (None, Some(task)) => Some(task),
+        (None, None) => None,
+    };
+
+    Ok((
+        EffectiveContractState {
+            baseline_present,
+            baseline_sha256,
+            baseline_human_locked,
+            baseline_retired_globs_approved,
+            task_overlay_present,
+            task_sha256,
+            task_locked,
+            effective,
+        },
+        baseline_source,
+    ))
 }
 
 /// Default shared wall-clock budget for inline `[[criteria]].cmd` execution
@@ -368,11 +535,12 @@ pub fn evaluate_contract_with_policy(
     require_probe_evidence: bool,
     inline_cmd_policy: InlineCmdPolicy,
 ) -> ContractCheckReport {
-    let loaded = match load_effective_contract(&snapshot.root) {
-        Ok(state) => state,
+    let (loaded, contract_source) = match load_effective_contract_resolved(&snapshot.root) {
+        Ok(pair) => pair,
         Err(err) => {
             return ContractCheckReport {
                 present: err.baseline_present || err.task_overlay_present,
+                contract_source: resolve_contract_toml(&snapshot.root).map(|r| r.source),
                 locked_sha256: err.baseline_sha256,
                 task_overlay_present: err.task_overlay_present,
                 task_locked_sha256: err.task_sha256,
@@ -389,6 +557,7 @@ pub fn evaluate_contract_with_policy(
     let Some(contract) = loaded.effective else {
         return ContractCheckReport {
             present: false,
+            contract_source: None,
             locked_sha256: None,
             task_overlay_present: false,
             task_locked_sha256: None,
@@ -416,6 +585,7 @@ pub fn evaluate_contract_with_policy(
         Err(e) => {
             return ContractCheckReport {
                 present: true,
+                contract_source,
                 locked_sha256: contract_sha,
                 task_overlay_present,
                 task_locked_sha256,
@@ -602,6 +772,7 @@ pub fn evaluate_contract_with_policy(
 
     ContractCheckReport {
         present: true,
+        contract_source,
         locked_sha256: contract_sha,
         task_overlay_present,
         task_locked_sha256,
@@ -778,7 +949,7 @@ fn append_untracked_test_diffs(root: &Path, untracked_paths: &[String], diff_tex
 /// under `.riff/**`), and zero boundary rule violations (`forbidden_globs`,
 /// `allowed_globs` + merged layers, `allow_test_modifications`).
 pub fn contract_allows_trivial_docs_fast_path(snapshot: &WorkspaceSnapshot) -> bool {
-    let Ok(loaded) = load_effective_contract(&snapshot.root) else {
+    let Ok((loaded, _)) = load_effective_contract_resolved(&snapshot.root) else {
         return false;
     };
     let Some(contract) = loaded.effective else {

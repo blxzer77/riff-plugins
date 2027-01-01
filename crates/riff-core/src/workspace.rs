@@ -1,9 +1,11 @@
 //! Workspace content digest, Git diff inspection, glob matching, risk-tier
 //! classification, and diff-level anti-test-weakening checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -353,12 +355,14 @@ fn git_cmd(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
         .output()
 }
 
-/// Computes a fast, staging-invariant content digest (`ws-sha256:<hex>`).
+/// Computes a fast, staging- and commit-invariant content digest (`ws-sha256:<hex>`).
 ///
-/// Running `git add` after `riff verify` leaves `digest` unchanged because
-/// file content/metadata—not raw `porcelain_status`—is hashed. Mutating a
-/// single byte in any tracked or untracked non-ignored file immediately alters
-/// `digest`.
+/// Running `git add`, `git commit`, or `git commit --amend` after `riff verify`
+/// leaves `digest` unchanged because the canonical working-tree content tree
+/// (`(path, git_mode, git_blob_oid)` for every non-excluded file) is hashed
+/// rather than `HEAD^{tree}` or raw `porcelain_status`. Mutating a single byte,
+/// executable bit, or symlink target in any tracked or untracked non-ignored
+/// file immediately alters `digest`.
 pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
     let root = resolve_workspace_root(start);
     let git_toplevel = git_cmd(&root, &["rev-parse", "--show-toplevel"])
@@ -368,10 +372,10 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
 
     let Some(toplevel) = git_toplevel else {
-        return compute_non_git_digest(root, false, None);
+        return compute_non_git_digest(root);
     };
     let Ok(sub_rel_path) = root.strip_prefix(&toplevel) else {
-        return compute_non_git_digest(root, false, None);
+        return compute_non_git_digest(root);
     };
     let sub_prefix = {
         let s = sub_rel_path.to_string_lossy().replace('\\', "/");
@@ -390,7 +394,7 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
             .ok()
             .is_some_and(|o| o.status.success())
     {
-        return compute_non_git_digest(root, false, None);
+        return compute_non_git_digest(root);
     }
 
     let git_head = git_cmd(&root, &["rev-parse", "HEAD"])
@@ -481,24 +485,114 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
         }
     }
 
-    // Unborn repository (no HEAD commit yet): walk non-excluded files on disk
-    // while keeping git status classifications.
-    let Some(tree_oid) = git_tree.clone() else {
-        let mut snap = compute_non_git_digest(root, true, git_head)?;
-        snap.changed_paths = changed_set.into_iter().collect();
-        snap.untracked_paths = untracked_set.into_iter().collect();
-        snap.unstaged_tracked_paths = unstaged_tracked_set.into_iter().collect();
-        snap.partially_staged_paths = partially_staged_set.into_iter().collect();
-        return Ok(snap);
-    };
+    // Build canonical working-tree map: rel_path -> (git_mode, git_blob_or_commit_oid).
+    // Seed from `git ls-tree -r -z HEAD` when HEAD has a tree for this scope;
+    // unborn repos and untracked subprojects start empty so even the initial
+    // commit preserves the exact same canonical content-tree digest.
+    let mut entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if git_tree
+        .as_deref()
+        .is_some_and(|t| !t.starts_with("SUBPROJECT_UNTRACKED:"))
+    {
+        populate_head_tree_entries(&toplevel, &sub_prefix, &mut entries)?;
+    }
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"riff-ws-v1\0git-tree\0");
-    hasher.update(tree_oid.as_bytes());
-    hasher.update(b"\0");
+    // Overlay working-tree changes onto the canonical tree map.
+    let mut batch_files: Vec<(String, String, String)> = Vec::new();
+    let mut single_files: Vec<(String, String, String)> = Vec::new();
 
     for rel in &changed_set {
-        hash_path_entry(&mut hasher, &root, rel)?;
+        if has_invalid_or_symlink_parent(&root, rel) {
+            entries.remove(rel);
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed != rel {
+                entries.remove(trimmed);
+            }
+            continue;
+        }
+        let full = root.join(rel);
+        match std::fs::symlink_metadata(&full) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                entries.remove(rel);
+                let trimmed = rel.trim_end_matches('/');
+                if trimmed != rel {
+                    entries.remove(trimmed);
+                }
+            }
+            Err(e) => {
+                return Err(format!("cannot stat {}: {e}", full.display()));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target_bytes = read_symlink_target_bytes(&full)?;
+                let oid = git_hash_object_bytes(&toplevel, &target_bytes)?;
+                entries.insert(rel.clone(), ("120000".to_string(), oid));
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                let prev_mode = entries.get(rel).map(|(m, _)| m.as_str());
+                let mode = git_canonical_file_mode(&meta, prev_mode).to_string();
+                let repo_rel = if sub_prefix.is_empty() {
+                    rel.clone()
+                } else {
+                    format!("{sub_prefix}{rel}")
+                };
+                if is_stdin_paths_safe(&repo_rel) {
+                    batch_files.push((rel.clone(), repo_rel, mode));
+                } else {
+                    single_files.push((rel.clone(), repo_rel, mode));
+                }
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                let clean_rel = rel.trim_end_matches('/');
+                if full.join(".git").exists() {
+                    let sub_head = git_cmd(&full, &["rev-parse", "HEAD"])
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "UNBORN".to_string());
+                    entries.insert(clean_rel.to_string(), ("160000".to_string(), sub_head));
+                } else {
+                    // Tracked blob replaced by a regular directory whose files appear
+                    // individually in `changed_set` (via `--untracked-files=all`).
+                    entries.remove(clean_rel);
+                    if clean_rel != rel {
+                        entries.remove(rel);
+                    }
+                }
+            }
+            Ok(_) => {
+                entries.remove(rel);
+            }
+        }
+    }
+
+    if !batch_files.is_empty() {
+        let repo_rels: Vec<&str> = batch_files.iter().map(|(_, r, _)| r.as_str()).collect();
+        let oids = git_hash_object_batch_paths(&toplevel, &repo_rels)?;
+        for ((rel, _, mode), oid) in batch_files.into_iter().zip(oids) {
+            entries.insert(rel, (mode, oid));
+        }
+    }
+
+    for (rel, repo_rel, mode) in single_files {
+        let oid = git_hash_object_single_path(&toplevel, &repo_rel)?;
+        entries.insert(rel, (mode, oid));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"riff-ws-v2\0content-tree\0");
+    for (rel, (mode, oid)) in &entries {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(mode.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(oid.as_bytes());
+        hasher.update(b"\0");
     }
 
     let hex = hex_encode(&hasher.finalize());
@@ -515,11 +609,221 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
     })
 }
 
-fn compute_non_git_digest(
-    root: PathBuf,
-    is_git: bool,
-    git_head: Option<String>,
-) -> Result<WorkspaceSnapshot, String> {
+fn populate_head_tree_entries(
+    toplevel: &Path,
+    sub_prefix: &str,
+    entries: &mut BTreeMap<String, (String, String)>,
+) -> Result<(), String> {
+    let ls_out = if sub_prefix.is_empty() {
+        git_cmd(toplevel, &["ls-tree", "-r", "-z", "HEAD"])
+    } else {
+        let sub_dir = sub_prefix.trim_end_matches('/');
+        git_cmd(toplevel, &["ls-tree", "-r", "-z", "HEAD", "--", sub_dir])
+    }
+    .map_err(|e| format!("failed to run git ls-tree: {e}"))?;
+
+    if !ls_out.status.success() {
+        return Err(format!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        ));
+    }
+
+    for record in ls_out.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(record);
+        let Some((header, raw_path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let mut parts = header.split(' ');
+        let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let raw_rel = raw_path.replace('\\', "/");
+        let rel = if sub_prefix.is_empty() {
+            raw_rel
+        } else if let Some(stripped) = raw_rel.strip_prefix(sub_prefix) {
+            stripped.to_string()
+        } else {
+            continue;
+        };
+        if rel.is_empty() || is_excluded_rel_path(&rel) {
+            continue;
+        }
+        entries.insert(rel, (mode.to_string(), oid.to_string()));
+    }
+    Ok(())
+}
+
+fn is_stdin_paths_safe(repo_rel: &str) -> bool {
+    !repo_rel.starts_with('"')
+        && !repo_rel.contains('\n')
+        && !repo_rel.contains('\r')
+        && !repo_rel.contains('\0')
+}
+
+fn read_symlink_target_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let target = std::fs::read_link(path)
+        .map_err(|e| format!("cannot read symlink {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(target.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+fn git_hash_object_bytes(toplevel: &Path, data: &[u8]) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(toplevel)
+        .args(["hash-object", "--no-filters", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn git hash-object --stdin: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open git hash-object stdin".to_string())?;
+    let (output_res, write_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(data)?;
+            drop(stdin);
+            Ok(())
+        });
+        let output = child.wait_with_output();
+        let write_outcome = writer.join();
+        (output, write_outcome)
+    });
+
+    let output = output_res.map_err(|e| format!("failed waiting on git hash-object: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git hash-object --stdin failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("failed writing to git hash-object stdin: {e}")),
+        Err(_) => return Err("git hash-object stdin writer thread panicked".to_string()),
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if oid.is_empty() {
+        return Err("git hash-object --stdin returned empty object id".to_string());
+    }
+    Ok(oid)
+}
+
+fn git_hash_object_batch_paths(toplevel: &Path, repo_rels: &[&str]) -> Result<Vec<String>, String> {
+    if repo_rels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(toplevel)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn git hash-object --stdin-paths: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open git hash-object stdin".to_string())?;
+    let (output_res, write_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            for path in repo_rels {
+                stdin.write_all(path.as_bytes())?;
+                stdin.write_all(b"\n")?;
+            }
+            drop(stdin);
+            Ok(())
+        });
+        let output = child.wait_with_output();
+        let write_outcome = writer.join();
+        (output, write_outcome)
+    });
+
+    let output = output_res.map_err(|e| format!("failed waiting on git hash-object: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git hash-object --stdin-paths failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("failed writing to git hash-object stdin: {e}")),
+        Err(_) => return Err("git hash-object stdin writer thread panicked".to_string()),
+    }
+    let oids: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if oids.len() != repo_rels.len() {
+        return Err(format!(
+            "git hash-object --stdin-paths returned {} oid(s) for {} file(s)",
+            oids.len(),
+            repo_rels.len()
+        ));
+    }
+    Ok(oids)
+}
+
+fn git_hash_object_single_path(toplevel: &Path, repo_rel: &str) -> Result<String, String> {
+    let out = git_cmd(toplevel, &["hash-object", "--", repo_rel])
+        .map_err(|e| format!("failed to run git hash-object for `{repo_rel}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git hash-object failed for `{repo_rel}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() {
+        return Err(format!(
+            "git hash-object returned empty object id for `{repo_rel}`"
+        ));
+    }
+    Ok(oid)
+}
+
+#[cfg(unix)]
+fn git_canonical_file_mode(meta: &std::fs::Metadata, _prev_mode: Option<&str>) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    // Match Git's `create_ce_mode` which inspects the owner execute bit (`S_IXUSR`).
+    if meta.permissions().mode() & 0o100 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+#[cfg(not(unix))]
+fn git_canonical_file_mode(_meta: &std::fs::Metadata, prev_mode: Option<&str>) -> &'static str {
+    if prev_mode == Some("100755") {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+fn compute_non_git_digest(root: PathBuf) -> Result<WorkspaceSnapshot, String> {
     let mut paths = BTreeSet::new();
     collect_walk_paths(&root, &root, &mut paths)?;
     let mut hasher = Sha256::new();
@@ -530,8 +834,8 @@ fn compute_non_git_digest(
     let hex = hex_encode(&hasher.finalize());
     Ok(WorkspaceSnapshot {
         root,
-        is_git,
-        git_head,
+        is_git: false,
+        git_head: None,
         git_tree: None,
         digest: format!("ws-sha256:{hex}"),
         changed_paths: paths.into_iter().collect(),
@@ -1730,7 +2034,7 @@ fn analyze_hollow_test_block(file: &str, block: &AddedTestBlock, out: &mut Vec<W
 // Deterministic Risk Tier Classification
 // ════════════════════════════════════════════════════════════
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskTier {
     TrivialDocs,
@@ -1788,6 +2092,307 @@ pub fn classify_risk_tier_deterministic(changed_paths: &[String]) -> RiskTier {
         }
     }
     RiskTier::StandardCode
+}
+
+/// Diff-aware deterministic risk tier classifier.
+///
+/// Always returns at least [`classify_risk_tier_deterministic(changed_paths)`]
+/// and elevates non-obvious filenames when production code diffs touch
+/// high-signal security/concurrency/trust markers (`SecurityOrConcurrency`) or
+/// DDL/schema/migration/wire-format markers (`StatefulOrMigration`).
+///
+/// Test files, documentation, fixtures/evals/mocks, comment-only lines, and
+/// unmodified diff context lines never elevate the risk tier.
+pub fn classify_risk_tier_with_diff(changed_paths: &[String], diff_text: &str) -> RiskTier {
+    std::cmp::max(
+        classify_risk_tier_deterministic(changed_paths),
+        diff_content_risk(changed_paths, diff_text),
+    )
+}
+
+fn is_non_prod_risk_path(path: &str) -> bool {
+    let lower = path
+        .trim_start_matches("./")
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if is_test_path(&lower)
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.jsx")
+        || lower.ends_with(".test.jsx")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".spec.mjs")
+    {
+        return true;
+    }
+    if lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+        || lower.ends_with(".adoc")
+        || lower.starts_with("docs/")
+        || lower.contains("/docs/")
+    {
+        return true;
+    }
+    for seg in [
+        "fixtures/",
+        "/fixtures/",
+        "testdata/",
+        "/testdata/",
+        "__fixtures__/",
+        "/__fixtures__/",
+        "evals/",
+        "/evals/",
+        "mocks/",
+        "/mocks/",
+        "__mocks__/",
+        "/__mocks__/",
+    ] {
+        if lower.starts_with(seg) || lower.contains(seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_riff_trust_config_path(path: &str) -> bool {
+    let lower = path
+        .trim_start_matches("./")
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if is_non_prod_risk_path(&lower) {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        ".riff/verify.toml" | ".riff/contract.toml" | ".riff/policy.toml"
+    ) || lower.ends_with("/.riff/verify.toml")
+        || lower.ends_with("/.riff/contract.toml")
+        || lower.ends_with("/.riff/policy.toml")
+}
+
+fn is_risk_comment_only_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("* ")
+        || trimmed == "*"
+        || trimmed.starts_with("*/")
+        || (trimmed.starts_with('#') && !trimmed.starts_with("#[") && !trimmed.starts_with("#!["))
+        || trimmed.starts_with("-- ")
+}
+
+fn line_matches_security_or_concurrency(code: &str) -> bool {
+    static SEC_AUTH_RE: OnceLock<Regex> = OnceLock::new();
+    let auth_re = SEC_AUTH_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \b(?:require|check|verify|ensure|enforce|validate|has|assert)_(?:auth|authn|authz|permission|permissions|role|roles|admin|scope|scopes|tenant|org|owner|ownership|access|token|jwt|session|csrf|origin|signature|hmac)\b |
+            \b(?:require|check|verify|ensure|enforce|validate|has|assert)(?:Auth|Authn|Authz|Permission|Permissions|Role|Roles|Admin|Scope|Scopes|Tenant|Org|Owner|Ownership|Access|Token|Jwt|JWT|Session|Csrf|CSRF|Origin|Signature|Hmac|HMAC)\b |
+            (?i:\b(?:rbac|abac|jwt|jsonwebtoken|oauth|oauth2|oidc|saml|csrf|xsrf|cors|ssrf|hmac|pbkdf2|scrypt|argon2|bcrypt|totp|webauthn)\b) |
+            \b(?:authenticate|authorize|authorization|is_authenticated|isAuthenticated|is_admin|isAdmin|current_user|currentUser|bearer_token|bearerToken|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken)\b |
+            \b(?:tenant_id|tenantId|cross_tenant|crossTenant|multi_tenant|multiTenant)\b |
+            \b(?:set_cookie|setCookie|Set-Cookie|http_only|httpOnly|HttpOnly|same_site|sameSite|SameSite|session_id|sessionId|session_token|sessionToken|session_cookie|sessionCookie|cookie_secret|cookieSecret)\b |
+            \b(?:password_hash|passwordHash|hash_password|hashPassword|verify_password|verifyPassword|check_password|checkPassword|hashed_password|hashedPassword|client_secret|clientSecret|signing_key|signingKey|private_key|privateKey|secret_key|secretKey|encryption_key|encryptionKey|jwt_secret|jwtSecret|master_key|masterKey|constant_time_eq|timingSafeEqual|compare_digest|ConstantTimeEq)\b |
+            \b(?:chmod|setuid|setgid|chown|can_access|canAccess|allow_origin|allowOrigin|Access-Control-Allow-Origin|X-CSRF-Token|danger_accept_invalid_certs|rejectUnauthorized|ensure_no_symlink_components|ensure_confined_path|is_loopback_host|validate_browser_url)\b |
+            \b(?:forbid_assertion_reduction|forbid_test_skips|forbid_hollow_tests|deny_unknown_fields|trust_ledger|trusted_harnesses)\b
+            ",
+        )
+        .expect("security auth regex")
+    });
+
+    static SEC_TENANT_GUARD_RE: OnceLock<Regex> = OnceLock::new();
+    let tenant_guard_re = SEC_TENANT_GUARD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:org_id|orgId|organization_id|organizationId|workspace_id|workspaceId|owner_id|ownerId)\b.*(?:==|!=|===|!==|\.eq\(|\.filter\(|\b(?:WHERE|AND|check|verify|assert|require|guard)\b)|(?:\b(?:WHERE|AND|check|verify|assert|require|guard)\b).*\b(?:org_id|orgId|organization_id|organizationId|workspace_id|workspaceId|owner_id|ownerId)\b)",
+        )
+        .expect("tenant guard regex")
+    });
+
+    static SEC_SQL_RAW_RE: OnceLock<Regex> = OnceLock::new();
+    let sql_raw_re = SEC_SQL_RAW_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?x)
+            \$queryRawUnsafe\b |
+            \$executeRawUnsafe\b |
+            \$queryRaw\b |
+            \$executeRaw\b |
+            \b(?:raw_sql|rawSql|RawSQL|execute_raw|executeRaw)\b |
+            f"[^"]*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b[^"]*\{ |
+            f'[^']*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b[^']*\{ |
+            `[^`]*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b[^`]*\$\{ |
+            "[^"]*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b[^"]*"\s*(?:\+|\.format\s*\(|%\s*[^,\)]) |
+            '[^']*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b[^']*'\s*(?:\+|\.format\s*\(|%\s*[^,\)]) |
+            \b(?:format!|fmt\.Sprintf)\s*\(\s*"[^"]*\b(?i:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b |
+            \bshell\s*=\s*True\b
+            "#,
+        )
+        .expect("sql raw regex")
+    });
+
+    static CONC_RE: OnceLock<Regex> = OnceLock::new();
+    let conc_re = CONC_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \b(?:Mutex|RwLock|Condvar|Semaphore|Barrier|SpinLock|ReentrantLock|FileLock|AdvisoryLock)\b |
+            \b(?:sync\.(?:Mutex|RWMutex|WaitGroup|Cond)|threading\.(?:Lock|RLock|Semaphore|Condition|Event|Thread)|asyncio\.(?:Lock|Semaphore|Event|create_task|gather)|multiprocessing\.(?:Lock|Process|Pool))\b |
+            \b(?:AtomicBool|AtomicUsize|AtomicIsize|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicI8|AtomicI16|AtomicI32|AtomicI64|AtomicPtr|std::sync::atomic|sync/atomic|Ordering::(?:Relaxed|Acquire|Release|AcqRel|SeqCst)|Atomics\.(?:wait|notify|compareExchange|store|load|add|sub)|SharedArrayBuffer)\b |
+            \b(?:flock|lock_exclusive|lock_shared|try_lock_exclusive|try_lock_shared|try_lock)\b |
+            \b(?:tokio::(?:spawn|spawn_blocking)|task::spawn|thread::spawn|thread::scope|spawn_blocking|child_process\.spawn)\b |
+            \btokio::select!\s*\{ |
+            \btokio::sync:: |
+            \bgo\s+func\s*\(
+            ",
+        )
+        .expect("concurrency regex")
+    });
+
+    auth_re.is_match(code)
+        || tenant_guard_re.is_match(code)
+        || sql_raw_re.is_match(code)
+        || conc_re.is_match(code)
+}
+
+fn line_matches_stateful_or_migration(code: &str) -> bool {
+    static DDL_RE: OnceLock<Regex> = OnceLock::new();
+    let ddl_re = DDL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?x)
+            (?i:\b(?:ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|ALTER\s+INDEX|ALTER\s+COLUMN|ADD\s+COLUMN|DROP\s+COLUMN|RENAME\s+COLUMN|RENAME\s+TABLE|DROP\s+SCHEMA|CREATE\s+SCHEMA|ALTER\s+TYPE|DROP\s+TYPE|CREATE\s+TYPE|DELETE\s+FROM|TRUNCATE\s+TABLE)\b) |
+            \bTRUNCATE\s+[A-Za-z_"`\[][A-Za-z0-9_."`\[\]]*
+            "#,
+        )
+        .expect("ddl regex")
+    });
+
+    static MIGRATION_OP_RE: OnceLock<Regex> = OnceLock::new();
+    let migration_re = MIGRATION_OP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \bop\.(?:add_column|drop_column|alter_column|create_table|drop_table|create_index|drop_index|create_foreign_key|drop_constraint|rename_table|execute)\s*\( |
+            (?i:\bprisma\s+migrate\b) |
+            @@(?:map|index|unique)\s*\( |
+            @(?:map|relation)\s*\( |
+            \b(?:pgTable|mysqlTable|sqliteTable|drizzle-kit|drizzle_migrations)\b |
+            \b(?:queryInterface\.(?:createTable|dropTable|addColumn|removeColumn|changeColumn|addIndex|renameColumn)|schema\.(?:createTable|alterTable|dropTable|renameTable)|migrations\.(?:AddField|RemoveField|AlterField|CreateModel|DeleteModel|RenameField|RenameModel|RunSQL))\b
+            ",
+        )
+        .expect("migration op regex")
+    });
+
+    static WIRE_SCHEMA_RE: OnceLock<Regex> = OnceLock::new();
+    let wire_re = WIRE_SCHEMA_RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \#\s*\[\s*serde\s*\([^)]*\b(?:rename|rename_all|alias|tag|content|untagged|flatten|transparent|with|default|skip|skip_serializing|skip_deserializing|serialize_with|deserialize_with|try_from|from|into)\b |
+            \b(?:SCHEMA_VERSION|FORMAT_VERSION|STORAGE_VERSION|WIRE_VERSION|PROTOCOL_VERSION|MIGRATION_VERSION|DB_VERSION|STATE_VERSION|schema_version|format_version|storage_version|wire_version|migration_version|db_version|state_version|schemaVersion|formatVersion|storageVersion|wireVersion|migrationVersion)\b
+            ",
+        )
+        .expect("wire schema regex")
+    });
+
+    ddl_re.is_match(code) || migration_re.is_match(code) || wire_re.is_match(code)
+}
+
+fn has_invalid_or_symlink_parent(root: &Path, rel: &str) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    let components: Vec<&str> = trimmed
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if components.len() <= 1 {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in &components[..components.len() - 1] {
+        if *comp == ".." {
+            return true;
+        }
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn diff_content_risk(changed_paths: &[String], diff_text: &str) -> RiskTier {
+    if changed_paths.iter().any(|p| is_riff_trust_config_path(p)) {
+        return RiskTier::SecurityOrConcurrency;
+    }
+
+    let mut highest = RiskTier::TrivialDocs;
+    let mut current_file: Option<String> = None;
+    let mut pending_old_file: Option<String> = None;
+    let mut in_hunk = false;
+
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            pending_old_file = None;
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk && let Some(rest) = line.strip_prefix("--- a/") {
+            current_file = None;
+            pending_old_file = Some(rest.trim().to_string());
+            continue;
+        }
+        if line.trim() == "--- /dev/null" || (!in_hunk && line.starts_with("--- ")) {
+            current_file = None;
+            pending_old_file = None;
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk && let Some(rest) = line.strip_prefix("+++ b/") {
+            let path = rest.trim().to_string();
+            if is_riff_trust_config_path(&path) {
+                return RiskTier::SecurityOrConcurrency;
+            }
+            current_file = Some(path);
+            pending_old_file = None;
+            continue;
+        }
+        if !in_hunk && line.trim() == "+++ /dev/null" {
+            let old = pending_old_file.take();
+            if old.as_deref().is_some_and(is_riff_trust_config_path) {
+                return RiskTier::SecurityOrConcurrency;
+            }
+            current_file = old;
+            continue;
+        }
+        if !in_hunk && line.starts_with("+++ ") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let Some(ref file) = current_file else {
+            continue;
+        };
+        if is_non_prod_risk_path(file) {
+            continue;
+        }
+        let Some(changed) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) else {
+            continue;
+        };
+        let trimmed = changed.trim();
+        if is_risk_comment_only_line(trimmed) {
+            continue;
+        }
+        if line_matches_security_or_concurrency(trimmed) {
+            return RiskTier::SecurityOrConcurrency;
+        }
+        if highest < RiskTier::StatefulOrMigration && line_matches_stateful_or_migration(trimmed) {
+            highest = RiskTier::StatefulOrMigration;
+        }
+    }
+
+    highest
 }
 
 #[cfg(test)]
@@ -2485,6 +3090,701 @@ mod tests {
         assert!(
             findings.is_empty(),
             "benign rename, pytest.raises, and non-test paths must not flag: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn digest_is_invariant_across_git_add_commit_and_amend() {
+        let dir = crate::test_env::scratch_dir("ws-commit-invariant");
+        init_git_repo(&dir);
+        std::fs::write(dir.join("keep.txt"), "unchanged\n").unwrap();
+        std::fs::write(dir.join("modify.py"), "v = 1\n").unwrap();
+        std::fs::write(dir.join("delete_me.txt"), "goodbye\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "initial"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+
+        let base = compute_digest(&dir).unwrap();
+        assert!(base.changed_paths.is_empty());
+
+        // Modify tracked file, add untracked files (including spaces & leading quote), delete tracked file.
+        std::fs::write(dir.join("modify.py"), "v = 2\n").unwrap();
+        std::fs::write(dir.join("added.py"), "x = 42\n").unwrap();
+        std::fs::write(dir.join("has space.txt"), "spaced\n").unwrap();
+        std::fs::write(dir.join("\"quoted\".txt"), "quoted\n").unwrap();
+        std::fs::remove_file(dir.join("delete_me.txt")).unwrap();
+        // Writing excluded evidence must not disturb digest.
+        std::fs::create_dir_all(dir.join(".riff/evidence")).unwrap();
+        std::fs::write(dir.join(".riff/evidence/latest.json"), "{\"ok\":true}\n").unwrap();
+
+        let dirty = compute_digest(&dir).unwrap();
+        assert_ne!(base.digest, dirty.digest);
+        assert!(dirty.changed_paths.contains(&"modify.py".to_string()));
+        assert!(dirty.changed_paths.contains(&"added.py".to_string()));
+        assert!(dirty.changed_paths.contains(&"delete_me.txt".to_string()));
+
+        // `git add -A` must preserve digest.
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let staged = compute_digest(&dir).unwrap();
+        assert_eq!(
+            dirty.digest, staged.digest,
+            "git add -A must preserve canonical digest"
+        );
+
+        // `git commit` must preserve digest even though HEAD and HEAD^{tree} advance!
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "apply changes"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let committed = compute_digest(&dir).unwrap();
+        assert_ne!(dirty.git_head, committed.git_head);
+        assert_ne!(dirty.git_tree, committed.git_tree);
+        assert!(committed.changed_paths.is_empty());
+        assert_eq!(
+            dirty.digest, committed.digest,
+            "git commit with identical working tree must preserve canonical digest"
+        );
+
+        // `git commit --amend -m "new msg"` must preserve digest!
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "--amend", "-m", "new msg"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let amended = compute_digest(&dir).unwrap();
+        assert_ne!(committed.git_head, amended.git_head);
+        assert_eq!(
+            committed.digest, amended.digest,
+            "git commit --amend must preserve canonical digest"
+        );
+
+        // Editing 1 byte must immediately change the digest!
+        std::fs::write(dir.join("modify.py"), "v = 3\n").unwrap();
+        let one_byte_edit = compute_digest(&dir).unwrap();
+        assert_ne!(
+            amended.digest, one_byte_edit.digest,
+            "1-byte edit must invalidate canonical digest"
+        );
+    }
+
+    #[test]
+    fn digest_is_invariant_across_initial_commit_on_unborn_repo() {
+        let dir = crate::test_env::scratch_dir("ws-unborn-invariant");
+        init_git_repo(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::write(dir.join("pkg/app.py"), "print('hi')\n").unwrap();
+
+        let unborn = compute_digest(&dir).unwrap();
+        assert!(unborn.is_git);
+        assert!(unborn.git_head.is_none());
+        assert!(unborn.git_tree.is_none());
+        assert_eq!(unborn.untracked_paths, vec!["pkg/app.py"]);
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "first commit"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let committed = compute_digest(&dir).unwrap();
+        assert!(committed.git_head.is_some());
+        assert!(committed.git_tree.is_some());
+        assert_eq!(
+            unborn.digest, committed.digest,
+            "initial commit on unborn repo must preserve canonical digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn digest_detects_executable_bit_and_symlink_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_env::scratch_dir("ws-mode-symlink");
+        init_git_repo(&dir);
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::os::unix::fs::symlink("target_a", dir.join("link.lnk")).unwrap();
+        std::fs::create_dir_all(dir.join("dir_to_file")).unwrap();
+        std::fs::write(dir.join("dir_to_file/nested.txt"), "inside\n").unwrap();
+        std::fs::write(dir.join("file_to_dir"), "plain\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let d0 = compute_digest(&dir).unwrap().digest;
+
+        // Flip executable bit without changing content bytes.
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let d_exec_dirty = compute_digest(&dir).unwrap().digest;
+        assert_ne!(d0, d_exec_dirty, "chmod +x must change digest");
+
+        assert!(
+            Command::new("git")
+                .args(["add", "run.sh"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "chmod +x"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let d_exec_committed = compute_digest(&dir).unwrap().digest;
+        assert_eq!(
+            d_exec_dirty, d_exec_committed,
+            "committing chmod +x must preserve digest"
+        );
+
+        // Retarget symlink.
+        std::fs::remove_file(dir.join("link.lnk")).unwrap();
+        std::os::unix::fs::symlink("target_b", dir.join("link.lnk")).unwrap();
+        let d_sym_dirty = compute_digest(&dir).unwrap().digest;
+        assert_ne!(
+            d_exec_committed, d_sym_dirty,
+            "retargeting symlink must change digest"
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["add", "link.lnk"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "retarget symlink"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let d_sym_committed = compute_digest(&dir).unwrap().digest;
+        assert_eq!(
+            d_sym_dirty, d_sym_committed,
+            "committing symlink retarget must preserve digest"
+        );
+
+        // Replace directory with regular file (ENOTDIR on old nested child) and file with directory.
+        std::fs::remove_dir_all(dir.join("dir_to_file")).unwrap();
+        std::fs::write(dir.join("dir_to_file"), "now a file\n").unwrap();
+        std::fs::remove_file(dir.join("file_to_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("file_to_dir")).unwrap();
+        std::fs::write(dir.join("file_to_dir/child.txt"), "child\n").unwrap();
+        let d_type_dirty = compute_digest(&dir).unwrap().digest;
+        assert_ne!(d_sym_committed, d_type_dirty);
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "type transitions"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let d_type_committed = compute_digest(&dir).unwrap().digest;
+        assert_eq!(
+            d_type_dirty, d_type_committed,
+            "committing file<->dir transitions must preserve digest"
+        );
+    }
+
+    #[test]
+    fn digest_in_subdirectory_is_commit_invariant() {
+        let dir = crate::test_env::scratch_dir("ws-subdir-invariant");
+        init_git_repo(&dir);
+        let sub = dir.join("services/api");
+        let other = dir.join("services/other");
+        std::fs::create_dir_all(sub.join(".riff")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(sub.join(".riff/contract.toml"), "version = 1\n").unwrap();
+        std::fs::write(sub.join("handler.py"), "def ok(): return 1\n").unwrap();
+        std::fs::write(other.join("main.py"), "x = 1\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let clean = compute_digest(&sub).unwrap();
+        assert!(clean.is_git);
+        assert!(clean.changed_paths.is_empty());
+
+        // Edit & add inside subproject.
+        std::fs::write(sub.join("handler.py"), "def ok(): return 2\n").unwrap();
+        std::fs::write(sub.join("extra.py"), "def extra(): return 3\n").unwrap();
+        let dirty = compute_digest(&sub).unwrap();
+        assert_ne!(clean.digest, dirty.digest);
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "update subproject"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let committed = compute_digest(&sub).unwrap();
+        assert_eq!(
+            dirty.digest, committed.digest,
+            "committing subproject edits must preserve subproject digest"
+        );
+
+        // Editing & committing an unrelated sibling package must NOT alter subproject digest.
+        std::fs::write(other.join("main.py"), "x = 999\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "update sibling"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let after_sibling = compute_digest(&sub).unwrap();
+        assert_eq!(
+            committed.digest, after_sibling.digest,
+            "sibling package commit must not affect subproject digest"
+        );
+
+        // Force-committing an excluded path inside HEAD must also remain invisible to digest.
+        std::fs::create_dir_all(sub.join(".riff/evidence")).unwrap();
+        std::fs::write(sub.join(".riff/evidence/tracked.json"), "{\"v\":1}\n").unwrap();
+        let before_tracked_excl = compute_digest(&sub).unwrap();
+        assert_eq!(after_sibling.digest, before_tracked_excl.digest);
+        assert!(
+            Command::new("git")
+                .args(["add", "-f", "services/api/.riff/evidence/tracked.json"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "force track excluded evidence"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let after_tracked_excl = compute_digest(&sub).unwrap();
+        assert_eq!(
+            before_tracked_excl.digest, after_tracked_excl.digest,
+            "excluded path tracked in HEAD must not change digest"
+        );
+    }
+
+    #[test]
+    fn classify_risk_tier_with_diff_elevates_non_obvious_filenames() {
+        // Verify severity ordering on RiskTier.
+        assert!(RiskTier::TrivialDocs < RiskTier::StandardCode);
+        assert!(RiskTier::StandardCode < RiskTier::StatefulOrMigration);
+        assert!(RiskTier::StatefulOrMigration < RiskTier::SecurityOrConcurrency);
+
+        // 1. Non-obvious filename `billing/calc.py` with tenant/auth check -> SecurityOrConcurrency.
+        let billing_paths = vec!["billing/calc.py".to_string()];
+        assert_eq!(
+            classify_risk_tier_deterministic(&billing_paths),
+            RiskTier::StandardCode
+        );
+        let tenant_diff = "\
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -10,2 +10,4 @@
+ def charge(user, invoice):
++    if invoice.tenant_id != user.tenant_id:
++        raise PermissionError(\"cross-tenant access\")
+     return invoice.total
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, tenant_diff),
+            RiskTier::SecurityOrConcurrency
+        );
+
+        // Removed auth check in production diff also elevates to SecurityOrConcurrency.
+        let removed_auth_diff = "\
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -10,3 +10,1 @@
+ def refund(req):
+-    require_auth(req)
+     return process_refund(req)
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, removed_auth_diff),
+            RiskTier::SecurityOrConcurrency
+        );
+
+        // Interpolated raw SQL -> SecurityOrConcurrency, while parameterized query stays StandardCode.
+        let raw_sql_diff = "\
+--- a/services/query.py
++++ b/services/query.py
+@@ -1,1 +1,2 @@
+ def find_user(cur, name):
++    return cur.execute(f\"SELECT * FROM users WHERE name = '{name}'\")
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["services/query.py".to_string()], raw_sql_diff),
+            RiskTier::SecurityOrConcurrency
+        );
+        let safe_sql_diff = "\
+--- a/services/query.py
++++ b/services/query.py
+@@ -1,1 +1,2 @@
+ def find_user(cur, uid):
++    return cur.execute(\"SELECT * FROM users WHERE id = %s\", (uid,))
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["services/query.py".to_string()], safe_sql_diff),
+            RiskTier::StandardCode
+        );
+
+        // Concurrency markers (`Mutex`, `tokio::select!`, `flock`, `AtomicU64`) -> SecurityOrConcurrency.
+        for (file, line) in [
+            ("src/worker.rs", "+    tokio::select! {"),
+            ("src/cache.rs", "+    let guard = shared.Mutex::new(0);"),
+            ("src/io.rs", "+    fcntl.flock(fd, fcntl.LOCK_EX)"),
+            (
+                "src/counter.rs",
+                "+    static COUNT: AtomicU64 = AtomicU64::new(0);",
+            ),
+        ] {
+            let diff = format!("--- a/{file}\n+++ b/{file}\n@@ -5,0 +6,1 @@\n{line}\n");
+            assert_eq!(
+                classify_risk_tier_with_diff(&[file.to_string()], &diff),
+                RiskTier::SecurityOrConcurrency,
+                "expected concurrency elevation for {file}: {line}"
+            );
+        }
+
+        // `.riff/verify.toml`, `.riff/contract.toml`, `.riff/policy.toml` -> SecurityOrConcurrency.
+        for cfg in [
+            ".riff/verify.toml",
+            ".riff/contract.toml",
+            ".riff/policy.toml",
+        ] {
+            assert_eq!(
+                classify_risk_tier_with_diff(&[cfg.to_string()], ""),
+                RiskTier::SecurityOrConcurrency,
+                "{cfg} must elevate to SecurityOrConcurrency"
+            );
+        }
+
+        // 2. Non-obvious filename `services/jobs.py` with `ALTER TABLE` -> StatefulOrMigration.
+        let jobs_paths = vec!["services/jobs.py".to_string()];
+        assert_eq!(
+            classify_risk_tier_deterministic(&jobs_paths),
+            RiskTier::StandardCode
+        );
+        let ddl_diff = "\
+--- a/services/jobs.py
++++ b/services/jobs.py
+@@ -20,1 +20,2 @@
+ def upgrade(conn):
++    conn.execute(\"ALTER TABLE jobs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0\")
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&jobs_paths, ddl_diff),
+            RiskTier::StatefulOrMigration
+        );
+
+        // Serde wire schema rename, storage format version, Alembic & Drizzle ops -> StatefulOrMigration.
+        for (file, line) in [
+            ("src/wire.rs", "+    #[serde(rename = \"userId\")]"),
+            ("src/wire.rs", "+const STORAGE_VERSION: u32 = 2;"),
+            ("services/jobs.py", "+    op.add_column(\"jobs\", col)"),
+            (
+                "services/tables.ts",
+                "+export const jobs = pgTable(\"jobs\", {});",
+            ),
+            (
+                "services/jobs.py",
+                "+    conn.execute(\"TRUNCATE TABLE jobs\")",
+            ),
+            (
+                "services/jobs.py",
+                "+    conn.execute(\"DELETE FROM jobs WHERE old = 1\")",
+            ),
+        ] {
+            let diff = format!("--- a/{file}\n+++ b/{file}\n@@ -4,0 +5,1 @@\n{line}\n");
+            assert_eq!(
+                classify_risk_tier_with_diff(&[file.to_string()], &diff),
+                RiskTier::StatefulOrMigration,
+                "expected migration elevation for {file}: {line}"
+            );
+        }
+
+        // Normal `.truncate(10)` method call must NOT false-elevate as SQL TRUNCATE.
+        let vec_truncate_diff = "\
+--- a/src/format.rs
++++ b/src/format.rs
+@@ -4,0 +5,1 @@
++    items.truncate(10);
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["src/format.rs".to_string()], vec_truncate_diff),
+            RiskTier::StandardCode
+        );
+
+        // 3. Docs, test files, fixtures, comments, and unchanged context lines do NOT false-elevate!
+        let docs_diff = "\
+--- a/docs/security.md
++++ b/docs/security.md
+@@ -1,0 +1,3 @@
++Call `require_auth(req)` and verify `tenant_id` before running `ALTER TABLE users`.
++Use `Mutex` and `tokio::select!` carefully.
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["docs/security.md".to_string()], docs_diff),
+            RiskTier::TrivialDocs
+        );
+
+        let tests_diff = "\
+--- a/tests/test_billing.py
++++ b/tests/test_billing.py
+@@ -1,0 +1,4 @@
++def test_tenant_isolation():
++    verify_jwt(token)
++    assert invoice.tenant_id == user.tenant_id
++    conn.execute(\"DROP TABLE tmp_jobs\")
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["tests/test_billing.py".to_string()], tests_diff),
+            RiskTier::StandardCode
+        );
+
+        let fixtures_diff = "\
+--- a/fixtures/sample.py
++++ b/fixtures/sample.py
+@@ -1,0 +1,2 @@
++require_auth(req)
++conn.execute(\"ALTER TABLE jobs DROP COLUMN old\")
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&["fixtures/sample.py".to_string()], fixtures_diff),
+            RiskTier::StandardCode
+        );
+
+        let comments_and_context_diff = "\
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -1,3 +1,5 @@
+ # Existing context line: ALTER TABLE jobs; require_auth(req)
+  if invoice.tenant_id != user.tenant_id:
++    # TODO: check_permission and ALTER TABLE later
++    total = invoice.subtotal + invoice.tax
+     return total
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, comments_and_context_diff),
+            RiskTier::StandardCode
+        );
+    }
+
+    #[test]
+    fn classify_risk_tier_with_diff_ignores_dash_and_plus_headers_inside_hunk() {
+        let billing_paths = vec!["billing/calc.py".to_string()];
+
+        // Deleting a `-- ` SQL comment or YAML separator inside a hunk yields a line
+        // starting with `--- `, which must NOT clear `current_file`.
+        let deleted_sql_comment_then_auth = "\
+diff --git a/billing/calc.py b/billing/calc.py
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -1,3 +1,1 @@
+--- fetch invoice
+-require_auth(req)
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, deleted_sql_comment_then_auth),
+            RiskTier::SecurityOrConcurrency
+        );
+
+        let deleted_yaml_sep_then_ddl = "\
+diff --git a/billing/calc.py b/billing/calc.py
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -1,2 +1,2 @@
+--- yaml separator
++++ added plus prefix
++db.execute('ALTER TABLE invoices ADD COLUMN tax_cents INTEGER')
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, deleted_yaml_sep_then_ddl),
+            RiskTier::StatefulOrMigration
+        );
+
+        // Back-to-back synthetic untracked diffs (without `diff --git` headers) still
+        // reset cleanly at `--- /dev/null` and elevate the second file.
+        let synthetic_untracked = "\
+--- /dev/null
++++ b/billing/helper.py
+@@ -0,0 +1,1 @@
++x = 1
+--- /dev/null
++++ b/billing/calc.py
+@@ -0,0 +1,2 @@
++def charge(req):
++    require_auth(req)
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(
+                &[
+                    "billing/helper.py".to_string(),
+                    "billing/calc.py".to_string(),
+                ],
+                synthetic_untracked
+            ),
+            RiskTier::SecurityOrConcurrency
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_digest_blocks_parent_symlink_escape_and_stays_commit_invariant() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_env::scratch_dir("digest-parent-symlink-escape");
+        let repo = base.join("repo");
+        let external = base.join("external");
+        std::fs::create_dir_all(repo.join("dir")).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        std::fs::write(external.join("secret.txt"), "outside-v1\n").unwrap();
+        std::fs::write(repo.join("dir/secret.txt"), "tracked-inside\n").unwrap();
+
+        init_git_repo(&repo);
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+
+        // Replace tracked `dir/` with a symlink pointing outside the workspace.
+        std::fs::remove_dir_all(repo.join("dir")).unwrap();
+        symlink(&external, repo.join("dir")).unwrap();
+
+        let pre_v1 = compute_digest(&repo).unwrap();
+
+        // Mutating the external file must NOT affect the workspace digest (never traversed).
+        std::fs::write(external.join("secret.txt"), "outside-v2-mutated\n").unwrap();
+        let pre_v2 = compute_digest(&repo).unwrap();
+        assert_eq!(
+            pre_v1.digest, pre_v2.digest,
+            "compute_digest must never traverse through a parent symlink outside workspace_root"
+        );
+
+        // Staging and committing the symlink replacement must preserve the exact digest.
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        let staged = compute_digest(&repo).unwrap();
+        assert_eq!(pre_v2.digest, staged.digest);
+
+        Command::new("git")
+            .args(["commit", "-q", "-m", "replace dir with symlink"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        let post_commit = compute_digest(&repo).unwrap();
+        assert_eq!(
+            pre_v2.digest, post_commit.digest,
+            "digest must remain commit-invariant when a tracked directory is replaced by a symlink"
         );
     }
 }

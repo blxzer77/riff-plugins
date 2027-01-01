@@ -35,7 +35,7 @@ steps:
     mode: auto
     prompt: |
       Audit release and cutover readiness without modifying product code:
-      - **Live topology & landing hygiene:** apply `landing-changes` and `operating-deployments` invariants — reconcile actual running services, containers, staging/prod storage isolation, and secrets wiring against repo docs (never assume docs match live state), and confirm clean branch/worktree landing state.
+      - **Live topology & landing hygiene:** apply `landing-changes` and `operating-deployments` invariants — reconcile actual running services, containers, staging/prod storage isolation, and secrets wiring against repo docs (never assume docs match live state), and confirm clean branch/worktree landing state (prune temporary worktrees and delete merged local/remote feature branches).
       - **Verified rollback before prod cutover:** when preparing a deployment or production cutover, verify the exact rollback artifact, image, or command **exists and works** before any production mutation (prefer direct cutover with verified rollback over unrequested canary theater).
       - **Real end-to-end & `--target-url` smoke:** run `riff verify run --full` (pass `--target-url <url>` when auditing a deployed preview/staging/prod target; keep external-target receipts distinct from local diff-bound checks). Inspect `browser-report.md`, `[route_coverage]`, service logs, and failure screenshots directly; reject fake-green `/health` stubs or unverified backup/cron logs without real read-back proof.
       - Classify with concrete evidence:
@@ -63,7 +63,7 @@ steps:
     prompt: |
       Update `.riff/**` ONLY to align stale selectors, renamed routes, or intentional version bumps identified in `full-audit`.
       Never weaken assertions, suppress console/HTTP errors, ignore uncovered routes, or edit product code.
-      Re-trust (`riff verify trust`) and return to `full-audit` for a clean full rerun.
+      Re-trust (`riff verify trust`) and return to `full-audit` for a clean full rerun (hard cap <=2 drift-fix rounds; escalate as `NO-GO` to human review if drift persists).
     branches:
       - label: Harness updated
         to: full-audit
@@ -86,7 +86,7 @@ steps:
       - Lead with a clear `GO` or `NO-GO` verdict distinguishing local isolated build verification from external `--target-url` smoke checks.
       - Summarize `riff verify bundle` / receipt proof (probe counts, `[route_coverage]`, role & resource isolation, verified rollback artifact/command, and run duration), plus explicit `Not verified` boundaries.
       - For `NO-GO`, cite each failing route/step, error, failure screenshot path, and one-command `riff verify run --probe <id>` repro.
-      - For `GO` on a release or production cutover, emit **one crisp Tier-2 authorization gate** (blast radius, verified rollback path, post-deploy `--target-url` smoke command, and resume command) with zero repetitive lecturing once authorized.
+      - For `GO` on a release or production cutover, emit **one crisp Tier-2 authorization gate** (blast radius, verified rollback path, post-deploy `--target-url` smoke command, worktree/merged-branch cleanup reminder, and resume command) with zero repetitive lecturing once authorized.
     next: done
     options:
       role: reviewer

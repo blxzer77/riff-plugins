@@ -2,18 +2,327 @@
 //! validation, `${VAR}` environment interpolation, and stack auto-detection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use riff_core::workspace::{
+    ensure_no_symlink_components, resolve_git_common_dir, resolve_git_worktree_rel_path,
+    resolve_workspace_root, sha256_hex,
+};
+
 use crate::browser::{BrowserProfileSpec, FlowStep, ScreenshotPolicy};
 
 pub const VERIFY_REL_PATH: &str = ".riff/verify.toml";
+pub const VAULT_VERIFY_FILENAME: &str = "verify.toml";
 
 pub fn verify_toml_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(VERIFY_REL_PATH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSource {
+    Local,
+    Vault,
+    SiblingMain,
+}
+
+impl HarnessSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HarnessSource::Local => "local",
+            HarnessSource::Vault => "vault",
+            HarnessSource::SiblingMain => "sibling_main",
+        }
+    }
+}
+
+impl fmt::Display for HarnessSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedFile {
+    pub path: PathBuf,
+    pub source: HarnessSource,
+}
+
+fn sanitize_vault_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
+/// Computes the deterministic host-side vault key (`<sanitized-name>-<hash16>`)
+/// for `workspace_root`.
+///
+/// For Git repositories (including every linked worktree), the key is derived
+/// solely from the canonical `git_common_dir` and `worktree_rel_path`, so the
+/// main checkout and all linked worktrees map to the exact same vault directory.
+/// For non-Git workspaces, the key hashes the canonical workspace root path.
+pub fn repo_vault_key(workspace_root: &Path) -> Option<String> {
+    if workspace_root.as_os_str().is_empty() {
+        return None;
+    }
+    let root = resolve_workspace_root(workspace_root);
+    if let Some(common_dir) = resolve_git_common_dir(&root) {
+        let rel_path = resolve_git_worktree_rel_path(&root).unwrap_or_default();
+        let repo_name = if common_dir.file_name() == Some(OsStr::new(".git")) {
+            common_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            let raw = common_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            raw.strip_suffix(".git").unwrap_or(&raw).to_string()
+        };
+        let label_raw = if rel_path.is_empty() {
+            repo_name
+        } else {
+            format!("{repo_name}-{}", rel_path.replace('/', "-"))
+        };
+        let prefix = sanitize_vault_label(&label_raw);
+        let material = format!("git\0{}\0{rel_path}", common_dir.to_string_lossy());
+        let hash16 = &sha256_hex(material.as_bytes())[..16];
+        return Some(if prefix.is_empty() {
+            hash16.to_string()
+        } else {
+            format!("{prefix}-{hash16}")
+        });
+    }
+
+    let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    let name = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = sanitize_vault_label(&name);
+    let material = format!("dir\0{}", canonical.to_string_lossy());
+    let hash16 = &sha256_hex(material.as_bytes())[..16];
+    Some(if prefix.is_empty() {
+        hash16.to_string()
+    } else {
+        format!("{prefix}-{hash16}")
+    })
+}
+
+/// Returns `$RIFF_HOME/harnesses/<repo_vault_key>` for `workspace_root`.
+pub fn repo_vault_dir(workspace_root: &Path) -> Option<PathBuf> {
+    let key = repo_vault_key(workspace_root)?;
+    Some(riff_core::home::harnesses_dir().join(key))
+}
+
+/// If `workspace_root` is a linked Git worktree whose shared `git_common_dir`
+/// is `<main_repo>/.git` (and `<main_repo>/<rel_path>` differs from
+/// `workspace_root`), returns `(main_repo, rel_path, main_ws)`.
+pub(crate) fn sibling_main_workspace_root(
+    workspace_root: &Path,
+) -> Option<(PathBuf, String, PathBuf)> {
+    let root = resolve_workspace_root(workspace_root);
+    let common_dir = resolve_git_common_dir(&root)?;
+    if common_dir.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    let main_repo_raw = common_dir.parent()?;
+    if !main_repo_raw.is_dir() {
+        return None;
+    }
+    let main_repo =
+        std::fs::canonicalize(main_repo_raw).unwrap_or_else(|_| main_repo_raw.to_path_buf());
+    let rel_path = resolve_git_worktree_rel_path(&root).unwrap_or_default();
+    let main_ws_raw = if rel_path.is_empty() {
+        main_repo.clone()
+    } else {
+        main_repo.join(&rel_path)
+    };
+    if !main_ws_raw.is_dir() {
+        return None;
+    }
+    let main_ws = std::fs::canonicalize(&main_ws_raw).unwrap_or(main_ws_raw);
+    if main_ws == root {
+        return None;
+    }
+    Some((main_repo, rel_path, main_ws))
+}
+
+fn is_path_tracked_in_git(repo_dir: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["ls-files", "--error-unmatch", "--", rel_path])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Returns `true` iff `local_rel` is tracked in `workspace_root`'s Git index
+/// (e.g. modified or unstaged `rm`) OR present in `HEAD` (catching staged
+/// `git rm`). Returns `false` for non-Git workspaces or untracked/gitignored
+/// paths.
+pub(crate) fn is_path_tracked_in_index_or_head(workspace_root: &Path, local_rel: &str) -> bool {
+    let root = resolve_workspace_root(workspace_root);
+    if resolve_git_common_dir(&root).is_none() {
+        return false;
+    }
+    if is_path_tracked_in_git(&root, local_rel) {
+        return true;
+    }
+    let rel_path = resolve_git_worktree_rel_path(&root).unwrap_or_default();
+    let repo_rel = if rel_path.is_empty() {
+        local_rel.to_string()
+    } else {
+        format!("{rel_path}/{local_rel}")
+    };
+    let spec = format!("HEAD:{repo_rel}");
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(&root)
+        .args(["cat-file", "-e", &spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Resolves a `.riff/<file>` with strict precedence:
+/// 1. **Local**: `<workspace_root>/<local_rel>`
+/// 2. **Vault**: `$RIFF_HOME/harnesses/<repo_vault_key>/<vault_filename>`
+/// 3. **SiblingMain**: `<main_repo>/<worktree_rel_path>/<local_rel>` when
+///    `workspace_root` is a linked worktree and the file is kept out of Git
+///    (untracked/gitignored) in `<main_repo>`.
+pub(crate) fn resolve_workspace_riff_file(
+    workspace_root: &Path,
+    local_rel: &str,
+    vault_filename: &str,
+) -> Option<ResolvedFile> {
+    let root = resolve_workspace_root(workspace_root);
+
+    // 1. Local workspace file wins whenever present.
+    let local_path = root.join(local_rel);
+    if local_path.is_file() {
+        return Some(ResolvedFile {
+            path: local_path,
+            source: HarnessSource::Local,
+        });
+    }
+
+    // If the file is tracked in this worktree's index or HEAD (e.g. deleted via
+    // `rm` or `git rm`), never silently fall back to Vault or SiblingMain so
+    // trust and contract-lock checks fail closed on deletion.
+    if is_path_tracked_in_index_or_head(&root, local_rel) {
+        return None;
+    }
+
+    // 2. Host-side vault (`$RIFF_HOME/harnesses/<repo_vault_key>/`).
+    if let Some(vault_dir) = repo_vault_dir(&root) {
+        let vault_path = vault_dir.join(vault_filename);
+        if vault_path.is_file() {
+            return Some(ResolvedFile {
+                path: vault_path,
+                source: HarnessSource::Vault,
+            });
+        }
+    }
+
+    // 3. Linked-worktree fallback to main checkout for clean-git (untracked/ignored) `.riff/`.
+    if let Some((main_repo, rel_path, main_ws)) = sibling_main_workspace_root(&root) {
+        let sibling_path = main_ws.join(local_rel);
+        if sibling_path.is_file() {
+            let repo_rel = if rel_path.is_empty() {
+                local_rel.to_string()
+            } else {
+                format!("{rel_path}/{local_rel}")
+            };
+            if !is_path_tracked_in_git(&main_repo, &repo_rel) {
+                return Some(ResolvedFile {
+                    path: sibling_path,
+                    source: HarnessSource::SiblingMain,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Reads a resolved harness or contract file while enforcing symlink safety.
+pub(crate) fn read_resolved_file(
+    workspace_root: &Path,
+    local_rel: &str,
+    resolved: &ResolvedFile,
+) -> Result<Vec<u8>, String> {
+    let root = resolve_workspace_root(workspace_root);
+    match resolved.source {
+        HarnessSource::Local => {
+            let safe = ensure_no_symlink_components(&root, Path::new(local_rel))?;
+            std::fs::read(&safe).map_err(|e| format!("cannot read `{}`: {e}", safe.display()))
+        }
+        HarnessSource::Vault => {
+            if let Some(parent) = resolved.path.parent()
+                && let Ok(meta) = std::fs::symlink_metadata(parent)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "refusing symlink vault directory `{}`",
+                    parent.display()
+                ));
+            }
+            let meta = std::fs::symlink_metadata(&resolved.path)
+                .map_err(|e| format!("cannot inspect `{}`: {e}", resolved.path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink vault file `{}`",
+                    resolved.path.display()
+                ));
+            }
+            std::fs::read(&resolved.path)
+                .map_err(|e| format!("cannot read `{}`: {e}", resolved.path.display()))
+        }
+        HarnessSource::SiblingMain => {
+            let (_, _, main_ws) = sibling_main_workspace_root(&root).ok_or_else(|| {
+                format!(
+                    "cannot verify sibling main workspace for `{}`",
+                    resolved.path.display()
+                )
+            })?;
+            let safe = ensure_no_symlink_components(&main_ws, Path::new(local_rel))?;
+            std::fs::read(&safe).map_err(|e| format!("cannot read `{}`: {e}", safe.display()))
+        }
+    }
+}
+
+/// Resolves the active `verify.toml` for `workspace_root` using strict
+/// precedence: Local > Vault > SiblingMain.
+pub fn resolve_verify_toml(workspace_root: &Path) -> Option<ResolvedFile> {
+    resolve_workspace_riff_file(workspace_root, VERIFY_REL_PATH, VAULT_VERIFY_FILENAME)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2718,5 +3027,303 @@ heavy = true
         let from_json: VerifyManifest =
             serde_json::from_str(&as_json).expect("deserialize VerifyManifest from JSON");
         assert_eq!(from_json, parsed);
+    }
+
+    #[test]
+    fn repo_vault_key_is_deterministic_shared_across_worktrees_and_collision_free() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("harness-vault-key");
+
+        let main_a = scratch_dir("vault-key-a").join("My App!");
+        let main_b = scratch_dir("vault-key-b").join("My App!");
+        let wt_parent = scratch_dir("vault-key-wts");
+        let wt1 = wt_parent.join("totally-different-branch-name");
+        let wt2 = wt_parent.join("another-wt");
+        let non_git = scratch_dir("vault-key-nongit").join("plain dir");
+
+        std::fs::create_dir_all(main_a.join("src")).unwrap();
+        std::fs::create_dir_all(&main_b).unwrap();
+        std::fs::create_dir_all(non_git.join(".riff")).unwrap();
+
+        for repo in [&main_a, &main_b] {
+            std::fs::write(repo.join("README.md"), "# hi\n").unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["config", "user.email", "t@example.com"],
+                vec!["config", "user.name", "T"],
+                vec!["add", "."],
+                vec!["commit", "-q", "-m", "init"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .args(&args)
+                        .current_dir(repo)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        for (branch, dest) in [("feat/wt1", &wt1), ("feat/wt2", &wt2)] {
+            assert!(
+                Command::new("git")
+                    .args([
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        branch,
+                        &dest.to_string_lossy(),
+                    ])
+                    .current_dir(&main_a)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let key_main = repo_vault_key(&main_a).expect("main_a vault key");
+        let key_sub = repo_vault_key(&main_a.join("src")).expect("subdir vault key");
+        let key_wt1 = repo_vault_key(&wt1).expect("wt1 vault key");
+        let key_wt2 = repo_vault_key(&wt2).expect("wt2 vault key");
+        let key_b = repo_vault_key(&main_b).expect("main_b vault key");
+        let key_non_git = repo_vault_key(&non_git).expect("non-git vault key");
+
+        // Same repository (main checkout, subdirectory, and every linked worktree) => identical key!
+        assert_eq!(key_main, key_sub);
+        assert_eq!(key_main, key_wt1);
+        assert_eq!(key_main, key_wt2);
+        // Human-readable sanitized prefix + 16 hex hash chars, safe path characters only.
+        assert!(key_main.starts_with("my-app-"), "got {key_main}");
+        let suffix = key_main.strip_prefix("my-app-").unwrap();
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            key_main
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+
+        // Distinct repo with the exact same directory basename => different hash16!
+        assert!(key_b.starts_with("my-app-"), "got {key_b}");
+        assert_ne!(key_main, key_b);
+
+        // Non-git directory => deterministic path-safe key.
+        assert!(key_non_git.starts_with("plain-dir-"), "got {key_non_git}");
+        assert_eq!(key_non_git, repo_vault_key(&non_git).unwrap());
+        assert_eq!(repo_vault_key(Path::new("")), None);
+    }
+
+    #[test]
+    fn resolve_verify_toml_enforces_local_vault_sibling_precedence_and_git_tracking_guard() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("harness-resolve-order");
+
+        let main_wt = scratch_dir("resolve-order-main");
+        let wt_parent = scratch_dir("resolve-order-wts");
+        let wt1 = wt_parent.join("wt1");
+
+        std::fs::write(main_wt.join("app.rs"), "pub fn ok() {}\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "T"],
+            vec!["add", "app.rs"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&main_wt)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/resolve",
+                    &wt1.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 0. Nothing configured anywhere -> None.
+        assert_eq!(resolve_verify_toml(&main_wt), None);
+        assert_eq!(resolve_verify_toml(&wt1), None);
+
+        // 1. Clean-git untracked `.riff/verify.toml` in main checkout ->
+        //    main resolves Local, linked worktree resolves SiblingMain!
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        let main_verify = main_wt.join(".riff/verify.toml");
+        std::fs::write(
+            &main_verify,
+            "version = 1\n[[probes]]\nid = \"main\"\nkind = \"command\"\ncmd = \"true\"\n",
+        )
+        .unwrap();
+        let r_main = resolve_verify_toml(&main_wt).expect("main local");
+        assert_eq!(r_main.source, HarnessSource::Local);
+        assert_eq!(
+            r_main.path,
+            std::fs::canonicalize(&main_verify).unwrap_or(main_verify.clone())
+        );
+
+        let r_wt_sib = resolve_verify_toml(&wt1).expect("wt1 sibling_main");
+        assert_eq!(r_wt_sib.source, HarnessSource::SiblingMain);
+        assert_eq!(
+            r_wt_sib.path,
+            std::fs::canonicalize(&main_verify).unwrap_or(main_verify.clone())
+        );
+
+        // 2. Adding a Vault file -> Vault takes precedence over SiblingMain in wt1,
+        //    while main_wt's Local file still takes precedence over Vault!
+        let vault_dir = repo_vault_dir(&main_wt).expect("vault dir");
+        riff_core::home::ensure_private_dir(&vault_dir).unwrap();
+        let vault_verify = vault_dir.join(VAULT_VERIFY_FILENAME);
+        std::fs::write(
+            &vault_verify,
+            "version = 1\n[[probes]]\nid = \"vault\"\nkind = \"command\"\ncmd = \"true\"\n",
+        )
+        .unwrap();
+
+        let r_wt_vault = resolve_verify_toml(&wt1).expect("wt1 vault");
+        assert_eq!(r_wt_vault.source, HarnessSource::Vault);
+        assert_eq!(r_wt_vault.path, vault_verify);
+
+        let r_main_local = resolve_verify_toml(&main_wt).expect("main stays local");
+        assert_eq!(r_main_local.source, HarnessSource::Local);
+
+        // 3. Local override in wt1 -> Local takes precedence over BOTH Vault and SiblingMain!
+        std::fs::create_dir_all(wt1.join(".riff")).unwrap();
+        let wt1_local = wt1.join(".riff/verify.toml");
+        std::fs::write(
+            &wt1_local,
+            "version = 1\n[[probes]]\nid = \"local\"\nkind = \"command\"\ncmd = \"true\"\n",
+        )
+        .unwrap();
+        let r_wt_local = resolve_verify_toml(&wt1).expect("wt1 local override");
+        assert_eq!(r_wt_local.source, HarnessSource::Local);
+        assert_eq!(
+            r_wt_local.path,
+            std::fs::canonicalize(&wt1_local).unwrap_or(wt1_local.clone())
+        );
+
+        // 4. Removing wt1 local override + Vault -> falls back to SiblingMain.
+        std::fs::remove_file(&wt1_local).unwrap();
+        assert_eq!(
+            resolve_verify_toml(&wt1).unwrap().source,
+            HarnessSource::Vault
+        );
+        std::fs::remove_file(&vault_verify).unwrap();
+        assert_eq!(
+            resolve_verify_toml(&wt1).unwrap().source,
+            HarnessSource::SiblingMain
+        );
+
+        // 5. Once `.riff/verify.toml` IS tracked in Git in main_wt, SiblingMain does NOT
+        //    shadow a missing local file in a linked worktree (preserving legacy-branch
+        //    and deletion-detection semantics).
+        assert!(
+            Command::new("git")
+                .args(["add", ".riff/verify.toml"])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(resolve_verify_toml(&wt1), None);
+    }
+
+    #[test]
+    fn deleted_tracked_harness_never_falls_back_to_vault_or_sibling_main() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("vault-deleted-tracked");
+        let base = scratch_dir("vault-deleted-tracked-repo");
+        let main_wt = base.join("main");
+        let wt1 = base.join("wt1");
+        std::fs::create_dir_all(&main_wt).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+
+        git(&main_wt, &["init", "-q"]);
+        git(&main_wt, &["config", "user.email", "t@example.com"]);
+        git(&main_wt, &["config", "user.name", "T"]);
+        std::fs::write(main_wt.join("README.md"), "hi\n").unwrap();
+        git(&main_wt, &["add", "."]);
+        git(&main_wt, &["commit", "-q", "-m", "init"]);
+
+        // Scenario A: Main checkout has untracked `.riff/verify.toml`, while linked
+        // worktree `wt1`'s branch commits `.riff/verify.toml` and `.riff/contract.toml`.
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/tracked",
+                &wt1.to_string_lossy(),
+            ],
+        );
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        let verify_body =
+            "version = 1\n[[probes]]\nid = \"ok\"\nkind = \"command\"\ncmd = \"true\"\n";
+        let contract_body = "version = 1\ngoal = \"stay locked\"\n";
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify_body).unwrap();
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_body).unwrap();
+
+        std::fs::create_dir_all(wt1.join(".riff")).unwrap();
+        std::fs::write(wt1.join(".riff/verify.toml"), verify_body).unwrap();
+        std::fs::write(wt1.join(".riff/contract.toml"), contract_body).unwrap();
+        git(&wt1, &["add", ".riff/verify.toml", ".riff/contract.toml"]);
+        git(&wt1, &["commit", "-q", "-m", "track riff"]);
+
+        // Populate Vault too so BOTH Vault and SiblingMain exist as tempting fallbacks.
+        let vault_dir = repo_vault_dir(&wt1).expect("vault dir");
+        riff_core::home::ensure_private_dir(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join(VAULT_VERIFY_FILENAME), verify_body).unwrap();
+        std::fs::write(
+            vault_dir.join(crate::contract::VAULT_CONTRACT_FILENAME),
+            contract_body,
+        )
+        .unwrap();
+
+        // Unstaged deletion (`rm`) in wt1 must NOT fall back to Vault or SiblingMain.
+        std::fs::remove_file(wt1.join(".riff/verify.toml")).unwrap();
+        std::fs::remove_file(wt1.join(".riff/contract.toml")).unwrap();
+        assert_eq!(resolve_verify_toml(&wt1), None);
+        assert_eq!(crate::contract::resolve_contract_toml(&wt1), None);
+
+        // Staged deletion (`git rm`) in wt1 must ALSO return None (HEAD still tracks them).
+        git(
+            &wt1,
+            &["rm", "-q", ".riff/verify.toml", ".riff/contract.toml"],
+        );
+        assert_eq!(resolve_verify_toml(&wt1), None);
+        assert_eq!(crate::contract::resolve_contract_toml(&wt1), None);
     }
 }
