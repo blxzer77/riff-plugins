@@ -12,17 +12,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use riff_core::home::ensure_private_dir;
+use riff_core::home::{ensure_private_dir, riff_home};
 use riff_core::workspace::ensure_no_symlink_components;
 
 use crate::browser::cdp::{CdpConn, decode_base64};
 use crate::browser::observer::{
-    PageObserver, inspect_page_health_with_assertions, verify_canvas_non_blank,
+    PageObserver, inspect_page_health_with_assertions, redact_url, verify_canvas_non_blank,
 };
 use crate::browser::pool::{BrowserTab, validate_browser_url_not_cdp};
-use crate::browser::report::write_private_file_atomic;
+use crate::browser::report::{scrub_text, write_private_file_atomic};
 use crate::evidence::EVIDENCE_DIR_REL;
-use crate::process::sanitize_filename_token;
+use crate::process::{run_command_bounded, sanitize_filename_token};
+
+/// Deterministic visual, layout, loading-hang, waterfall-latency, and optional
+/// external visual-critic audit configuration for `browser_sweep` and
+/// `browser_flow`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisualAuditConfig {
+    pub max_request_ms: Option<u64>,
+    pub forbid_stuck_text: Vec<String>,
+    pub check_no_overlap: bool,
+    pub check_no_clipped_overflow: bool,
+    pub forbid_empty_cards: bool,
+    pub visual_check_cmd: Option<String>,
+}
+
+impl VisualAuditConfig {
+    pub fn has_dom_checks(&self) -> bool {
+        !self.forbid_stuck_text.is_empty()
+            || self.check_no_overlap
+            || self.check_no_clipped_overflow
+            || self.forbid_empty_cards
+    }
+
+    pub fn has_visual_cmd(&self) -> bool {
+        self.visual_check_cmd
+            .as_deref()
+            .is_some_and(|cmd| !cmd.trim().is_empty())
+    }
+
+    pub fn has_any_checks(&self) -> bool {
+        self.max_request_ms.is_some() || self.has_dom_checks() || self.has_visual_cmd()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -1352,21 +1385,12 @@ pub async fn assert_rendered_text(
     Ok(())
 }
 
-/// Captures a PNG screenshot from the active page and persists it atomically
-/// under `.riff/evidence/runs/<run_id>/screenshots/<safe_probe>__<opaque_slot>.png`.
-///
-/// Callers pass opaque slot IDs (`r0001`, `s003-01`) rather than raw route/user
-/// strings so secrets can never leak into filenames and distinct routes
-/// (`/a/b` vs `/a_b`) never collide.
-pub async fn capture_screenshot_artifact(
+/// Captures raw PNG bytes from the active page via CDP `Page.captureScreenshot`.
+pub async fn capture_screenshot_png_bytes(
     conn: &mut CdpConn,
     observer: &mut PageObserver,
-    workspace_root: &Path,
-    run_id: &str,
-    probe_id: &str,
-    opaque_slot: &str,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let shot = conn
         .call_with_timeout(
             "Page.captureScreenshot",
@@ -1379,8 +1403,18 @@ pub async fn capture_screenshot_artifact(
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| "Page.captureScreenshot returned no base64 data".to_string())?;
-    let png_bytes = decode_base64(b64)?;
+    decode_base64(b64)
+}
 
+/// Persists already-captured PNG bytes atomically under
+/// `.riff/evidence/runs/<run_id>/screenshots/<safe_probe>__<opaque_slot>.png`.
+pub fn write_screenshot_artifact_bytes(
+    png_bytes: &[u8],
+    workspace_root: &Path,
+    run_id: &str,
+    probe_id: &str,
+    opaque_slot: &str,
+) -> Result<String, String> {
     let safe_probe = sanitize_filename_token(probe_id);
     let safe_slot = sanitize_filename_token(opaque_slot);
     let probe_prefix = if safe_probe == probe_id {
@@ -1396,8 +1430,730 @@ pub async fn capture_screenshot_artifact(
         ensure_private_dir(parent)
             .map_err(|e| format!("cannot create screenshot dir {}: {e}", parent.display()))?;
     }
-    write_private_file_atomic(&full, &png_bytes)?;
+    write_private_file_atomic(&full, png_bytes)?;
     Ok(rel)
+}
+
+/// Captures a PNG screenshot from the active page and persists it atomically
+/// under `.riff/evidence/runs/<run_id>/screenshots/<safe_probe>__<opaque_slot>.png`.
+///
+/// Callers pass opaque slot IDs (`r0001`, `s003-01`) rather than raw route/user
+/// strings so secrets can never leak into filenames and distinct routes
+/// (`/a/b` vs `/a_b`) never collide.
+pub async fn capture_screenshot_artifact(
+    conn: &mut CdpConn,
+    observer: &mut PageObserver,
+    workspace_root: &Path,
+    run_id: &str,
+    probe_id: &str,
+    opaque_slot: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let png_bytes = capture_screenshot_png_bytes(conn, observer, timeout).await?;
+    write_screenshot_artifact_bytes(&png_bytes, workspace_root, run_id, probe_id, opaque_slot)
+}
+
+/// Runs deterministic post-settle DOM visual/UX checks configured in
+/// [`VisualAuditConfig`] (`forbid_stuck_text`, `check_no_overlap`,
+/// `check_no_clipped_overflow`, `forbid_empty_cards`).
+pub async fn run_dom_visual_audit(
+    conn: &mut CdpConn,
+    observer: &mut PageObserver,
+    config: &VisualAuditConfig,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    if !config.has_dom_checks() {
+        return Ok(Vec::new());
+    }
+
+    let stuck_json = serde_json::to_string(&config.forbid_stuck_text).map_err(|e| e.to_string())?;
+    let check_overlap = config.check_no_overlap;
+    let check_overflow = config.check_no_clipped_overflow;
+    let forbid_empty = config.forbid_empty_cards;
+
+    let js = format!(
+        r#"(() => {{
+          const stuckNeedles = {stuck_json};
+          const checkOverlap = {check_overlap};
+          const checkOverflow = {check_overflow};
+          const forbidEmpty = {forbid_empty};
+
+          function cssVisible(el) {{
+            if (!el || !el.isConnected) return false;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {{
+              const st = window.getComputedStyle(cur);
+              if (!st) return false;
+              if (
+                st.display === 'none' ||
+                st.visibility === 'hidden' ||
+                st.visibility === 'collapse' ||
+                parseFloat(st.opacity || '1') <= 0.01
+              ) {{
+                return false;
+              }}
+              if (st.clip === 'rect(0px, 0px, 0px, 0px)') return false;
+              cur = cur.parentElement;
+            }}
+            return true;
+          }}
+
+          function describeEl(el) {{
+            const tag = (el.tagName || 'el').toLowerCase();
+            const id = el.id ? '#' + el.id : '';
+            const testid = el.getAttribute && el.getAttribute('data-testid');
+            const label = (
+              (el.getAttribute && el.getAttribute('aria-label')) ||
+              (el.innerText || '').trim() ||
+              (el.value !== undefined && el.value !== null ? String(el.value).trim() : '') ||
+              (el.getAttribute && el.getAttribute('alt')) ||
+              (el.getAttribute && el.getAttribute('title')) ||
+              (el.getAttribute && el.getAttribute('placeholder')) ||
+              ''
+            ).replace(/\s+/g, ' ').slice(0, 40);
+            const parts = [tag + id];
+            if (testid) parts.push('[data-testid="' + testid + '"]');
+            if (label) parts.push('"' + label + '"');
+            return parts.join(' ');
+          }}
+
+          function clipsElement(anc, el, elPos) {{
+            if (elPos === 'fixed') {{
+              const ast = window.getComputedStyle(anc);
+              return Boolean(
+                ast && (
+                  (ast.transform && ast.transform !== 'none') ||
+                  (ast.filter && ast.filter !== 'none') ||
+                  (ast.perspective && ast.perspective !== 'none')
+                )
+              );
+            }}
+            if (elPos === 'absolute') {{
+              const op = el.offsetParent;
+              if (op && anc !== op && !anc.contains(op)) return false;
+            }}
+            return true;
+          }}
+
+          function clippedRect(el) {{
+            const r = el.getBoundingClientRect();
+            let left = r.left;
+            let top = r.top;
+            let right = r.right;
+            let bottom = r.bottom;
+            const elStyle = window.getComputedStyle(el);
+            const elPos = elStyle ? elStyle.position : 'static';
+            let anc = el.parentElement;
+            while (anc && anc.nodeType === 1 && anc !== document.documentElement) {{
+              if (clipsElement(anc, el, elPos)) {{
+                const ast = window.getComputedStyle(anc);
+                if (ast) {{
+                  const ox = ast.overflowX;
+                  const oy = ast.overflowY;
+                  if (ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto') {{
+                    const ar = anc.getBoundingClientRect();
+                    left = Math.max(left, ar.left);
+                    right = Math.min(right, ar.right);
+                  }}
+                  if (oy === 'hidden' || oy === 'clip' || oy === 'scroll' || oy === 'auto') {{
+                    const ar = anc.getBoundingClientRect();
+                    top = Math.max(top, ar.top);
+                    bottom = Math.min(bottom, ar.bottom);
+                  }}
+                }}
+              }}
+              anc = anc.parentElement;
+            }}
+            return {{
+              left,
+              top,
+              right,
+              bottom,
+              width: Math.max(0, right - left),
+              height: Math.max(0, bottom - top),
+            }};
+          }}
+
+          const stuckMatches = [];
+          if (stuckNeedles.length > 0 && cssVisible(document.documentElement) && cssVisible(document.body)) {{
+            const text = document.body && typeof document.body.innerText === 'string'
+              ? document.body.innerText.toLowerCase()
+              : '';
+            for (const needle of stuckNeedles) {{
+              if (needle && text.includes(String(needle).toLowerCase())) {{
+                stuckMatches.push(String(needle));
+              }}
+            }}
+          }}
+
+          function isInertOrAriaHidden(el) {{
+            return Boolean(
+              el && typeof el.closest === 'function' && el.closest('[aria-hidden="true"], [inert]')
+            );
+          }}
+
+          function hasFixedOrStickyLayer(el) {{
+            let cur = el;
+            while (cur && cur.nodeType === 1 && cur !== document.documentElement) {{
+              const st = window.getComputedStyle(cur);
+              if (st && (st.position === 'fixed' || st.position === 'sticky')) {{
+                return true;
+              }}
+              cur = cur.parentElement;
+            }}
+            return false;
+          }}
+
+          const overlaps = [];
+          let omittedOverlaps = 0;
+          if (checkOverlap) {{
+            const pageScrolled =
+              (window.scrollY || window.pageYOffset || 0) > 0 ||
+              (window.scrollX || window.pageXOffset || 0) > 0;
+            const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="tab"]';
+            const nodes = Array.from(document.querySelectorAll(sel));
+            const items = [];
+            for (const el of nodes) {{
+              if (items.length >= 300) break;
+              if (!cssVisible(el) || isInertOrAriaHidden(el)) continue;
+              const raw = el.getBoundingClientRect();
+              if (raw.width < 8 || raw.height < 8) continue;
+              const vis = clippedRect(el);
+              if (vis.width < 8 || vis.height < 8) continue;
+              items.push({{
+                el,
+                r: vis,
+                modal: el.closest('dialog[open], [aria-modal="true"]'),
+                fixedLayer: hasFixedOrStickyLayer(el),
+              }});
+            }}
+            for (let i = 0; i < items.length; i++) {{
+              const a = items[i];
+              for (let j = i + 1; j < items.length; j++) {{
+                const b = items[j];
+                if (a.modal !== b.modal) continue;
+                if (pageScrolled && a.fixedLayer !== b.fixedLayer) continue;
+                if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+                const iw = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+                const ih = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+                if (iw >= 6 && ih >= 6) {{
+                  if (overlaps.length < 10) {{
+                    overlaps.push({{
+                      a: describeEl(a.el),
+                      b: describeEl(b.el),
+                      w: Math.round(iw),
+                      h: Math.round(ih),
+                    }});
+                  }} else {{
+                    omittedOverlaps++;
+                  }}
+                }}
+              }}
+            }}
+          }}
+
+          const overflows = [];
+          let omittedOverflows = 0;
+          if (checkOverflow) {{
+            const docEl = document.documentElement;
+            const innerW = window.innerWidth || 0;
+            if (docEl && innerW > 0 && docEl.scrollWidth > innerW + 8) {{
+              overflows.push(
+                'horizontal page overflow (scrollWidth=' +
+                Math.round(docEl.scrollWidth) +
+                'px > innerWidth=' +
+                Math.round(innerW) +
+                'px + 8px)'
+              );
+            }}
+            const textSel = 'button, a[href], [role="button"], [role="tab"], h1, h2, h3, h4, p, label, span';
+            const nodes = Array.from(document.querySelectorAll(textSel));
+            let scanned = 0;
+            for (const el of nodes) {{
+              if (scanned >= 300) break;
+              if (!cssVisible(el) || isInertOrAriaHidden(el)) continue;
+              const tag = (el.tagName || '').toLowerCase();
+              if (tag === 'span' && el.parentElement) {{
+                const pt = (el.parentElement.tagName || '').toLowerCase();
+                if (['button', 'a', 'h1', 'h2', 'h3', 'h4', 'p', 'label'].includes(pt)) continue;
+              }}
+              const raw = el.getBoundingClientRect();
+              if (raw.width < 8 || raw.height < 8) continue;
+              const txt = (el.innerText || '').trim();
+              if (!txt) continue;
+              scanned++;
+
+              const elStyle = window.getComputedStyle(el);
+              const elPos = elStyle ? elStyle.position : 'static';
+              let clippedReason = null;
+              let insideHorizScroller = false;
+              let anc = el.parentElement;
+              while (anc && anc.nodeType === 1 && anc !== document.documentElement) {{
+                const ast = window.getComputedStyle(anc);
+                if (ast && (ast.overflowX === 'auto' || ast.overflowX === 'scroll')) {{
+                  insideHorizScroller = true;
+                }}
+                if (anc.getAttribute('aria-hidden') !== 'true' && clipsElement(anc, el, elPos) && ast) {{
+                  const oxHidden = ast.overflowX === 'hidden' || ast.overflowX === 'clip';
+                  const oyHidden = ast.overflowY === 'hidden' || ast.overflowY === 'clip';
+                  if (oxHidden || oyHidden) {{
+                    const ar = anc.getBoundingClientRect();
+                    if (ar.width >= 8 && ar.height >= 8) {{
+                      if (oxHidden && (raw.right <= ar.left + 1 || raw.left >= ar.right - 1)) {{
+                        clippedReason = describeEl(el) + ' clipped horizontally outside ' + describeEl(anc);
+                        break;
+                      }}
+                      if (oyHidden && (raw.bottom <= ar.top + 1 || raw.top >= ar.bottom - 1)) {{
+                        clippedReason = describeEl(el) + ' clipped vertically outside ' + describeEl(anc);
+                        break;
+                      }}
+                    }}
+                  }}
+                }}
+                anc = anc.parentElement;
+              }}
+              if (!clippedReason && !insideHorizScroller && innerW > 0) {{
+                if (
+                  raw.right <= 0 ||
+                  (raw.left >= innerW && (elPos === 'fixed' || (docEl && docEl.scrollWidth <= innerW + 8)))
+                ) {{
+                  clippedReason =
+                    describeEl(el) +
+                    ' clipped outside viewport (left=' +
+                    Math.round(raw.left) +
+                    ', right=' +
+                    Math.round(raw.right) +
+                    ', viewportWidth=' +
+                    Math.round(innerW) +
+                    ')';
+                }}
+              }}
+              if (clippedReason) {{
+                if (overflows.length < 10) {{
+                  overflows.push(clippedReason);
+                }} else {{
+                  omittedOverflows++;
+                }}
+              }}
+            }}
+          }}
+
+          const emptyCards = [];
+          let omittedEmptyCards = 0;
+          function pushEmpty(entry) {{
+            if (emptyCards.length < 12) {{
+              emptyCards.push(entry);
+            }} else {{
+              omittedEmptyCards++;
+            }}
+          }}
+
+          if (forbidEmpty) {{
+            // 1. Visible broken <img> (`complete && naturalWidth === 0`)
+            for (const img of Array.from(document.querySelectorAll('img'))) {{
+              if (!cssVisible(img)) continue;
+              if (img.complete && img.naturalWidth === 0) {{
+                pushEmpty({{
+                  kind: 'broken_img',
+                  desc: describeEl(img),
+                  src: String(img.currentSrc || img.getAttribute('src') || ''),
+                }});
+              }}
+            }}
+
+            // 2. Zero-size or all-transparent / blank visible <canvas>
+            const blankCanvases = new Set();
+            const lostIds = Array.isArray(window.__riffWebglLost) ? window.__riffWebglLost : [];
+            const lostEls =
+              window.__riffWebglLostEls && typeof window.__riffWebglLostEls.has === 'function'
+                ? window.__riffWebglLostEls
+                : null;
+            const lostElCount = Number(window.__riffWebglLostElCount || 0);
+            for (const canvas of Array.from(document.querySelectorAll('canvas'))) {{
+              if (!cssVisible(canvas)) continue;
+              const cr = canvas.getBoundingClientRect();
+              const bw = canvas.width || 0;
+              const bh = canvas.height || 0;
+              if (bw < 2 || bh < 2 || cr.width < 2 || cr.height < 2) {{
+                blankCanvases.add(canvas);
+                pushEmpty({{
+                  kind: 'zero_canvas',
+                  desc: describeEl(canvas) + ' (backing=' + bw + 'x' + bh + ', box=' + Math.round(cr.width) + 'x' + Math.round(cr.height) + 'px)',
+                  src: '',
+                }});
+                continue;
+              }}
+              let ctx2d = null;
+              try {{
+                ctx2d = canvas.getContext('2d');
+              }} catch (_e) {{
+                ctx2d = null;
+              }}
+              if (ctx2d) {{
+                try {{
+                  const sw = Math.min(64, bw);
+                  const sh = Math.min(64, bh);
+                  const tmp = document.createElement('canvas');
+                  tmp.width = sw;
+                  tmp.height = sh;
+                  const tctx = tmp.getContext('2d');
+                  tctx.drawImage(canvas, 0, 0, sw, sh);
+                  const data = tctx.getImageData(0, 0, sw, sh).data;
+                  const colors = new Set();
+                  let nonTransparent = 0;
+                  for (let i = 0; i < data.length; i += 4) {{
+                    const a = data[i + 3];
+                    if (a > 0) nonTransparent++;
+                    const q = ((data[i] >> 3) << 15) | ((data[i + 1] >> 3) << 10) | ((data[i + 2] >> 3) << 5) | (a >> 3);
+                    colors.add(q);
+                    if (nonTransparent > 0 && colors.size >= 4) break;
+                  }}
+                  if (nonTransparent === 0) {{
+                    blankCanvases.add(canvas);
+                    pushEmpty({{
+                      kind: 'transparent_canvas',
+                      desc: describeEl(canvas) + ' (' + Math.round(cr.width) + 'x' + Math.round(cr.height) + 'px)',
+                      src: '',
+                    }});
+                  }} else if (cr.width >= 20 && cr.height >= 20 && colors.size <= 1) {{
+                    blankCanvases.add(canvas);
+                    pushEmpty({{
+                      kind: 'blank_canvas',
+                      desc: describeEl(canvas) + ' (' + Math.round(cr.width) + 'x' + Math.round(cr.height) + 'px uniform fill)',
+                      src: '',
+                    }});
+                  }}
+                }} catch (_e) {{
+                  // Cross-origin tainted 2D canvas already has drawn content; do not falsely flag.
+                }}
+              }} else if (
+                (lostEls && lostEls.has(canvas)) ||
+                (canvas.id && lostIds.includes(canvas.id)) ||
+                (!canvas.id && lostElCount === 0 && lostIds.includes('canvas'))
+              ) {{
+                blankCanvases.add(canvas);
+                pushEmpty({{
+                  kind: 'webgl_lost_canvas',
+                  desc: describeEl(canvas),
+                  src: '',
+                }});
+              }}
+            }}
+
+            // 3. Explicit `[data-card]` / `[role="region"]` containers >= 80x80 with empty text & no rendered media
+            for (const card of Array.from(document.querySelectorAll('[data-card], [role="region"]'))) {{
+              if (!cssVisible(card)) continue;
+              const r = card.getBoundingClientRect();
+              if (r.width < 80 || r.height < 80) continue;
+              if ((card.innerText || '').trim().length > 0) continue;
+
+              let hasMedia = false;
+              for (const img of Array.from(card.querySelectorAll('img'))) {{
+                if (cssVisible(img) && img.complete && img.naturalWidth > 0) {{
+                  const ir = img.getBoundingClientRect();
+                  if (ir.width >= 4 && ir.height >= 4) {{
+                    hasMedia = true;
+                    break;
+                  }}
+                }}
+              }}
+              if (!hasMedia) {{
+                for (const c of Array.from(card.querySelectorAll('canvas'))) {{
+                  if (cssVisible(c) && !blankCanvases.has(c) && (c.width || 0) >= 2 && (c.height || 0) >= 2) {{
+                    const cr = c.getBoundingClientRect();
+                    if (cr.width >= 8 && cr.height >= 8) {{
+                      hasMedia = true;
+                      break;
+                    }}
+                  }}
+                }}
+              }}
+              if (!hasMedia) {{
+                for (const s of Array.from(card.querySelectorAll('svg'))) {{
+                  if (cssVisible(s) && s.querySelector('path,circle,rect,polygon,line,polyline,ellipse,text,image,use')) {{
+                    const sr = s.getBoundingClientRect();
+                    if (sr.width >= 8 && sr.height >= 8) {{
+                      hasMedia = true;
+                      break;
+                    }}
+                  }}
+                }}
+              }}
+              if (!hasMedia) {{
+                for (const v of Array.from(card.querySelectorAll('video'))) {{
+                  if (cssVisible(v) && v.readyState >= 2) {{
+                    const vr = v.getBoundingClientRect();
+                    if (vr.width >= 8 && vr.height >= 8) {{
+                      hasMedia = true;
+                      break;
+                    }}
+                  }}
+                }}
+              }}
+              if (!hasMedia) {{
+                const bgNodes = [card, ...Array.from(card.querySelectorAll('*')).slice(0, 64)];
+                for (const bn of bgNodes) {{
+                  if (!cssVisible(bn)) continue;
+                  const bst = window.getComputedStyle(bn);
+                  if (bst && bst.backgroundImage && bst.backgroundImage.includes('url(')) {{
+                    const br = bn.getBoundingClientRect();
+                    if (br.width >= 16 && br.height >= 16) {{
+                      hasMedia = true;
+                      break;
+                    }}
+                  }}
+                }}
+              }}
+              if (!hasMedia) {{
+                pushEmpty({{
+                  kind: 'empty_container',
+                  desc: describeEl(card) + ' (' + Math.round(r.width) + 'x' + Math.round(r.height) + 'px)',
+                  src: '',
+                }});
+              }}
+            }}
+          }}
+
+          return {{
+            stuckMatches,
+            overlaps,
+            omittedOverlaps,
+            overflows,
+            omittedOverflows,
+            emptyCards,
+            omittedEmptyCards,
+          }};
+        }})()"#
+    );
+
+    let val = conn
+        .evaluate_js_with_timeout(&js, timeout, observer)
+        .await?;
+
+    let mut findings = Vec::new();
+
+    if let Some(arr) = val.get("stuckMatches").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(needle) = item.as_str() {
+                findings.push(format!(
+                    "stuck_text: visible page still displays forbidden text `{needle}`"
+                ));
+            }
+        }
+    }
+
+    if let Some(arr) = val.get("overlaps").and_then(Value::as_array) {
+        for item in arr {
+            let a = item.get("a").and_then(Value::as_str).unwrap_or("element");
+            let b = item.get("b").and_then(Value::as_str).unwrap_or("element");
+            let w = item.get("w").and_then(Value::as_u64).unwrap_or(0);
+            let h = item.get("h").and_then(Value::as_u64).unwrap_or(0);
+            findings.push(format!(
+                "ui_overlap: {a} overlaps {b} (intersection {w}x{h}px)"
+            ));
+        }
+    }
+    if let Some(omitted) = val.get("omittedOverlaps").and_then(Value::as_u64)
+        && omitted > 0
+    {
+        findings.push(format!(
+            "ui_overlap: ... (+{omitted} more overlapping pair(s) omitted)"
+        ));
+    }
+
+    if let Some(arr) = val.get("overflows").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(msg) = item.as_str() {
+                findings.push(format!("clipped_overflow: {msg}"));
+            }
+        }
+    }
+    if let Some(omitted) = val.get("omittedOverflows").and_then(Value::as_u64)
+        && omitted > 0
+    {
+        findings.push(format!(
+            "clipped_overflow: ... (+{omitted} more clipped element(s) omitted)"
+        ));
+    }
+
+    if let Some(arr) = val.get("emptyCards").and_then(Value::as_array) {
+        for item in arr {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("empty");
+            let desc = item.get("desc").and_then(Value::as_str).unwrap_or("card");
+            let src = item.get("src").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "broken_img" => {
+                    if src.is_empty() {
+                        findings.push(format!("empty_card: broken <img> {desc} (missing src)"));
+                    } else {
+                        let safe_src = redact_url(src);
+                        findings.push(format!("empty_card: broken <img> {desc} (src={safe_src})"));
+                    }
+                }
+                "zero_canvas" => {
+                    findings.push(format!("empty_card: zero-size <canvas> {desc}"));
+                }
+                "transparent_canvas" => {
+                    findings.push(format!("empty_card: all-transparent <canvas> {desc}"));
+                }
+                "blank_canvas" => {
+                    findings.push(format!("empty_card: blank <canvas> {desc}"));
+                }
+                "webgl_lost_canvas" => {
+                    findings.push(format!("empty_card: webglcontextlost <canvas> {desc}"));
+                }
+                _ => {
+                    findings.push(format!(
+                        "empty_card: visible card {desc} has empty text and no rendered media"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(omitted) = val.get("omittedEmptyCards").and_then(Value::as_u64)
+        && omitted > 0
+    {
+        findings.push(format!(
+            "empty_card: ... (+{omitted} more empty card/media finding(s) omitted)"
+        ));
+    }
+
+    Ok(findings)
+}
+
+struct TempDirCleanup(std::path::PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_visual_tmp_dir(prefix: &str) -> Result<TempDirCleanup, String> {
+    let base = riff_home().join("tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&base)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlinked visual check tmp base {}",
+            base.display()
+        ));
+    }
+    let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+    ensure_private_dir(&dir)
+        .map_err(|e| format!("cannot create visual check tmp dir {}: {e}", dir.display()))?;
+    Ok(TempDirCleanup(dir))
+}
+
+/// Runs an optional bounded external visual/VLM critic command with
+/// `RIFF_SCREENSHOT_PATH`, `RIFF_ROUTE_URL` (redacted), and `RIFF_PROBE_ID`.
+///
+/// Returns `Ok(None)` when the command exits 0, or `Ok(Some(finding))` with a
+/// scrubbed/bounded summary on timeout or non-zero exit.
+pub fn run_visual_check_cmd(
+    cmd: &str,
+    screenshot_path: &Path,
+    route_url: &str,
+    probe_id: &str,
+    workspace_root: &Path,
+    timeout: Duration,
+    extra_secrets: &[String],
+) -> Result<Option<String>, String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let log_dir_guard = create_private_visual_tmp_dir("visual-check-log")?;
+
+    let mut envs = BTreeMap::new();
+    envs.insert(
+        "RIFF_SCREENSHOT_PATH".into(),
+        screenshot_path.to_string_lossy().into_owned(),
+    );
+    envs.insert(
+        "RIFF_ROUTE_URL".into(),
+        scrub_text(&redact_url(route_url), extra_secrets),
+    );
+    envs.insert("RIFF_PROBE_ID".into(), probe_id.to_string());
+
+    let outcome = run_command_bounded(
+        trimmed,
+        workspace_root,
+        &envs,
+        &log_dir_guard.0,
+        &format!("visual-{probe_id}"),
+        timeout,
+    )?;
+
+    if outcome.timed_out {
+        return Ok(Some(format!(
+            "visual_check_cmd: timed out after {}ms",
+            timeout.as_millis()
+        )));
+    }
+    if outcome.exit_code == Some(0) {
+        return Ok(None);
+    }
+
+    let mut combined = String::new();
+    if !outcome.stderr.trim().is_empty() {
+        combined.push_str(outcome.stderr.trim());
+    }
+    if !outcome.stdout.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str(" | ");
+        }
+        combined.push_str(outcome.stdout.trim());
+    }
+    let scrubbed = scrub_text(&combined, extra_secrets);
+    let compact = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = if compact.is_empty() {
+        "no output".to_string()
+    } else if compact.chars().count() > 384 {
+        let mut s: String = compact.chars().take(384).collect();
+        s.push_str("...[truncated]");
+        s
+    } else {
+        compact
+    };
+    let code_str = outcome
+        .exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".into());
+    Ok(Some(format!(
+        "visual_check_cmd: exited with status {code_str}: {summary}"
+    )))
+}
+
+/// Runs `visual_check_cmd` asynchronously (offloading the blocking child-process
+/// wait to a Tokio blocking thread) against already-captured `png_bytes`,
+/// managing a private temporary PNG file under `$RIFF_HOME/tmp/` that is
+/// always cleaned up on drop.
+pub async fn evaluate_visual_check_cmd_async(
+    cmd: String,
+    png_bytes: Vec<u8>,
+    route_url: String,
+    probe_id: String,
+    workspace_root: std::path::PathBuf,
+    timeout: Duration,
+    extra_secrets: Vec<String>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let tmp_dir_guard = create_private_visual_tmp_dir("visual-check-shot")?;
+        let tmp_png = tmp_dir_guard.0.join("shot.png");
+        write_private_file_atomic(&tmp_png, &png_bytes)?;
+        run_visual_check_cmd(
+            &cmd,
+            &tmp_png,
+            &route_url,
+            &probe_id,
+            &workspace_root,
+            timeout,
+            &extra_secrets,
+        )
+    })
+    .await
+    .map_err(|e| format!("visual_check_cmd worker panicked: {e}"))?
 }
 
 pub async fn assert_canvas_step(
@@ -1424,5 +2180,175 @@ fn remaining_budget(deadline: tokio::time::Instant, op: &str) -> Result<Duration
         Err(format!("timed out before `{op}`"))
     } else {
         Ok(rem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use riff_core::test_env::scratch_dir;
+    use std::time::Instant;
+
+    #[test]
+    fn visual_audit_config_defaults_and_roundtrips() {
+        let def = VisualAuditConfig::default();
+        assert!(!def.has_dom_checks());
+        assert!(!def.has_visual_cmd());
+        assert!(!def.has_any_checks());
+
+        let parsed: VisualAuditConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, def);
+
+        let full = VisualAuditConfig {
+            max_request_ms: Some(150),
+            forbid_stuck_text: vec!["正在读取三维文件".into(), "Loading...".into()],
+            check_no_overlap: true,
+            check_no_clipped_overflow: true,
+            forbid_empty_cards: true,
+            visual_check_cmd: Some("true".into()),
+        };
+        assert!(full.has_dom_checks());
+        assert!(full.has_visual_cmd());
+        assert!(full.has_any_checks());
+        let json = serde_json::to_string(&full).unwrap();
+        let back: VisualAuditConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, full);
+    }
+
+    #[test]
+    fn visual_check_cmd_supports_pass_fail_timeout_and_secret_scrubbing() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("visual-check-cmd-home");
+        let ws = scratch_dir("visual-check-cmd");
+        let shot = ws.join("shot.png");
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        // 1. Pass case verifies env vars (and redacted RIFF_ROUTE_URL):
+        let pass_cmd = r#"test -f "$RIFF_SCREENSHOT_PATH" && test "$RIFF_PROBE_ID" = "p-vis" && printf '%s' "$RIFF_ROUTE_URL" | grep -vq "secret_tok_999""#;
+        let pass_res = run_visual_check_cmd(
+            pass_cmd,
+            &shot,
+            "http://127.0.0.1:3000/studio?token=secret_tok_999&mode=3d",
+            "p-vis",
+            &ws,
+            Duration::from_secs(5),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            pass_res, None,
+            "passing visual_check_cmd should return None"
+        );
+
+        // 2. Fail case scrubs both built-in credentials AND extra_secrets from stdout/stderr:
+        let fail_cmd = r#"echo "FAIL overlapping toolbar token=sk-proj-abcdefghijklmnopqrstuvwxyz012345 custom=MY_SUPER_SECRET_42" >&2; exit 2"#;
+        let fail_res = run_visual_check_cmd(
+            fail_cmd,
+            &shot,
+            "http://127.0.0.1:3000/studio",
+            "p-vis",
+            &ws,
+            Duration::from_secs(5),
+            &["MY_SUPER_SECRET_42".into()],
+        )
+        .unwrap()
+        .expect("non-zero exit must produce finding");
+        assert!(fail_res.contains("visual_check_cmd"), "{fail_res}");
+        assert!(fail_res.contains("status 2"), "{fail_res}");
+        assert!(fail_res.contains("overlapping toolbar"), "{fail_res}");
+        assert!(
+            !fail_res.contains("abcdefghijklmnopqrstuvwxyz012345"),
+            "built-in credential leaked: {fail_res}"
+        );
+        assert!(
+            !fail_res.contains("MY_SUPER_SECRET_42"),
+            "extra secret leaked: {fail_res}"
+        );
+
+        // 3. Timeout case bounds wall time and kills the child process group:
+        let start = Instant::now();
+        let timeout_res = run_visual_check_cmd(
+            "sleep 10",
+            &shot,
+            "http://127.0.0.1:3000/studio",
+            "p-vis",
+            &ws,
+            Duration::from_millis(200),
+            &[],
+        )
+        .unwrap()
+        .expect("timed-out command must produce finding");
+        assert!(timeout_res.contains("timed out"), "{timeout_res}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn visual_check_cmd_isolates_tmp_from_workspace_symlinks_and_scrubs_extra_secrets_in_route_url()
+    {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("visual-check-symlink-and-url");
+        let base = scratch_dir("visual-check-symlink-ws");
+        let ws = base.join("workspace");
+        let escape_target = base.join("outside-target");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(&escape_target).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&escape_target, ws.join(".riff/tmp")).unwrap();
+        }
+
+        let extra_secrets = vec![
+            "PATH_SECRET_VAL_8899".to_string(),
+            "QUERY_SECRET_VAL_7766".to_string(),
+        ];
+        let route_url = "http://127.0.0.1:3000/tenant/PATH_SECRET_VAL_8899/studio?k=QUERY_SECRET_VAL_7766&mode=3d";
+
+        let cmd = r#"test -f "$RIFF_SCREENSHOT_PATH" && printf '%s' "$RIFF_ROUTE_URL" | grep -vq "PATH_SECRET_VAL_8899" && printf '%s' "$RIFF_ROUTE_URL" | grep -vq "QUERY_SECRET_VAL_7766" && printf '%s' "$RIFF_ROUTE_URL" | grep -q "\[REDACTED\]""#;
+        let res = riff_core::runtime::block_on(evaluate_visual_check_cmd_async(
+            cmd.to_string(),
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            route_url.to_string(),
+            "p-vis-sec".to_string(),
+            ws.clone(),
+            Duration::from_secs(5),
+            extra_secrets,
+        ))
+        .unwrap();
+        assert_eq!(
+            res, None,
+            "RIFF_ROUTE_URL must scrub extra_secrets from path and non-standard query params"
+        );
+
+        // Symlinked `.riff/tmp` target outside workspace must stay completely empty!
+        let outside_entries: Vec<_> = std::fs::read_dir(&escape_target)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            outside_entries.is_empty(),
+            "visual_check_cmd must never follow workspace `.riff/tmp` symlink: {outside_entries:?}"
+        );
+
+        // Private per-call dirs under `$RIFF_HOME/tmp/` must be cleaned up on drop!
+        let tmp_base = riff_home().join("tmp");
+        let leaked: Vec<_> = std::fs::read_dir(&tmp_base)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("visual-check-"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "per-call visual-check tmp dirs must be cleaned up: {leaked:?}"
+        );
     }
 }

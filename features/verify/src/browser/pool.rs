@@ -1382,6 +1382,7 @@ impl BrowserPool {
                         forbid_http_status_gte: None,
                         forbid_failed_requests: false,
                         ignore_url_patterns: Vec::new(),
+                        max_request_ms: None,
                     },
                     Duration::from_secs(10),
                 )

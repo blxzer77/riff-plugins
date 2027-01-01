@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use riff_core::settings::BrowserSettings;
 
-pub use actions::FlowStep;
+pub use actions::{FlowStep, VisualAuditConfig};
 pub use flow::{FlowOutcome, FlowRequest, run_browser_flow};
-pub use observer::{FailedRequestRecord, HttpErrorRecord, ObserverConfig};
+pub use observer::{FailedRequestRecord, HttpErrorRecord, ObserverConfig, SlowRequestRecord};
 pub use pool::{
     BrowserBackendKind, BrowserPool, BrowserProfileSpec, PoolEndpoint, ProfileCookieSpec,
     ProfileLoginHttpSpec, ResolvedProfileSpec, ScreenshotPolicy, Viewport, find_chrome_binary,
@@ -121,6 +121,7 @@ pub fn run_browser_dom_on_pool(
                 forbid_http_status_gte: None,
                 forbid_failed_requests: false,
                 ignore_url_patterns: Vec::new(),
+                max_request_ms: None,
             },
             open_budget,
         )

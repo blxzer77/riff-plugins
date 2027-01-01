@@ -3,7 +3,7 @@ name: creating-verification-harnesses
 description: Creates and maintains .riff/verify.toml verification harnesses (or scripted fallbacks). Use when a repo lacks runnable E2E verification or a harness drifted. Not for unit tests or CI.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2027-01-01"
 ---
 
 # Creating verification harnesses
@@ -28,18 +28,49 @@ is machine-enforced without cluttering product repositories.
   throwaway data (`${RIFF_VERIFY_SCRATCH}` or temp dirs) and ephemeral loopback
   ports (`auto_port_var`). Never drive real data, shared databases, or kill
   pre-existing interactive dev servers on fixed ports.
-- **Configure incremental scheduling, tiers, and host safety.**
+- **Configure incremental scheduling, tiers, opt-in caching, and host safety.**
   - Scope probes and services with `when_changed` globs, `depends_on`,
     `uses_services`, and `max_parallel_probes`.
   - For suites exceeding ~90 seconds, split `tier = "fast"` (smoke/targeted
     checks for edit loops) from `tier = "full"` (complete pre-merge/release
     coverage).
+  - **Opt-in per-probe caching (`cache = true`, `inputs` closure):** caching
+    defaults to `false` so stateful/impure commands never return stale results.
+    Enable `cache = true` only on pure, deterministic `kind = "command"` probes
+    (typecheck, lint, unit tests, architecture checks) and declare the complete
+    `inputs` file/glob closure (sources, lockfiles, configs, helper scripts);
+    when `inputs` is omitted, `riff` falls back to `when_changed` or full
+    `workspace_digest`. Never cache live-service, network, or stateful probes.
   - Mark CPU/RAM-intensive build, compile, or browser probes with `heavy = true`
     and set top-level `min_free_mem_gb` where host memory pressure matters so
     concurrent runs serialize safely.
-  - For browser UIs, read `references/web-browser-harnesses.md` and use
-    `browser_dom`, `browser_sweep`, `browser_flow`, `[[browser_profiles]]`,
-    `[route_coverage]`, and `skip_if_env_set = "RIFF_TARGET_URL"`.
+- **Add visual/waterfall browser assertions for web UIs.** Read
+  `references/web-browser-harnesses.md` and use `browser_dom`, `browser_sweep`,
+  `browser_flow`, `[[browser_profiles]]`, `[route_coverage]`, and
+  `skip_if_env_set = "RIFF_TARGET_URL"`. On `browser_sweep` and `browser_flow`,
+  layer visual and latency gates onto console/HTTP checks: `check_no_overlap`
+  (bounding-box intersection of visible interactive controls),
+  `check_no_clipped_overflow`, `forbid_stuck_text` (post-settle loading/spinner
+  copy), `forbid_empty_cards` (broken images or empty placeholder cards/canvases),
+  `max_request_ms` (network waterfall budget), and optional bounded
+  `visual_check_cmd` (receives `RIFF_SCREENSHOT_PATH`, `RIFF_ROUTE_URL`,
+  `RIFF_PROBE_ID`).
+- **Enforce architecture-fitness checks mechanically.** Encode dependency-cycle
+  detection and layer-boundary walls as pure, cacheable `kind = "command"`
+  probes (`tier = "fast"`, `cache = true`, explicit `inputs`) rather than prose
+  rules—for example JS/TS `depcruise` or lint-architecture scripts, Python
+  `import-linter` / `ruff` boundary checks, or Rust acyclic workspace crate
+  checks (`cargo clippy --workspace --all-targets`).
+- **Declare read-only observability sources and downstream canaries.**
+  - Add `[[observability]]` sources (`browser_report`, `log_file`, `command`,
+    `http_json`) so `riff observe` gives agents bounded, secret-redacted runtime
+    logs behind `HTTP 200` responses without mutating state. Keep `http_json`
+    URLs read-only GET on loopback or allowlisted hosts and pass credentials
+    only by env var name (`auth_env`), never literal secrets.
+  - For shared libraries/SDKs, add `[[downstream_canaries]]` (`name`,
+    `repo_dir`, `cmd`, optional `pack_cmd`, `env`, `when_changed`, `timeout_ms`)
+    so `riff verify canary` packs and verifies the candidate package against
+    real consumer repositories before registry publish.
 - **Trust and `.gitignore` hygiene.**
   - Keep `.riff/verify.toml` tracked, and ensure `.gitignore` ignores ephemeral
     runtime state: `.riff/evidence/`, `.riff/task-contract.toml`, and
@@ -61,8 +92,11 @@ with optional `timeout_secs`, `max_parallel_probes`, `min_free_mem_gb`, `[env]`)
 |---|---|
 | `[[services]]` | `name`, `command` (not `cmd`), `ready_url` or `ready_tcp`, `ready_timeout_ms`, `auto_port_var`, `when_changed` (optional: `cwd`, `env`, `port`, `skip_if_env_set`) |
 | `[[probes]]` (common) | `id`, `kind`, `uses_services`, `depends_on`, `when_changed`, `tier` (`"fast"` / `"full"`), `heavy` (optional: `always_run`, `parallel`, `remediation`, `max_duration_ms`) |
-| `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env`, `timeout_ms` |
+| `kind = "command"` | `cmd`, `expect_exit`, `stdout_contains` (`[...]`), `stdout_not_contains`, `stderr_not_contains`, `cwd`, `env`, `timeout_ms`, `cache`, `inputs` (`[...]`) |
 | `kind = "http"` | `url`, `method`, `headers`, `body`, `form`, `expect_status`, `body_contains` (`[...]`), `body_not_contains`, `json_pointer_equals`, `timeout_ms` |
+| `browser_sweep` / `browser_flow` (visual & waterfall) | Shared: `check_no_overlap`, `check_no_clipped_overflow`, `forbid_stuck_text`, `forbid_empty_cards`, `max_request_ms`, `visual_check_cmd`; `browser_sweep` only: `check_canvas_non_blank` (`browser_flow` uses step `{ action = "assert_canvas_non_blank" }`) |
+| `[[observability]]` | `id`, `kind` (`"browser_report"` / `"log_file"` / `"command"` / `"http_json"`), `path`, `cmd`, `url`, `auth_header`, `auth_env`, `timeout_ms`, `max_bytes` |
+| `[[downstream_canaries]]` | `name`, `repo_dir`, `cmd`, `pack_cmd`, `env`, `when_changed`, `timeout_ms` |
 
 `timeout_ms` is also accepted on `tcp`, `browser_dom`, `browser_sweep`,
 `browser_flow`, `tla`, and `mutation` probes (not `file`, `sqlite`, or
@@ -89,7 +123,18 @@ kind = "command"
 cmd = "python3 -m unittest discover -s tests"
 stdout_contains = ["OK"]
 tier = "fast"
+cache = true
+inputs = ["src/**", "tests/**", "pyproject.toml"]
 when_changed = ["src/**", "tests/**"]
+
+[[probes]]
+id = "arch-fitness"
+kind = "command"
+cmd = "lint-imports"
+tier = "fast"
+cache = true
+inputs = ["src/**", "pyproject.toml"]
+when_changed = ["src/**", "pyproject.toml"]
 
 [[probes]]
 id = "health-http"
@@ -125,11 +170,18 @@ heavy = false
   (not `cmd`) and `when_changed`; `kind = "command"` probes take `cmd` and
   `stdout_contains = [...]`; `kind = "http"` probes take `url`, `expect_status`,
   and `body_contains = [...]` (string array).
+- Enabling `cache = true` with an incomplete `inputs` closure (omitting
+  lockfiles, lint/tsconfigs, or helper scripts) causes false cache hits; omit
+  `inputs` when unsure, and never cache stateful or network probes.
+- Never put literal API keys in `[[observability]]`; reference an env var via
+  `auth_env` and keep `http_json` sources strictly read-only GET on loopback or
+  allowlisted hosts.
 - A `/health` 200 does not prove the instance is yours; confirm version and
   throwaway data path or bind an isolated ephemeral port (`auto_port_var`).
 - For SPAs, `curl` HTTP 200 proves only that the HTML shell served—drive a real
-  browser to catch console/page errors, failed fetches, blank canvases, and
-  reload persistence failures.
+  browser to catch console/page errors, failed fetches, overlapping controls,
+  stuck loading states, blank canvases, slow asset waterfalls, and reload
+  persistence failures.
 - In non-`riff` scripted fallbacks, kill only recorded child PIDs (never by
   process name), persist run state across shells in a temp env file, and avoid
   `cmd | tee` masking non-zero exits without `pipefail`.

@@ -3,7 +3,7 @@ name: evolving-data-schemas
 description: Evolves live schemas and persisted files safely. Use when adding, renaming, splitting, dropping, or backfilling columns, tables, keys, or formats. Not for greenfield schemas.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2027-01-01"
 ---
 
 # Evolving data schemas
@@ -44,6 +44,36 @@ every change against populated legacy data.
   run, representative edge rows, restart check—no custom mutation frameworks or
   oversized test scaffolding on small localized modules).
 
+## Stateful Migration Dry-Run & Rollback Drill
+
+Before cutting over any live stateful migration, run this forward-and-backward
+drill against an isolated copy of prod-shaped or anonymized snapshot data (never
+empty tables or live production storage):
+
+1. **Snapshot & baseline capture:** Clone a prod-shaped/anonymized snapshot
+   (including SQLite `-wal`/`-shm` sidecars or KV/file artifacts) into throwaway
+   scratch space and record baseline row/key counts, checksums/aggregates, and
+   edge rows (`NULL`, empty strings, Unicode, duplicates, legacy versions).
+2. **Forward expand + migrate (2× idempotency):** Execute the expand and
+   backfill migration on the snapshot copy, verify intact counts and populated
+   fields, then re-run the exact migration a **second time** to confirm a clean
+   no-op with zero duplication or corruption.
+3. **Backward compatibility (old code on expanded schema):** Run the previous
+   (pre-change) binary or reader against the migrated copy and exercise live
+   read/write paths to prove rolling-deploy readers stay healthy while the
+   expand phase is active.
+4. **Forward behavior + restart persistence:** Boot the new binary against the
+   migrated copy, read migrated legacy records, write brand-new records, restart
+   the process, and confirm both legacy and new state survive intact.
+5. **Rollback drill & zero irreversible data loss:** Execute the real rollback
+   path (reverting to the previous binary on the expanded schema, or running the
+   down-migration / snapshot restore procedure), re-check counts, checksums, and
+   newly written data, and confirm **zero irreversible data loss** before
+   authorizing cutover.
+6. **Defer destructive contract:** Keep `DROP COLUMN`/`DROP TABLE` or legacy-key
+   removal in a separate follow-up release after confirming zero live legacy
+   readers and zero unmigrated rows.
+
 ## Gotchas
 
 - `ALTER TABLE ... ADD COLUMN ... NOT NULL` without a constant default fails on
@@ -53,6 +83,9 @@ every change against populated legacy data.
   unknown future versions (`version > SUPPORTED`).
 - SQLite `PRAGMA foreign_keys` is per-connection and embedded KV stores do not
   clean orphans automatically; verify on a fresh connection.
+- Skipping the rollback drill assumes a down-migration works without proof;
+  reversing a backfill or dropping a dual-write column prematurely causes
+  irreversible data loss if a release rolls back.
 
 ## References
 

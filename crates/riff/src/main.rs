@@ -11,6 +11,7 @@ Usage: riff <command> [args...]
 
 Commands:
   verify    Deterministic end-to-end verification & delivery gates (riff verify --help)
+  observe   Query read-only runtime logs, browser reports & observability sources (riff observe --help)
   contract  Acceptance contracts, scope guards, and anti-weakening checks (riff contract --help)
   web       Multi-provider web search and verbatim page fetch (riff web --help)
   mcp       Model Context Protocol (MCP) stdio JSON-RPC 2.0 server (riff mcp --help)
@@ -31,6 +32,7 @@ fn dispatch(args: Vec<String>) -> i32 {
     match args.first().map(String::as_str) {
         Some("web") => riff_web::cli::web::run(&args[1..]),
         Some("verify") => riff_verify::cli::run_verify_cli(args[1..].to_vec()),
+        Some("observe") => riff_verify::cli::run_observe(&args[1..]),
         Some("contract") => riff_verify::cli::run_contract_cli(args[1..].to_vec()),
         Some("insights") => riff_verify::cli::run_insights_cli(args[1..].to_vec()),
         Some("mcp") => mcp::run(&args[1..]),
@@ -77,6 +79,10 @@ mod tests {
     fn dispatches_top_level_help_version_and_rejects_unknown_commands() {
         assert_eq!(dispatch(args(&["web", "--help"])), 0);
         assert_eq!(dispatch(args(&["web", "fetch"])), 2);
+        assert_eq!(dispatch(args(&["observe", "--help"])), 0);
+        assert_eq!(dispatch(args(&["observe", "--unknown"])), 2);
+        assert_eq!(dispatch(args(&["verify", "canary", "--help"])), 0);
+        assert_eq!(dispatch(args(&["verify", "observe", "--help"])), 0);
         assert_eq!(dispatch(args(&["prompt", "--help"])), 0);
         assert_eq!(dispatch(args(&["prompt"])), 2);
         assert_eq!(dispatch(args(&["policy", "--help"])), 0);

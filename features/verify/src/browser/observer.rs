@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use riff_core::redact::{REDACTED, is_credential_key, redact_text};
 use riff_core::settings::BrowserSettings;
 
 use crate::browser::actions::url_origin_key;
@@ -25,9 +26,18 @@ pub const WEBGL_WATCH_INIT_SCRIPT: &str = r#"(() => {
   if (window.__riffWebglHooked) return;
   window.__riffWebglHooked = true;
   window.__riffWebglLost = [];
+  window.__riffWebglLostEls = typeof WeakSet === 'function' ? new WeakSet() : null;
+  window.__riffWebglLostElCount = 0;
   window.addEventListener('webglcontextlost', (e) => {
-    const id = e && e.target && e.target.id ? e.target.id : 'canvas';
+    const target = e && e.target ? e.target : null;
+    const id = target && target.id ? target.id : 'canvas';
     window.__riffWebglLost.push(String(id));
+    if (target && window.__riffWebglLostEls) {
+      try {
+        window.__riffWebglLostEls.add(target);
+        window.__riffWebglLostElCount += 1;
+      } catch (_err) {}
+    }
   }, true);
 })();"#;
 
@@ -48,11 +58,24 @@ pub struct FailedRequestRecord {
     pub error_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlowRequestRecord {
+    pub url: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub duration_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 struct RequestMeta {
     url: String,
     method: String,
     resource_type: String,
+    started_cdp_ts: Option<f64>,
+    started_at: Instant,
+    status: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +101,7 @@ pub struct ObserverConfig {
     pub forbid_http_status_gte: Option<u16>,
     pub forbid_failed_requests: bool,
     pub ignore_url_patterns: Vec<String>,
+    pub max_request_ms: Option<u64>,
 }
 
 impl Default for ObserverConfig {
@@ -87,6 +111,7 @@ impl Default for ObserverConfig {
             forbid_http_status_gte: Some(400),
             forbid_failed_requests: true,
             ignore_url_patterns: Vec::new(),
+            max_request_ms: None,
         }
     }
 }
@@ -103,9 +128,12 @@ pub struct PageObserver {
     pub console_errors: Vec<String>,
     pub http_errors: Vec<HttpErrorRecord>,
     pub failed_requests: Vec<FailedRequestRecord>,
+    completed_requests: Vec<SlowRequestRecord>,
+    slow_requests_log: Vec<SlowRequestRecord>,
     pub omitted_console_errors: usize,
     pub omitted_http_errors: usize,
     pub omitted_failed_requests: usize,
+    pub omitted_slow_requests: usize,
     pub omitted_policy_violations: usize,
     pub paused_fetch_requests: Vec<PausedFetchRequest>,
     pub policy_violations: Vec<String>,
@@ -124,9 +152,12 @@ impl PageObserver {
             console_errors: Vec::new(),
             http_errors: Vec::new(),
             failed_requests: Vec::new(),
+            completed_requests: Vec::new(),
+            slow_requests_log: Vec::new(),
             omitted_console_errors: 0,
             omitted_http_errors: 0,
             omitted_failed_requests: 0,
+            omitted_slow_requests: 0,
             omitted_policy_violations: 0,
             paused_fetch_requests: Vec::new(),
             policy_violations: Vec::new(),
@@ -156,11 +187,74 @@ impl PageObserver {
         self.console_errors.clear();
         self.http_errors.clear();
         self.failed_requests.clear();
+        self.slow_requests_log.clear();
         self.omitted_console_errors = 0;
         self.omitted_http_errors = 0;
         self.omitted_failed_requests = 0;
+        self.omitted_slow_requests = 0;
         self.omitted_policy_violations = 0;
         self.policy_violations.clear();
+    }
+
+    /// Returns all completed requests that exceeded `config.max_request_ms`.
+    pub fn slow_requests(&self) -> &[SlowRequestRecord] {
+        &self.slow_requests_log
+    }
+
+    /// Returns the `n` slowest observed finite requests in descending duration
+    /// order (always recorded for browser waterfall observability even when
+    /// `max_request_ms` is `None`).
+    pub fn top_slow_requests(&self, n: usize) -> Vec<SlowRequestRecord> {
+        if n == 0 || self.completed_requests.is_empty() {
+            return Vec::new();
+        }
+        let mut sorted = self.completed_requests.clone();
+        sorted.sort_by(|a, b| {
+            b.duration_ms
+                .cmp(&a.duration_ms)
+                .then_with(|| a.url.cmp(&b.url))
+                .then_with(|| a.method.cmp(&b.method))
+        });
+        sorted.truncate(n);
+        sorted
+    }
+
+    fn record_completed_timing(&mut self, meta: &RequestMeta, end_cdp_ts: Option<f64>) {
+        if matches!(meta.resource_type.as_str(), "EventSource" | "WebSocket") {
+            return;
+        }
+        if meta.url.is_empty() || meta.url == "about:blank" || self.should_ignore_url(&meta.url) {
+            return;
+        }
+        let duration_ms = compute_duration_ms(meta.started_cdp_ts, end_cdp_ts, meta.started_at);
+        let rec = SlowRequestRecord {
+            url: redact_url(&meta.url),
+            method: meta.method.clone(),
+            status: meta.status,
+            duration_ms,
+        };
+
+        if self.completed_requests.len() < MAX_TRACKED_REQUESTS {
+            self.completed_requests.push(rec.clone());
+        } else if let Some((min_idx, min_rec)) = self
+            .completed_requests
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.duration_ms)
+            && rec.duration_ms > min_rec.duration_ms
+        {
+            self.completed_requests[min_idx] = rec.clone();
+        }
+
+        if let Some(max_ms) = self.config.max_request_ms
+            && duration_ms > max_ms
+        {
+            if self.slow_requests_log.len() < MAX_ERRORS_PER_CATEGORY {
+                self.slow_requests_log.push(rec);
+            } else {
+                self.omitted_slow_requests += 1;
+            }
+        }
     }
 
     fn push_policy_violation(&mut self, msg: String) {
@@ -269,6 +363,24 @@ impl PageObserver {
                 out.push(format!(
                     "failed_request: ... (+{} more omitted)",
                     self.omitted_failed_requests
+                ));
+            }
+        }
+        if let Some(max_ms) = self.config.max_request_ms {
+            for s in &self.slow_requests_log {
+                let status_str = s
+                    .status
+                    .map(|code| format!(" status={code}"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "slow_request: {} {}{} took {}ms (max {}ms)",
+                    s.method, s.url, status_str, s.duration_ms, max_ms
+                ));
+            }
+            if self.omitted_slow_requests > 0 {
+                out.push(format!(
+                    "slow_request: ... (+{} more omitted)",
+                    self.omitted_slow_requests
                 ));
             }
         }
@@ -435,6 +547,15 @@ impl CdpEventSink for PageObserver {
                         .and_then(Value::as_str)
                         .unwrap_or("Other")
                         .to_string();
+                    let cdp_ts = params.get("timestamp").and_then(Value::as_f64);
+                    let is_redirect = params.get("redirectResponse").is_some();
+
+                    let (started_cdp_ts, started_at) =
+                        if is_redirect && let Some(prev) = self.requests.get(req_id) {
+                            (prev.started_cdp_ts.or(cdp_ts), prev.started_at)
+                        } else {
+                            (cdp_ts, Instant::now())
+                        };
 
                     let is_long_lived =
                         matches!(resource_type.as_str(), "EventSource" | "WebSocket");
@@ -444,6 +565,9 @@ impl CdpEventSink for PageObserver {
                             url,
                             method: req_method,
                             resource_type,
+                            started_cdp_ts,
+                            started_at,
+                            status: None,
                         },
                     );
                     if !is_long_lived {
@@ -465,6 +589,9 @@ impl CdpEventSink for PageObserver {
                             url,
                             method: "GET".into(),
                             resource_type: "WebSocket".into(),
+                            started_cdp_ts: params.get("timestamp").and_then(Value::as_f64),
+                            started_at: Instant::now(),
+                            status: None,
                         },
                     );
                 }
@@ -500,17 +627,26 @@ impl CdpEventSink for PageObserver {
                     .get("requestId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let tracked = self.requests.get(req_id);
-                let url = params
-                    .pointer("/response/url")
-                    .and_then(Value::as_str)
-                    .or_else(|| tracked.map(|t| t.url.as_str()))
-                    .unwrap_or("");
+                let resp_url = params.pointer("/response/url").and_then(Value::as_str);
                 let status = params
                     .pointer("/response/status")
                     .and_then(Value::as_u64)
                     .and_then(|s| u16::try_from(s).ok())
                     .unwrap_or(0);
+                if let Some(meta) = self.requests.get_mut(req_id) {
+                    if status > 0 {
+                        meta.status = Some(status);
+                    }
+                    if let Some(u) = resp_url
+                        && !u.is_empty()
+                    {
+                        meta.url = u.to_string();
+                    }
+                }
+                let tracked = self.requests.get(req_id);
+                let url = resp_url
+                    .or_else(|| tracked.map(|t| t.url.as_str()))
+                    .unwrap_or("");
                 let resource_type = params
                     .get("type")
                     .and_then(Value::as_str)
@@ -531,10 +667,14 @@ impl CdpEventSink for PageObserver {
                 }
             }
             "Network.loadingFinished" => {
-                if let Some(req_id) = params.get("requestId").and_then(Value::as_str)
-                    && self.blocking_inflight.remove(req_id)
-                {
-                    self.last_network_activity = Instant::now();
+                if let Some(req_id) = params.get("requestId").and_then(Value::as_str) {
+                    if self.blocking_inflight.remove(req_id) {
+                        self.last_network_activity = Instant::now();
+                    }
+                    let end_ts = params.get("timestamp").and_then(Value::as_f64);
+                    if let Some(meta) = self.requests.remove(req_id) {
+                        self.record_completed_timing(&meta, end_ts);
+                    }
                 }
             }
             "Network.loadingFailed" => {
@@ -545,7 +685,8 @@ impl CdpEventSink for PageObserver {
                 if self.blocking_inflight.remove(req_id) {
                     self.last_network_activity = Instant::now();
                 }
-                let tracked = self.requests.get(req_id).cloned();
+                let end_ts = params.get("timestamp").and_then(Value::as_f64);
+                let tracked = self.requests.remove(req_id);
 
                 let canceled = params
                     .get("canceled")
@@ -553,6 +694,16 @@ impl CdpEventSink for PageObserver {
                     .unwrap_or(false);
                 if canceled {
                     return;
+                }
+                let error_text = params
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("network loading failed");
+                if error_text == "net::ERR_ABORTED" {
+                    return;
+                }
+                if let Some(ref meta) = tracked {
+                    self.record_completed_timing(meta, end_ts);
                 }
                 let url = tracked.as_ref().map(|t| t.url.as_str()).unwrap_or("");
                 if !url.is_empty() && self.should_ignore_url(url) {
@@ -563,13 +714,6 @@ impl CdpEventSink for PageObserver {
                     .and_then(Value::as_str)
                     .or_else(|| tracked.as_ref().map(|t| t.resource_type.as_str()))
                     .unwrap_or("Other");
-                let error_text = params
-                    .get("errorText")
-                    .and_then(Value::as_str)
-                    .unwrap_or("network loading failed");
-                if error_text == "net::ERR_ABORTED" {
-                    return;
-                }
                 self.push_failed_request(FailedRequestRecord {
                     url: if url.is_empty() {
                         format!("request:{req_id}")
@@ -659,6 +803,105 @@ fn truncate_error(s: String, max_chars: usize) -> String {
         out.push_str("...[truncated]");
         out
     }
+}
+
+fn compute_duration_ms(
+    started_cdp_ts: Option<f64>,
+    end_cdp_ts: Option<f64>,
+    started_at: Instant,
+) -> u64 {
+    if let (Some(start), Some(end)) = (started_cdp_ts, end_cdp_ts)
+        && start.is_finite()
+        && end.is_finite()
+    {
+        let ms = ((end - start).max(0.0) * 1000.0).round();
+        if ms.is_finite() && ms >= 0.0 {
+            return ms.min(u64::MAX as f64) as u64;
+        }
+    }
+    started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn is_sensitive_url_param(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    is_credential_key(&lower)
+        || matches!(
+            lower.as_str(),
+            "sig"
+                | "signature"
+                | "key"
+                | "apikey"
+                | "auth"
+                | "code"
+                | "session"
+                | "sessionid"
+                | "session_id"
+                | "jwt"
+                | "bearer"
+                | "cookie"
+                | "nonce"
+                | "sas"
+                | "x-amz-signature"
+                | "x-amz-credential"
+                | "x-amz-security-token"
+                | "x-goog-signature"
+                | "x-goog-credential"
+        )
+}
+
+fn redact_kv_pairs(raw: &str) -> String {
+    raw.split('&')
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => {
+                let decoded_k: String = url::form_urlencoded::parse(k.as_bytes())
+                    .next()
+                    .map(|(dk, _)| dk.into_owned())
+                    .unwrap_or_else(|| k.to_string());
+                if is_sensitive_url_param(&decoded_k) {
+                    // Avoid `key=<redacted>` because downstream `redact_text` assignment
+                    // matching (`key=[^\s"',;]{8,}`) would swallow subsequent `&safe=val` pairs.
+                    format!("{k}({REDACTED})")
+                } else {
+                    format!("{k}={}", redact_text(v))
+                }
+            }
+            None => redact_text(part),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Redacts embedded credentials from a URL: strips `user:pass@` userinfo,
+/// redacts sensitive query/fragment parameters (even short values), and runs
+/// `riff_core::redact::redact_text` across the full string.
+pub fn redact_url(raw: &str) -> String {
+    let redacted = if let Ok(parsed) = url::Url::parse(raw) {
+        let mut clean = parsed.clone();
+        let _ = clean.set_username("");
+        let _ = clean.set_password(None);
+        let query = parsed.query().map(str::to_string);
+        let fragment = parsed.fragment().map(str::to_string);
+        clean.set_query(None);
+        clean.set_fragment(None);
+
+        let mut out = redact_text(clean.as_str());
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(&redact_kv_pairs(&q));
+        }
+        if let Some(f) = fragment {
+            out.push('#');
+            if f.contains('=') {
+                out.push_str(&redact_kv_pairs(&f));
+            } else {
+                out.push_str(&redact_text(&f));
+            }
+        }
+        redact_text(&out)
+    } else {
+        redact_text(raw)
+    };
+    truncate_error(redacted, 4_096)
 }
 
 pub fn url_is_favicon(url: &str) -> bool {
@@ -1105,6 +1348,7 @@ mod tests {
             forbid_http_status_gte: Some(400),
             forbid_failed_requests: true,
             ignore_url_patterns: vec!["/analytics/*".into()],
+            max_request_ms: None,
         });
 
         // 1. Tracked 500 API response must be recorded and block idle until finished.
@@ -1203,5 +1447,213 @@ mod tests {
             "http://127.0.0.1:3000/api/v1/users",
             "*/health"
         ));
+    }
+
+    #[test]
+    fn observer_tracks_request_waterfall_slow_requests_redacts_urls_and_ranks_top_n() {
+        let mut obs = PageObserver::new(ObserverConfig {
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: vec!["/analytics/*".into()],
+            max_request_ms: Some(150),
+        });
+
+        // 1. Fast request (50ms) -> recorded in top_slow_requests, NOT in slow_requests.
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "fast1",
+                "timestamp": 100.000,
+                "request": { "url": "http://127.0.0.1:3000/app.js", "method": "GET" },
+                "type": "Script"
+            }),
+        );
+        obs.on_event(
+            "Network.responseReceived",
+            &json!({
+                "requestId": "fast1",
+                "timestamp": 100.040,
+                "response": { "url": "http://127.0.0.1:3000/app.js", "status": 200 },
+                "type": "Script"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "fast1", "timestamp": 100.050 }),
+        );
+
+        // 2. Boundary request (exact 150ms) -> NOT exceeding max_request_ms.
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "exact1",
+                "timestamp": 101.000,
+                "request": { "url": "http://127.0.0.1:3000/api/exact", "method": "GET" },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.responseReceived",
+            &json!({
+                "requestId": "exact1",
+                "response": { "url": "http://127.0.0.1:3000/api/exact", "status": 200 },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "exact1", "timestamp": 101.150 }),
+        );
+
+        // 3. Slow asset request (420ms) with credentials in userinfo & query -> MUST be redacted and violate max_request_ms!
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "slow1",
+                "timestamp": 102.000,
+                "request": {
+                    "url": "http://alice:supersecretpass@127.0.0.1:3000/assets/model.glb?token=tok_secret_999&lod=high",
+                    "method": "GET"
+                },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.responseReceived",
+            &json!({
+                "requestId": "slow1",
+                "response": {
+                    "url": "http://alice:supersecretpass@127.0.0.1:3000/assets/model.glb?token=tok_secret_999&lod=high",
+                    "status": 200
+                },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "slow1", "timestamp": 102.420 }),
+        );
+
+        // 4. Slow failed request without response status (280ms) -> status: None, recorded as slow.
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "fail1",
+                "timestamp": 103.000,
+                "request": { "url": "http://127.0.0.1:3000/api/timeout", "method": "POST" },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFailed",
+            &json!({
+                "requestId": "fail1",
+                "timestamp": 103.280,
+                "canceled": false,
+                "errorText": "net::ERR_TIMED_OUT"
+            }),
+        );
+
+        // 5. Ignored analytics slow request & canceled request must NOT appear in slow_requests.
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "ign1",
+                "timestamp": 104.000,
+                "request": { "url": "http://127.0.0.1:3000/analytics/slow", "method": "GET" },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "ign1", "timestamp": 106.000 }),
+        );
+        obs.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "can1",
+                "timestamp": 105.000,
+                "request": { "url": "http://127.0.0.1:3000/api/canceled", "method": "GET" },
+                "type": "Fetch"
+            }),
+        );
+        obs.on_event(
+            "Network.loadingFailed",
+            &json!({ "requestId": "can1", "timestamp": 106.500, "canceled": true }),
+        );
+
+        // Verify slow_requests violations:
+        let slow = obs.slow_requests();
+        assert_eq!(slow.len(), 2, "{slow:?}");
+        assert_eq!(slow[0].duration_ms, 420);
+        assert_eq!(slow[0].status, Some(200));
+        assert_eq!(slow[0].method, "GET");
+        assert!(
+            !slow[0].url.contains("supersecretpass") && !slow[0].url.contains("tok_secret_999"),
+            "slow URL leaked credentials: {}",
+            slow[0].url
+        );
+        assert!(
+            slow[0].url.contains("/assets/model.glb") && slow[0].url.contains("lod=high"),
+            "slow URL lost safe path/query: {}",
+            slow[0].url
+        );
+        assert_eq!(slow[1].duration_ms, 280);
+        assert_eq!(slow[1].status, None);
+        assert_eq!(slow[1].method, "POST");
+
+        // Verify collect_violations surfaces slow_request entries:
+        let violations = obs.collect_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("slow_request:")
+                && v.contains("model.glb")
+                && v.contains("420ms")),
+            "{violations:?}"
+        );
+
+        // Verify top_slow_requests ordering (420 -> 280 -> 150 -> 50) and limit:
+        let top3 = obs.top_slow_requests(3);
+        assert_eq!(top3.len(), 3);
+        assert_eq!(
+            top3.iter().map(|r| r.duration_ms).collect::<Vec<_>>(),
+            vec![420, 280, 150]
+        );
+
+        // Even when max_request_ms is None, top_slow_requests still records waterfall data!
+        let mut obs_no_limit = PageObserver::new(ObserverConfig::default());
+        obs_no_limit.on_event(
+            "Network.requestWillBeSent",
+            &json!({
+                "requestId": "w1",
+                "timestamp": 10.0,
+                "request": { "url": "http://127.0.0.1:3000/bundle.js", "method": "GET" },
+                "type": "Script"
+            }),
+        );
+        obs_no_limit.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "w1", "timestamp": 10.350 }),
+        );
+        assert!(obs_no_limit.slow_requests().is_empty());
+        assert!(obs_no_limit.collect_violations().is_empty());
+        let top1 = obs_no_limit.top_slow_requests(5);
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].duration_ms, 350);
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_sensitive_query_and_fragment_tokens() {
+        let u = redact_url(
+            "https://bob:pw123456@example.com/v1/sk-proj-abcdefghijklmnopqrstuvwxyz012345/mesh?sig=abc&api_key=xyz&page=2#access_token=secret_frag",
+        );
+        assert!(!u.contains("bob:pw123456"), "{u}");
+        assert!(!u.contains("pw123456"), "{u}");
+        assert!(!u.contains("abcdefghijklmnopqrstuvwxyz012345"), "{u}");
+        assert!(!u.contains("sig=abc"), "{u}");
+        assert!(!u.contains("api_key=xyz"), "{u}");
+        assert!(!u.contains("secret_frag"), "{u}");
+        assert!(u.contains("page=2"), "{u}");
+        assert!(u.contains(REDACTED), "{u}");
     }
 }

@@ -26,9 +26,10 @@ use std::time::{Duration, Instant};
 use riff_core::settings::BrowserSettings;
 use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
 use riff_verify::browser::{
-    BrowserPool, BrowserProbeRequest, FlowOutcome, FlowRequest, FlowStep, ProfileLoginHttpSpec,
-    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport,
-    find_chrome_binary, run_browser_dom_on_pool, run_browser_flow, run_browser_sweep,
+    BrowserAuditReport, BrowserPool, BrowserProbeRequest, FlowOutcome, FlowRequest, FlowStep,
+    ProfileLoginHttpSpec, ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest,
+    Viewport, VisualAuditConfig, find_chrome_binary, persist_browser_report,
+    run_browser_dom_on_pool, run_browser_flow, run_browser_sweep,
 };
 use riff_verify::evidence::{EVIDENCE_DIR_REL, LATEST_RECEIPT_REL, Verdict};
 use riff_verify::feedback::{
@@ -1448,6 +1449,7 @@ tier = "fast"
             forbid_text: &[],
             expect_contains: &[],
             check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Failure,
             viewport: Viewport {
                 width: 1280,
@@ -1732,6 +1734,7 @@ cmd = "true"
             forbid_text: &[],
             expect_contains: &[],
             check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Never,
             viewport: Viewport {
                 width: 1280,
@@ -1810,6 +1813,7 @@ cmd = "true"
             forbid_text: &[],
             expect_contains: &[],
             check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Never,
             viewport: Viewport {
                 width: 1280,
@@ -1863,6 +1867,7 @@ cmd = "true"
             forbid_text: &[],
             expect_contains: &[],
             check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Never,
             viewport: Viewport {
                 width: 1280,
@@ -1909,6 +1914,7 @@ cmd = "true"
             forbid_text: &["LATE_ERROR_MARKER".into()],
             expect_contains: &[],
             check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Never,
             viewport: Viewport {
                 width: 1280,
@@ -2000,6 +2006,7 @@ cmd = "true"
                 forbid_http_status_gte: Some(400),
                 forbid_failed_requests: true,
                 ignore_url_patterns: &[],
+                visual_audit: VisualAuditConfig::default(),
                 screenshot_on: ScreenshotPolicy::Never,
                 viewport: Viewport {
                     width: 1280,
@@ -2046,6 +2053,7 @@ cmd = "true"
             forbid_http_status_gte: Some(400),
             forbid_failed_requests: true,
             ignore_url_patterns: &[],
+            visual_audit: VisualAuditConfig::default(),
             screenshot_on: ScreenshotPolicy::Never,
             viewport: Viewport {
                 width: 1280,
@@ -2765,4 +2773,1048 @@ fn desktop_parity_and_attached_cdp_socks_bridge_preserve_sentinel_tabs_and_block
         post_ids, sentinel_ids,
         "sentinel tab(s) must survive untouched and zero riff tabs may leak: {post_tabs:?}"
     );
+}
+
+#[test]
+fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles() {
+    if find_chrome_binary().is_none() {
+        return;
+    }
+    let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _home = TempHome::new("browser-visual-oracles");
+    let repo = scratch_dir("browser-visual-oracles-repo");
+    let p = repo.as_path();
+
+    // Minimal valid 1x1 opaque PNG for clean loaded <img> fixture.
+    const VALID_1X1_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind visual fixture server");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&shutdown);
+
+    let srv_handle = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    thread::spawn(move || {
+                        let Some(req) = read_http_request(&mut stream) else {
+                            return;
+                        };
+                        match req.path.as_str() {
+                            "/visual/ok.png" => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    VALID_1X1_PNG.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(VALID_1X1_PNG);
+                            }
+                            "/visual/corrupt.png" => {
+                                // HTTP 200 with invalid PNG bytes -> network check passes, <img> breaks!
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "image/png",
+                                    &[],
+                                    "not-a-valid-png",
+                                );
+                            }
+                            "/visual/slow-asset.glb" => {
+                                thread::sleep(Duration::from_millis(400));
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/octet-stream",
+                                    &[],
+                                    "glTF-dummy-payload",
+                                );
+                            }
+                            "/visual/overlap-bad" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:20px">
+  <main>
+    <h1>3D Workbench</h1>
+    <button id="reset-cam" style="position:fixed;top:24px;left:24px;width:140px;height:36px">Reset Camera</button>
+    <button id="toggle-wire" style="position:fixed;top:30px;left:90px;width:140px;height:36px">Wireframe</button>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/overlap-clean" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:20px">
+  <main>
+    <h1>3D Workbench Clean</h1>
+    <div style="display:flex;gap:12px">
+      <button id="reset-cam" style="width:140px;height:36px">Reset Camera</button>
+      <button id="toggle-wire" style="width:140px;height:36px">Wireframe</button>
+      <button id="hidden-overlap" style="display:none;position:fixed;top:0;left:0;width:140px;height:36px">Hidden</button>
+      <button id="zero-op-overlap" style="opacity:0;position:fixed;top:0;left:0;width:140px;height:36px">Transparent</button>
+    </div>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/stuck-loading" => {
+                                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>3D Studio</h1>
+  <div id="loader">正在读取三维文件... (Loading...)</div>
+</main></body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/broken-img" => {
+                                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>Gallery</h1>
+  <div data-card style="width:200px;height:150px">
+    <img id="thumb-broken" src="/visual/corrupt.png" width="120" height="80" alt="Broken Gem" />
+    <p>Gem #1</p>
+  </div>
+</main></body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/blank-canvas" => {
+                                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>Preview Card</h1>
+  <div data-card style="width:200px;height:160px">
+    <canvas id="preview-empty" width="160" height="120" style="width:160px;height:120px;display:block"></canvas>
+  </div>
+</main></body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/empty-card" => {
+                                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>Asset Cards</h1>
+  <div id="placeholder-card" data-card style="width:180px;height:140px;border:1px solid #ccc"></div>
+</main></body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/clipped-overflow" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <main>
+    <h1>Overflow Test</h1>
+    <div style="width:2400px;height:20px">Wide horizontal bar</div>
+    <div id="clip-bar" style="position:relative;width:120px;height:40px;overflow:hidden">
+      <button id="clipped-btn" style="position:absolute;left:260px;top:4px;width:100px;height:30px">Hidden Action</button>
+    </div>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/slow-waterfall" => {
+                                let html = r#"<!doctype html>
+<html><body><main>
+  <h1>Slow Waterfall</h1>
+  <div id="status">fetching</div>
+  <script>
+    fetch('/visual/slow-asset.glb?token=TOPSECRET_ASSET_TOK&lod=high')
+      .then((r) => r.text())
+      .then((t) => { document.getElementById('status').textContent = 'loaded:' + t.length; });
+  </script>
+</main></body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/clean-studio" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <main>
+    <h1>Clean 3D Studio</h1>
+    <div style="display:none">正在读取三维文件</div>
+    <div style="display:flex;gap:12px;margin-bottom:12px">
+      <button id="btn-orbit" style="width:100px;height:32px">Orbit</button>
+      <button id="btn-pan" style="width:100px;height:32px">Pan</button>
+    </div>
+    <div data-card style="width:220px;height:180px;border:1px solid #333;padding:8px">
+      <img id="thumb-ok" src="/visual/ok.png" width="32" height="32" alt="OK" />
+      <canvas id="canvas-ok" width="120" height="80" style="width:120px;height:80px;display:block"></canvas>
+      <p>Model Ready</p>
+    </div>
+    <script>
+      const ctx = document.getElementById('canvas-ok').getContext('2d');
+      ctx.fillStyle = '#123456'; ctx.fillRect(0, 0, 120, 80);
+      ctx.fillStyle = '#ff9900'; ctx.fillRect(20, 15, 60, 50);
+    </script>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/aria-hidden-drawer" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px;overflow-x:hidden">
+  <main>
+    <h1>Drawer Page</h1>
+    <button id="open-drawer" style="width:120px;height:36px">Open Menu</button>
+  </main>
+  <aside aria-hidden="true" style="position:fixed;top:0;left:0;width:240px;height:100vh;transform:translateX(-100%)">
+    <button id="drawer-a" style="position:absolute;top:12px;left:12px;width:120px;height:32px">Drawer A</button>
+    <button id="drawer-b" style="position:absolute;top:12px;left:12px;width:120px;height:32px">Drawer B</button>
+  </aside>
+  <section inert style="position:fixed;top:0;left:-300px;width:200px;height:100px">
+    <button id="inert-btn" style="width:120px;height:32px">Inert Action</button>
+  </section>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/idless-webgl-lost" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0;padding:16px">
+  <main>
+    <h1>Id-less WebGL Canvases</h1>
+    <canvas data-testid="lost-canvas" width="120" height="80" style="width:120px;height:80px;display:block"></canvas>
+    <canvas data-testid="healthy-canvas" width="120" height="80" style="width:120px;height:80px;display:block;margin-top:12px"></canvas>
+    <script>
+      const canvases = document.querySelectorAll('canvas');
+      for (const c of canvases) {
+        const orig = c.getContext.bind(c);
+        try { orig('webgl'); } catch (_e) {}
+        c.getContext = (kind) => kind === '2d' ? null : orig(kind);
+      }
+      canvases[0].dispatchEvent(new Event('webglcontextlost'));
+    </script>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/scrolled-fixed-nav" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <nav style="position:fixed;top:0;left:0;right:0;height:56px;background:#eee;z-index:10;display:flex;align-items:center;padding:0 16px">
+    <button id="nav-home" style="width:120px;height:36px">Home</button>
+  </nav>
+  <main style="padding:80px 16px 16px">
+    <h1>Scrollable Page</h1>
+    <button id="flow-top" style="width:120px;height:36px;display:block">Top Action</button>
+    <div style="height:1400px">Spacer</div>
+    <button id="flow-bottom" style="width:140px;height:36px;display:block">Bottom Action</button>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/fixed-nav-bug-at-zero" => {
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <nav style="position:fixed;top:0;left:0;right:0;height:56px;background:#eee;z-index:10;display:flex;align-items:center;padding:0 16px">
+    <button id="nav-bug" style="width:120px;height:36px">Home</button>
+  </nav>
+  <main style="padding:10px 16px">
+    <button id="covered-at-zero" style="width:120px;height:36px">Covered Button</button>
+  </main>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            _ => {
+                                write_resp(&mut stream, "404 Not Found", "text/plain", &[], "nope")
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    struct StopSrv(Arc<AtomicBool>, u16, Option<JoinHandle<()>>);
+    impl Drop for StopSrv {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", self.1).parse().unwrap(),
+                Duration::from_millis(100),
+            );
+            if let Some(h) = self.2.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _srv_guard = StopSrv(shutdown, port, Some(srv_handle));
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let scratch = scratch_dir("browser-visual-oracles-scratch");
+    let mut pool = BrowserPool::new(scratch, BrowserSettings::default());
+    let mut secrets = Vec::new();
+    let vp = Viewport {
+        width: 1280,
+        height: 720,
+    };
+
+    // 1. Overlapping buttons FAIL with exact pair names; clean layout PASSES.
+    let overlap_bad = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-overlap-bad",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/overlap-bad".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: overlap_bad_rep,
+        ..
+    } = overlap_bad
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        !overlap_bad_rep.passed,
+        "overlapping buttons must FAIL: {overlap_bad_rep:#?}"
+    );
+    let overlap_msg = overlap_bad_rep.routes[0].visual_findings.join(" | ");
+    assert!(
+        overlap_msg.contains("ui_overlap:")
+            && overlap_msg.contains("Reset Camera")
+            && overlap_msg.contains("Wireframe"),
+        "expected exact pair names in overlap finding: {overlap_msg}"
+    );
+
+    let overlap_ok = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-overlap-clean",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/overlap-clean".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: overlap_ok_rep,
+        ..
+    } = overlap_ok
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        overlap_ok_rep.passed,
+        "non-overlapping layout must PASS: {overlap_ok_rep:#?}"
+    );
+
+    // 2. Stuck loading indicator ("正在读取三维文件" + case-insensitive "loading...") FAILS!
+    let stuck_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-stuck-loading",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/stuck-loading".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                forbid_stuck_text: vec!["正在读取三维文件".into(), "loading...".into()],
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: stuck_rep, ..
+    } = stuck_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(!stuck_rep.passed, "stuck loading text must FAIL");
+    let stuck_findings = stuck_rep.routes[0].visual_findings.join(" | ");
+    assert!(
+        stuck_findings.contains("正在读取三维文件") && stuck_findings.contains("loading..."),
+        "expected both stuck text matches: {stuck_findings}"
+    );
+
+    // 3. Broken <img>, blank <canvas>, and empty [data-card] ALL FAIL `forbid_empty_cards = true`!
+    let empty_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-empty-cards",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &[
+                "/visual/broken-img".into(),
+                "/visual/blank-canvas".into(),
+                "/visual/empty-card".into(),
+            ],
+            concurrency: 3,
+            wait_ms: 50,
+            network_idle_ms: 80,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                forbid_empty_cards: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(20),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: empty_rep, ..
+    } = empty_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert_eq!(empty_rep.failed_routes, 3, "{empty_rep:#?}");
+    assert!(
+        empty_rep.routes[0]
+            .visual_findings
+            .iter()
+            .any(|f| f.contains("broken <img>") && f.contains("thumb-broken")),
+        "broken <img> not caught: {:?}",
+        empty_rep.routes[0]
+    );
+    assert!(
+        empty_rep.routes[1]
+            .visual_findings
+            .iter()
+            .any(|f| f.contains("<canvas>") && f.contains("preview-empty")),
+        "blank <canvas> not caught: {:?}",
+        empty_rep.routes[1]
+    );
+    assert!(
+        empty_rep.routes[2]
+            .visual_findings
+            .iter()
+            .any(|f| f.contains("empty_card:") && f.contains("placeholder-card")),
+        "empty [data-card] not caught: {:?}",
+        empty_rep.routes[2]
+    );
+
+    // 4. Slow asset endpoint delayed 400ms with `max_request_ms = Some(150)` FAILS naming slow URL & ms (redacted!).
+    let slow_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-slow-waterfall",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/slow-waterfall".into()],
+            concurrency: 1,
+            wait_ms: 50,
+            network_idle_ms: 150,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                max_request_ms: Some(150),
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: slow_rep, ..
+    } = slow_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        !slow_rep.passed,
+        "400ms slow asset must FAIL max_request_ms=150: {slow_rep:#?}"
+    );
+    let slow_entry = &slow_rep.routes[0];
+    assert!(
+        !slow_entry.slow_requests.is_empty(),
+        "slow_requests must be populated: {slow_entry:#?}"
+    );
+    assert!(
+        slow_entry
+            .slow_requests
+            .iter()
+            .any(|sr| sr.url.contains("/visual/slow-asset.glb")
+                && sr.duration_ms >= 300
+                && !sr.url.contains("TOPSECRET_ASSET_TOK")),
+        "expected redacted slow-asset.glb >=300ms: {:?}",
+        slow_entry.slow_requests
+    );
+    assert!(
+        slow_entry
+            .failures
+            .iter()
+            .any(|f| f.contains("slow_request:")
+                && f.contains("slow-asset.glb")
+                && f.contains("ms")),
+        "failure reason must name slow URL & ms: {:?}",
+        slow_entry.failures
+    );
+    assert!(
+        !slow_entry.top_slow_requests.is_empty(),
+        "top_slow_requests must be populated"
+    );
+    assert!(
+        !slow_rep.slow_requests.is_empty() && !slow_rep.top_slow_requests.is_empty(),
+        "probe-level slow_requests/top_slow_requests must be aggregated: {slow_rep:#?}"
+    );
+
+    // 5. Clipped overflow FAILS `check_no_clipped_overflow = true`.
+    let overflow_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-overflow",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/clipped-overflow".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_clipped_overflow: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: overflow_rep,
+        ..
+    } = overflow_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(!overflow_rep.passed, "clipped overflow must FAIL");
+    let ov_text = overflow_rep.routes[0].visual_findings.join(" | ");
+    assert!(
+        ov_text.contains("horizontal page overflow") && ov_text.contains("clipped-btn"),
+        "expected both root scrollWidth and clipped-btn findings: {ov_text}"
+    );
+
+    // 6. Clean studio PASSES ALL 4 DOM visual checks + passing `visual_check_cmd` + records waterfall.
+    let clean_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-clean-studio",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/clean-studio".into()],
+            concurrency: 1,
+            wait_ms: 50,
+            network_idle_ms: 80,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: true,
+            visual_audit: VisualAuditConfig {
+                max_request_ms: None,
+                forbid_stuck_text: vec!["正在读取三维文件".into(), "loading...".into()],
+                check_no_overlap: true,
+                check_no_clipped_overflow: true,
+                forbid_empty_cards: true,
+                visual_check_cmd: Some(
+                    r#"test -s "$RIFF_SCREENSHOT_PATH" && test "$RIFF_PROBE_ID" = "vis-clean-studio""#
+                        .into(),
+                ),
+            },
+            screenshot_on: ScreenshotPolicy::Failure,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: clean_rep,
+        artifacts: clean_arts,
+    } = clean_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        clean_rep.passed,
+        "clean studio must PASS all visual checks: {clean_rep:#?}"
+    );
+    assert!(
+        clean_arts.is_empty(),
+        "passing run with ScreenshotPolicy::Failure must not emit artifacts: {clean_arts:?}"
+    );
+    assert!(
+        !clean_rep.routes[0].top_slow_requests.is_empty(),
+        "waterfall top_slow_requests must still be recorded when max_request_ms is None"
+    );
+
+    // 7. `browser_flow` also runs post-settle visual checks & `visual_check_cmd` and persists findings!
+    let flow_vis_out = run_browser_flow(
+        &mut pool,
+        &FlowRequest {
+            probe_id: "vis-flow-overlap",
+            base_url: Some(&base_url),
+            profile: None,
+            fresh_context: true,
+            steps: &[FlowStep::Goto {
+                url: "/visual/overlap-bad".into(),
+                wait_ms: Some(30),
+                network_idle_ms: Some(50),
+                timeout_ms: Some(5_000),
+            }],
+            cleanup_steps: &[],
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                visual_check_cmd: Some(r#"echo "VLM found overlap defect" >&2; exit 1"#.into()),
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Failure,
+            viewport: vp.clone(),
+            timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let FlowOutcome::Executed {
+        report: flow_vis_rep,
+        artifacts: flow_vis_arts,
+        ..
+    } = flow_vis_out
+    else {
+        panic!("expected executed flow");
+    };
+    assert!(!flow_vis_rep.passed, "flow visual check must FAIL");
+    assert!(
+        flow_vis_rep
+            .visual_findings
+            .iter()
+            .any(|f| f.contains("ui_overlap:")),
+        "{flow_vis_rep:#?}"
+    );
+    assert!(
+        flow_vis_rep
+            .visual_findings
+            .iter()
+            .any(|f| f.contains("visual_check_cmd:") && f.contains("VLM found overlap defect")),
+        "{flow_vis_rep:#?}"
+    );
+    assert!(
+        !flow_vis_rep.top_slow_requests.is_empty(),
+        "flow top_slow_requests must be populated: {flow_vis_rep:#?}"
+    );
+    assert_eq!(flow_vis_arts.len(), 1, "failure screenshot must be saved");
+
+    // 8. Regression checks for Round-2 visual audit accuracy:
+    //    (a) Closed off-screen aria-hidden/inert drawers do NOT false-positive overlap or clipped_overflow.
+    let drawer_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-aria-hidden-drawer",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/aria-hidden-drawer".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                check_no_clipped_overflow: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: drawer_rep, ..
+    } = drawer_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        drawer_rep.passed,
+        "aria-hidden/inert off-screen drawers must not false-positive: {drawer_rep:#?}"
+    );
+
+    //    (b) Id-less WebGL canvas firing webglcontextlost is caught element-accurately by `forbid_empty_cards`
+    //        without flagging a healthy sibling id-less canvas!
+    let webgl_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-idless-webgl-lost",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/idless-webgl-lost".into()],
+            concurrency: 1,
+            wait_ms: 50,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                forbid_empty_cards: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: webgl_rep, ..
+    } = webgl_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(!webgl_rep.passed, "id-less webglcontextlost must FAIL");
+    assert_eq!(
+        webgl_rep.routes[0].visual_findings.len(),
+        1,
+        "must flag ONLY the lost id-less canvas, not the healthy sibling: {:?}",
+        webgl_rep.routes[0].visual_findings
+    );
+    assert!(
+        webgl_rep.routes[0].visual_findings[0].contains("webglcontextlost")
+            && webgl_rep.routes[0].visual_findings[0].contains("lost-canvas"),
+        "{:?}",
+        webgl_rep.routes[0].visual_findings
+    );
+
+    //    (c) Scrolled browser_flow with fixed navbar skips fixed-vs-flow collisions when scrollY > 0,
+    //        while scrollY == 0 still catches a fixed navbar covering normal-flow buttons!
+    let flow_scrolled_out = run_browser_flow(
+        &mut pool,
+        &FlowRequest {
+            probe_id: "vis-flow-scrolled-nav",
+            base_url: Some(&base_url),
+            profile: None,
+            fresh_context: true,
+            steps: &[
+                FlowStep::Goto {
+                    url: "/visual/scrolled-fixed-nav".into(),
+                    wait_ms: Some(30),
+                    network_idle_ms: Some(50),
+                    timeout_ms: Some(5_000),
+                },
+                FlowStep::Eval {
+                    // Scroll so `#flow-top` collides directly behind fixed `#nav-home` in viewport coords!
+                    js: "(() => { const r = document.getElementById('flow-top').getBoundingClientRect(); window.scrollTo(0, Math.max(1, r.top - 10)); return String(window.scrollY > 0); })()".into(),
+                    expect_contains: Some("true".into()),
+                    expect_equals: None,
+                },
+            ],
+            cleanup_steps: &[],
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp.clone(),
+            timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let FlowOutcome::Executed {
+        report: flow_scrolled_rep,
+        ..
+    } = flow_scrolled_out
+    else {
+        panic!("expected executed flow");
+    };
+    assert!(
+        flow_scrolled_rep.passed,
+        "scrolled fixed navbar over normal-flow content must not false-positive: {flow_scrolled_rep:#?}"
+    );
+
+    let fixed_bug_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-fixed-nav-bug-at-zero",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/fixed-nav-bug-at-zero".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: vp,
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: fixed_bug_rep,
+        ..
+    } = fixed_bug_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        !fixed_bug_rep.passed,
+        "fixed navbar covering button at scrollY=0 must still FAIL: {fixed_bug_rep:#?}"
+    );
+
+    // 9. Persist BrowserAuditReport and verify both JSON and Markdown render waterfall + visual findings cleanly!
+    let audit = BrowserAuditReport {
+        run_id: "vis-run-1".into(),
+        browser_backend: Some("headless".into()),
+        browser_version: None,
+        probes: vec![*overlap_bad_rep, *slow_rep, *clean_rep, *flow_vis_rep],
+        route_coverage: None,
+    };
+    let (json_rel, md_rel) =
+        persist_browser_report(p, &audit, &["TOPSECRET_ASSET_TOK".into()]).unwrap();
+    let json_text = std::fs::read_to_string(p.join(&json_rel)).unwrap();
+    let md_text = std::fs::read_to_string(p.join(&md_rel)).unwrap();
+    assert!(!json_text.contains("TOPSECRET_ASSET_TOK"));
+    assert!(!md_text.contains("TOPSECRET_ASSET_TOK"));
+    assert!(md_text.contains("## Visual & UX Findings"), "{md_text}");
+    assert!(
+        md_text.contains("## Network Waterfall (Slowest Requests)"),
+        "{md_text}"
+    );
+    assert!(md_text.contains("/visual/slow-asset.glb"), "{md_text}");
+    assert!(md_text.contains("EXCEEDED"), "{md_text}");
+
+    drop(pool);
 }

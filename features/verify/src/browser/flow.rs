@@ -10,18 +10,23 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::browser::actions::{
-    FlowStep, assert_canvas_step, assert_rendered_text, capture_screenshot_artifact,
-    check_selector_exists, execute_click, execute_fill, execute_press, execute_select,
-    execute_wait_for, navigate_and_settle_tab, reload_and_settle_tab, url_origin_key,
-    wait_for_network_idle_strict,
+    FlowStep, VisualAuditConfig, assert_canvas_step, assert_rendered_text,
+    capture_screenshot_artifact, capture_screenshot_png_bytes, check_selector_exists,
+    evaluate_visual_check_cmd_async, execute_click, execute_fill, execute_press, execute_select,
+    execute_wait_for, navigate_and_settle_tab, reload_and_settle_tab, run_dom_visual_audit,
+    url_origin_key, wait_for_network_idle_strict, write_screenshot_artifact_bytes,
 };
-use crate::browser::observer::{ObserverConfig, inspect_page_health_with_assertions};
+use crate::browser::observer::{
+    ObserverConfig, SlowRequestRecord, inspect_page_health_with_assertions,
+};
 use crate::browser::pool::{
     BrowserPool, BrowserTab, PreparedProfile, ResolvedProfileSpec, ScreenshotPolicy, Viewport,
     close_tab_async, open_tab_async, resolve_target_url, validate_browser_url,
     validate_browser_url_not_cdp,
 };
 use crate::browser::report::BrowserProbeReport;
+
+const TOP_SLOW_REQUESTS_PER_FLOW: usize = 10;
 
 pub struct FlowRequest<'a> {
     pub probe_id: &'a str,
@@ -34,6 +39,7 @@ pub struct FlowRequest<'a> {
     pub forbid_http_status_gte: Option<u16>,
     pub forbid_failed_requests: bool,
     pub ignore_url_patterns: &'a [String],
+    pub visual_audit: VisualAuditConfig,
     pub screenshot_on: ScreenshotPolicy,
     pub viewport: Viewport,
     pub timeout: Duration,
@@ -136,6 +142,7 @@ pub fn run_browser_flow(
         forbid_http_status_gte: req.forbid_http_status_gte,
         forbid_failed_requests: req.forbid_failed_requests,
         ignore_url_patterns: req.ignore_url_patterns.to_vec(),
+        max_request_ms: req.visual_audit.max_request_ms,
     };
 
     let profile_name = req
@@ -147,6 +154,8 @@ pub fn run_browser_flow(
     let base_owned = effective_base.map(str::to_string);
     let viewport = req.viewport.clone();
     let timeout = req.timeout;
+    let visual_audit = req.visual_audit.clone();
+    let extra_secrets = discovered_secrets.clone();
     let screenshot_on = req.screenshot_on;
     let workspace_root = req.workspace_root.to_path_buf();
     let run_id = req.run_id.to_string();
@@ -179,7 +188,10 @@ pub fn run_browser_flow(
         let mut artifacts: Vec<String> = Vec::new();
         let mut step_log: Vec<String> = Vec::new();
         let mut visited_urls: Vec<String> = Vec::new();
+        let mut visual_findings: Vec<String> = Vec::new();
+        let mut captured_png: Option<Vec<u8>> = None;
         let completed;
+        let mut steps_succeeded = false;
         let mut failure_msg: Option<String> = None;
 
         match run_steps_on_tab(
@@ -192,6 +204,7 @@ pub fn run_browser_flow(
         .await
         {
             Ok(outcome) => {
+                steps_succeeded = true;
                 completed = outcome.completed;
                 artifacts.extend(outcome.artifacts);
                 step_log.extend(outcome.trace);
@@ -215,6 +228,109 @@ pub fn run_browser_flow(
                 failure_msg = Some(step_err.message);
             }
         }
+
+        // Run configured post-settle DOM visual & UX checks after main flow steps finish.
+        if steps_succeeded && visual_audit.has_dom_checks() {
+            let vis_budget = timeout
+                .saturating_sub(start.elapsed())
+                .clamp(Duration::from_millis(500), Duration::from_secs(6));
+            match run_dom_visual_audit(&mut tab.conn, &mut tab.observer, &visual_audit, vis_budget)
+                .await
+            {
+                Ok(findings) => {
+                    for f in &findings {
+                        step_log.push(format!("[visual] {f}"));
+                    }
+                    visual_findings.extend(findings);
+                }
+                Err(err) => {
+                    let msg = format!("visual_audit_error: {err}");
+                    step_log.push(format!("[visual] {msg}"));
+                    visual_findings.push(msg);
+                }
+            }
+        }
+
+        // Run optional bounded external visual/VLM critic command after flow settle.
+        if steps_succeeded
+            && visual_audit.has_visual_cmd()
+            && let Some(cmd) = visual_audit.visual_check_cmd.clone()
+        {
+            match capture_screenshot_png_bytes(
+                &mut tab.conn,
+                &mut tab.observer,
+                Duration::from_secs(4),
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    captured_png = Some(bytes.clone());
+                    let current_url = tab
+                        .conn
+                        .evaluate_js_string_with_timeout(
+                            "window.location.href || ''",
+                            Duration::from_secs(2),
+                            &mut tab.observer,
+                        )
+                        .await
+                        .ok()
+                        .filter(|u| !u.is_empty() && u != "about:blank")
+                        .or_else(|| visited_urls.last().cloned())
+                        .or_else(|| base_owned.clone())
+                        .unwrap_or_default();
+                    let cmd_budget = timeout
+                        .saturating_sub(start.elapsed())
+                        .clamp(Duration::from_secs(1), Duration::from_secs(30));
+                    match evaluate_visual_check_cmd_async(
+                        cmd,
+                        bytes,
+                        current_url,
+                        probe_id.clone(),
+                        workspace_root.clone(),
+                        cmd_budget,
+                        extra_secrets.clone(),
+                    )
+                    .await
+                    {
+                        Ok(Some(finding)) => {
+                            step_log.push(format!("[visual] {finding}"));
+                            visual_findings.push(finding);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let msg = format!("visual_check_cmd_error: {err}");
+                            step_log.push(format!("[visual] {msg}"));
+                            visual_findings.push(msg);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("visual_check_cmd_screenshot_error: {err}");
+                    step_log.push(format!("[visual] {msg}"));
+                    visual_findings.push(msg);
+                }
+            }
+        }
+
+        if !visual_findings.is_empty() {
+            let joined = visual_findings.join("\n");
+            match &mut failure_msg {
+                Some(existing) => {
+                    existing.push_str("\nvisual audit findings:\n");
+                    existing.push_str(&joined);
+                }
+                None => {
+                    failure_msg = Some(format!(
+                        "browser_flow `{probe_id}` observed {} visual finding(s):\n{joined}",
+                        visual_findings.len()
+                    ));
+                }
+            }
+        }
+
+        // Snapshot waterfall telemetry before `cleanup_steps` clears observer violations.
+        let slow_requests = tab.observer.slow_requests().to_vec();
+        let top_slow_requests = tab.observer.top_slow_requests(TOP_SLOW_REQUESTS_PER_FLOW);
 
         // Check white-box observer violations accumulated across main steps.
         let violations = tab.observer.collect_violations();
@@ -246,17 +362,28 @@ pub fn run_browser_flow(
             } else {
                 "final".into()
             };
-            match capture_screenshot_artifact(
-                &mut tab.conn,
-                &mut tab.observer,
-                &workspace_root,
-                &run_id,
-                &probe_id,
-                &slot,
-                Duration::from_secs(4),
-            )
-            .await
-            {
+            let shot_res = match captured_png.as_deref() {
+                Some(bytes) => write_screenshot_artifact_bytes(
+                    bytes,
+                    &workspace_root,
+                    &run_id,
+                    &probe_id,
+                    &slot,
+                ),
+                None => {
+                    capture_screenshot_artifact(
+                        &mut tab.conn,
+                        &mut tab.observer,
+                        &workspace_root,
+                        &run_id,
+                        &probe_id,
+                        &slot,
+                        Duration::from_secs(4),
+                    )
+                    .await
+                }
+            };
+            match shot_res {
                 Ok(rel) => {
                     if failure_msg.is_some() {
                         // Put failure screenshot first so FailurePacket/Hook highlights it.
@@ -324,36 +451,38 @@ pub fn run_browser_flow(
         }
 
         let closed = close_tab_async(&endpoint, &tab.target_id).await;
-        Ok::<
-            (
-                usize,
-                Option<String>,
-                Option<String>,
-                Vec<String>,
-                Vec<String>,
-                Vec<String>,
-                bool,
-            ),
-            String,
-        >((
+        Ok::<FlowAsyncOutput, String>(FlowAsyncOutput {
             completed,
             failure_msg,
             cleanup_error,
             artifacts,
             step_log,
             visited_urls,
+            slow_requests,
+            top_slow_requests,
+            visual_findings,
             closed,
-        ))
+        })
     });
 
-    let (completed, mut failure_msg, cleanup_error, artifacts, step_log, visited_urls, closed) =
-        match run_result {
-            Ok(tuple) => tuple,
-            Err(e) => {
-                pool.invalidate();
-                return Err(e);
-            }
-        };
+    let FlowAsyncOutput {
+        completed,
+        mut failure_msg,
+        cleanup_error,
+        artifacts,
+        step_log,
+        visited_urls,
+        slow_requests,
+        top_slow_requests,
+        visual_findings,
+        closed,
+    } = match run_result {
+        Ok(out) => out,
+        Err(e) => {
+            pool.invalidate();
+            return Err(e);
+        }
+    };
 
     if !closed {
         pool_poisoned = true;
@@ -388,6 +517,9 @@ pub fn run_browser_flow(
         flow_steps_total: Some(req.steps.len()),
         flow_error: failure_msg,
         cleanup_error,
+        slow_requests,
+        top_slow_requests,
+        visual_findings,
         artifacts: artifacts.clone(),
     };
 
@@ -396,6 +528,19 @@ pub fn run_browser_flow(
         artifacts,
         detail_log: step_log.join("\n"),
     })
+}
+
+struct FlowAsyncOutput {
+    completed: usize,
+    failure_msg: Option<String>,
+    cleanup_error: Option<String>,
+    artifacts: Vec<String>,
+    step_log: Vec<String>,
+    visited_urls: Vec<String>,
+    slow_requests: Vec<SlowRequestRecord>,
+    top_slow_requests: Vec<SlowRequestRecord>,
+    visual_findings: Vec<String>,
+    closed: bool,
 }
 
 pub struct StepsRunSuccess {

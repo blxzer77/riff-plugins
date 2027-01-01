@@ -18,7 +18,7 @@ use crate::browser::coverage::{MAX_ROUTES_PER_PROBE, load_routes_file_raw};
 use crate::browser::{
     BrowserOutcome, BrowserPool, BrowserProbeReport, BrowserProbeRequest, BrowserProfileSpec,
     FlowOutcome, FlowRequest, FlowStep, ProfileCookieSpec, ProfileLoginHttpSpec,
-    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport,
+    ResolvedProfileSpec, ScreenshotPolicy, SweepOutcome, SweepRequest, Viewport, VisualAuditConfig,
     active_browser_settings, run_browser_dom_on_pool, run_browser_dom_probe, run_browser_flow,
     run_browser_sweep,
 };
@@ -69,6 +69,14 @@ impl ProbeContext<'_> {
                     guard.push(s);
                 }
             }
+        }
+    }
+
+    fn snapshot_secrets(&self) -> Vec<String> {
+        if let Some(lock) = self.extra_secrets {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -257,41 +265,58 @@ pub(crate) fn execute_probe_with_raw_output(
             forbid_text,
             expect_contains,
             check_canvas_non_blank,
+            max_request_ms,
+            forbid_stuck_text,
+            check_no_overlap,
+            check_no_clipped_overflow,
+            forbid_empty_cards,
+            visual_check_cmd,
             screenshot_on,
             viewport_width,
             viewport_height,
             per_route_timeout_ms,
             timeout_ms,
             ..
-        } => exec_browser_sweep(
-            ctx,
-            id,
-            base_url.as_deref(),
-            profile.as_deref(),
-            routes,
-            routes_file.as_deref(),
-            *concurrency,
-            wait_ms.unwrap_or(150),
-            network_idle_ms.unwrap_or(250),
-            wait_for_selector.as_deref(),
-            min_text_len.unwrap_or(1),
-            forbid_console_errors.unwrap_or(true),
-            forbid_http_status_gte.or(Some(400)),
-            forbid_failed_requests.unwrap_or(true),
-            ignore_url_patterns,
-            forbid_text,
-            expect_contains,
-            check_canvas_non_blank.unwrap_or(false),
-            screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
-            *viewport_width,
-            *viewport_height,
-            per_route_timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(Duration::from_secs(12)),
-            timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(ctx.default_timeout),
-        ),
+        } => {
+            let raw_visual_audit = VisualAuditConfig {
+                max_request_ms: *max_request_ms,
+                forbid_stuck_text: forbid_stuck_text.clone(),
+                check_no_overlap: *check_no_overlap,
+                check_no_clipped_overflow: *check_no_clipped_overflow,
+                forbid_empty_cards: *forbid_empty_cards,
+                visual_check_cmd: visual_check_cmd.clone(),
+            };
+            exec_browser_sweep(
+                ctx,
+                id,
+                base_url.as_deref(),
+                profile.as_deref(),
+                routes,
+                routes_file.as_deref(),
+                *concurrency,
+                wait_ms.unwrap_or(150),
+                network_idle_ms.unwrap_or(250),
+                wait_for_selector.as_deref(),
+                min_text_len.unwrap_or(1),
+                forbid_console_errors.unwrap_or(true),
+                forbid_http_status_gte.or(Some(400)),
+                forbid_failed_requests.unwrap_or(true),
+                ignore_url_patterns,
+                forbid_text,
+                expect_contains,
+                check_canvas_non_blank.unwrap_or(false),
+                &raw_visual_audit,
+                screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
+                *viewport_width,
+                *viewport_height,
+                per_route_timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::from_secs(12)),
+                timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(ctx.default_timeout),
+            )
+        }
         ProbeSpec::BrowserFlow {
             id,
             base_url,
@@ -303,30 +328,47 @@ pub(crate) fn execute_probe_with_raw_output(
             forbid_http_status_gte,
             forbid_failed_requests,
             ignore_url_patterns,
+            max_request_ms,
+            forbid_stuck_text,
+            check_no_overlap,
+            check_no_clipped_overflow,
+            forbid_empty_cards,
+            visual_check_cmd,
             screenshot_on,
             viewport_width,
             viewport_height,
             timeout_ms,
             ..
-        } => exec_browser_flow(
-            ctx,
-            id,
-            base_url.as_deref(),
-            profile.as_deref(),
-            fresh_context.unwrap_or(false),
-            steps,
-            cleanup_steps,
-            forbid_console_errors.unwrap_or(true),
-            forbid_http_status_gte.or(Some(400)),
-            forbid_failed_requests.unwrap_or(true),
-            ignore_url_patterns,
-            screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
-            *viewport_width,
-            *viewport_height,
-            timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(Duration::from_secs(45)),
-        ),
+        } => {
+            let raw_visual_audit = VisualAuditConfig {
+                max_request_ms: *max_request_ms,
+                forbid_stuck_text: forbid_stuck_text.clone(),
+                check_no_overlap: *check_no_overlap,
+                check_no_clipped_overflow: *check_no_clipped_overflow,
+                forbid_empty_cards: *forbid_empty_cards,
+                visual_check_cmd: visual_check_cmd.clone(),
+            };
+            exec_browser_flow(
+                ctx,
+                id,
+                base_url.as_deref(),
+                profile.as_deref(),
+                fresh_context.unwrap_or(false),
+                steps,
+                cleanup_steps,
+                forbid_console_errors.unwrap_or(true),
+                forbid_http_status_gte.or(Some(400)),
+                forbid_failed_requests.unwrap_or(true),
+                ignore_url_patterns,
+                &raw_visual_audit,
+                screenshot_on.unwrap_or(ScreenshotPolicy::Failure),
+                *viewport_width,
+                *viewport_height,
+                timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::from_secs(45)),
+            )
+        }
         ProbeSpec::Tla {
             id,
             spec,
@@ -1870,6 +1912,107 @@ fn resolve_browser_profile(
     }
 }
 
+/// Resolves [`VisualAuditConfig`] for a `BrowserSweep` or `BrowserFlow` probe,
+/// interpolating `${VAR}` / `${env:...}` placeholders in `forbid_stuck_text`
+/// and `visual_check_cmd` while preserving unknown runtime shell variables
+/// (such as `${RIFF_SCREENSHOT_PATH}` or `$RIFF_ROUTE_URL`).
+pub fn resolve_probe_visual_audit(
+    spec: &ProbeSpec,
+    vars: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> Result<Option<VisualAuditConfig>, String> {
+    match spec {
+        ProbeSpec::BrowserSweep {
+            id,
+            max_request_ms,
+            forbid_stuck_text,
+            check_no_overlap,
+            check_no_clipped_overflow,
+            forbid_empty_cards,
+            visual_check_cmd,
+            ..
+        } => resolve_visual_audit_config(
+            "browser_sweep",
+            id,
+            &VisualAuditConfig {
+                max_request_ms: *max_request_ms,
+                forbid_stuck_text: forbid_stuck_text.clone(),
+                check_no_overlap: *check_no_overlap,
+                check_no_clipped_overflow: *check_no_clipped_overflow,
+                forbid_empty_cards: *forbid_empty_cards,
+                visual_check_cmd: visual_check_cmd.clone(),
+            },
+            vars,
+            secrets,
+        )
+        .map(Some),
+        ProbeSpec::BrowserFlow {
+            id,
+            max_request_ms,
+            forbid_stuck_text,
+            check_no_overlap,
+            check_no_clipped_overflow,
+            forbid_empty_cards,
+            visual_check_cmd,
+            ..
+        } => resolve_visual_audit_config(
+            "browser_flow",
+            id,
+            &VisualAuditConfig {
+                max_request_ms: *max_request_ms,
+                forbid_stuck_text: forbid_stuck_text.clone(),
+                check_no_overlap: *check_no_overlap,
+                check_no_clipped_overflow: *check_no_clipped_overflow,
+                forbid_empty_cards: *forbid_empty_cards,
+                visual_check_cmd: visual_check_cmd.clone(),
+            },
+            vars,
+            secrets,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_visual_audit_config(
+    probe_kind: &str,
+    probe_id: &str,
+    raw: &VisualAuditConfig,
+    vars: &BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> Result<VisualAuditConfig, String> {
+    let expanded_stuck: Vec<String> = raw
+        .forbid_stuck_text
+        .iter()
+        .map(|t| interpolate_with_secrets(t, vars, secrets))
+        .collect();
+    if expanded_stuck.iter().any(String::is_empty) {
+        return Err(format!(
+            "{probe_kind} `{probe_id}` has empty `forbid_stuck_text` entry after interpolation (check env fallback)"
+        ));
+    }
+    let expanded_cmd = raw
+        .visual_check_cmd
+        .as_deref()
+        .map(|cmd| interpolate_with_secrets(cmd, vars, secrets));
+    if expanded_cmd
+        .as_deref()
+        .is_some_and(|cmd| cmd.trim().is_empty())
+    {
+        return Err(format!(
+            "{probe_kind} `{probe_id}` has empty `visual_check_cmd` after interpolation (check env fallback)"
+        ));
+    }
+    Ok(VisualAuditConfig {
+        max_request_ms: raw.max_request_ms,
+        forbid_stuck_text: expanded_stuck,
+        check_no_overlap: raw.check_no_overlap,
+        check_no_clipped_overflow: raw.check_no_clipped_overflow,
+        forbid_empty_cards: raw.forbid_empty_cards,
+        visual_check_cmd: expanded_cmd,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_browser_sweep(
     ctx: &mut ProbeContext<'_>,
@@ -1890,6 +2033,7 @@ fn exec_browser_sweep(
     forbid_text: &[String],
     expect_contains: &[String],
     check_canvas_non_blank: bool,
+    raw_visual_audit: &VisualAuditConfig,
     screenshot_on: ScreenshotPolicy,
     viewport_width: Option<u32>,
     viewport_height: Option<u32>,
@@ -1923,6 +2067,23 @@ fn exec_browser_sweep(
             stderr: None,
         };
     }
+
+    let visual_audit = match resolve_visual_audit_config(
+        "browser_sweep",
+        id,
+        raw_visual_audit,
+        ctx.vars,
+        &mut local_secrets,
+    ) {
+        Ok(cfg) => cfg,
+        Err(summary) => {
+            ctx.record_secrets(local_secrets);
+            return ProbeOutcome::Fail {
+                summary,
+                stderr: None,
+            };
+        }
+    };
 
     let mut routes: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -2025,6 +2186,12 @@ fn exec_browser_sweep(
         }
         None => None,
     };
+    let mut discovered_secrets = ctx.snapshot_secrets();
+    for s in &local_secrets {
+        if !discovered_secrets.contains(s) {
+            discovered_secrets.push(s.clone());
+        }
+    }
     ctx.record_secrets(local_secrets);
     if let Some(ref b) = expanded_base {
         ctx.mark_url_origin(b);
@@ -2068,6 +2235,7 @@ fn exec_browser_sweep(
         forbid_text: &expanded_forbid,
         expect_contains: &expanded_expect,
         check_canvas_non_blank,
+        visual_audit,
         screenshot_on,
         viewport,
         per_route_timeout,
@@ -2076,7 +2244,6 @@ fn exec_browser_sweep(
         run_id: ctx.run_id,
     };
 
-    let mut discovered_secrets = Vec::new();
     let outcome = match ctx.browser_pool.as_deref_mut() {
         Some(pool) => run_browser_sweep(pool, &req, &mut discovered_secrets),
         None => {
@@ -2181,6 +2348,7 @@ fn exec_browser_flow(
     forbid_http_status_gte: Option<u16>,
     forbid_failed_requests: bool,
     ignore_url_patterns: &[String],
+    raw_visual_audit: &VisualAuditConfig,
     screenshot_on: ScreenshotPolicy,
     viewport_width: Option<u32>,
     viewport_height: Option<u32>,
@@ -2201,6 +2369,23 @@ fn exec_browser_flow(
         .map(|s| interpolate_flow_step(s, ctx.vars, &mut local_secrets))
         .collect();
 
+    let visual_audit = match resolve_visual_audit_config(
+        "browser_flow",
+        id,
+        raw_visual_audit,
+        ctx.vars,
+        &mut local_secrets,
+    ) {
+        Ok(cfg) => cfg,
+        Err(summary) => {
+            ctx.record_secrets(local_secrets);
+            return ProbeOutcome::Fail {
+                summary,
+                stderr: None,
+            };
+        }
+    };
+
     let resolved_profile = match profile_name {
         Some(name) => {
             let Some(spec) = ctx.browser_profiles.get(name) else {
@@ -2214,6 +2399,12 @@ fn exec_browser_flow(
         }
         None => None,
     };
+    let mut discovered_secrets = ctx.snapshot_secrets();
+    for s in &local_secrets {
+        if !discovered_secrets.contains(s) {
+            discovered_secrets.push(s.clone());
+        }
+    }
     ctx.record_secrets(local_secrets);
     if let Some(ref b) = expanded_base {
         ctx.mark_url_origin(b);
@@ -2250,6 +2441,7 @@ fn exec_browser_flow(
         forbid_http_status_gte,
         forbid_failed_requests,
         ignore_url_patterns: &expanded_ignores,
+        visual_audit,
         screenshot_on,
         viewport,
         timeout,
@@ -2257,7 +2449,6 @@ fn exec_browser_flow(
         run_id: ctx.run_id,
     };
 
-    let mut discovered_secrets = Vec::new();
     let outcome = match ctx.browser_pool.as_deref_mut() {
         Some(pool) => run_browser_flow(pool, &req, &mut discovered_secrets),
         None => {
