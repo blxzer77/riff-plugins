@@ -304,11 +304,15 @@ pub fn verify_receipt_authenticity(
 pub fn lock_contract_toml(workspace_root: &Path, contract_bytes: &[u8]) -> std::io::Result<String> {
     let digest = sha256_hex(contract_bytes);
     let key = canonical_key(workspace_root);
+    let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path())?;
     prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.contract_toml_sha256 = Some(digest.clone());
     entry.contract_locked_at = Some(unix_now());
+    entry.git_common_dir = common_dir;
+    entry.workspace_rel_path = rel_path;
     // Ordinary `riff contract lock` never grants or widens `retired_globs` approval;
     // preserve an existing approval ONLY if the locked contract content is unchanged.
     if entry.retired_globs_approved_sha256.as_deref() != Some(digest.as_str()) {
@@ -334,14 +338,72 @@ pub fn lock_contract_toml_with_retirement_approval(
     }
     let digest = sha256_hex(contract_bytes);
     let key = canonical_key(workspace_root);
+    let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
     let mut ledger = Locked::<TrustLedger>::open(trust_ledger_path()).map_err(|e| e.to_string())?;
     prune_stale_entries(&mut ledger.value, &key);
     let entry = ledger.value.workspaces.entry(key).or_default();
     entry.contract_toml_sha256 = Some(digest.clone());
     entry.contract_locked_at = Some(unix_now());
+    entry.git_common_dir = common_dir;
+    entry.workspace_rel_path = rel_path;
     entry.retired_globs_approved_sha256 = Some(digest.clone());
     ledger.store().map_err(|e| e.to_string())?;
     Ok(digest)
+}
+
+fn sibling_locked_contract_hashes<'a>(
+    ledger: &'a TrustLedger,
+    workspace_root: &Path,
+    self_key: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
+    ledger
+        .workspaces
+        .iter()
+        .filter_map(move |(other_key, other_entry)| {
+            let common_dir = common_dir.as_deref()?;
+            let rel_path = rel_path.as_deref()?;
+            if other_key == self_key {
+                return None;
+            }
+            let other_sha = other_entry.contract_toml_sha256.as_deref()?;
+            entry_matches_sibling_worktree(other_key, other_entry, common_dir, rel_path)
+                .then_some(other_sha)
+        })
+}
+
+fn sibling_retired_approved_hashes<'a>(
+    ledger: &'a TrustLedger,
+    workspace_root: &Path,
+    self_key: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let common_dir = canonical_git_common_dir(workspace_root);
+    let rel_path = resolve_git_worktree_rel_path(workspace_root);
+    ledger
+        .workspaces
+        .iter()
+        .filter_map(move |(other_key, other_entry)| {
+            let common_dir = common_dir.as_deref()?;
+            let rel_path = rel_path.as_deref()?;
+            if other_key == self_key {
+                return None;
+            }
+            let other_sha = other_entry.retired_globs_approved_sha256.as_deref()?;
+            entry_matches_sibling_worktree(other_key, other_entry, common_dir, rel_path)
+                .then_some(other_sha)
+        })
+}
+
+/// Returns a locked `contract.toml` SHA-256 recorded for a sibling Git worktree
+/// sharing the same `git_common_dir` and `workspace_rel_path` as `workspace_root`.
+pub fn sibling_locked_contract_sha256(workspace_root: &Path) -> Option<String> {
+    let key = canonical_key(workspace_root);
+    let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+    sibling_locked_contract_hashes(&ledger, workspace_root, &key)
+        .next()
+        .map(str::to_string)
 }
 
 pub fn unlock_contract_toml(workspace_root: &Path) -> std::io::Result<()> {
@@ -356,36 +418,38 @@ pub fn unlock_contract_toml(workspace_root: &Path) -> std::io::Result<()> {
     ledger.store()
 }
 
-/// Returns `true` iff `.riff/contract.toml` has an active human lock in
+/// Returns `true` iff `.riff/contract.toml` (or an inherited Vault / SiblingMain
+/// contract for the same Git repository) has an active human lock in
 /// `$RIFF_HOME/state/trusted_harnesses.json` AND `contract_bytes` matches the
 /// locked SHA-256 hash.
 pub fn is_contract_human_locked(workspace_root: &Path, contract_bytes: &[u8]) -> bool {
+    let actual = sha256_hex(contract_bytes);
     let key = canonical_key(workspace_root);
     let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
-    let Some(expected) = ledger
+    if let Some(expected) = ledger
         .workspaces
         .get(&key)
         .and_then(|w| w.contract_toml_sha256.as_deref())
-    else {
-        return false;
-    };
-    sha256_hex(contract_bytes) == expected
+    {
+        return actual == expected;
+    }
+    sibling_locked_contract_hashes(&ledger, workspace_root, &key).any(|sha| sha == actual)
 }
 
-/// Returns `true` iff `.riff/contract.toml` has explicit human-only
+/// Returns `true` iff `.riff/contract.toml` (or an inherited Vault / SiblingMain
+/// contract for the same Git repository) has explicit human-only
 /// `--approve-retirement` authorization recorded in `$RIFF_HOME` matching
 /// `contract_bytes`'s SHA-256 hash.
 pub fn is_retired_globs_human_approved(workspace_root: &Path, contract_bytes: &[u8]) -> bool {
+    let actual = sha256_hex(contract_bytes);
     let key = canonical_key(workspace_root);
     let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
-    let Some(expected) = ledger
-        .workspaces
-        .get(&key)
-        .and_then(|w| w.retired_globs_approved_sha256.as_deref())
-    else {
-        return false;
-    };
-    sha256_hex(contract_bytes) == expected
+    if let Some(own) = ledger.workspaces.get(&key)
+        && own.contract_toml_sha256.is_some()
+    {
+        return own.retired_globs_approved_sha256.as_deref() == Some(actual.as_str());
+    }
+    sibling_retired_approved_hashes(&ledger, workspace_root, &key).any(|sha| sha == actual)
 }
 
 pub fn check_contract_lock(
@@ -414,7 +478,25 @@ pub fn check_contract_lock(
             locked: expected,
             actual: "<deleted>".into(),
         }),
-        (None, Some(bytes)) => Ok(Some(sha256_hex(bytes))),
+        (None, Some(bytes)) => {
+            let actual = sha256_hex(bytes);
+            let mut sibling_locked: Option<&str> = None;
+            for other_sha in sibling_locked_contract_hashes(&ledger, workspace_root, &key) {
+                if other_sha == actual {
+                    return Ok(Some(actual));
+                }
+                if sibling_locked.is_none() {
+                    sibling_locked = Some(other_sha);
+                }
+            }
+            if let Some(expected) = sibling_locked {
+                return Err(TrustError::TamperedContract {
+                    locked: expected.to_string(),
+                    actual,
+                });
+            }
+            Ok(Some(actual))
+        }
         (None, None) => Ok(None),
     }
 }
@@ -1026,5 +1108,99 @@ mod tests {
         unlock_contract_toml(&ws).unwrap();
         assert!(!is_contract_human_locked(&ws, c2));
         assert!(!is_retired_globs_human_approved(&ws, c2));
+    }
+
+    #[test]
+    fn contract_lock_and_retirement_approval_inherit_across_linked_worktrees_and_detect_tampering()
+    {
+        use riff_core::test_env::EnvVarGuard;
+        use std::process::Command;
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("trust-contract-wt-inherit");
+        let _guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|name| EnvVarGuard::unset(name))
+            .collect();
+
+        let main_wt = scratch_dir("trust-cwt-main");
+        let wt_parent = scratch_dir("trust-cwt-parent");
+        let secondary_wt = wt_parent.join("feat-cwt");
+        let unrelated_repo = scratch_dir("trust-cwt-unrelated");
+
+        for repo in [&main_wt, &unrelated_repo] {
+            std::fs::write(repo.join("app.rs"), "pub fn ok() {}\n").unwrap();
+            for args in [
+                vec!["init", "-q"],
+                vec!["config", "user.email", "t@example.com"],
+                vec!["config", "user.name", "T"],
+                vec!["add", "."],
+                vec!["commit", "-q", "-m", "init"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .args(&args)
+                        .current_dir(repo)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/cwt",
+                    &secondary_wt.to_string_lossy(),
+                ])
+                .current_dir(&main_wt)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let contract =
+            b"version = 1\ngoal = \"Ship\"\n[boundaries]\nretired_globs = [\"tests/old/**\"]\n";
+        let tampered = b"version = 1\ngoal = \"Weakened\"\n";
+
+        let sha = lock_contract_toml_with_retirement_approval(&main_wt, contract).unwrap();
+        let ledger: TrustLedger = riff_core::state::peek_json(&trust_ledger_path());
+        let main_entry = ledger
+            .workspaces
+            .get(&canonical_key(&main_wt))
+            .expect("main entry");
+        assert!(main_entry.git_common_dir.is_some());
+        assert_eq!(main_entry.workspace_rel_path.as_deref(), Some(""));
+
+        // Linked worktree inherits lock and retirement approval for identical contract bytes.
+        assert_eq!(
+            check_contract_lock(&secondary_wt, Some(contract))
+                .unwrap()
+                .as_deref(),
+            Some(sha.as_str())
+        );
+        assert!(is_contract_human_locked(&secondary_wt, contract));
+        assert!(is_retired_globs_human_approved(&secondary_wt, contract));
+        assert_eq!(
+            sibling_locked_contract_sha256(&secondary_wt).as_deref(),
+            Some(sha.as_str())
+        );
+
+        // Tampered contract in linked worktree fails closed with TamperedContract!
+        assert!(matches!(
+            check_contract_lock(&secondary_wt, Some(tampered)),
+            Err(TrustError::TamperedContract { .. })
+        ));
+        assert!(!is_contract_human_locked(&secondary_wt, tampered));
+        assert!(!is_retired_globs_human_approved(&secondary_wt, tampered));
+
+        // Unrelated repo does NOT inherit lock or retirement approval.
+        assert!(!is_contract_human_locked(&unrelated_repo, contract));
+        assert!(!is_retired_globs_human_approved(&unrelated_repo, contract));
+        assert_eq!(sibling_locked_contract_sha256(&unrelated_repo), None);
     }
 }

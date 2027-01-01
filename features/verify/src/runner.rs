@@ -25,8 +25,8 @@ use crate::contract::evaluate_contract;
 use crate::evidence::{EvidenceReceipt, ProbeReceipt, Verdict, write_receipt};
 use crate::gate::clear_gate_blocks_on_pass;
 use crate::harness::{
-    ProbeTier, VerifyManifest, is_loopback_host, parse_manifest, record_url_secret_components,
-    verify_toml_path,
+    HarnessSource, ProbeTier, VERIFY_REL_PATH, VerifyManifest, is_loopback_host, parse_manifest,
+    read_resolved_file, record_url_secret_components, resolve_verify_toml,
 };
 use crate::probe::{ProbeContext, execute_probe_with_raw_output};
 use crate::process::{ManagedService, allocate_ephemeral_port, resolve_env_map_with_secrets};
@@ -73,21 +73,12 @@ impl Drop for ScratchCleanup {
 
 pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt, VerifyRunError> {
     let workspace_root = resolve_workspace_root(cwd);
-    let manifest_path = verify_toml_path(&workspace_root);
-    let verify_bytes = match std::fs::read(&manifest_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(VerifyRunError::MissingHarness(
-                workspace_root.display().to_string(),
-            ));
-        }
-        Err(e) => {
-            return Err(VerifyRunError::Io(format!(
-                "cannot read {}: {e}",
-                manifest_path.display()
-            )));
-        }
-    };
+    ensure_no_symlink_components(&workspace_root, Path::new(VERIFY_REL_PATH))
+        .map_err(VerifyRunError::Io)?;
+    let resolved_verify = resolve_verify_toml(&workspace_root)
+        .ok_or_else(|| VerifyRunError::MissingHarness(workspace_root.display().to_string()))?;
+    let verify_bytes = read_resolved_file(&workspace_root, VERIFY_REL_PATH, &resolved_verify)
+        .map_err(VerifyRunError::Io)?;
 
     let harness_sha256 = check_verify_trust(&workspace_root, &verify_bytes)?;
     let verify_text = String::from_utf8(verify_bytes)
@@ -546,6 +537,7 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
     // without letting "verdict is BLOCKED (must be PASS)" downgrade Verdict::Blocked to Fail.
     let require_criteria = is_full_suite && receipt.verdict != Verdict::Blocked;
     let contract_report = evaluate_contract(&post_snap, Some(&receipt), require_criteria);
+    let contract_source = contract_report.contract_source;
     if contract_report.present {
         receipt.contract_sha256 = contract_report.locked_sha256;
         receipt.weakening_findings = contract_report.weakening_findings;
@@ -629,6 +621,17 @@ pub fn run_verification(cwd: &Path, opts: &RunOptions) -> Result<EvidenceReceipt
 
     // Record local privacy-safe telemetry.
     let mut tags = vec![format!("risk:{}", risk_tier.as_str())];
+    if resolved_verify.source != HarnessSource::Local {
+        tags.push(format!(
+            "harness_source:{}",
+            resolved_verify.source.as_str()
+        ));
+    }
+    if let Some(src) = contract_source
+        && src != HarnessSource::Local
+    {
+        tags.push(format!("contract_source:{}", src.as_str()));
+    }
     if let Some(ref backend) = browser_backend {
         tags.push(format!("browser:{backend}"));
     }
@@ -1798,6 +1801,160 @@ tier = "fast"
                 .any(|p| p.id == "route_coverage" && !p.skipped && p.passed),
             "route_coverage with always_run=true must run under --tier fast: {:#?}",
             fast_always.probes
+        );
+    }
+
+    #[test]
+    fn linked_worktree_without_local_riff_inherits_sibling_main_verify_contract_and_gate() {
+        use crate::contract::resolve_contract_toml;
+        use crate::gate::{GateDecision, GateStage, evaluate_gate};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("runner-sibling-main-wt");
+        let main_wt = scratch_dir("runner-sib-main");
+        let wt_parent = scratch_dir("runner-sib-wts");
+        let wt1 = wt_parent.join("feat-zero-touch");
+
+        init_git_repo(&main_wt);
+        std::fs::create_dir_all(main_wt.join("src")).unwrap();
+        std::fs::write(
+            main_wt.join("src/app.rs"),
+            "pub fn status() -> &'static str { \"PASS\" }\n",
+        )
+        .unwrap();
+        git(&main_wt, &["add", "src/app.rs"]);
+        git(&main_wt, &["commit", "-q", "-m", "init"]);
+
+        // Clean-git setup: exclude `.riff/` via `.git/info/exclude`, never commit `.riff/`.
+        let exclude_path = main_wt.join(".git/info/exclude");
+        std::fs::write(&exclude_path, ".riff/\n").unwrap();
+
+        let verify_toml = r#"
+version = 1
+[[probes]]
+id = "app-check"
+kind = "file"
+path = "src/app.rs"
+contains = ["PASS"]
+"#;
+        let contract_toml = r#"
+version = 1
+goal = "Only edit src/** and keep app-check passing"
+
+[boundaries]
+allowed_globs = ["src/**"]
+
+[[criteria]]
+id = "C1"
+requirement = "app-check probe passes"
+probes = ["app-check"]
+
+[[criteria]]
+id = "C2"
+requirement = "inline check sees worktree file"
+cmd = "grep -q PASS src/app.rs"
+"#;
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify_toml).unwrap();
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_toml).unwrap();
+        trust_verify_toml(&main_wt, verify_toml.as_bytes()).unwrap();
+        lock_contract_toml(&main_wt, contract_toml.as_bytes()).unwrap();
+
+        // Create linked worktree with ZERO local `.riff/` files!
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/zero-touch",
+                &wt1.to_string_lossy(),
+            ],
+        );
+        assert!(!wt1.join(".riff").exists());
+
+        // 1. Resolution finds both `verify.toml` and `contract.toml` via SiblingMain.
+        assert_eq!(
+            resolve_verify_toml(&wt1).unwrap().source,
+            HarnessSource::SiblingMain
+        );
+        assert_eq!(
+            resolve_contract_toml(&wt1).unwrap().source,
+            HarnessSource::SiblingMain
+        );
+
+        // 2. Make an edit in wt1: Stop gate blocks automatically before `riff verify`,
+        //    clearly reporting `sibling_main` inheritance.
+        std::fs::write(
+            wt1.join("src/app.rs"),
+            "pub fn status() -> &'static str { \"PASS v2\" }\n",
+        )
+        .unwrap();
+        let before = evaluate_gate(&wt1, GateStage::Stop, Some("sib-s1"), false);
+        let GateDecision::Block { reasons, .. } = before else {
+            panic!("expected Stop gate to block before verification, got: {before:?}");
+        };
+        assert!(
+            reasons.iter().any(|r| r.contains("sibling_main")),
+            "expected sibling_main hint in gate reasons: {reasons:?}"
+        );
+
+        // 3. `run_verification` in wt1 executes probes + inherited locked contract
+        //    (including inline `cmd`!) and passes cleanly.
+        let rec = run_verification(
+            &wt1,
+            &RunOptions {
+                session_override: Some("sib-s1".into()),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+        assert!(rec.contract_sha256.is_some());
+        assert!(rec.contract_violations.is_empty());
+        assert!(rec.unmet_criteria.is_empty());
+
+        let events = read_events(Some(&workspace_id(&wt1)));
+        let verify_ev = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::VerifyRun)
+            .expect("verify event");
+        assert!(
+            verify_ev
+                .tags
+                .iter()
+                .any(|t| t == "harness_source:sibling_main"),
+            "{:?}",
+            verify_ev.tags
+        );
+        assert!(
+            verify_ev
+                .tags
+                .iter()
+                .any(|t| t == "contract_source:sibling_main"),
+            "{:?}",
+            verify_ev.tags
+        );
+
+        // 4. Stop gate now ALLOWS and reports inherited `sibling_main` source.
+        let after = evaluate_gate(&wt1, GateStage::Stop, Some("sib-s1"), false);
+        let GateDecision::Allow { note } = after else {
+            panic!("expected Stop gate Allow after PASS, got: {after:?}");
+        };
+        assert!(note.contains("sibling_main"), "note={note}");
+
+        // 5. Out-of-bounds edit in wt1 violates inherited SiblingMain contract!
+        std::fs::write(wt1.join("README.md"), "oops outside src\n").unwrap();
+        let bad = run_verification(&wt1, &RunOptions::default()).unwrap();
+        assert_eq!(bad.verdict, Verdict::Fail);
+        assert!(
+            bad.contract_violations
+                .iter()
+                .any(|v| v.contains("README.md")),
+            "{:?}",
+            bad.contract_violations
         );
     }
 }
