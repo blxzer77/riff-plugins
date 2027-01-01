@@ -4,7 +4,7 @@ short_name: SDK Cutover
 description: Strict 4-stage pipeline for breaking SDK/dependency cutovers — map deltas and local shims, migrate callers while purging workarounds, independently verify auth/session restart persistence on populated legacy data, and pass a clean-cutover audit.
 when: Use when upgrading internal/shared SDKs, auth/storage clients, or core framework dependencies across a consumer repository and purging temporary local compatibility patches.
 limits:
-  send_back: 3
+  send_back: 2
   max_rounds: 10
   max_minutes: 180
 locales:
@@ -33,7 +33,7 @@ locales:
       review:
         Approved: 审查通过
         Changes needed: 发现双轨残留或兼容缺陷打回
-        Redesign escalation: 三轮未收敛升级重设计
+        Redesign escalation: 两轮未收敛升级重设计
 steps:
   - id: map-delta
     name: Map upstream API delta and local workarounds
@@ -67,7 +67,7 @@ steps:
       - Update manifests/lockfiles cleanly, migrate every caller to canonical new APIs with strict types (no `as any` escapes or silent error-swallowing wrappers), and delete every obsolete local shim from step 1.
       - For auth/session or schema changes, apply expand-contract migrations proven 2x rerun-idempotent on populated legacy rows while preserving staging/prod resource isolation.
       - Add or update behavioral regression tests covering auth/session lifecycle, error propagation, and migrated callers without weakening existing checks.
-      - After the final edit, run typecheck/lint/tests, `riff verify run` (`verify_run`) when configured, and `riff contract check` (`contract_check`).
+      - After the final edit, run typecheck/lint/tests, `riff verify run` (`verify_run`) when configured, and `riff contract check` (`contract_check`), pruning temporary worktrees and merged feature branches cleanly on landing.
     next: verify-cutover
     options:
       role: builder
@@ -83,14 +83,14 @@ steps:
       Independently prove the cutover in a fresh session without editing product code:
       - Boot the real service on an ephemeral loopback port against a throwaway copy of populated legacy data; run any database migrations twice to prove idempotency.
       - Exercise real authentication, authenticated API calls, and session persistence across a real server restart (confirming sessions survive restart). For web UIs, verify login, protected routes, mutations + reload persistence, and zero console/network errors in a real browser.
-      - Run `riff verify run --full` (when auth/routes changed) and `riff contract check`, confirm obsolete shims from step 1 are gone, and stop only processes you started.
-      Return `Regression or leftover shim` with exact commands and outputs if any check fails.
+      - Run `riff verify run --full` (when auth/routes changed) and `riff contract check`, confirm obsolete shims from step 1 are gone, and stop only processes and temporary worktrees you started.
+      Return `Regression or leftover shim` with exact commands and outputs if any check fails (<=2 auto-fix rounds before human escalation).
     branches:
       - label: Cutover verified
         to: review
       - label: Regression or leftover shim
         to: cutover
-        limit: 3
+        limit: 2
     options:
       role: verifier
       tools:
@@ -105,8 +105,8 @@ steps:
     prompt: |
       Audit the cutover, deleted shims, migrations, and `riff` evidence strictly read-only:
       - Inspect `verify_status`, `contract_check`, existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` read-only FIRST before guessing.
-      - Check for leftover dual-version imports, dead compatibility wrappers, silent fallback catches, `any` escapes, legacy session/token deserialization hazards, weakened tests, or dirty `git status`.
-      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits), Round 2+ scope freeze, and the 3-round redesign circuit-breaker (`Redesign escalation`).
+      - Check for leftover dual-version imports, dead compatibility wrappers, silent fallback catches, `any` escapes, `-` removed guards (dropped auth, tenant-isolation, rate-limit, timeout, or schema/validation checks), legacy session/token deserialization hazards, weakened tests, or dirty `git status`.
+      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits), Round 2 scope freeze (verify prior fixes + regressions only), and the **hard 2-round circuit-breaker** (<=2 auto-fix rounds; STOP looping and choose `Redesign escalation` if blocking defects remain after Round 2).
     branches:
       - label: Approved
         end: done

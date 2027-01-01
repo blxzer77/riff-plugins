@@ -4,7 +4,7 @@ short_name: Refactor
 description: Strict 4-stage pipeline for high-blast-radius module splits and live schema migrations — pin baseline behavior and legacy snapshots, execute incrementally, independently verify 2x idempotency and rollback, and audit boundaries.
 when: Use when splitting monorepo packages/modules, breaking dependency cycles, refactoring public interfaces, or evolving live database/file schemas and concurrent state machines.
 limits:
-  send_back: 3
+  send_back: 2
   max_rounds: 10
   max_minutes: 180
 locales:
@@ -33,7 +33,7 @@ locales:
       review:
         Approved: 架构审查通过
         Changes needed: 边界或兼容问题打回
-        Redesign escalation: 三轮未收敛升级重设计
+        Redesign escalation: 两轮未收敛升级重设计
 steps:
   - id: pin
     name: Map consumers and pin baseline behavior
@@ -64,7 +64,7 @@ steps:
       - Subtract dead shims and switch all in-repo callers in the same change while preserving required external compatibility windows.
       - For data/schema changes, verify 2x rerun idempotency and rollback safety on copies of populated legacy rows (never empty tables alone) and guard against migration-number collisions.
       - For concurrent protocols, leases, or retry state machines, model the core hazard before coding (`checking-invariants`).
-      - After the final edit, run build, lint, tests, `riff verify run` (`verify_run`) when configured, and `riff contract check` (`contract_check`) without weakening pinned baseline tests.
+      - After the final edit, run build, lint, tests, `riff verify run` (`verify_run`) when configured, and `riff contract check` (`contract_check`) without weakening pinned baseline tests; prune temporary worktrees and merged feature branches on landing.
     next: verify
     options:
       role: builder
@@ -80,14 +80,14 @@ steps:
       Independently verify behavioral preservation and migration safety without modifying product code:
       - Run `riff verify run` (`verify_run`, `--tier full` / `--full` for schema or public interface changes) and `riff contract check` (`contract_check`), plus real entry-point / browser checks on throwaway copies of populated legacy data.
       - For migrations, run the migration twice on a populated legacy copy, verify rollback/down-migration behavior where applicable, read migrated rows back across a real service restart, and confirm checked-in fixtures remain untouched.
-      - Clean up only processes and scratch copies you started.
-      Send back `Compatibility or invariant gap` with exact commands and outputs if any caller, rerun, rollback, or edge case fails.
+      - Clean up only processes, temporary worktrees, and scratch copies you started.
+      Send back `Compatibility or invariant gap` with exact commands and outputs if any caller, rerun, rollback, or edge case fails (<=2 auto-fix rounds before human escalation).
     branches:
       - label: Verified compatible
         to: review
       - label: Compatibility or invariant gap
         to: execute
-        limit: 3
+        limit: 2
     options:
       role: verifier
       tools:
@@ -102,8 +102,8 @@ steps:
     prompt: |
       Audit the restructured modules or schema migration strictly read-only:
       - Inspect `verify_status`, `contract_check`, existing `.riff/evidence/review.json` (including destructive-SQL hazards), and `.riff/evidence/.../browser-report.md` read-only FIRST before guessing.
-      - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, lock/contention hazards, or partial-rollout traps; confirm pinned baseline tests remain unweakened and `git status` is clean.
-      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits or premature abstractions), Round 2+ scope freeze, and the 3-round redesign circuit-breaker (`Redesign escalation`). Note if an ADR update (`writing-adrs`) is warranted.
+      - Check for leftover cycles (including dynamic/deferred imports), leaked mutable internals, missed non-symbol consumers, `-` removed guards (dropped auth, tenant-isolation, rate-limit, timeout, or schema/validation checks), lock/contention hazards, or partial-rollout traps; confirm pinned baseline tests remain unweakened and `git status` is clean.
+      - Apply the pragmatic merge-blocker bar (`No issues found.` / `Approved` when clean; zero style nits or premature abstractions), Round 2 scope freeze (verify prior fixes + regressions only), and the **hard 2-round circuit-breaker** (<=2 auto-fix rounds; STOP looping and choose `Redesign escalation` if blocking defects remain after Round 2). Note if an ADR update (`writing-adrs`) is warranted.
     branches:
       - label: Approved
         end: done

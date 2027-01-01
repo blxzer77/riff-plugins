@@ -26,7 +26,7 @@ locales:
       review:
         Approved: 审查通过
         Changes needed: 发现阻断缺陷打回
-        Redesign escalation: 三轮未收敛升级重设计
+        Redesign escalation: 两轮未收敛升级重设计
 steps:
   - id: fix
     name: Reproduce, root-cause fix, and self-verify
@@ -37,7 +37,7 @@ steps:
       - Reproduce the reported symptom first on isolated throwaway state (real browser for UI flows; real CLI/API/test for backend) and prove the exact root-cause `file:line` before editing product code. If non-reproducible after realistic checks, stop temporary processes and choose `Cannot reproduce` with exact commands and missing external state — never ship a speculative patch.
       - Apply the minimal root-cause fix with a red-to-green behavioral regression test (real behavioral assertions, never hollow or presence-only checks). Apply the **Bug-Cluster Whole-Flow Sweep**: if >=2 related defects surface in the same user flow, sweep and batch-fix the cluster before handing off.
       - When addressing feedback from `review`, verify each finding in source first before editing.
-      - Re-verify the exact reproduction case plus adjacent unchanged-behavior edges (`--probe <id>` / `--tier fast` while iterating; after the final edit run `riff verify run` and `riff contract check` when configured), leaving checked-in data, interactive dev servers, and `git status` clean.
+      - Re-verify the exact reproduction case plus adjacent unchanged-behavior edges (`--probe <id>` / `--tier fast` while iterating; after the final edit run `riff verify run` and `riff contract check` when configured), pruning any temporary worktrees and merged feature branches on landing and leaving checked-in data, interactive dev servers, and `git status` clean.
     branches:
       - label: Fix verified
         to: review
@@ -57,10 +57,10 @@ steps:
     prompt: |
       Audit the root-cause fix, regression test, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` bar:
       - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure logs when present.
-      - Confirm the fix eliminates the root cause (not symptom masking), the regression test verifies real behavior without weakening existing checks, and no race, leak, or security regression was introduced.
+      - Confirm the fix eliminates the root cause (not symptom masking), the regression test verifies real behavior without weakening existing checks, `-` removed lines did not drop auth, tenant-isolation, rate-limit, timeout, or schema/validation guards, and no race, leak, or security regression was introduced.
       - Drop style nits, naming taste, and speculative abstractions — `No issues found.` / `Approved` is the expected clean outcome.
-      - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only.
-      - **3-round circuit-breaker:** if the same seam still regresses on Round 3, choose `Redesign escalation` with a concise structural-redesign brief instead of looping.
+      - **Round 2 scope freeze (<=2 auto-fix rounds hard cap):** Round 1 flags blocking defects only; Round 2 verifies closure of prior `important` findings and fix-diff regressions only (zero new style/refactor nits).
+      - **Hard 2-round circuit-breaker:** if blocking defects still remain after Round 2, STOP looping and choose `Redesign escalation` with a concise human escalation or structural-redesign brief instead of looping.
       Choose `Approved` with a brief root-cause and verification summary when clean.
     branches:
       - label: Approved

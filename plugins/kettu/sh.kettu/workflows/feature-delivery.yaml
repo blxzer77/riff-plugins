@@ -26,7 +26,7 @@ locales:
       review:
         Approved: 审查通过
         Changes needed: 发现阻断缺陷打回
-        Redesign escalation: 三轮未收敛升级重设计
+        Redesign escalation: 两轮未收敛升级重设计
 steps:
   - id: deliver
     name: Autonomous build and mechanical self-verification
@@ -37,7 +37,7 @@ steps:
       - Inspect target modules, callers, config, `.riff/verify.toml`, and any baseline `.riff/contract.toml` first. For multi-file work, frame a concise `.riff/task-contract.toml` (narrow `allowed_globs`, explicit freeze/forbidden globs, anti-weakening flags, observable criteria) and lock it via `riff contract task-lock` (`contract_task`); log reversible forks in `.riff/decisions.tsv`.
       - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions; execute Tier-0/Tier-1 work cleanly.
       - Implement minimal, direct root-cause changes with behavioral regression tests (no speculative abstractions or hollow assertions). When addressing feedback from `review`, verify each finding in source first before editing.
-      - Iterate fast with `--probe <id>` or `--tier fast`; after the final edit, prove behavior at the real entry point (including live real-browser inspection and Live-App Handoff Preflight when user-facing apps are affected), run `riff verify run` (`verify_run`; use `--tier full` / `--full` when routes, auth, or shared UI changed) and `riff contract check` (`contract_check`), and leave zero stray files or orphan processes.
+      - Iterate fast with `--probe <id>` or `--tier fast`; after the final edit, prove behavior at the real entry point (including live real-browser inspection and Live-App Handoff Preflight when user-facing apps are affected), run `riff verify run` (`verify_run`; use `--tier full` / `--full` when routes, auth, or shared UI changed) and `riff contract check` (`contract_check`), prune any temporary worktrees and merged feature branches on landing, and leave zero stray files or orphan processes.
     branches:
       - label: Ready for audit
         to: review
@@ -57,10 +57,10 @@ steps:
     prompt: |
       Audit the diff, tests, and mechanical evidence strictly read-only under the pragmatic `reviewing-code` merge-blocker bar:
       - Inspect existing `riff` evidence read-only FIRST before guessing: `verify_status` (`riff verify status`), `contract_check` (`riff contract check`), existing `.riff/evidence/review.json`, and `.riff/evidence/.../browser-report.md` / failure screenshots when present.
-      - Trace callers, schemas, removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
+      - Trace callers, schemas, `-` removed guards (dropped auth/RBAC, tenant-isolation, rate-limit, timeout, or schema/validation checks), removed behavior, concurrency/resource cleanup, and security trust boundaries; try to disprove every candidate finding in source before reporting it.
       - Drop style nits, naming taste, YAGNI abstractions, and speculative hardening — `No issues found.` / `Approved` is the expected clean outcome.
-      - **Round 2+ scope freeze:** verify closure of prior `important` findings and fix-diff regressions only; never reopen cleared hunks or expand into new nit matrices.
-      - **3-round circuit-breaker:** if the same seam still regresses on Round 3, choose `Redesign escalation` with a concise structural-redesign brief instead of looping.
+      - **Round 2 scope freeze (<=2 auto-fix rounds hard cap):** Round 1 flags blocking defects only; Round 2 verifies closure of prior `important` findings and fix-diff regressions only (zero new style/refactor nits; never reopen cleared hunks).
+      - **Hard 2-round circuit-breaker:** if blocking defects still remain after Round 2, STOP looping and choose `Redesign escalation` with a concise human escalation or structural-redesign brief instead of running more review cycles.
       Confirm clean `git status`, zero weakened checks, and real runtime proof; when clean, choose `Approved` with a concise proof-of-work summary (`riff verify bundle` / receipt + `Not verified` boundaries).
     branches:
       - label: Approved

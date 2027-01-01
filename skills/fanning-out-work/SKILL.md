@@ -3,7 +3,7 @@ name: fanning-out-work
 description: Fans out parallel worktree slices, checks, or competing attempts into one result. Use when sharding multi-file work, checking packages/PRs/services, or racing options. Not for single edits.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2027-01-01"
 ---
 
 # Fanning out work
@@ -15,20 +15,27 @@ races, and multi-writer parallel worktrees trustworthy.
 
 ## Core invariants
 
+- **Match fan-out to task complexity (skip for small edits).** Do not fan out
+  across multiple workers for small, localized edits (e.g., under ~100 LOC
+  across 1–2 files) where worktree setup, briefing, and merge coordination
+  exceed direct single-session implementation time.
 - **Frame shape and coverage contract first.** Pick the mode—**read-only slices**
   (check packages, PRs, commits, or services), **race** (competing attempts with
   a pre-declared selection rule), or **multi-writer parallel worktrees**
   (concurrent implementation)—and list every slice explicitly. Every listed slice
   must be accounted for at the end; gaps and `BLOCKED` are never passes.
-- **Isolate all mutable state strictly.**
+- **Isolate all mutable state strictly — one writer = one isolated worktree (hard rule).**
   - Read-only workers may share a checkout (and read-only check workers do **not**
     fix—fixes happen in a separate step).
+  - Never let two writing agents share the same checkout directory: concurrent
+    writes in one tree cause silent working-tree digest drift, `stale_evidence`
+    thrashing, and unattributable diffs.
   - For **multi-writer parallel worktrees**: freeze shared interfaces/contracts
-    *before* fanning out; assign strictly **1 git worktree/branch per writer**
-    with **disjoint `.riff/task-contract.toml` `allowed_globs`** (no two writers
-    may edit the same file or state blob; instructions are not concurrency
-    control). Read `references/isolation-and-aggregation.md` for pairwise conflict
-    checks, worktree cleanup, and host resource caps.
+    *before* fanning out; assign strictly **1 isolated git worktree/branch per
+    writer** with **disjoint `.riff/task-contract.toml` `allowed_globs`** (no
+    two writers may edit the same file or state blob; instructions are not
+    concurrency control). Read `references/isolation-and-aggregation.md` for
+    pairwise conflict checks, worktree cleanup, and host resource caps.
 - **Brief every worker to stand alone.** Fresh workers do not inherit parent
   habits or context. Every brief must state: exact slice/paths/SHAs, forbidden
   files, **required verification commands** (`riff verify run` / `riff contract check`
@@ -46,6 +53,11 @@ races, and multi-writer parallel worktrees trustworthy.
   branch onto the updated head and running full verification
   (`riff verify run --tier full` and `riff contract check`, or full test suite)
   *after* integration so combined regressions cannot slip through.
+- **Mandatory worktree and merged-branch cleanup on landing.** Immediately
+  remove temporary worktrees (`git worktree remove <path>` and
+  `git worktree prune`) and delete merged local/remote feature branches once
+  landed (`git branch -d <branch>`, plus the remote branch when pushed and
+  merged) so stale worktrees and orphaned branches never accumulate.
 - **Respect host heavy-build/RAM caps and chunk large audits.** Cap simultaneous
   heavy compiles, test suites, or browser fleets via `.riff/verify.toml`
   `heavy = true` / `min_free_mem_gb` (`$RIFF_HOME/state/heavy-job.lock`) or
@@ -78,7 +90,8 @@ Race rule: <rule, ranking, winner> (races only)
 - Never fold `BLOCKED` (missing tool, credentials, timeout) into `PASS` or
   `ISSUES`; keep it under `Gaps:`.
 - Two slices that pass individually on base can conflict or break semantically
-  when merged—always verify the combined tree and remove temporary worktrees.
+  when merged—always verify the combined tree, remove temporary worktrees, and
+  delete merged feature branches.
 
 ## References
 
