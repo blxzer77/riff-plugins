@@ -43,8 +43,16 @@ pub struct ExecutionPlan {
     /// wave `k + 1` starts only after wave `k` completes.
     pub phase1_waves: Vec<Vec<usize>>,
     /// Phase 2 (`ServiceOrdered`): service-bound / stateful / sequential probe
-    /// indices executed strictly sequentially after required services start.
+    /// indices in valid topological declaration order (preserved for backward
+    /// compatibility).
     pub phase2_ordered: Vec<usize>,
+    /// Phase 2 disjoint service-group topological waves. Probes within one wave
+    /// target strictly disjoint service groups (or are explicitly `parallel = true`
+    /// without overlapping services) and contain no exclusive/mutating barriers;
+    /// exclusive probes (`RestartService`, `Mutation`, `heavy = true`,
+    /// `parallel = false`, mutating requests, or unattributed shared-service
+    /// probes) always execute alone in single-element barrier waves.
+    pub phase2_waves: Vec<Vec<usize>>,
     /// Unselected probes skipped as unaffected in incremental mode (in manifest order).
     pub skipped: Vec<SkippedUnaffected>,
     /// Service names (in manifest declaration order) required by selected probes.
@@ -539,11 +547,44 @@ pub fn select_plan_with_options(
     let phase1_waves = build_topological_waves(&phase1_indices, &manifest.probes, &id_to_idx);
     let phase2_ordered = build_ordered_sequence(&phase2_indices, &manifest.probes, &id_to_idx);
 
+    // Expand each probe's direct services transitively through service-to-service
+    // `auto_port_var` edges so two probes targeting distinct frontends that share
+    // an underlying stateful backend service are recognized as overlapping.
+    let probe_effective_services: Vec<BTreeSet<String>> = probe_direct_services
+        .iter()
+        .map(|direct| {
+            let mut all = direct.clone();
+            let mut queue: VecDeque<String> = direct.iter().cloned().collect();
+            while let Some(svc_name) = queue.pop_front() {
+                if let Some(vars) = service_transitive_vars.get(svc_name.as_str()) {
+                    for (port_var, dep_svc) in &port_var_to_service {
+                        if !skipped_services.contains(dep_svc)
+                            && vars.contains(port_var)
+                            && all.insert(dep_svc.clone())
+                        {
+                            queue.push_back(dep_svc.clone());
+                        }
+                    }
+                }
+            }
+            all
+        })
+        .collect();
+
+    let phase2_waves = build_phase2_waves(
+        &phase2_ordered,
+        &manifest.probes,
+        &id_to_idx,
+        &probe_effective_services,
+        !required_services.is_empty(),
+    );
+
     ExecutionPlan {
         mode,
         selected_indices,
         phase1_waves,
         phase2_ordered,
+        phase2_waves,
         skipped,
         required_services,
     }
@@ -560,6 +601,53 @@ where
     T: Send,
     F: Fn(usize) -> T + Sync,
 {
+    execute_waves_bounded(waves, max_parallel, &run_probe, &run_probe)
+}
+
+/// Executes Phase 2 disjoint service-group waves with bounded concurrency
+/// (`1..=4`) using `std::thread::scope`. Exclusive/mutating probes are always
+/// isolated in single-element waves by [`select_plan_with_options`], so wave
+/// barriers guarantee strict serialization around them.
+pub fn execute_phase2_waves<T, F>(
+    waves: &[Vec<usize>],
+    max_parallel: usize,
+    run_probe: F,
+) -> BTreeMap<usize, T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    execute_waves_bounded(waves, max_parallel, &run_probe, &run_probe)
+}
+
+/// Executes Phase 2 waves using `run_exclusive` (with full `&mut` access) for
+/// single-element barrier waves or when `max_parallel <= 1`, and fanning out
+/// `run_parallel` across bounded scoped threads for multi-probe disjoint waves.
+pub fn execute_phase2_waves_with<T, FSeq, FPar>(
+    waves: &[Vec<usize>],
+    max_parallel: usize,
+    run_exclusive: FSeq,
+    run_parallel: FPar,
+) -> BTreeMap<usize, T>
+where
+    T: Send,
+    FSeq: FnMut(usize) -> T,
+    FPar: Fn(usize) -> T + Sync,
+{
+    execute_waves_bounded(waves, max_parallel, run_exclusive, &run_parallel)
+}
+
+fn execute_waves_bounded<T, FSeq, FPar>(
+    waves: &[Vec<usize>],
+    max_parallel: usize,
+    mut run_exclusive: FSeq,
+    run_parallel: &FPar,
+) -> BTreeMap<usize, T>
+where
+    T: Send,
+    FSeq: FnMut(usize) -> T,
+    FPar: Fn(usize) -> T + Sync,
+{
     let concurrency = max_parallel.clamp(1, 4);
     let mut out = BTreeMap::new();
 
@@ -569,7 +657,7 @@ where
         }
         if wave.len() == 1 || concurrency == 1 {
             for &idx in wave {
-                out.insert(idx, run_probe(idx));
+                out.insert(idx, run_exclusive(idx));
             }
             continue;
         }
@@ -581,7 +669,6 @@ where
         std::thread::scope(|scope| {
             let next_ref = &next;
             let collected_ref = &collected;
-            let run_ref = &run_probe;
 
             for _ in 0..worker_count {
                 scope.spawn(move || {
@@ -591,7 +678,7 @@ where
                             break;
                         }
                         let probe_idx = wave[pos];
-                        let receipt = run_ref(probe_idx);
+                        let receipt = run_parallel(probe_idx);
                         collected_ref
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -607,6 +694,158 @@ where
     }
 
     out
+}
+
+/// Returns `true` for read-only Phase-2 network/browser probes that may share
+/// a wave when explicitly scoped to disjoint non-empty `uses_services`.
+fn is_read_only_phase2_probe(probe: &ProbeSpec) -> bool {
+    match probe {
+        ProbeSpec::Http {
+            method,
+            body,
+            form,
+            cookie_jar,
+            ..
+        } => {
+            let method_ro = method.as_deref().is_none_or(|m| {
+                matches!(
+                    m.trim().to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                )
+            });
+            method_ro && body.is_none() && form.is_empty() && cookie_jar.is_none()
+        }
+        ProbeSpec::Tcp { .. } => true,
+        ProbeSpec::BrowserDom {
+            eval_js,
+            reload_after_eval,
+            post_reload_js,
+            ..
+        } => eval_js.is_none() && *reload_after_eval != Some(true) && post_reload_js.is_none(),
+        ProbeSpec::BrowserSweep { .. } => true,
+        ProbeSpec::Command { .. }
+        | ProbeSpec::File { .. }
+        | ProbeSpec::Sqlite { .. }
+        | ProbeSpec::RestartService { .. }
+        | ProbeSpec::BrowserFlow { .. }
+        | ProbeSpec::Tla { .. }
+        | ProbeSpec::Mutation { .. } => false,
+    }
+}
+
+/// Returns `true` when a Phase-2 probe must NEVER share a wave with any other
+/// probe (acts as a strict sequential barrier).
+fn is_phase2_exclusive(
+    probe: &ProbeSpec,
+    effective_services: &BTreeSet<String>,
+    has_required_services: bool,
+) -> bool {
+    if matches!(
+        probe,
+        ProbeSpec::RestartService { .. } | ProbeSpec::Mutation { .. }
+    ) || probe.heavy()
+        || probe.parallel() == Some(false)
+    {
+        return true;
+    }
+
+    if probe.parallel() == Some(true) {
+        // Even with `parallel = true`, an unattributed network probe when
+        // managed services are running conservatively touches shared services.
+        if is_network_probe(probe) && effective_services.is_empty() && has_required_services {
+            return true;
+        }
+        return false;
+    }
+
+    // Default (`parallel == None`): only read-only network/browser probes with
+    // explicit non-empty `uses_services` may share a wave.
+    !(is_read_only_phase2_probe(probe) && !probe.uses_services().is_empty())
+}
+
+/// Builds topological Phase-2 waves from `phase2_ordered`.
+///
+/// Safety invariants:
+/// 1. Every `depends_on` edge `(v -> u)` places `u` in a strictly later wave
+///    than `v`.
+/// 2. Exclusive/mutating probes (`RestartService`, `Mutation`, `heavy = true`,
+///    `parallel = false`, mutating HTTP/DOM/Flow, or empty-`uses_services`
+///    shared-service probes) run alone as sequential barriers preserving
+///    `phase2_ordered` declaration order.
+/// 3. Within each contiguous segment of parallel-eligible probes between
+///    barriers, two probes share a wave only when their effective service sets
+///    are strictly disjoint and neither depends on the other.
+fn build_phase2_waves(
+    phase2_ordered: &[usize],
+    probes: &[ProbeSpec],
+    id_to_idx: &BTreeMap<&str, usize>,
+    effective_services: &[BTreeSet<String>],
+    has_required_services: bool,
+) -> Vec<Vec<usize>> {
+    if phase2_ordered.is_empty() {
+        return Vec::new();
+    }
+
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut segment: Vec<usize> = Vec::new();
+
+    let flush_segment = |seg: &mut Vec<usize>, out: &mut Vec<Vec<usize>>| {
+        if seg.is_empty() {
+            return;
+        }
+        let mut seg_waves: Vec<Vec<usize>> = Vec::new();
+        let mut seg_wave_of: BTreeMap<usize, usize> = BTreeMap::new();
+
+        for &idx in seg.iter() {
+            let mut min_wave = 0usize;
+
+            // Constraint 1: strictly after every `depends_on` prerequisite in this segment.
+            for dep in probes[idx].depends_on() {
+                if let Some(&dep_idx) = id_to_idx.get(dep.as_str())
+                    && let Some(&dep_wave) = seg_wave_of.get(&dep_idx)
+                {
+                    min_wave = min_wave.max(dep_wave + 1);
+                }
+            }
+
+            // Constraint 2: strictly after any earlier probe in this segment whose
+            // effective service footprint overlaps ours (never concurrent on the same service).
+            let my_svcs = &effective_services[idx];
+            if !my_svcs.is_empty() {
+                for (&prev_idx, &prev_wave) in &seg_wave_of {
+                    if !my_svcs.is_disjoint(&effective_services[prev_idx]) {
+                        min_wave = min_wave.max(prev_wave + 1);
+                    }
+                }
+            }
+
+            if min_wave >= seg_waves.len() {
+                seg_waves.resize_with(min_wave + 1, Vec::new);
+            }
+            seg_waves[min_wave].push(idx);
+            seg_wave_of.insert(idx, min_wave);
+        }
+
+        out.extend(seg_waves);
+        seg.clear();
+    };
+
+    for &idx in phase2_ordered {
+        let exclusive = is_phase2_exclusive(
+            &probes[idx],
+            &effective_services[idx],
+            has_required_services,
+        );
+        if exclusive {
+            flush_segment(&mut segment, &mut waves);
+            waves.push(vec![idx]);
+        } else {
+            segment.push(idx);
+        }
+    }
+    flush_segment(&mut segment, &mut waves);
+
+    waves
 }
 
 fn build_topological_waves(
@@ -1430,5 +1669,385 @@ uses_services = ["heavy-ui"]
         assert_eq!(full_plan.selected_indices.len(), 4);
         assert!(full_plan.skipped.is_empty());
         assert_eq!(full_plan.required_services, vec!["api", "heavy-ui"]);
+    }
+
+    #[test]
+    fn phase2_waves_parallelize_disjoint_readonly_service_probes() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${API_PORT}"
+auto_port_var = "API_PORT"
+
+[[services]]
+name = "ui"
+command = "python3 -m http.server ${UI_PORT}"
+auto_port_var = "UI_PORT"
+
+[[services]]
+name = "cache"
+command = "python3 -m http.server ${CACHE_PORT}"
+auto_port_var = "CACHE_PORT"
+
+[[services]]
+name = "docs"
+command = "python3 -m http.server ${DOCS_PORT}"
+auto_port_var = "DOCS_PORT"
+
+[[probes]]
+id = "api-health"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/health"
+uses_services = ["api"]
+
+[[probes]]
+id = "ui-sweep"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:${UI_PORT}"
+routes = ["/"]
+uses_services = ["ui"]
+
+[[probes]]
+id = "cache-tcp"
+kind = "tcp"
+addr = "127.0.0.1:${CACHE_PORT}"
+uses_services = ["cache"]
+
+[[probes]]
+id = "docs-dom"
+kind = "browser_dom"
+url = "http://127.0.0.1:${DOCS_PORT}/"
+uses_services = ["docs"]
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, true);
+        let wave_ids: Vec<Vec<&str>> = plan
+            .phase2_waves
+            .iter()
+            .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
+            .collect();
+        assert_eq!(
+            wave_ids,
+            vec![vec!["api-health", "ui-sweep", "cache-tcp", "docs-dom"]]
+        );
+        // Legacy `phase2_ordered` stays intact in declaration order.
+        let ordered_ids: Vec<&str> = plan
+            .phase2_ordered
+            .iter()
+            .map(|&i| m.probes[i].id())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["api-health", "ui-sweep", "cache-tcp", "docs-dom"]
+        );
+    }
+
+    #[test]
+    fn phase2_waves_serialize_overlapping_services_restart_heavy_mutation_and_depends_on() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "api"
+command = "python3 -m http.server ${API_PORT}"
+auto_port_var = "API_PORT"
+
+[[services]]
+name = "ui"
+command = "python3 -m http.server ${UI_PORT}"
+auto_port_var = "UI_PORT"
+
+[[services]]
+name = "worker"
+command = "python3 -m http.server ${WORKER_PORT}"
+auto_port_var = "WORKER_PORT"
+
+[[probes]]
+id = "api-get-1"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/a"
+uses_services = ["api"]
+
+[[probes]]
+id = "api-get-2"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/b"
+uses_services = ["api"]
+parallel = true
+
+[[probes]]
+id = "ui-sweep-1"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:${UI_PORT}"
+routes = ["/"]
+uses_services = ["ui"]
+
+[[probes]]
+id = "worker-dep-on-ui"
+kind = "http"
+url = "http://127.0.0.1:${WORKER_PORT}/status"
+uses_services = ["worker"]
+depends_on = ["ui-sweep-1"]
+
+[[probes]]
+id = "restart-api"
+kind = "restart_service"
+service = "api"
+parallel = true
+
+[[probes]]
+id = "api-after-restart"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/health"
+uses_services = ["api"]
+
+[[probes]]
+id = "ui-after-restart"
+kind = "http"
+url = "http://127.0.0.1:${UI_PORT}/health"
+uses_services = ["ui"]
+
+[[probes]]
+id = "heavy-sweep"
+kind = "browser_sweep"
+base_url = "http://127.0.0.1:${UI_PORT}"
+routes = ["/heavy"]
+uses_services = ["ui"]
+heavy = true
+parallel = true
+
+[[probes]]
+id = "no-parallel-api"
+kind = "http"
+url = "http://127.0.0.1:${API_PORT}/serial"
+uses_services = ["api"]
+parallel = false
+
+[[probes]]
+id = "mutate-api"
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${API_PORT}/items"
+uses_services = ["api"]
+
+[[probes]]
+id = "mutation-suite"
+kind = "mutation"
+cmd = "true"
+uses_services = ["worker"]
+parallel = true
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, true);
+        let wave_ids: Vec<Vec<&str>> = plan
+            .phase2_waves
+            .iter()
+            .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
+            .collect();
+
+        // Segment 1 before `restart-api`:
+        // - wave 0: `api-get-1` (api) + `ui-sweep-1` (ui) run in parallel!
+        // - wave 1: `api-get-2` (overlaps `api` even with `parallel = true`!) + `worker-dep-on-ui` (depends_on `ui-sweep-1`)
+        // Barrier: `restart-api` runs strictly ALONE (even with `parallel = true`)!
+        // Segment 2 after `restart-api`:
+        // - `api-after-restart` (api) + `ui-after-restart` (ui) share a wave!
+        // Barriers after that:
+        // - `heavy-sweep` (`heavy = true`) runs ALONE!
+        // - `no-parallel-api` (`parallel = false`) runs ALONE!
+        // - `mutate-api` (`POST` without `parallel = true`) runs ALONE!
+        // - `mutation-suite` (`kind = "mutation"`) runs ALONE!
+        assert_eq!(
+            wave_ids,
+            vec![
+                vec!["api-get-1", "ui-sweep-1"],
+                vec!["api-get-2", "worker-dep-on-ui"],
+                vec!["restart-api"],
+                vec!["api-after-restart", "ui-after-restart"],
+                vec!["heavy-sweep"],
+                vec!["no-parallel-api"],
+                vec!["mutate-api"],
+                vec!["mutation-suite"],
+            ]
+        );
+    }
+
+    #[test]
+    fn phase2_waves_detect_transitive_shared_backend_and_empty_uses_services() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "db"
+command = "python3 -m http.server ${DB_PORT}"
+auto_port_var = "DB_PORT"
+
+[[services]]
+name = "api-a"
+command = "python3 -m http.server ${A_PORT}"
+auto_port_var = "A_PORT"
+env = { DB = "http://127.0.0.1:${DB_PORT}" }
+
+[[services]]
+name = "api-b"
+command = "python3 -m http.server ${B_PORT}"
+auto_port_var = "B_PORT"
+env = { DB = "http://127.0.0.1:${DB_PORT}" }
+
+[[services]]
+name = "standalone"
+command = "python3 -m http.server ${S_PORT}"
+auto_port_var = "S_PORT"
+
+[[probes]]
+id = "check-a"
+kind = "http"
+url = "http://127.0.0.1:${A_PORT}/"
+uses_services = ["api-a"]
+
+[[probes]]
+id = "check-b"
+kind = "http"
+url = "http://127.0.0.1:${B_PORT}/"
+uses_services = ["api-b"]
+
+[[probes]]
+id = "check-standalone"
+kind = "http"
+url = "http://127.0.0.1:${S_PORT}/"
+uses_services = ["standalone"]
+
+[[probes]]
+id = "unscoped-fixed-port"
+kind = "http"
+url = "http://127.0.0.1:9999/health"
+
+[[probes]]
+id = "interactive-dom"
+kind = "browser_dom"
+url = "http://127.0.0.1:${S_PORT}/"
+eval_js = "document.title"
+uses_services = ["standalone"]
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, true);
+        let wave_ids: Vec<Vec<&str>> = plan
+            .phase2_waves
+            .iter()
+            .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
+            .collect();
+
+        // `api-a` and `api-b` share transitive `db` -> serialized across waves 0 & 1!
+        // `standalone` is disjoint from `db`/`api-a` -> shares wave 0 with `check-a`!
+        // `unscoped-fixed-port` has empty `uses_services` -> exclusive barrier!
+        // `interactive-dom` has `eval_js` -> exclusive barrier!
+        assert_eq!(
+            wave_ids,
+            vec![
+                vec!["check-a", "check-standalone"],
+                vec!["check-b"],
+                vec!["unscoped-fixed-port"],
+                vec!["interactive-dom"],
+            ]
+        );
+    }
+
+    #[test]
+    fn phase2_waves_allow_explicit_parallel_true_on_disjoint_probes() {
+        let m = parse_manifest(
+            r#"
+version = 1
+
+[[services]]
+name = "svc-a"
+command = "true"
+auto_port_var = "A_PORT"
+
+[[services]]
+name = "svc-b"
+command = "true"
+auto_port_var = "B_PORT"
+
+[[probes]]
+id = "post-a"
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${A_PORT}/write"
+uses_services = ["svc-a"]
+parallel = true
+
+[[probes]]
+id = "post-b"
+kind = "http"
+method = "POST"
+url = "http://127.0.0.1:${B_PORT}/write"
+uses_services = ["svc-b"]
+parallel = true
+"#,
+        )
+        .unwrap();
+
+        let plan = select_plan(&m, &[], None, true);
+        let wave_ids: Vec<Vec<&str>> = plan
+            .phase2_waves
+            .iter()
+            .map(|w| w.iter().map(|&i| m.probes[i].id()).collect())
+            .collect();
+        assert_eq!(wave_ids, vec![vec!["post-a", "post-b"]]);
+    }
+
+    #[test]
+    fn execute_phase2_waves_and_exclusive_callback_respect_barriers_and_concurrency() {
+        use std::sync::atomic::AtomicUsize;
+
+        let waves = vec![vec![0, 1, 2], vec![3], vec![4, 5]];
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let mut exclusive_ran = Vec::new();
+
+        let out = execute_phase2_waves_with(
+            &waves,
+            2,
+            |idx| {
+                assert_eq!(
+                    active.load(Ordering::SeqCst),
+                    0,
+                    "exclusive wave must run with zero parallel probes active"
+                );
+                exclusive_ran.push(idx);
+                format!("excl:{idx}")
+            },
+            |idx| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                active.fetch_sub(1, Ordering::SeqCst);
+                format!("par:{idx}")
+            },
+        );
+
+        assert_eq!(exclusive_ran, vec![3]);
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(out.len(), 6);
+        assert_eq!(out.get(&3).map(String::as_str), Some("excl:3"));
+        assert_eq!(out.get(&0).map(String::as_str), Some("par:0"));
+        assert_eq!(out.get(&5).map(String::as_str), Some("par:5"));
+
+        // Direct `execute_phase2_waves` helper produces identical keys.
+        let simple = execute_phase2_waves(&waves, 3, |idx| idx * 10);
+        assert_eq!(
+            simple.into_iter().collect::<Vec<_>>(),
+            vec![(0, 0), (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]
+        );
     }
 }
