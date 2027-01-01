@@ -502,6 +502,14 @@ pub fn compute_digest(start: &Path) -> Result<WorkspaceSnapshot, String> {
     let mut single_files: Vec<(String, String, String)> = Vec::new();
 
     for rel in &changed_set {
+        if has_invalid_or_symlink_parent(&root, rel) {
+            entries.remove(rel);
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed != rel {
+                entries.remove(trimmed);
+            }
+            continue;
+        }
         let full = root.join(rel);
         match std::fs::symlink_metadata(&full) {
             Err(e)
@@ -2285,6 +2293,29 @@ fn line_matches_stateful_or_migration(code: &str) -> bool {
     ddl_re.is_match(code) || migration_re.is_match(code) || wire_re.is_match(code)
 }
 
+fn has_invalid_or_symlink_parent(root: &Path, rel: &str) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    let components: Vec<&str> = trimmed
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if components.len() <= 1 {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in &components[..components.len() - 1] {
+        if *comp == ".." {
+            return true;
+        }
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn diff_content_risk(changed_paths: &[String], diff_text: &str) -> RiskTier {
     if changed_paths.iter().any(|p| is_riff_trust_config_path(p)) {
         return RiskTier::SecurityOrConcurrency;
@@ -2293,24 +2324,27 @@ fn diff_content_risk(changed_paths: &[String], diff_text: &str) -> RiskTier {
     let mut highest = RiskTier::TrivialDocs;
     let mut current_file: Option<String> = None;
     let mut pending_old_file: Option<String> = None;
+    let mut in_hunk = false;
 
     for line in diff_text.lines() {
         if line.starts_with("diff --git ") {
             current_file = None;
             pending_old_file = None;
+            in_hunk = false;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("--- a/") {
+        if !in_hunk && let Some(rest) = line.strip_prefix("--- a/") {
             current_file = None;
             pending_old_file = Some(rest.trim().to_string());
             continue;
         }
-        if line.starts_with("--- ") {
+        if line.trim() == "--- /dev/null" || (!in_hunk && line.starts_with("--- ")) {
             current_file = None;
             pending_old_file = None;
+            in_hunk = false;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ b/") {
+        if !in_hunk && let Some(rest) = line.strip_prefix("+++ b/") {
             let path = rest.trim().to_string();
             if is_riff_trust_config_path(&path) {
                 return RiskTier::SecurityOrConcurrency;
@@ -2319,7 +2353,7 @@ fn diff_content_risk(changed_paths: &[String], diff_text: &str) -> RiskTier {
             pending_old_file = None;
             continue;
         }
-        if line.trim() == "+++ /dev/null" {
+        if !in_hunk && line.trim() == "+++ /dev/null" {
             let old = pending_old_file.take();
             if old.as_deref().is_some_and(is_riff_trust_config_path) {
                 return RiskTier::SecurityOrConcurrency;
@@ -2327,7 +2361,14 @@ fn diff_content_risk(changed_paths: &[String], diff_text: &str) -> RiskTier {
             current_file = old;
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("@@") {
+        if !in_hunk && line.starts_with("+++ ") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         let Some(ref file) = current_file else {
@@ -3625,6 +3666,125 @@ mod tests {
         assert_eq!(
             classify_risk_tier_with_diff(&billing_paths, comments_and_context_diff),
             RiskTier::StandardCode
+        );
+    }
+
+    #[test]
+    fn classify_risk_tier_with_diff_ignores_dash_and_plus_headers_inside_hunk() {
+        let billing_paths = vec!["billing/calc.py".to_string()];
+
+        // Deleting a `-- ` SQL comment or YAML separator inside a hunk yields a line
+        // starting with `--- `, which must NOT clear `current_file`.
+        let deleted_sql_comment_then_auth = "\
+diff --git a/billing/calc.py b/billing/calc.py
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -1,3 +1,1 @@
+--- fetch invoice
+-require_auth(req)
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, deleted_sql_comment_then_auth),
+            RiskTier::SecurityOrConcurrency
+        );
+
+        let deleted_yaml_sep_then_ddl = "\
+diff --git a/billing/calc.py b/billing/calc.py
+--- a/billing/calc.py
++++ b/billing/calc.py
+@@ -1,2 +1,2 @@
+--- yaml separator
++++ added plus prefix
++db.execute('ALTER TABLE invoices ADD COLUMN tax_cents INTEGER')
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(&billing_paths, deleted_yaml_sep_then_ddl),
+            RiskTier::StatefulOrMigration
+        );
+
+        // Back-to-back synthetic untracked diffs (without `diff --git` headers) still
+        // reset cleanly at `--- /dev/null` and elevate the second file.
+        let synthetic_untracked = "\
+--- /dev/null
++++ b/billing/helper.py
+@@ -0,0 +1,1 @@
++x = 1
+--- /dev/null
++++ b/billing/calc.py
+@@ -0,0 +1,2 @@
++def charge(req):
++    require_auth(req)
+";
+        assert_eq!(
+            classify_risk_tier_with_diff(
+                &[
+                    "billing/helper.py".to_string(),
+                    "billing/calc.py".to_string(),
+                ],
+                synthetic_untracked
+            ),
+            RiskTier::SecurityOrConcurrency
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_digest_blocks_parent_symlink_escape_and_stays_commit_invariant() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_env::scratch_dir("digest-parent-symlink-escape");
+        let repo = base.join("repo");
+        let external = base.join("external");
+        std::fs::create_dir_all(repo.join("dir")).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        std::fs::write(external.join("secret.txt"), "outside-v1\n").unwrap();
+        std::fs::write(repo.join("dir/secret.txt"), "tracked-inside\n").unwrap();
+
+        init_git_repo(&repo);
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+
+        // Replace tracked `dir/` with a symlink pointing outside the workspace.
+        std::fs::remove_dir_all(repo.join("dir")).unwrap();
+        symlink(&external, repo.join("dir")).unwrap();
+
+        let pre_v1 = compute_digest(&repo).unwrap();
+
+        // Mutating the external file must NOT affect the workspace digest (never traversed).
+        std::fs::write(external.join("secret.txt"), "outside-v2-mutated\n").unwrap();
+        let pre_v2 = compute_digest(&repo).unwrap();
+        assert_eq!(
+            pre_v1.digest, pre_v2.digest,
+            "compute_digest must never traverse through a parent symlink outside workspace_root"
+        );
+
+        // Staging and committing the symlink replacement must preserve the exact digest.
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        let staged = compute_digest(&repo).unwrap();
+        assert_eq!(pre_v2.digest, staged.digest);
+
+        Command::new("git")
+            .args(["commit", "-q", "-m", "replace dir with symlink"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        let post_commit = compute_digest(&repo).unwrap();
+        assert_eq!(
+            pre_v2.digest, post_commit.digest,
+            "digest must remain commit-invariant when a tracked directory is replaced by a symlink"
         );
     }
 }

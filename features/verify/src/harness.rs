@@ -182,6 +182,36 @@ fn is_path_tracked_in_git(repo_dir: &Path, rel_path: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Returns `true` iff `local_rel` is tracked in `workspace_root`'s Git index
+/// (e.g. modified or unstaged `rm`) OR present in `HEAD` (catching staged
+/// `git rm`). Returns `false` for non-Git workspaces or untracked/gitignored
+/// paths.
+pub(crate) fn is_path_tracked_in_index_or_head(workspace_root: &Path, local_rel: &str) -> bool {
+    let root = resolve_workspace_root(workspace_root);
+    if resolve_git_common_dir(&root).is_none() {
+        return false;
+    }
+    if is_path_tracked_in_git(&root, local_rel) {
+        return true;
+    }
+    let rel_path = resolve_git_worktree_rel_path(&root).unwrap_or_default();
+    let repo_rel = if rel_path.is_empty() {
+        local_rel.to_string()
+    } else {
+        format!("{rel_path}/{local_rel}")
+    };
+    let spec = format!("HEAD:{repo_rel}");
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(&root)
+        .args(["cat-file", "-e", &spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Resolves a `.riff/<file>` with strict precedence:
 /// 1. **Local**: `<workspace_root>/<local_rel>`
 /// 2. **Vault**: `$RIFF_HOME/harnesses/<repo_vault_key>/<vault_filename>`
@@ -202,6 +232,13 @@ pub(crate) fn resolve_workspace_riff_file(
             path: local_path,
             source: HarnessSource::Local,
         });
+    }
+
+    // If the file is tracked in this worktree's index or HEAD (e.g. deleted via
+    // `rm` or `git rm`), never silently fall back to Vault or SiblingMain so
+    // trust and contract-lock checks fail closed on deletion.
+    if is_path_tracked_in_index_or_head(&root, local_rel) {
+        return None;
     }
 
     // 2. Host-side vault (`$RIFF_HOME/harnesses/<repo_vault_key>/`).
@@ -3207,5 +3244,86 @@ heavy = true
                 .success()
         );
         assert_eq!(resolve_verify_toml(&wt1), None);
+    }
+
+    #[test]
+    fn deleted_tracked_harness_never_falls_back_to_vault_or_sibling_main() {
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("vault-deleted-tracked");
+        let base = scratch_dir("vault-deleted-tracked-repo");
+        let main_wt = base.join("main");
+        let wt1 = base.join("wt1");
+        std::fs::create_dir_all(&main_wt).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+
+        git(&main_wt, &["init", "-q"]);
+        git(&main_wt, &["config", "user.email", "t@example.com"]);
+        git(&main_wt, &["config", "user.name", "T"]);
+        std::fs::write(main_wt.join("README.md"), "hi\n").unwrap();
+        git(&main_wt, &["add", "."]);
+        git(&main_wt, &["commit", "-q", "-m", "init"]);
+
+        // Scenario A: Main checkout has untracked `.riff/verify.toml`, while linked
+        // worktree `wt1`'s branch commits `.riff/verify.toml` and `.riff/contract.toml`.
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/tracked",
+                &wt1.to_string_lossy(),
+            ],
+        );
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        let verify_body =
+            "version = 1\n[[probes]]\nid = \"ok\"\nkind = \"command\"\ncmd = \"true\"\n";
+        let contract_body = "version = 1\ngoal = \"stay locked\"\n";
+        std::fs::write(main_wt.join(".riff/verify.toml"), verify_body).unwrap();
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_body).unwrap();
+
+        std::fs::create_dir_all(wt1.join(".riff")).unwrap();
+        std::fs::write(wt1.join(".riff/verify.toml"), verify_body).unwrap();
+        std::fs::write(wt1.join(".riff/contract.toml"), contract_body).unwrap();
+        git(&wt1, &["add", ".riff/verify.toml", ".riff/contract.toml"]);
+        git(&wt1, &["commit", "-q", "-m", "track riff"]);
+
+        // Populate Vault too so BOTH Vault and SiblingMain exist as tempting fallbacks.
+        let vault_dir = repo_vault_dir(&wt1).expect("vault dir");
+        riff_core::home::ensure_private_dir(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join(VAULT_VERIFY_FILENAME), verify_body).unwrap();
+        std::fs::write(
+            vault_dir.join(crate::contract::VAULT_CONTRACT_FILENAME),
+            contract_body,
+        )
+        .unwrap();
+
+        // Unstaged deletion (`rm`) in wt1 must NOT fall back to Vault or SiblingMain.
+        std::fs::remove_file(wt1.join(".riff/verify.toml")).unwrap();
+        std::fs::remove_file(wt1.join(".riff/contract.toml")).unwrap();
+        assert_eq!(resolve_verify_toml(&wt1), None);
+        assert_eq!(crate::contract::resolve_contract_toml(&wt1), None);
+
+        // Staged deletion (`git rm`) in wt1 must ALSO return None (HEAD still tracks them).
+        git(
+            &wt1,
+            &["rm", "-q", ".riff/verify.toml", ".riff/contract.toml"],
+        );
+        assert_eq!(resolve_verify_toml(&wt1), None);
+        assert_eq!(crate::contract::resolve_contract_toml(&wt1), None);
     }
 }

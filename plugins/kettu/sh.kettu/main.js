@@ -1836,7 +1836,7 @@ async function buildVerifyPane(req) {
     })
   }
 
-  if (!verifyFile.exists) {
+  if (!verifyFile.exists && !latestFile.exists && !reviewFile.exists) {
     badges.unshift({
       text: t(locale, '未初始化', 'No verify.toml'),
       tone: 'neutral',
@@ -2138,7 +2138,7 @@ async function buildVerifyPane(req) {
         browserReportMd = `\n---\n\n${ browserReport.text.slice(0, 12000) }`
       }
     }
-  } else {
+  } else if (verifyFile.exists) {
     bodyMd = t(
       locale,
       '检测到 `.riff/verify.toml`，但尚未生成 `.riff/evidence/latest.json` 本地回执。点击下方按钮可直接运行验证。',
@@ -2230,12 +2230,26 @@ async function buildVerifyPane(req) {
     bodyMd += browserReportMd
   }
 
+  const paneTitle = verdict
+    ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
+    : !verifyFile.exists && reviewSummary?.verdict
+      ? `${ t(locale, '代码审查', 'Code Review') }: ${ reviewSummary.verdict }`
+      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run')
+  const paneIcon =
+    verdict === 'PASS'
+      ? 'check'
+      : verdict
+        ? 'alert'
+        : !verifyFile.exists && reviewSummary?.verdict === 'PASS'
+          ? 'check'
+          : !verifyFile.exists && reviewSummary?.verdict
+            ? 'alert'
+            : 'play'
+
   return {
     scope: [target.label],
-    title: verdict
-      ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
-      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run'),
-    icon: verdict === 'PASS' ? 'check' : verdict ? 'alert' : 'play',
+    title: paneTitle,
+    icon: paneIcon,
     badges,
     fields,
     body: bodyMd.slice(0, 19500),

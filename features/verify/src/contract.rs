@@ -16,8 +16,8 @@ use riff_core::workspace::{
 
 use crate::evidence::{EvidenceReceipt, Verdict};
 use crate::harness::{
-    HarnessSource, ResolvedFile, parse_manifest, read_resolved_file, resolve_verify_toml,
-    resolve_workspace_riff_file,
+    HarnessSource, ResolvedFile, is_path_tracked_in_index_or_head, parse_manifest,
+    read_resolved_file, resolve_verify_toml, resolve_workspace_riff_file,
 };
 use crate::overlay::{
     EffectiveContractError, EffectiveContractState, TASK_CONTRACT_REL_PATH, merge_contracts,
@@ -26,8 +26,8 @@ use crate::overlay::{
 use crate::probe::strip_ansi;
 use crate::process::run_command_bounded;
 use crate::trust::{
-    check_contract_lock, check_task_contract_lock, is_contract_human_locked,
-    is_retired_globs_human_approved, is_task_contract_locked,
+    TrustError, check_contract_lock, check_task_contract_lock, is_contract_human_locked,
+    is_retired_globs_human_approved, is_task_contract_locked, sibling_locked_contract_sha256,
 };
 
 pub use crate::overlay::clear_task_contract;
@@ -388,6 +388,17 @@ pub(crate) fn load_effective_contract_resolved(
                                 Err(e) => violations.push(e),
                             },
                         }
+                    } else if is_path_tracked_in_index_or_head(workspace_root, CONTRACT_REL_PATH)
+                        && let Some(expected) = sibling_locked_contract_sha256(workspace_root)
+                    {
+                        baseline_present = true;
+                        violations.push(
+                            TrustError::TamperedContract {
+                                locked: expected,
+                                actual: "<deleted>".into(),
+                            }
+                            .to_string(),
+                        );
                     }
                 }
             }

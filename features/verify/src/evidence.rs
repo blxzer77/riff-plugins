@@ -440,8 +440,8 @@ pub fn build_verification_bundle(cwd: &Path) -> Result<VerificationBundle, Strin
         true,
         InlineCmdPolicy::SkipReadOnly,
     );
-    let actually_locked = crate::overlay::load_effective_contract(&root)
-        .map(|s| s.baseline_human_locked || s.task_locked)
+    let actually_locked = crate::contract::load_effective_contract_resolved(&root)
+        .map(|(s, _)| s.baseline_human_locked || s.task_locked)
         .unwrap_or(false);
     let contract = BundleContractSummary {
         present: contract_report.present,
@@ -945,6 +945,89 @@ cmd = "touch side-effect.txt && sleep 5"
             )),
             "{:?}",
             bundle.contract.unmet_criteria
+        );
+    }
+
+    #[test]
+    fn build_verification_bundle_reports_locked_for_vault_and_sibling_main_contracts() {
+        use std::process::Command;
+
+        use riff_core::test_env::{TEST_ENV_LOCK, TempHome, scratch_dir};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("bundle-vault-sibling-lock");
+        let base = scratch_dir("bundle-vault-sibling-lock-repo");
+        let main_wt = base.join("main");
+        let wt1 = base.join("wt1");
+        std::fs::create_dir_all(&main_wt).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+
+        git(&main_wt, &["init", "-q"]);
+        git(&main_wt, &["config", "user.email", "t@example.com"]);
+        git(&main_wt, &["config", "user.name", "T"]);
+        std::fs::write(main_wt.join("README.md"), "hi\n").unwrap();
+        git(&main_wt, &["add", "."]);
+        git(&main_wt, &["commit", "-q", "-m", "init"]);
+        git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/bundle-lock",
+                &wt1.to_string_lossy(),
+            ],
+        );
+
+        // 1. Untracked local contract in main_wt, human-locked -> linked worktree `wt1`
+        //    resolves via SiblingMain and `build_verification_bundle` reports locked=true.
+        std::fs::create_dir_all(main_wt.join(".riff")).unwrap();
+        let contract_toml = "version = 1\ngoal = \"vault and sibling lock check\"\n";
+        std::fs::write(main_wt.join(".riff/contract.toml"), contract_toml).unwrap();
+        crate::trust::lock_contract_toml(&main_wt, contract_toml.as_bytes()).unwrap();
+
+        let wt_sibling_bundle = build_verification_bundle(&wt1).unwrap();
+        assert!(wt_sibling_bundle.contract.present);
+        assert!(
+            wt_sibling_bundle.contract.locked,
+            "SiblingMain-inherited locked contract must report contract.locked == true"
+        );
+
+        // 2. Host-side Vault copy with NO local `.riff/contract.toml` anywhere ->
+        //    both main_wt and wt1 resolve via Vault and report contract.locked == true.
+        let vault_dir = crate::harness::repo_vault_dir(&main_wt).expect("vault dir");
+        riff_core::home::ensure_private_dir(&vault_dir).unwrap();
+        std::fs::write(
+            vault_dir.join(crate::contract::VAULT_CONTRACT_FILENAME),
+            contract_toml,
+        )
+        .unwrap();
+        std::fs::remove_file(main_wt.join(".riff/contract.toml")).unwrap();
+
+        let main_vault_bundle = build_verification_bundle(&main_wt).unwrap();
+        assert!(main_vault_bundle.contract.present);
+        assert!(
+            main_vault_bundle.contract.locked,
+            "Vault-hosted locked contract must report contract.locked == true in main checkout"
+        );
+
+        let wt_vault_bundle = build_verification_bundle(&wt1).unwrap();
+        assert!(wt_vault_bundle.contract.present);
+        assert!(
+            wt_vault_bundle.contract.locked,
+            "Vault-hosted locked contract must report contract.locked == true in linked worktree"
         );
     }
 }

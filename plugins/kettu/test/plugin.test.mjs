@@ -581,6 +581,91 @@ test('verify pane handles clean PASS review.json, inferred >2 WARN round cap, an
   assert.ok(corruptView.body.includes('Could not parse `.riff/evidence/review.json`'))
 })
 
+test('verify pane renders Vault/SiblingMain evidence and review-only repos without local .riff/verify.toml', async () => {
+  const latest = {
+    verdict: 'PASS',
+    runId: '20270101T110000Z-a1b2c3d4',
+    durationMs: 310,
+    workspaceDigest: 'ws-sha256:1234567890abcdef',
+    probes: [{ id: 'vault_unit', kind: 'command', passed: true, summary: 'passed via vault' }],
+  }
+  const reviewFail = {
+    schemaVersion: 1,
+    verdict: 'FAIL',
+    riskTier: 'security_or_concurrency',
+    round: 3,
+    roundCapExceeded: true,
+    deterministicFindings: [
+      {
+        file: 'billing/calc.py',
+        line: 12,
+        category: 'removed_auth_guard',
+        severity: 'high',
+        source: 'deterministic',
+        message: 'Removed require_auth(req) without replacement guard',
+      },
+    ],
+    findings: [],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      // Vault / SiblingMain worktree: NO local .riff/verify.toml, has latest.json + review.json
+      'sess-vault-wt': {
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/review.json': JSON.stringify(reviewFail),
+      },
+      // Review-only workspace: NO local .riff/verify.toml and NO latest.json, ONLY review.json
+      'sess-review-only': {
+        '.riff/evidence/review.json': JSON.stringify(reviewFail),
+      },
+      // Truly unconfigured repo: none of the three files exist
+      'sess-empty': {},
+    },
+    gitStatus: { branch: 'feat/vault-wt', detached: false, changes: { files: 1 } },
+  })
+
+  // 1. Vault / SiblingMain worktree renders probes, review FAIL, roundCapExceeded, and [REMOVED GUARD]
+  const vaultView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-vault-wt', projectName: 'demo' } },
+  })
+  assert.equal(vaultView.title, 'Verification: PASS')
+  assert.equal(vaultView.badges[0].text, 'PASS')
+  assert.ok(vaultView.badges.some((b) => b.text === 'Review FAIL' && b.tone === 'danger'))
+  assert.ok(vaultView.badges.some((b) => b.text === 'Round Cap Exceeded (R3)' && b.tone === 'warning'))
+  assert.ok(vaultView.badges.some((b) => b.text === 'Removed Guard ×1' && b.tone === 'danger'))
+  assert.ok(vaultView.body.includes('**PASS** `vault_unit`'))
+  assert.ok(vaultView.body.includes('[REMOVED GUARD]'))
+  assert.ok(vaultView.body.includes('`billing/calc.py:12`'))
+  assert.ok(Array.isArray(vaultView.actions) && vaultView.actions.length > 0)
+
+  // 2. Review-only repo surfaces review.json without falsely claiming `.riff/verify.toml` exists
+  const reviewOnlyView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-review-only', projectName: 'demo' } },
+  })
+  assert.equal(reviewOnlyView.title, 'Code Review: FAIL')
+  assert.equal(reviewOnlyView.icon, 'alert')
+  assert.ok(reviewOnlyView.badges.some((b) => b.text === 'Review FAIL' && b.tone === 'danger'))
+  assert.ok(reviewOnlyView.body.includes('WARNING (roundCapExceeded)'))
+  assert.ok(reviewOnlyView.body.includes('[REMOVED GUARD]'))
+  assert.ok(!reviewOnlyView.body.includes('Detected `.riff/verify.toml`'))
+
+  // 3. Truly unconfigured repo still shows "No .riff/verify.toml Found"
+  const emptyView = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-empty', projectName: 'demo' } },
+  })
+  assert.equal(emptyView.title, 'No .riff/verify.toml Found')
+})
+
 test('official @kettuai/plugin-api/testing loadPlugin passes when built package and SDK are present', async (t) => {
   let testingMod = null
   try {
