@@ -100,6 +100,18 @@ const SWARM_KILLED_STATES = new Set(['killed', 'dead', 'removed', 'exited'])
 const SWARM_DONE_STATES = new Set(['done', 'completed', 'finished', 'closed'])
 const SWARM_LEADING_DONE_RE = /^\s*(?:@[A-Za-z0-9][A-Za-z0-9_-]*[:,]?\s*)*\[done\](?:$|\s|[.,:;!?)])/i
 const SWARM_MENTION_RE = /(?:^|[^A-Za-z0-9._%+-])@([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-]|\/)/g
+const HANDOFF_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+const HANDOFF_URL_CREDS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi
+const HANDOFF_SENSITIVE_QUERY_RE =
+  /([?&](?:token|access_token|refresh_token|api_key|apikey|secret|password|passwd|auth|key|sig|signature|session|cookie)=)([^&#\s]+)/gi
+const HANDOFF_AUTH_SCHEME_RE = /(\b(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})/gi
+const HANDOFF_ENV_SECRET_RE =
+  /(\b(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CLIENT_SECRET|AUTH_HEADER|DATABASE_URL|DSN)\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;]+))/g
+const HANDOFF_KV_SECRET_RE =
+  /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|authorization)\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;]+))/gi
+const HANDOFF_TOKEN_PREFIX_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:proj-[A-Za-z0-9_-]{8,}|ant-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{12,})|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|A(?:KIA|SIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g
 
 /**
  * Pick localized text based on the caller's locale.
@@ -1773,6 +1785,707 @@ function summarizeReviewReceipt(review) {
 exports.summarizeReviewReceipt = summarizeReviewReceipt
 
 /**
+ * Scrub obvious secrets, API keys, JWTs, PEM blocks, and credentialed URLs from text
+ * while preserving normal git SHAs and `ws-sha256:` verification digests.
+ *
+ * @param {string} raw
+ * @returns {{ text: string, count: number }}
+ */
+function scrubHandoffText(raw) {
+  if (typeof raw !== 'string' || !raw) return { text: '', count: 0 }
+  let text = raw
+  let count = 0
+
+  text = text.replace(HANDOFF_PRIVATE_KEY_RE, () => {
+    count += 1
+    return '[REDACTED_PRIVATE_KEY]'
+  })
+  text = text.replace(HANDOFF_URL_CREDS_RE, (match, scheme, user, pass) => {
+    if (user === '[REDACTED]' && pass === '[REDACTED]') return match
+    count += 1
+    return `${ scheme }[REDACTED]@`
+  })
+  text = text.replace(HANDOFF_SENSITIVE_QUERY_RE, (match, prefix, val) => {
+    if (val === '[REDACTED]') return match
+    count += 1
+    return `${ prefix }[REDACTED]`
+  })
+  text = text.replace(HANDOFF_AUTH_SCHEME_RE, (match, prefix, val) => {
+    if (val === '[REDACTED]') return match
+    count += 1
+    return `${ prefix }[REDACTED]`
+  })
+
+  /**
+   * @param {string} match
+   * @param {string} prefix
+   * @param {string | undefined} q1
+   * @param {string | undefined} q2
+   * @param {string | undefined} unquoted
+   */
+  const redactAssignedSecret = (match, prefix, q1, q2, unquoted) => {
+    const val = q1 !== undefined ? q1 : q2 !== undefined ? q2 : unquoted || ''
+    const trimmed = val.trim()
+    if (
+      !trimmed ||
+      trimmed === '[REDACTED]' ||
+      trimmed === '[REDACTED_PRIVATE_KEY]' ||
+      /^(?:Bearer|Basic)(?:\s+\[REDACTED\])?$/i.test(trimmed)
+    ) {
+      return match
+    }
+    count += 1
+    return `${ prefix }[REDACTED]`
+  }
+
+  text = text.replace(HANDOFF_ENV_SECRET_RE, redactAssignedSecret)
+  text = text.replace(HANDOFF_KV_SECRET_RE, redactAssignedSecret)
+  text = text.replace(HANDOFF_TOKEN_PREFIX_RE, () => {
+    count += 1
+    return '[REDACTED]'
+  })
+
+  return { text, count }
+}
+
+/**
+ * Sanitize and redact a single-line handoff metadata field.
+ *
+ * @param {unknown} value
+ * @param {number} maxLen
+ * @returns {{ text: string, count: number }}
+ */
+function sanitizeHandoffField(value, maxLen) {
+  if (value === null || value === undefined) return { text: '', count: 0 }
+  let raw = ''
+  if (typeof value === 'string') {
+    raw = value
+  } else if (typeof value === 'number' || typeof value === 'boolean') {
+    raw = String(value)
+  } else if (Array.isArray(value)) {
+    raw = value
+      .map((item) => (item === null || item === undefined ? '' : String(item).trim()))
+      .filter(Boolean)
+      .join('; ')
+  } else if (typeof value === 'object') {
+    try {
+      raw = JSON.stringify(value)
+    } catch {
+      raw = String(value)
+    }
+  }
+  const scrubbed = scrubHandoffText(raw)
+  const clean = scrubbed.text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen)
+  return { text: clean, count: scrubbed.count }
+}
+
+/**
+ * Normalize an array or newline-delimited list of handoff criteria/non-goals with secret scrubbing.
+ *
+ * @param {unknown} raw
+ * @returns {{ items: string[], count: number }}
+ */
+function sanitizeHandoffList(raw) {
+  /** @type {string[]} */
+  const rawItems = []
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || item === undefined) continue
+      rawItems.push(String(item))
+    }
+  } else if (typeof raw === 'string' && raw.trim()) {
+    for (const line of raw.split(/\r?\n/)) {
+      rawItems.push(line)
+    }
+  }
+
+  /** @type {string[]} */
+  const items = []
+  let count = 0
+  for (const item of rawItems) {
+    if (items.length >= 20) break
+    const scrubbed = scrubHandoffText(item)
+    count += scrubbed.count
+    const cleaned = scrubbed.text
+      .replace(/^\s*[-*•]\s+/, '')
+      .replace(/\r?\n/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 300)
+    if (cleaned) items.push(cleaned)
+  }
+  return { items, count }
+}
+
+/**
+ * Build a compact, redacted, structured cross-repo handoff packet ready for `start_session`
+ * or Bot dispatch, scrubbing obvious secrets/tokens and avoiding manual prompt/UUID copy-paste.
+ * Exported on `exports.buildCrossRepoHandoffPacket` for unit tests.
+ *
+ * @param {Record<string, any> | null | undefined} input
+ * @returns {{
+ *   schemaVersion: 1,
+ *   sourceRepo: string,
+ *   sourceBranch: string,
+ *   sourceSha: string,
+ *   targetRepo: string,
+ *   goal: string,
+ *   contractOrEvidence: string,
+ *   acceptanceCriteria: string[],
+ *   nonGoals: string[],
+ *   redactedCount: number,
+ *   missingFields: string[],
+ *   valid: boolean,
+ *   markdown: string,
+ *   handoffPrompt: string,
+ * }}
+ */
+function buildCrossRepoHandoffPacket(input) {
+  const src = input && typeof input === 'object' ? input : {}
+
+  const sourceRepoRes = sanitizeHandoffField(src.sourceRepo ?? src.source_repo, 200)
+  const sourceBranchRes = sanitizeHandoffField(src.sourceBranch ?? src.source_branch, 200)
+  const sourceShaRes = sanitizeHandoffField(src.sourceSha ?? src.source_sha, 64)
+  const targetRepoRes = sanitizeHandoffField(src.targetRepo ?? src.target_repo, 200)
+  const goalRes = sanitizeHandoffField(src.goal, 1200)
+  const evidenceRes = sanitizeHandoffField(
+    src.contractOrEvidence ?? src.contract_or_evidence ?? src.evidence,
+    1200,
+  )
+  const criteriaRes = sanitizeHandoffList(src.acceptanceCriteria ?? src.acceptance_criteria)
+  const nonGoalsRes = sanitizeHandoffList(src.nonGoals ?? src.non_goals)
+
+  const sourceRepo = sourceRepoRes.text
+  const sourceBranch = sourceBranchRes.text
+  const sourceSha = sourceShaRes.text
+  const targetRepo = targetRepoRes.text
+  const goal = goalRes.text
+  const contractOrEvidence = evidenceRes.text
+  const acceptanceCriteria = criteriaRes.items
+  const nonGoals = nonGoalsRes.items
+  const redactedCount =
+    sourceRepoRes.count +
+    sourceBranchRes.count +
+    sourceShaRes.count +
+    targetRepoRes.count +
+    goalRes.count +
+    evidenceRes.count +
+    criteriaRes.count +
+    nonGoalsRes.count
+
+  /** @type {string[]} */
+  const missingFields = []
+  if (!sourceRepo) missingFields.push('sourceRepo')
+  if (!targetRepo) missingFields.push('targetRepo')
+  if (!goal) missingFields.push('goal')
+  const valid = missingFields.length === 0
+
+  const sourceDisplay = sourceRepo || '(unspecified)'
+  const targetDisplay = targetRepo || '(unspecified)'
+  const branchDisplay = sourceBranch || '(unspecified)'
+  const shaDisplay = sourceSha || '(unpinned)'
+  const goalDisplay = goal || '(unspecified)'
+
+  const mdLines = [
+    `## Cross-Repo Handoff: \`${ sourceDisplay }\` -> \`${ targetDisplay }\``,
+    '',
+    `- **Source:** \`${ sourceDisplay }\` · branch \`${ branchDisplay }\` · SHA \`${ shaDisplay }\``,
+    `- **Target:** \`${ targetDisplay }\``,
+    `- **Goal:** ${ goalDisplay }`,
+  ]
+  if (contractOrEvidence) {
+    mdLines.push(`- **Contract / Evidence:** ${ contractOrEvidence }`)
+  }
+  mdLines.push('')
+  mdLines.push('### Acceptance Criteria')
+  if (acceptanceCriteria.length > 0) {
+    for (const c of acceptanceCriteria) mdLines.push(`- ${ c }`)
+  } else {
+    mdLines.push('- (none specified — frame `.riff/task-contract.toml` before editing)')
+  }
+  mdLines.push('')
+  mdLines.push('### Non-Goals')
+  if (nonGoals.length > 0) {
+    for (const n of nonGoals) mdLines.push(`- ${ n }`)
+  } else {
+    mdLines.push('- (stay strictly within target repository scope; do not touch unrelated subsystems)')
+  }
+  if (redactedCount > 0) {
+    mdLines.push('')
+    mdLines.push(`> Redacted ${ redactedCount } secret/token match(es) before dispatch.`)
+  }
+  const markdown = mdLines.join('\n')
+
+  const promptLines = [
+    `Cross-repo handoff dispatched from ${ sourceDisplay } (branch ${ branchDisplay }, SHA ${ shaDisplay }) to ${ targetDisplay }.`,
+    '',
+    `Goal: ${ goalDisplay }`,
+  ]
+  if (contractOrEvidence) {
+    promptLines.push(`Upstream contract/evidence: ${ contractOrEvidence }`)
+  }
+  if (acceptanceCriteria.length > 0) {
+    promptLines.push('')
+    promptLines.push('Acceptance criteria:')
+    for (const c of acceptanceCriteria) promptLines.push(`- ${ c }`)
+  }
+  if (nonGoals.length > 0) {
+    promptLines.push('')
+    promptLines.push('Non-goals (leave untouched):')
+    for (const n of nonGoals) promptLines.push(`- ${ n }`)
+  }
+  promptLines.push('')
+  promptLines.push(
+    'Execution constraints: verify against real entry points (`riff verify run` and `riff contract check` when configured), keep changes strictly inside target repo scope, and report the landed SHA/receipt digest and any `Not verified` gaps without exposing raw tokens or secrets.',
+  )
+  const handoffPrompt = promptLines.join('\n')
+
+  return {
+    schemaVersion: 1,
+    sourceRepo,
+    sourceBranch,
+    sourceSha,
+    targetRepo,
+    goal,
+    contractOrEvidence,
+    acceptanceCriteria,
+    nonGoals,
+    redactedCount,
+    missingFields,
+    valid,
+    markdown,
+    handoffPrompt,
+  }
+}
+
+exports.buildCrossRepoHandoffPacket = buildCrossRepoHandoffPacket
+
+/**
+ * Format a remaining TTL duration in seconds into a compact human-readable label.
+ *
+ * @param {number | null} secs
+ * @param {string | undefined} locale
+ * @returns {string}
+ */
+function formatTtlRemaining(secs, locale) {
+  if (secs === null || !Number.isFinite(secs)) return t(locale, '未知', 'unknown')
+  if (secs <= 0) return t(locale, '已过期', 'expired')
+  if (secs < 60) return `${ Math.floor(secs) }s`
+  if (secs < 3600) {
+    const m = Math.floor(secs / 60)
+    const s = Math.floor(secs % 60)
+    return s > 0 ? `${ m }m ${ s }s` : `${ m }m`
+  }
+  const h = Math.floor(secs / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  return m > 0 ? `${ h }h ${ m }m` : `${ h }h`
+}
+
+/**
+ * Parse `riff policy status --json` (supporting both `activeApprovals` and Phase 4 `activeLeases`)
+ * and render a strictly read-only **Async Approval & Lease Status** summary for Health / Verify panes.
+ * NEVER self-approves or invokes mutating commands.
+ *
+ * @param {string | Record<string, any> | null | undefined} policyStatusJson
+ * @param {string} [locale]
+ * @param {number} [nowSecs]
+ * @returns {{
+ *   available: boolean,
+ *   parseError: string | null,
+ *   policyPresent: boolean,
+ *   valid: boolean,
+ *   error: string | null,
+ *   killSwitch: boolean,
+ *   ruleCount: number,
+ *   denyRuleCount: number,
+ *   requireApprovalRuleCount: number,
+ *   ruleIds: string[],
+ *   activeApprovals: { digest: string, workspaceHash: string, expiresAt: number | null, remainingSecs: number | null, note: string | null }[],
+ *   activeLeases: { id: string, ruleId: string, workspaceHash: string, commandPrefix: string | null, expiresAt: number | null, remainingSecs: number | null, useCount: number, note: string | null }[],
+ *   badges: import('@kettuai/plugin-api').ViewBadge[],
+ *   fieldValue: string,
+ *   markdown: string,
+ * }}
+ */
+function summarizePolicyApprovals(policyStatusJson, locale, nowSecs) {
+  const effectiveNowSecs =
+    typeof nowSecs === 'number' && Number.isFinite(nowSecs)
+      ? Math.floor(nowSecs)
+      : Math.floor(Date.now() / 1000)
+
+  const emptyResult = (/** @type {string | null} */ parseError) => ({
+    available: false,
+    parseError,
+    policyPresent: false,
+    valid: true,
+    error: null,
+    killSwitch: false,
+    ruleCount: 0,
+    denyRuleCount: 0,
+    requireApprovalRuleCount: 0,
+    ruleIds: [],
+    activeApprovals: [],
+    activeLeases: [],
+    badges: [],
+    fieldValue: parseError
+      ? t(locale, '策略状态解析失败', 'Policy status unavailable')
+      : t(locale, '未查询到策略状态', 'Policy status unavailable'),
+    markdown: '',
+  })
+
+  if (policyStatusJson === null || policyStatusJson === undefined) {
+    return emptyResult(null)
+  }
+
+  /** @type {Record<string, any> | null} */
+  let data = null
+  if (typeof policyStatusJson === 'string') {
+    const trimmed = policyStatusJson.trim()
+    if (!trimmed) return emptyResult(null)
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return emptyResult('policy status JSON must be an object')
+      }
+      data = parsed
+    } catch (err) {
+      return emptyResult(String(/** @type {any} */ (err)?.message || err))
+    }
+  } else if (typeof policyStatusJson === 'object' && !Array.isArray(policyStatusJson)) {
+    data = policyStatusJson
+  } else {
+    return emptyResult('policy status must be a JSON string or object')
+  }
+
+  const policyPresent = Boolean(data.policyPresent ?? data.policy_present)
+  const valid = data.valid !== false
+  const error =
+    typeof data.error === 'string' && data.error.trim()
+      ? data.error.replace(/\r?\n/g, ' ').trim().slice(0, 240)
+      : null
+  const killSwitch = Boolean(data.killSwitch ?? data.kill_switch)
+  const ruleCountRaw = Number(data.ruleCount ?? data.rule_count ?? 0)
+  const denyRuleCountRaw = Number(data.denyRuleCount ?? data.deny_rule_count ?? 0)
+  const reqRuleCountRaw = Number(data.requireApprovalRuleCount ?? data.require_approval_rule_count ?? 0)
+  const ruleCount = Number.isFinite(ruleCountRaw) ? Math.max(0, Math.floor(ruleCountRaw)) : 0
+  const denyRuleCount = Number.isFinite(denyRuleCountRaw) ? Math.max(0, Math.floor(denyRuleCountRaw)) : 0
+  const requireApprovalRuleCount = Number.isFinite(reqRuleCountRaw)
+    ? Math.max(0, Math.floor(reqRuleCountRaw))
+    : 0
+  const rawRuleIds = data.ruleIds ?? data.rule_ids
+  const ruleIds = Array.isArray(rawRuleIds)
+    ? rawRuleIds
+        .filter((r) => typeof r === 'string' && r.trim())
+        .map((r) => r.trim())
+        .slice(0, 20)
+    : []
+
+  const rawApprovals = data.activeApprovals ?? data.active_approvals
+  /** @type {{ digest: string, workspaceHash: string, expiresAt: number | null, remainingSecs: number | null, note: string | null }[]} */
+  const activeApprovals = []
+  if (Array.isArray(rawApprovals)) {
+    for (const item of rawApprovals.slice(0, 25)) {
+      if (!item || typeof item !== 'object') continue
+      const digest = typeof item.digest === 'string' ? item.digest.trim() : ''
+      if (!digest) continue
+      const workspaceHash = String(item.workspaceHash ?? item.workspace_hash ?? 'unknown').trim() || 'unknown'
+      const expRaw = item.expiresAt ?? item.expires_at
+      const expiresAt = typeof expRaw === 'number' && Number.isFinite(expRaw) ? Math.floor(expRaw) : null
+      const remainingSecs = expiresAt !== null ? Math.max(0, expiresAt - effectiveNowSecs) : null
+      const note =
+        typeof item.note === 'string' && item.note.trim()
+          ? item.note.replace(/\r?\n/g, ' ').trim().slice(0, 120)
+          : null
+      activeApprovals.push({ digest, workspaceHash, expiresAt, remainingSecs, note })
+    }
+  }
+
+  const rawLeases = data.activeLeases ?? data.active_leases
+  /** @type {{ id: string, ruleId: string, workspaceHash: string, commandPrefix: string | null, expiresAt: number | null, remainingSecs: number | null, useCount: number, note: string | null }[]} */
+  const activeLeases = []
+  if (Array.isArray(rawLeases)) {
+    for (const item of rawLeases.slice(0, 25)) {
+      if (!item || typeof item !== 'object') continue
+      const id = String(item.id ?? item.leaseId ?? item.lease_id ?? '').trim() || 'lease'
+      const ruleId = String(item.ruleId ?? item.rule_id ?? '').trim() || 'unknown-rule'
+      const workspaceHash = String(item.workspaceHash ?? item.workspace_hash ?? 'unknown').trim() || 'unknown'
+      const rawPrefix = item.commandPrefix ?? item.command_prefix
+      const commandPrefix =
+        typeof rawPrefix === 'string' && rawPrefix.trim()
+          ? rawPrefix.replace(/\r?\n/g, ' ').trim().slice(0, 120)
+          : null
+      const expRaw = item.expiresAt ?? item.expires_at
+      const expiresAt = typeof expRaw === 'number' && Number.isFinite(expRaw) ? Math.floor(expRaw) : null
+      const remainingSecs = expiresAt !== null ? Math.max(0, expiresAt - effectiveNowSecs) : null
+      const useCountRaw = Number(item.useCount ?? item.use_count ?? 0)
+      const useCount = Number.isFinite(useCountRaw) ? Math.max(0, Math.floor(useCountRaw)) : 0
+      const note =
+        typeof item.note === 'string' && item.note.trim()
+          ? item.note.replace(/\r?\n/g, ' ').trim().slice(0, 120)
+          : null
+      activeLeases.push({ id, ruleId, workspaceHash, commandPrefix, expiresAt, remainingSecs, useCount, note })
+    }
+  }
+
+  /** @type {import('@kettuai/plugin-api').ViewBadge[]} */
+  const badges = []
+  if (killSwitch) {
+    badges.push({
+      text: t(locale, '急停开关已启用 (Kill Switch)', 'Kill Switch ACTIVE'),
+      tone: 'danger',
+    })
+  }
+  if (policyPresent && !valid) {
+    badges.push({
+      text: t(locale, '策略配置无效', 'Policy INVALID'),
+      tone: 'danger',
+    })
+  }
+  if (activeLeases.length > 0) {
+    badges.push({
+      text: t(locale, `能力租约 ×${ activeLeases.length }`, `Active Leases ×${ activeLeases.length }`),
+      tone: 'info',
+    })
+  }
+  if (activeApprovals.length > 0) {
+    badges.push({
+      text: t(locale, `单次授权 ×${ activeApprovals.length }`, `Single-Use Approvals ×${ activeApprovals.length }`),
+      tone: 'info',
+    })
+  }
+
+  let fieldValue = ''
+  if (killSwitch) {
+    fieldValue = t(
+      locale,
+      `KILL SWITCH 已启用 · ${ activeApprovals.length } 单次授权 · ${ activeLeases.length } 能力租约`,
+      `KILL SWITCH ACTIVE · ${ activeApprovals.length } approval(s) · ${ activeLeases.length } lease(s)`,
+    )
+  } else if (policyPresent && !valid) {
+    fieldValue = t(locale, 'INVALID (fail-closed)', 'INVALID (fail-closed)')
+  } else if (policyPresent) {
+    fieldValue = t(
+      locale,
+      `${ ruleCount } 条规则 · ${ activeApprovals.length } 单次授权 · ${ activeLeases.length } 能力租约`,
+      `${ ruleCount } rule(s) · ${ activeApprovals.length } approval(s) · ${ activeLeases.length } lease(s)`,
+    )
+  } else if (activeApprovals.length > 0 || activeLeases.length > 0) {
+    fieldValue = t(
+      locale,
+      `无 policy.toml · ${ activeApprovals.length } 单次授权 · ${ activeLeases.length } 能力租约`,
+      `no policy.toml · ${ activeApprovals.length } approval(s) · ${ activeLeases.length } lease(s)`,
+    )
+  } else {
+    fieldValue = t(locale, '未配置 ($RIFF_HOME/policy.toml 不存在)', 'not configured ($RIFF_HOME/policy.toml absent)')
+  }
+
+  const lines = [
+    `### ${ t(locale, '异步审批与能力租约状态 (Async Approval & Lease Status)', 'Async Approval & Lease Status') }`,
+    '',
+  ]
+  if (killSwitch) {
+    lines.push(
+      t(
+        locale,
+        '> **KILL SWITCH 已启用：** `$RIFF_HOME/policy.toml` 当前阻断所有非只读命令（单次授权与能力租约均无法绕过急停开关）。',
+        '> **KILL SWITCH ACTIVE:** `$RIFF_HOME/policy.toml` currently blocks all non-read-only commands (neither approvals nor capability leases bypass the kill switch).',
+      ),
+    )
+    lines.push('')
+  }
+  if (policyPresent && !valid) {
+    lines.push(
+      t(
+        locale,
+        `> **策略配置解析失败（默认关闭拦截）：** ${ error || 'parse error' }`,
+        `> **Policy INVALID (failing closed):** ${ error || 'parse error' }`,
+      ),
+    )
+    lines.push('')
+  } else if (policyPresent) {
+    const idsText = ruleIds.length > 0 ? ` (\`${ ruleIds.join('`, `') }\`)` : ''
+    lines.push(
+      t(
+        locale,
+        `- **宿主机策略：** 已生效 — ${ ruleCount } 条规则（${ denyRuleCount } deny / ${ requireApprovalRuleCount } require_approval）${ idsText }`,
+        `- **Host Policy:** active — ${ ruleCount } rule(s) (${ denyRuleCount } deny / ${ requireApprovalRuleCount } require_approval)${ idsText }`,
+      ),
+    )
+  } else {
+    lines.push(
+      t(
+        locale,
+        '- **宿主机策略：** 未配置 `$RIFF_HOME/policy.toml`（默认放行）。',
+        '- **Host Policy:** `$RIFF_HOME/policy.toml` absent (no-op).',
+      ),
+    )
+  }
+
+  lines.push('')
+  lines.push(`#### ${ t(locale, `有效单次授权 (${ activeApprovals.length })`, `Active Single-Use Approvals (${ activeApprovals.length })`) }`)
+  if (activeApprovals.length === 0) {
+    lines.push(t(locale, '- 无有效单次授权。', '- None active.'))
+  } else {
+    for (const a of activeApprovals) {
+      const ttl = formatTtlRemaining(a.remainingSecs, locale)
+      const notePart = a.note ? ` · ${ a.note }` : ''
+      lines.push(`- \`${ a.digest }\` · workspace \`${ a.workspaceHash }\` · TTL \`${ ttl }\`${ notePart }`)
+    }
+  }
+
+  lines.push('')
+  lines.push(`#### ${ t(locale, `有效作用域能力租约 (${ activeLeases.length })`, `Active Scoped Capability Leases (${ activeLeases.length })`) }`)
+  if (activeLeases.length === 0) {
+    lines.push(t(locale, '- 无有效能力租约。', '- None active.'))
+  } else {
+    for (const l of activeLeases) {
+      const ttl = formatTtlRemaining(l.remainingSecs, locale)
+      const prefixPart = l.commandPrefix ? ` · prefix \`${ l.commandPrefix }\`` : ''
+      const notePart = l.note ? ` · ${ l.note }` : ''
+      lines.push(
+        `- \`${ l.id }\` · rule \`${ l.ruleId }\`${ prefixPart } · workspace \`${ l.workspaceHash }\` · TTL \`${ ttl }\` · uses \`${ l.useCount }\`${ notePart }`,
+      )
+    }
+  }
+
+  const exampleRule =
+    denyRuleCount === 0 && requireApprovalRuleCount > 0 && ruleIds.length > 0 ? ruleIds[0] : '<rule_id>'
+  lines.push('')
+  lines.push(
+    t(
+      locale,
+      '**只读面板提示（绝不自动审批）：** 如需授予或撤销授权，请在**人工终端（非 Agent 会话）**执行：',
+      '**Read-only inspector (never self-approves):** Grant or revoke approvals strictly from a **human operator shell** outside any agent session:',
+    ),
+  )
+  lines.push('```sh')
+  lines.push('riff approve <digest> --cwd <workspace>')
+  lines.push(`riff approve --lease --rule ${ exampleRule } --ttl-secs 1800 --cwd <workspace>`)
+  lines.push('riff policy revoke <digest>   # or: riff policy revoke --lease <id-or-rule>')
+  lines.push('```')
+
+  return {
+    available: true,
+    parseError: null,
+    policyPresent,
+    valid,
+    error,
+    killSwitch,
+    ruleCount,
+    denyRuleCount,
+    requireApprovalRuleCount,
+    ruleIds,
+    activeApprovals,
+    activeLeases,
+    badges,
+    fieldValue,
+    markdown: lines.join('\n'),
+  }
+}
+
+exports.summarizePolicyApprovals = summarizePolicyApprovals
+
+/**
+ * Parse and summarize `.riff/evidence/auto-merge.json` (camelCase or snake_case).
+ *
+ * @param {Record<string, any>} raw
+ * @returns {{
+ *   eligible: boolean,
+ *   decision: 'AUTO_MERGE_ELIGIBLE' | 'HUMAN_REVIEW_REQUIRED',
+ *   riskTier: string | null,
+ *   diffLines: number | null,
+ *   maxDiffLines: number | null,
+ *   changedFilesCount: number,
+ *   highRiskFindings: number,
+ *   removedGuardFindings: number,
+ *   reasons: string[],
+ *   workspaceDigest: string,
+ *   receiptId: string | null,
+ * }}
+ */
+function summarizeAutoMergeReceipt(raw) {
+  const rawDecision = typeof raw?.decision === 'string' ? raw.decision.trim().toUpperCase() : ''
+  const eligible =
+    typeof raw?.eligible === 'boolean' ? raw.eligible : rawDecision === 'AUTO_MERGE_ELIGIBLE'
+  const decision =
+    rawDecision === 'AUTO_MERGE_ELIGIBLE' || (rawDecision === '' && eligible)
+      ? 'AUTO_MERGE_ELIGIBLE'
+      : 'HUMAN_REVIEW_REQUIRED'
+  const rawRisk = raw?.riskTier ?? raw?.risk_tier
+  const riskTier = typeof rawRisk === 'string' && rawRisk.trim() ? rawRisk.trim() : null
+  const diffRaw = raw?.diffLines ?? raw?.diff_lines
+  const maxRaw = raw?.maxDiffLines ?? raw?.max_diff_lines
+  const diffLines = typeof diffRaw === 'number' && Number.isFinite(diffRaw) ? Math.floor(diffRaw) : null
+  const maxDiffLines = typeof maxRaw === 'number' && Number.isFinite(maxRaw) ? Math.floor(maxRaw) : null
+  const changedFiles = raw?.changedFiles ?? raw?.changed_files
+  const changedFilesCount = Array.isArray(changedFiles) ? changedFiles.length : 0
+  const highRaw = Number(raw?.highRiskFindings ?? raw?.high_risk_findings ?? 0)
+  const guardRaw = Number(raw?.removedGuardFindings ?? raw?.removed_guard_findings ?? 0)
+  const highRiskFindings = Number.isFinite(highRaw) ? Math.max(0, Math.floor(highRaw)) : 0
+  const removedGuardFindings = Number.isFinite(guardRaw) ? Math.max(0, Math.floor(guardRaw)) : 0
+  const reasons = Array.isArray(raw?.reasons)
+    ? raw.reasons
+        .filter((r) => typeof r === 'string' && r.trim())
+        .map((r) => r.replace(/\r?\n/g, ' ').trim().slice(0, 200))
+        .slice(0, 12)
+    : []
+  const workspaceDigest = formatShortDigest(raw?.workspaceDigest ?? raw?.workspace_digest)
+  const rawReceiptId = raw?.receiptId ?? raw?.receipt_id
+  const receiptId = typeof rawReceiptId === 'string' && rawReceiptId.trim() ? rawReceiptId.trim() : null
+
+  const finalEligible = eligible && decision === 'AUTO_MERGE_ELIGIBLE'
+  const finalDecision = finalEligible ? 'AUTO_MERGE_ELIGIBLE' : 'HUMAN_REVIEW_REQUIRED'
+
+  return {
+    eligible: finalEligible,
+    decision: finalDecision,
+    riskTier,
+    diffLines,
+    maxDiffLines,
+    changedFilesCount,
+    highRiskFindings,
+    removedGuardFindings,
+    reasons,
+    workspaceDigest,
+    receiptId,
+  }
+}
+
+exports.summarizeAutoMergeReceipt = summarizeAutoMergeReceipt
+
+/**
+ * Format an `autoMerge` badge and concise field value for Verify / Health panes.
+ *
+ * @param {ReturnType<typeof summarizeAutoMergeReceipt>} summary
+ * @param {string | undefined} locale
+ * @returns {{ badge: import('@kettuai/plugin-api').ViewBadge, fieldValue: string }}
+ */
+function formatAutoMergeDisplay(summary, locale) {
+  const badge = summary.eligible
+    ? {
+        text: t(locale, '可自动合并 (AUTO_MERGE)', 'Auto-Merge Eligible'),
+        tone: /** @type {'success'} */ ('success'),
+      }
+    : {
+        text: t(locale, '需人工审查 (HUMAN_REVIEW)', 'Human Review Required'),
+        tone: /** @type {'warning'} */ ('warning'),
+      }
+  /** @type {string[]} */
+  const parts = []
+  if (summary.riskTier) parts.push(summary.riskTier)
+  if (summary.diffLines !== null && summary.maxDiffLines !== null) {
+    parts.push(`${ summary.diffLines }/${ summary.maxDiffLines } LOC`)
+  } else if (summary.diffLines !== null) {
+    parts.push(`${ summary.diffLines } LOC`)
+  }
+  if (!summary.eligible && summary.reasons.length > 0) {
+    parts.push(t(locale, `${ summary.reasons.length } 项阻断`, `${ summary.reasons.length } reason(s)`))
+  }
+  const fieldValue = parts.length > 0 ? `${ summary.decision } (${ parts.join(' · ') })` : summary.decision
+  return { badge, fieldValue }
+}
+
+/**
  * Strip `ws-sha256:` / `sha256:` prefix from workspace digests before display truncation.
  * @param {unknown} raw
  * @returns {string}
@@ -1812,14 +2525,16 @@ async function buildVerifyPane(req) {
     }
   }
 
-  const [gitStatus, verifyFile, contractFile, taskContractFile, latestFile, reviewFile] = await Promise.all([
-    kettu.call('git.status', target.place).catch(() => null),
-    readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES),
-    readFilePaginated(target.place, '.riff/contract.toml', READ_CHUNK_BYTES),
-    readFilePaginated(target.place, '.riff/task-contract.toml', READ_CHUNK_BYTES),
-    readFilePaginated(target.place, '.riff/evidence/latest.json', MAX_RECEIPT_BYTES),
-    readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES),
-  ])
+  const [gitStatus, verifyFile, contractFile, taskContractFile, latestFile, reviewFile, autoMergeFile] =
+    await Promise.all([
+      kettu.call('git.status', target.place).catch(() => null),
+      readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES),
+      readFilePaginated(target.place, '.riff/contract.toml', READ_CHUNK_BYTES),
+      readFilePaginated(target.place, '.riff/task-contract.toml', READ_CHUNK_BYTES),
+      readFilePaginated(target.place, '.riff/evidence/latest.json', MAX_RECEIPT_BYTES),
+      readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES),
+      readFilePaginated(target.place, '.riff/evidence/auto-merge.json', READ_CHUNK_BYTES),
+    ])
 
   const branch = gitStatus?.branch || (gitStatus?.detached ? 'detached' : 'unknown')
   const dirtyCount = gitStatus?.changes?.files ?? 0
@@ -1842,7 +2557,7 @@ async function buildVerifyPane(req) {
     })
   }
 
-  if (!verifyFile.exists && !latestFile.exists && !reviewFile.exists) {
+  if (!verifyFile.exists && !latestFile.exists && !reviewFile.exists && !autoMergeFile.exists) {
     badges.unshift({
       text: t(locale, '未初始化', 'No verify.toml'),
       tone: 'neutral',
@@ -2012,6 +2727,53 @@ async function buildVerifyPane(req) {
       text: t(locale, '审查回执异常', 'Review JSON error'),
       tone: 'warning',
     })
+  }
+
+  /** @type {ReturnType<typeof summarizeAutoMergeReceipt> | null} */
+  let autoMergeSummary = null
+  /** @type {string | null} */
+  let autoMergeParseErr = null
+  if (autoMergeFile.exists) {
+    if (autoMergeFile.error || autoMergeFile.truncated || !autoMergeFile.text) {
+      autoMergeParseErr =
+        autoMergeFile.error ||
+        (autoMergeFile.truncated ? 'auto-merge.json exceeds chunk limit' : 'empty auto-merge.json')
+    } else {
+      try {
+        const parsedAutoMerge = JSON.parse(autoMergeFile.text)
+        if (parsedAutoMerge && typeof parsedAutoMerge === 'object' && !Array.isArray(parsedAutoMerge)) {
+          autoMergeSummary = summarizeAutoMergeReceipt(parsedAutoMerge)
+        } else {
+          autoMergeParseErr = 'auto-merge.json must be a JSON object'
+        }
+      } catch (err) {
+        autoMergeParseErr = String(/** @type {any} */ (err)?.message || err)
+      }
+    }
+  }
+
+  if (autoMergeSummary) {
+    badges.push(formatAutoMergeDisplay(autoMergeSummary, locale).badge)
+  } else if (autoMergeParseErr) {
+    badges.push({
+      text: t(locale, '自动合并回执异常', 'Auto-Merge JSON error'),
+      tone: 'warning',
+    })
+  }
+
+  const paramPolicyStatus = /** @type {any} */ (req.params)?.policyStatus ?? null
+  const paramNowSecs =
+    typeof (/** @type {any} */ (req.params)?.nowSecs) === 'number'
+      ? /** @type {any} */ (req.params).nowSecs
+      : typeof (/** @type {any} */ (req.params)?.nowMs) === 'number'
+        ? Math.floor(/** @type {any} */ (req.params).nowMs / 1000)
+        : undefined
+  const verifyPolicySummary =
+    paramPolicyStatus !== null && paramPolicyStatus !== undefined
+      ? summarizePolicyApprovals(paramPolicyStatus, locale, paramNowSecs)
+      : null
+  if (verifyPolicySummary?.available) {
+    for (const b of verifyPolicySummary.badges) badges.push(b)
   }
 
   /** @type {{ label: string, value: string, mono?: boolean }[]} */
@@ -2232,6 +2994,57 @@ async function buildVerifyPane(req) {
     bodyMd = bodyMd ? `${ bodyMd.trimEnd() }\n\n${ errMd }` : errMd
   }
 
+  if (autoMergeSummary) {
+    const amDisplay = formatAutoMergeDisplay(autoMergeSummary, locale)
+    fields.push({
+      label: t(locale, '自动合并判定', 'Auto-Merge'),
+      value: amDisplay.fieldValue,
+      mono: true,
+    })
+    const amLines = [
+      `### ${ t(locale, '风险分层自动合并判定 (Auto-Merge Eligibility)', 'Auto-Merge Eligibility') }`,
+      '',
+      `- **${ t(locale, '判定结论', 'Decision') }:** \`${ autoMergeSummary.decision }\`${ autoMergeSummary.riskTier ? ` · ${ t(locale, '风险等级', 'Risk') }: \`${ autoMergeSummary.riskTier }\`` : '' }`,
+    ]
+    if (autoMergeSummary.diffLines !== null) {
+      const cap = autoMergeSummary.maxDiffLines !== null ? ` / ${ autoMergeSummary.maxDiffLines }` : ''
+      amLines.push(
+        `- **${ t(locale, '变更规模', 'Diff Size') }:** \`${ autoMergeSummary.diffLines }${ cap } LOC\` (${ autoMergeSummary.changedFilesCount } ${ t(locale, '个文件', 'file(s)') })`,
+      )
+    }
+    if (autoMergeSummary.highRiskFindings > 0 || autoMergeSummary.removedGuardFindings > 0) {
+      amLines.push(
+        `- **${ t(locale, '静态安全扫描', 'Deterministic Findings') }:** high=${ autoMergeSummary.highRiskFindings }, removed_guard=${ autoMergeSummary.removedGuardFindings }`,
+      )
+    }
+    if (autoMergeSummary.reasons.length > 0) {
+      amLines.push('')
+      for (const r of autoMergeSummary.reasons) {
+        amLines.push(`- ${ r }`)
+      }
+    }
+    const amMd = amLines.join('\n')
+    bodyMd = bodyMd ? `${ bodyMd.trimEnd() }\n\n${ amMd }` : amMd
+  } else if (autoMergeParseErr) {
+    const amErrMd = `### ${ t(locale, '风险分层自动合并判定 (Auto-Merge Eligibility)', 'Auto-Merge Eligibility') }\n\n${ t(
+      locale,
+      `> 无法解析 \`.riff/evidence/auto-merge.json\`：${ autoMergeParseErr }`,
+      `> Could not parse \`.riff/evidence/auto-merge.json\`: ${ autoMergeParseErr }`,
+    ) }\n`
+    bodyMd = bodyMd ? `${ bodyMd.trimEnd() }\n\n${ amErrMd }` : amErrMd
+  }
+
+  if (verifyPolicySummary?.available) {
+    fields.push({
+      label: t(locale, '策略与异步审批', 'Policy & Approvals'),
+      value: verifyPolicySummary.fieldValue,
+      mono: false,
+    })
+    bodyMd = bodyMd
+      ? `${ bodyMd.trimEnd() }\n\n${ verifyPolicySummary.markdown }`
+      : verifyPolicySummary.markdown
+  }
+
   if (browserReportMd) {
     bodyMd += browserReportMd
   }
@@ -2240,7 +3053,9 @@ async function buildVerifyPane(req) {
     ? `${ t(locale, '验证状态', 'Verification') }: ${ verdict }`
     : !verifyFile.exists && reviewSummary?.verdict
       ? `${ t(locale, '代码审查', 'Code Review') }: ${ reviewSummary.verdict }`
-      : t(locale, '等待首次验证运行', 'Awaiting First Verification Run')
+      : !verifyFile.exists && autoMergeSummary
+        ? `${ t(locale, '自动合并判定', 'Auto-Merge') }: ${ autoMergeSummary.decision }`
+        : t(locale, '等待首次验证运行', 'Awaiting First Verification Run')
   const paneIcon =
     verdict === 'PASS'
       ? 'check'
@@ -2250,7 +3065,11 @@ async function buildVerifyPane(req) {
           ? 'check'
           : !verifyFile.exists && reviewSummary?.verdict
             ? 'alert'
-            : 'play'
+            : !verifyFile.exists && autoMergeSummary
+              ? autoMergeSummary.eligible
+                ? 'check'
+                : 'alert'
+              : 'play'
 
   return {
     scope: [target.label],
@@ -2735,26 +3554,37 @@ async function buildHealthPage(req) {
   const versionLine = verRes.stdout.trim() || 'riff'
   const target = resolveTargetPlace(req.context)
 
-  const [docRes, localVerifyFile, reviewFile, swarmBoardFile, verifyStatusRes] = await Promise.all([
-    kettu
-      .call('process.run', { command: riffBin, args: ['doctor'], timeoutMs: 15000 })
-      .catch((err) => ({ exitCode: 1, stdout: '', stderr: String(err?.message || err), timedOut: false })),
-    target ? readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES) : Promise.resolve(null),
-    target ? readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES) : Promise.resolve(null),
-    target ? readFilePaginated(target.place, '.riff/swarm-board.json', READ_CHUNK_BYTES) : Promise.resolve(null),
-    target
-      ? kettu
-          .call(
-            'process.run',
-            Object.assign({}, target.place, {
-              command: riffBin,
-              args: ['verify', 'status', '--json'],
-              timeoutMs: 5000,
-            }),
-          )
-          .catch(() => null)
-      : Promise.resolve(null),
-  ])
+  const [docRes, localVerifyFile, reviewFile, swarmBoardFile, verifyStatusRes, policyStatusRes, autoMergeFile] =
+    await Promise.all([
+      kettu
+        .call('process.run', { command: riffBin, args: ['doctor'], timeoutMs: 15000 })
+        .catch((err) => ({ exitCode: 1, stdout: '', stderr: String(err?.message || err), timedOut: false })),
+      target ? readFilePaginated(target.place, '.riff/verify.toml', READ_CHUNK_BYTES) : Promise.resolve(null),
+      target ? readFilePaginated(target.place, '.riff/evidence/review.json', MAX_RECEIPT_BYTES) : Promise.resolve(null),
+      target ? readFilePaginated(target.place, '.riff/swarm-board.json', READ_CHUNK_BYTES) : Promise.resolve(null),
+      target
+        ? kettu
+            .call(
+              'process.run',
+              Object.assign({}, target.place, {
+                command: riffBin,
+                args: ['verify', 'status', '--json'],
+                timeoutMs: 5000,
+              }),
+            )
+            .catch(() => null)
+        : Promise.resolve(null),
+      kettu
+        .call('process.run', {
+          command: riffBin,
+          args: ['policy', 'status', '--json'],
+          timeoutMs: 5000,
+        })
+        .catch(() => null),
+      target
+        ? readFilePaginated(target.place, '.riff/evidence/auto-merge.json', READ_CHUNK_BYTES)
+        : Promise.resolve(null),
+    ])
 
   const ok = docRes.exitCode === 0
   const doctorOutput = ((docRes.stdout || '') + (docRes.stderr ? `\n${ docRes.stderr }` : '')).trim()
@@ -2816,6 +3646,43 @@ async function buildHealthPage(req) {
       ? /** @type {any} */ (req.params).stallMs
       : undefined
   const swarmHealth = swarmBoard ? evaluateSwarmHealth(swarmBoard, swarmNowMs, swarmStallMs) : null
+
+  const policyNowSecs =
+    typeof (/** @type {any} */ (req.params)?.nowSecs) === 'number'
+      ? /** @type {any} */ (req.params).nowSecs
+      : typeof swarmNowMs === 'number'
+        ? Math.floor(swarmNowMs / 1000)
+        : undefined
+  /** @type {ReturnType<typeof summarizePolicyApprovals> | null} */
+  let policySummary = null
+  const paramPolicyStatus = /** @type {any} */ (req.params)?.policyStatus ?? null
+  if (paramPolicyStatus !== null && paramPolicyStatus !== undefined) {
+    const parsed = summarizePolicyApprovals(paramPolicyStatus, locale, policyNowSecs)
+    if (parsed.available) policySummary = parsed
+  } else if (
+    policyStatusRes &&
+    (policyStatusRes.exitCode === 0 || policyStatusRes.exitCode === 1) &&
+    typeof policyStatusRes.stdout === 'string'
+  ) {
+    const trimmed = policyStatusRes.stdout.trim()
+    if (trimmed.startsWith('{')) {
+      const parsed = summarizePolicyApprovals(trimmed, locale, policyNowSecs)
+      if (parsed.available) policySummary = parsed
+    }
+  }
+
+  /** @type {ReturnType<typeof summarizeAutoMergeReceipt> | null} */
+  let healthAutoMerge = null
+  if (autoMergeFile?.exists && autoMergeFile.text && !autoMergeFile.truncated) {
+    try {
+      const parsedAutoMerge = JSON.parse(autoMergeFile.text)
+      if (parsedAutoMerge && typeof parsedAutoMerge === 'object' && !Array.isArray(parsedAutoMerge)) {
+        healthAutoMerge = summarizeAutoMergeReceipt(parsedAutoMerge)
+      }
+    } catch {
+      // Ignore corrupt optional auto-merge.json inside health view.
+    }
+  }
 
   // Determine workspace harness readiness (Local `.riff/verify.toml` vs Host Vault vs SiblingMain).
   /** @type {string | null} */
@@ -2941,6 +3808,12 @@ async function buildHealthPage(req) {
       })
     }
   }
+  if (policySummary) {
+    for (const b of policySummary.badges) badges.push(b)
+  }
+  if (healthAutoMerge) {
+    badges.push(formatAutoMergeDisplay(healthAutoMerge, locale).badge)
+  }
 
   /** @type {{ label: string, value: string, mono?: boolean }[]} */
   const fields = [
@@ -2969,12 +3842,29 @@ async function buildHealthPage(req) {
       mono: true,
     })
   }
+  if (policySummary) {
+    fields.push({
+      label: t(locale, '策略与异步审批', 'Policy & Approvals'),
+      value: policySummary.fieldValue,
+      mono: false,
+    })
+  }
+  if (healthAutoMerge) {
+    fields.push({
+      label: t(locale, '自动合并判定', 'Auto-Merge'),
+      value: formatAutoMergeDisplay(healthAutoMerge, locale).fieldValue,
+      mono: true,
+    })
+  }
 
   const sections = []
   if (doctorOutput) {
     sections.push(`### \`riff doctor\`\n\n\`\`\`text\n${ doctorOutput.slice(0, 12000) }\n\`\`\``)
   } else {
     sections.push(t(locale, '`riff doctor` 检查通过。', '`riff doctor` completed with no warnings.'))
+  }
+  if (policySummary && policySummary.markdown) {
+    sections.push(policySummary.markdown)
   }
 
   const hygieneLines = []

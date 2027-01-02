@@ -2055,13 +2055,14 @@ fn build_policy_governor_check(status: &riff_core::policy::PolicyStatus) -> Doct
         ok: true,
         required: false,
         detail: format!(
-            "valid ({}; {} rule(s): {} deny, {} require_approval; kill_switch={}; {} active approval(s))",
+            "valid ({}; {} rule(s): {} deny, {} require_approval; kill_switch={}; {} active approval(s), {} active lease(s))",
             status.policy_path,
             status.rule_count,
             status.deny_rule_count,
             status.require_approval_rule_count,
             status.kill_switch,
-            status.active_approvals.len()
+            status.active_approvals.len(),
+            status.active_leases.len()
         ),
     }
 }

@@ -117,11 +117,11 @@ sudo RIFF_HOME=/var/lib/riff riff policy leases
 sudo RIFF_HOME=/var/lib/riff riff policy revoke --lease <lease-id-or-rule> --cwd /srv/workspaces/my-repo
 ```
 
-### SSH Agent Forwarding and Remote Verification Offload (`verify.remote`)
+### SSH Agent Forwarding and Remote Verification Offload (`verify.remoteRunner`)
 
 - **Never copy operator SSH keys** into `/home/riff-agent/.ssh/` or share a read-write `~/.ssh` bind mount.
 - Provision a dedicated non-privileged SSH key for the remote build host with a short lifetime in a dedicated `ssh-agent` (`ssh-add -t 3600 ~/.ssh/riff-build-ed25519`), or use host-side SSH forced commands / restricted build-user accounts.
-- Pin remote host keys in `/home/riff-agent/.ssh/known_hosts` (`StrictHostKeyChecking yes`) and point `$RIFF_HOME/config.json` `verify.remote` at the non-root remote build target (`host`, `remoteWorkdir`, `riffBin`).
+- Pin remote host keys in `/home/riff-agent/.ssh/known_hosts` (`StrictHostKeyChecking yes`) and point `$RIFF_HOME/config.json` `verify.remoteRunner` at the non-root remote build target (`host`, `remoteRiffBin`, `remoteRootDir`, `timeoutSecs`).
 
 ### Docker and Headless/Headed Chrome Without Granting Root
 

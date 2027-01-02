@@ -45,8 +45,9 @@ class KettuPluginPackageTests(unittest.TestCase):
             self.assertLessEqual(stats["bytes"], builder.MAX_MARKETPLACE_BYTES)
             self.assertEqual(stats["skills"], len(list((REPO / "skills").glob("*/SKILL.md"))))
             self.assertEqual(stats["workflows"], 7)
-            self.assertEqual(stats["commands"], 5)
+            self.assertEqual(stats["commands"], 6)
             self.assertEqual(stats["roles"], 4)
+            self.assertTrue((out / "sh.kettu" / "commands" / "dispatch.md").is_file())
 
             plugin_json = json.loads((out / "plugin.json").read_text(encoding="utf-8"))
             mcp_json = json.loads((out / "mcp.json").read_text(encoding="utf-8"))
@@ -139,6 +140,51 @@ class KettuPluginPackageTests(unittest.TestCase):
         self.assertEqual(blind_branches["Fast-path localized feature"].get("to"), "deliver")
         self.assertIn("blind-spec", deliver["prompt"])
         self.assertIn("WITHOUT weakening", deliver["prompt"])
+
+        # 1b. Phase 4 opt-in disposable 15-min UI/Visual Prototype Sign-Off branch with full zh-CN parity
+        for needle in (
+            "UI/Visual Prototype Sign-Off",
+            "15-minute HTML/artifact prototype",
+            "layout/flow sign-off",
+            "BEFORE wiring production APIs/state",
+            "fast-path and unblocked",
+        ):
+            self.assertIn(needle, blind_spec["prompt"])
+        self.assertEqual(blind_branches["UI prototype signed off & contract locked"].get("to"), "deliver")
+        self.assertEqual(blind_branches["Awaiting UI prototype sign-off"].get("end"), "dropped")
+        zh_blind_branches = feature["locales"]["zh-CN"]["branches"]["blind-spec"]
+        self.assertEqual(
+            zh_blind_branches["UI prototype signed off & contract locked"],
+            "可视化原型已签收且契约锁定",
+        )
+        self.assertEqual(
+            zh_blind_branches["Awaiting UI prototype sign-off"],
+            "待人工签收可视化原型",
+        )
+        self.assertIn("15 分钟一次性原型签收", feature["locales"]["zh-CN"]["description"])
+        self.assertIn("UI prototype signed off & contract locked", deliver["prompt"])
+
+        # 1c. Phase 4 /riff:dispatch slash command exists with structured redacted cross-repo handoff guidance
+        dispatch_path = REPO / "plugins" / "kettu" / "sh.kettu" / "commands" / "dispatch.md"
+        self.assertTrue(dispatch_path.is_file())
+        dispatch_fm, dispatch_body = _split_frontmatter(dispatch_path.read_text(encoding="utf-8"))
+        self.assertTrue(isinstance(dispatch_fm.get("description"), str) and dispatch_fm["description"].strip())
+        dispatch_arg_names = [a["name"] for a in dispatch_fm.get("arguments") or []]
+        self.assertIn("target_repo", dispatch_arg_names)
+        self.assertIn("goal", dispatch_arg_names)
+        self.assertEqual(dispatch_fm.get("mcp"), ["riff"])
+        for needle in (
+            "sourceRepo",
+            "sourceSha",
+            "targetRepo",
+            "contractOrEvidence",
+            "acceptanceCriteria",
+            "nonGoals",
+            "start_session",
+            "handoff_to_bot",
+            "Scrub",
+        ):
+            self.assertIn(needle, dispatch_body)
 
         # 2. bugfix-closed-loop.yaml locks failing repro into .riff/task-contract.toml before fix + adds riff observe & visual checks
         bugfix = yaml.safe_load((WORKFLOWS_DIR / "bugfix-closed-loop.yaml").read_text(encoding="utf-8"))

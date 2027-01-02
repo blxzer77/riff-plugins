@@ -806,3 +806,229 @@ cmd = "test -f \"$RIFF_CANARY_PACKAGE_DIR/demo-sdk.tgz\" && test -f \"$RIFF_UPST
     assert!(generated.contains("arch-node-fitness"), "{generated}");
     assert!(generated.contains("npm run fitness"), "{generated}");
 }
+
+#[test]
+fn phase4_bin_auto_merge_gate_scoped_leases_and_doctor_trust_hygiene_end_to_end() {
+    let h = home("phase4-cli-bin");
+
+    // 1. `riff verify gate --auto-merge-eligible --json`
+    let ws = h.join("am-ws");
+    std::fs::create_dir_all(ws.join(".riff")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(ws.join("README.md"), "# Demo\n").unwrap();
+    std::fs::write(
+        ws.join(".riff/verify.toml"),
+        "version = 1\n[[probes]]\nid = \"unit\"\nkind = \"command\"\ntier = \"fast\"\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let ws_str = ws.to_string_lossy().into_owned();
+    let trust = riff(&h, &ws, &["verify", "trust", "--cwd", &ws_str]);
+    assert!(trust.status.success(), "{}", stderr(&trust));
+
+    // Low-risk README edit + full verification => AUTO_MERGE_ELIGIBLE + persisted auto-merge.json
+    std::fs::write(ws.join("README.md"), "# Demo\n\nUpdated docs.\n").unwrap();
+    let run_full = riff(&h, &ws, &["verify", "run", "--full", "--cwd", &ws_str]);
+    assert!(run_full.status.success(), "{}", stderr(&run_full));
+
+    let am_ok = riff(
+        &h,
+        &ws,
+        &[
+            "verify",
+            "gate",
+            "--auto-merge-eligible",
+            "--json",
+            "--cwd",
+            &ws_str,
+        ],
+    );
+    assert!(
+        am_ok.status.success(),
+        "expected AUTO_MERGE_ELIGIBLE (exit 0), got stderr={} stdout={}",
+        stderr(&am_ok),
+        stdout(&am_ok)
+    );
+    let am_json: serde_json::Value = serde_json::from_str(&stdout(&am_ok)).unwrap();
+    assert_eq!(am_json["eligible"], true);
+    assert_eq!(am_json["decision"], "AUTO_MERGE_ELIGIBLE");
+    assert!(ws.join(".riff/evidence/auto-merge.json").is_file());
+
+    // Enforce max-lines cap => HUMAN_REVIEW_REQUIRED (exit 1)
+    std::fs::write(
+        ws.join("README.md"),
+        "# Demo\nline1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    let run_full2 = riff(&h, &ws, &["verify", "run", "--full", "--cwd", &ws_str]);
+    assert!(run_full2.status.success(), "{}", stderr(&run_full2));
+    let am_big = riff(
+        &h,
+        &ws,
+        &[
+            "verify",
+            "gate",
+            "--auto-merge-eligible",
+            "--max-lines",
+            "2",
+            "--json",
+            "--cwd",
+            &ws_str,
+        ],
+    );
+    assert_eq!(am_big.status.code(), Some(1));
+    let am_big_json: serde_json::Value = serde_json::from_str(&stdout(&am_big)).unwrap();
+    assert_eq!(am_big_json["eligible"], false);
+    assert_eq!(am_big_json["decision"], "HUMAN_REVIEW_REQUIRED");
+
+    // 2. Scoped capability lease (`riff approve --lease`, `riff policy leases`, `escalationPacket`)
+    std::fs::write(
+        h.join("policy.toml"),
+        "[[rules]]\nid = \"release-push\"\naction = \"require_approval\"\npatterns = [\"^git\\\\s+push\\\\b\"]\n",
+    )
+    .unwrap();
+    let blocked = riff(
+        &h,
+        &ws,
+        &[
+            "policy",
+            "check",
+            "--command",
+            "git push origin feat/demo",
+            "--cwd",
+            &ws_str,
+            "--json",
+        ],
+    );
+    assert_eq!(blocked.status.code(), Some(1));
+    let blocked_json: serde_json::Value = serde_json::from_str(&stdout(&blocked)).unwrap();
+    assert_eq!(blocked_json["escalationPacket"]["ruleId"], "release-push");
+
+    let grant_out = Command::new(env!("CARGO_BIN_EXE_riff"))
+        .args([
+            "approve",
+            "--lease",
+            "--rule",
+            "release-push",
+            "--prefix",
+            "git push origin",
+            "--ttl-secs",
+            "3600",
+            "--cwd",
+            &ws_str,
+            "--json",
+        ])
+        .current_dir(&ws)
+        .env("RIFF_HOME", &h)
+        .env_remove("RIFF_SESSION")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("CLAUDE_CODE")
+        .env_remove("CLAUDECODE")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("PI_SESSION_ID")
+        .env_remove("KETTU_SESSION_ID")
+        .env_remove("RIFF_AGENT")
+        .output()
+        .unwrap();
+    assert!(
+        grant_out.status.success(),
+        "riff approve --lease failed: {} {}",
+        stdout(&grant_out),
+        stderr(&grant_out)
+    );
+
+    let leases_out = riff(&h, &ws, &["policy", "leases", "--json"]);
+    assert!(leases_out.status.success(), "{}", stderr(&leases_out));
+    let leases_json: serde_json::Value = serde_json::from_str(&stdout(&leases_out)).unwrap();
+    assert_eq!(
+        leases_json["activeLeases"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(leases_json["activeLeases"][0]["ruleId"], "release-push");
+
+    let allowed = riff(
+        &h,
+        &ws,
+        &[
+            "policy",
+            "check",
+            "--command",
+            "git push origin feat/demo",
+            "--cwd",
+            &ws_str,
+            "--consume",
+            "--json",
+        ],
+    );
+    assert!(
+        allowed.status.success(),
+        "lease should allow command: {} {}",
+        stdout(&allowed),
+        stderr(&allowed)
+    );
+
+    // 3. `riff doctor --trust-plane --hygiene --json`
+    let doc_out = riff(&h, &ws, &["doctor", "--trust-plane", "--hygiene", "--json"]);
+    assert!(
+        doc_out.status.success(),
+        "riff doctor --trust-plane --hygiene failed: {} {}",
+        stdout(&doc_out),
+        stderr(&doc_out)
+    );
+    let doc_json: serde_json::Value = serde_json::from_str(&stdout(&doc_out)).unwrap();
+    let checks = doc_json["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["category"] == "trust_plane" && c["name"] == "process_uid")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["category"] == "trust_plane" && c["name"] == "policy_governor")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["category"] == "hygiene" && c["name"] == "skill_usage_hygiene")
+    );
+}

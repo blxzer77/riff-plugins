@@ -1,7 +1,7 @@
 format: 2
 name: Feature Delivery
 short_name: Feature
-description: Spec-first 3-stage delivery loop — isolated blind contract and behavioral test authoring (with a localized fast-path), autonomous build and mechanical self-verification, followed by a fresh heterogeneous read-only audit.
+description: Spec-first 3-stage delivery loop — isolated blind contract and behavioral test authoring (with an opt-in 15-min disposable visual prototype sign-off for net-new UI and a localized fast-path), autonomous build and mechanical self-verification, followed by a fresh heterogeneous read-only audit.
 when: Use when building a feature or enhancement in a repository with tests or .riff/verify.toml where separating spec-first acceptance tests from implementation prevents self-authored oracle circularity while keeping localized edits fast.
 limits:
   send_back: 2
@@ -11,7 +11,7 @@ locales:
   zh-CN:
     name: 规格优先功能无人值守交付
     short_name: 功能交付
-    description: 规格优先三阶段闭环：先由独立角色盲写契约与行为验收测试（小改动走直通快路径），再自主实现与机械自验，最后由独立异构只读审查把关。
+    description: 规格优先三阶段闭环：先由独立角色盲写契约与行为验收测试（全新可视化界面可选 15 分钟一次性原型签收，小改动走直通快路径），再自主实现与机械自验，最后由独立异构只读审查把关。
     when: 适用于日常新功能、接口/页面需求或跨包扩展，通过前置盲写契约与测试打破自写自测闭环，同时保持小范围改动轻量直通。
     steps:
       blind-spec: 规格优先盲写契约与验收测试
@@ -24,7 +24,9 @@ locales:
     branches:
       blind-spec:
         Contract & tests locked: 契约与验收测试已锁定
+        UI prototype signed off & contract locked: 可视化原型已签收且契约锁定
         Fast-path localized feature: 小改动直通实现
+        Awaiting UI prototype sign-off: 待人工签收可视化原型
         Blocked by Tier-2 decision: 二类高风险决策受阻中止
       deliver:
         Ready for audit: 自验通过待审
@@ -42,6 +44,7 @@ steps:
       Author the task acceptance contract and behavioral acceptance tests BEFORE implementation begins, breaking self-authored oracle circularity:
       - **Strict blind isolation:** read ONLY the ticket/requirements, public interfaces/types/routes/schemas, `.riff/verify.toml`, baseline `.riff/contract.toml`, and existing test conventions. Do NOT write or pre-design production implementation internals (the `deliver` builder owns product code).
       - **Localized fast-path:** for trivial or strictly localized changes (<~100 LOC, 1–2 files) with unambiguous acceptance criteria, skip multi-file test scaffolding, record a concise scope boundary (or minimal `.riff/task-contract.toml` when boundaries help), and take `Fast-path localized feature` directly to `deliver`.
+      - **Opt-in UI/Visual Prototype Sign-Off (net-new visual/interactive UI only):** for net-new visual or interactive UI features (non-trivial multi-pane layouts, 3D/Canvas views, or bespoke workspace flows), build a self-contained disposable 15-minute HTML/artifact prototype with mocked static data (zero production API or state wiring; keep it outside committed product code) and obtain user layout/flow sign-off BEFORE wiring production APIs/state. Skip this branch completely for backend, CLI, API, or localized edits so non-UI features remain fast-path and unblocked. If the disposable prototype awaits user sign-off, pause and choose `Awaiting UI prototype sign-off` with the prototype location and resume command; once layout/flow is signed off alongside the locked contract & tests, advance via `UI prototype signed off & contract locked`.
       - **Spec-first contract & red acceptance tests (default for multi-file or behavioral features):**
         - Frame `.riff/task-contract.toml` via `framing-acceptance-contracts` (narrow `allowed_globs`, explicit `forbidden_globs`, `forbid_test_skips = true`, `forbid_assertion_reduction = true`, observable behavioral `[[criteria]]`, and explicit unchanged-behavior clauses) and lock it via `riff contract task-lock` (`contract_task`); log reversible spec forks in `.riff/decisions.tsv`.
         - Write failing (red) behavioral acceptance tests against public interfaces / real entry points asserting observable inputs, outputs, auth/error edges, and durable state (never hollow/presence-only assertions or private implementation hooks).
@@ -49,8 +52,12 @@ steps:
     branches:
       - label: Contract & tests locked
         to: deliver
+      - label: UI prototype signed off & contract locked
+        to: deliver
       - label: Fast-path localized feature
         to: deliver
+      - label: Awaiting UI prototype sign-off
+        end: dropped
       - label: Blocked by Tier-2 decision
         end: dropped
     options:
@@ -65,7 +72,7 @@ steps:
     mode: auto
     prompt: |
       Implement the feature end to end to satisfy the pre-locked contract and behavioral acceptance tests from `blind-spec` without unnecessary mid-plan check-ins:
-      - **Honor pre-locked oracles:** treat `.riff/task-contract.toml` and the behavioral acceptance tests authored in `blind-spec` as your binding finish line—implement minimal, direct root-cause product changes to turn them green WITHOUT weakening, skipping, or rewriting those pre-locked assertions or contract clauses. (On `Fast-path localized feature`, implement and add focused behavioral regression tests in one clean pass.)
+      - **Honor pre-locked oracles:** treat `.riff/task-contract.toml` and the behavioral acceptance tests authored in `blind-spec` as your binding finish line—implement minimal, direct root-cause product changes to turn them green WITHOUT weakening, skipping, or rewriting those pre-locked assertions or contract clauses. (On `Fast-path localized feature`, implement and add focused behavioral regression tests in one clean pass; on `UI prototype signed off & contract locked`, wire production APIs/state to the signed-off layout and discard any disposable prototype artifact before landing.)
       - **Complexity-adaptive routing:** use lightweight read-only scans for initial discovery and reserve deep reasoning for cross-module design, edge cases, and behavioral correctness; avoid speculative abstractions or hollow assertions.
       - Emit a 5-line Tier-2 Escalation Packet (`Decision`, `Options/Trade-offs`, `Recommended Default`, `Reversible? (Y/N)`, `Resume Command`) and choose `Blocked by Tier-2 decision` ONLY for irreversible architectural forks or unapproved Tier-2 actions discovered during implementation; execute Tier-0/Tier-1 work cleanly and log reversible forks in `.riff/decisions.tsv`.
       - When addressing feedback from `review`, verify each finding in source first before editing.
