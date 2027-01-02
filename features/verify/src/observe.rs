@@ -584,11 +584,24 @@ fn locate_browser_report_path(
         return Ok(Some((confined, rel.to_string())));
     }
 
-    // 1. Direct `.riff/evidence/browser-report.json`.
+    let mut candidates: Vec<(PathBuf, String, std::time::SystemTime, String, u8)> = Vec::new();
+
+    // 1. Direct `.riff/evidence/browser-report.json` (must fail closed on symlink).
     let direct_rel = format!("{EVIDENCE_DIR_REL}/browser-report.json");
     let direct = ensure_no_symlink_components(root, Path::new(&direct_rel))?;
-    if std::fs::symlink_metadata(&direct).is_ok() {
-        return Ok(Some((direct, direct_rel)));
+    if let Ok(meta) = std::fs::symlink_metadata(&direct) {
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let run_id = read_regular_file_capped(&direct, 64 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| {
+                v.get("runId")
+                    .or_else(|| v.get("run_id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        candidates.push((direct, direct_rel, mtime, run_id, 2));
     }
 
     // 2. Latest receipt's run directory `.riff/evidence/runs/<runId>/browser-report.json`.
@@ -601,12 +614,14 @@ fn locate_browser_report_path(
     {
         let run_rel = format!("{EVIDENCE_DIR_REL}/runs/{run_id}/browser-report.json");
         let run_path = ensure_no_symlink_components(root, Path::new(&run_rel))?;
-        if std::fs::symlink_metadata(&run_path).is_ok() {
-            return Ok(Some((run_path, run_rel)));
+        if let Ok(meta) = std::fs::symlink_metadata(&run_path) {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((run_path, run_rel, mtime, run_id.to_string(), 1));
         }
     }
 
-    // 3. Most recent run under `.riff/evidence/runs/*/browser-report.json`.
+    // 3. Most recent run under `.riff/evidence/runs/*/browser-report.json`
+    //    (covers single-probe runs `--probe <id>` that do not overwrite `latest.json`).
     let runs_rel = format!("{EVIDENCE_DIR_REL}/runs");
     let runs_dir = ensure_no_symlink_components(root, Path::new(&runs_rel))?;
     if std::fs::symlink_metadata(&runs_dir).is_ok_and(|m| m.file_type().is_dir())
@@ -628,13 +643,35 @@ fn locate_browser_report_path(
         for run_id in run_ids {
             let rel = format!("{EVIDENCE_DIR_REL}/runs/{run_id}/browser-report.json");
             let candidate = ensure_no_symlink_components(root, Path::new(&rel))?;
-            if std::fs::symlink_metadata(&candidate).is_ok() {
-                return Ok(Some((candidate, rel)));
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((candidate, rel, mtime, run_id, 0));
+                break;
             }
         }
     }
 
-    Ok(None)
+    // Pick the freshest report by `(run_id_timestamp_order, mtime, priority)` so a newer
+    // `--probe <id>` run in `.riff/evidence/runs/<runId>/browser-report.json` is never
+    // shadowed by an older top-level `.riff/evidence/browser-report.json`.
+    let best = candidates.into_iter().max_by(|a, b| {
+        let a_ts = is_timestamped_run_id(&a.3);
+        let b_ts = is_timestamped_run_id(&b.3);
+        if a_ts && b_ts && a.3 != b.3 {
+            a.3.cmp(&b.3)
+        } else {
+            a.2.cmp(&b.2).then_with(|| a.4.cmp(&b.4))
+        }
+    });
+    Ok(best.map(|(path, rel, _, _, _)| (path, rel)))
+}
+
+fn is_timestamped_run_id(id: &str) -> bool {
+    id.len() >= 16
+        && id.as_bytes()[8] == b'T'
+        && id.as_bytes()[15] == b'Z'
+        && id[..8].bytes().all(|b| b.is_ascii_digit())
+        && id[9..15].bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_safe_single_component(name: &str) -> bool {
@@ -1848,6 +1885,39 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("empty_card: #preview"))
         );
+
+        // Newer single-probe run under `.riff/evidence/runs/<newer>/browser-report.json`
+        // must take precedence over an older top-level `.riff/evidence/browser-report.json`.
+        std::fs::write(
+            ws.join(".riff/evidence/browser-report.json"),
+            r#"{"runId":"20261231T072320Z-old00001","probes":[{"probeId":"old","kind":"browser_sweep","profile":"default","passed":true,"totalRoutes":1,"passedRoutes":1,"failedRoutes":0,"routes":[{"route":"/","url":"http://127.0.0.1:3000/","passed":true,"durationMs":10}]}]}"#,
+        )
+        .unwrap();
+        let newer_run_dir = ws.join(".riff/evidence/runs/20270102T072155Z-new00002");
+        std::fs::create_dir_all(&newer_run_dir).unwrap();
+        std::fs::write(
+            newer_run_dir.join("browser-report.json"),
+            r#"{"runId":"20270102T072155Z-new00002","probes":[{"probeId":"p-new","kind":"browser_sweep","profile":"default","passed":false,"totalRoutes":1,"passedRoutes":0,"failedRoutes":1,"routes":[{"route":"/login","url":"http://127.0.0.1:3000/login","passed":false,"durationMs":40,"visualFindings":["ui_overlap: fresh finding"]}]}]}"#,
+        )
+        .unwrap();
+        let fresh_report = query_observability(&ws, &ObserveOptions::default()).unwrap();
+        assert_eq!(fresh_report.sources[0].status, ObserveSourceStatus::Ok);
+        assert!(
+            fresh_report.sources[0]
+                .summary
+                .contains("run=20270102T072155Z-new00002"),
+            "{}",
+            fresh_report.sources[0].summary
+        );
+        assert!(
+            fresh_report.sources[0]
+                .lines
+                .iter()
+                .any(|l| l.contains("ui_overlap: fresh finding")),
+            "{:?}",
+            fresh_report.sources[0].lines
+        );
+        std::fs::remove_file(ws.join(".riff/evidence/browser-report.json")).unwrap();
 
         // Symlinked `.riff/evidence/browser-report.json` must fail closed!
         #[cfg(unix)]
