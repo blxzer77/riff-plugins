@@ -1480,20 +1480,35 @@ pub async fn run_dom_visual_audit(
 
           function cssVisible(el) {{
             if (!el || !el.isConnected) return false;
+            if (typeof el.checkVisibility === 'function') {{
+              try {{
+                if (!el.checkVisibility({{ checkOpacity: true, checkVisibilityCSS: true }})) {{
+                  return false;
+                }}
+              }} catch (_e) {{}}
+            }}
             let cur = el;
             while (cur && cur.nodeType === 1) {{
+              const tag = (cur.tagName || '').toLowerCase();
+              if (tag === 'dialog' && !cur.open) return false;
+              const parent = cur.parentElement;
+              if (parent && (parent.tagName || '').toLowerCase() === 'details' && !parent.open) {{
+                const firstSummary = parent.querySelector(':scope > summary');
+                if (cur !== firstSummary) return false;
+              }}
               const st = window.getComputedStyle(cur);
               if (!st) return false;
               if (
                 st.display === 'none' ||
                 st.visibility === 'hidden' ||
                 st.visibility === 'collapse' ||
+                st.contentVisibility === 'hidden' ||
                 parseFloat(st.opacity || '1') <= 0.01
               ) {{
                 return false;
               }}
               if (st.clip === 'rect(0px, 0px, 0px, 0px)') return false;
-              cur = cur.parentElement;
+              cur = parent;
             }}
             return true;
           }}
@@ -1620,12 +1635,41 @@ pub async fn run_dom_visual_audit(
               if (raw.width < 8 || raw.height < 8) continue;
               const vis = clippedRect(el);
               if (vis.width < 8 || vis.height < 8) continue;
+              const tag = (el.tagName || '').toLowerCase();
+              const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+              const st = window.getComputedStyle(el);
+              const padL = st ? Math.max(0, parseFloat(st.paddingLeft || '0') || 0) : 0;
+              const padR = st ? Math.max(0, parseFloat(st.paddingRight || '0') || 0) : 0;
+              const padT = st ? Math.max(0, parseFloat(st.paddingTop || '0') || 0) : 0;
+              const padB = st ? Math.max(0, parseFloat(st.paddingBottom || '0') || 0) : 0;
               items.push({{
                 el,
+                tag,
+                role,
                 r: vis,
+                padL,
+                padR,
+                padT,
+                padB,
                 modal: el.closest('dialog[open], [aria-modal="true"]'),
                 fixedLayer: hasFixedOrStickyLayer(el),
               }});
+            }}
+            function isTextInputItem(it) {{
+              return it.tag === 'input' || it.tag === 'textarea';
+            }}
+            function isAdornmentControlItem(it) {{
+              return it.tag === 'button' || it.tag === 'a' || it.role === 'button';
+            }}
+            function effectiveRectForPair(it, other) {{
+              if (isTextInputItem(it) && isAdornmentControlItem(other)) {{
+                const left = Math.min(it.r.right, it.r.left + it.padL);
+                const right = Math.max(left, it.r.right - it.padR);
+                const top = Math.min(it.r.bottom, it.r.top + it.padT);
+                const bottom = Math.max(top, it.r.bottom - it.padB);
+                return {{ left, right, top, bottom }};
+              }}
+              return it.r;
             }}
             for (let i = 0; i < items.length; i++) {{
               const a = items[i];
@@ -1634,8 +1678,10 @@ pub async fn run_dom_visual_audit(
                 if (a.modal !== b.modal) continue;
                 if (pageScrolled && a.fixedLayer !== b.fixedLayer) continue;
                 if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-                const iw = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
-                const ih = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+                const ar = effectiveRectForPair(a, b);
+                const br = effectiveRectForPair(b, a);
+                const iw = Math.min(ar.right, br.right) - Math.max(ar.left, br.left);
+                const ih = Math.min(ar.bottom, br.bottom) - Math.max(ar.top, br.top);
                 if (iw >= 6 && ih >= 6) {{
                   if (overlaps.length < 10) {{
                     overlaps.push({{
@@ -1687,15 +1733,23 @@ pub async fn run_dom_visual_audit(
               const elPos = elStyle ? elStyle.position : 'static';
               let clippedReason = null;
               let insideHorizScroller = false;
+              let insideVertScroller = false;
               let anc = el.parentElement;
               while (anc && anc.nodeType === 1 && anc !== document.documentElement) {{
                 const ast = window.getComputedStyle(anc);
-                if (ast && (ast.overflowX === 'auto' || ast.overflowX === 'scroll')) {{
-                  insideHorizScroller = true;
+                if (ast) {{
+                  if (ast.overflowX === 'auto' || ast.overflowX === 'scroll') {{
+                    insideHorizScroller = true;
+                  }}
+                  if (ast.overflowY === 'auto' || ast.overflowY === 'scroll') {{
+                    insideVertScroller = true;
+                  }}
                 }}
                 if (anc.getAttribute('aria-hidden') !== 'true' && clipsElement(anc, el, elPos) && ast) {{
-                  const oxHidden = ast.overflowX === 'hidden' || ast.overflowX === 'clip';
-                  const oyHidden = ast.overflowY === 'hidden' || ast.overflowY === 'clip';
+                  const oxHidden =
+                    !insideHorizScroller && (ast.overflowX === 'hidden' || ast.overflowX === 'clip');
+                  const oyHidden =
+                    !insideVertScroller && (ast.overflowY === 'hidden' || ast.overflowY === 'clip');
                   if (oxHidden || oyHidden) {{
                     const ar = anc.getBoundingClientRect();
                     if (ar.width >= 8 && ar.height >= 8) {{

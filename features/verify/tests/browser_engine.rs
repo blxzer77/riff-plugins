@@ -3092,6 +3092,60 @@ fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles(
                                     html,
                                 );
                             }
+                            "/visual/spa-clean-patterns" => {
+                                // Real-world clean SPA patterns that must NEVER false-positive:
+                                // 1) Closed <details> menu with absolute <a href> dropdown over controls
+                                // 2) Password <input> with padding-right reserving space for eye-toggle button
+                                // 3) h-screen overflow:hidden app shell wrapping overflow-y:auto main with below-the-fold items
+                                let html = r#"<!doctype html>
+<html><body style="margin:0">
+  <div style="height:100vh;overflow:hidden;display:flex;flex-direction:column">
+    <header style="height:56px;position:relative;display:flex;align-items:center;justify-content:flex-end;padding:0 24px">
+      <details style="position:relative">
+        <summary style="width:36px;height:36px">More</summary>
+        <div style="position:absolute;top:40px;right:0;width:220px">
+          <a href="/hidden-menu-item" style="display:block;height:40px;width:200px">Hidden Dropdown Link</a>
+        </div>
+      </details>
+    </header>
+    <main style="flex:1;overflow-y:auto;padding:24px">
+      <div style="position:relative;width:320px;height:44px;margin-bottom:24px">
+        <input id="pw" type="password" placeholder="Password" style="box-sizing:border-box;width:320px;height:44px;padding:8px 48px 8px 12px" />
+        <button id="pw-toggle" type="button" style="position:absolute;right:4px;top:4px;width:36px;height:36px">Show</button>
+      </div>
+      <div style="height:900px">Spacer above fold</div>
+      <section>
+        <h3>Below Fold Section</h3>
+        <button id="below-fold-btn" style="height:36px;padding:0 16px">Scrollable Action</button>
+      </section>
+    </main>
+  </div>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
+                            "/visual/input-overlap-bug" => {
+                                // Unpadded input where a sibling button collides into the actual text typing area -> MUST FAIL!
+                                let html = r#"<!doctype html>
+<html><body style="margin:24px">
+  <div style="position:relative;width:320px;height:44px">
+    <input id="unpadded-input" type="text" placeholder="Search" style="box-sizing:border-box;width:320px;height:44px;padding:4px 6px" />
+    <button id="colliding-btn" type="button" style="position:absolute;left:120px;top:4px;width:90px;height:36px">Collide</button>
+  </div>
+</body></html>"#;
+                                write_resp(
+                                    &mut stream,
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    &[],
+                                    html,
+                                );
+                            }
                             _ => {
                                 write_resp(&mut stream, "404 Not Found", "text/plain", &[], "nope")
                             }
@@ -3792,6 +3846,110 @@ fn visual_overlap_stuck_loading_empty_cards_overflow_and_slow_waterfall_oracles(
     assert!(
         !fixed_bug_rep.passed,
         "fixed navbar covering button at scrollY=0 must still FAIL: {fixed_bug_rep:#?}"
+    );
+
+    // 8e. Real-world clean SPA patterns (closed <details>, padded password toggle, scrollable main inside overflow:hidden shell)
+    //     must PASS with zero false positives, while an unpadded input collision MUST STILL FAIL!
+    let spa_clean_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-spa-clean-patterns",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/spa-clean-patterns".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 5,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                check_no_clipped_overflow: true,
+                forbid_empty_cards: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: spa_clean_rep,
+        ..
+    } = spa_clean_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        spa_clean_rep.passed,
+        "clean SPA patterns (closed <details>, padded password toggle, scrollable shell) must PASS: {spa_clean_rep:#?}"
+    );
+
+    let input_bug_out = run_browser_sweep(
+        &mut pool,
+        &SweepRequest {
+            probe_id: "vis-input-overlap-bug",
+            base_url: Some(&base_url),
+            profile: None,
+            routes: &["/visual/input-overlap-bug".into()],
+            concurrency: 1,
+            wait_ms: 30,
+            network_idle_ms: 50,
+            wait_for_selector: None,
+            min_text_len: 1,
+            forbid_console_errors: true,
+            forbid_http_status_gte: Some(400),
+            forbid_failed_requests: true,
+            ignore_url_patterns: &[],
+            forbid_text: &[],
+            expect_contains: &[],
+            check_canvas_non_blank: false,
+            visual_audit: VisualAuditConfig {
+                check_no_overlap: true,
+                ..VisualAuditConfig::default()
+            },
+            screenshot_on: ScreenshotPolicy::Never,
+            viewport: Viewport {
+                width: 1280,
+                height: 720,
+            },
+            per_route_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(15),
+            workspace_root: p,
+            run_id: "vis-run-1",
+        },
+        &mut secrets,
+    )
+    .unwrap();
+    let SweepOutcome::Executed {
+        report: input_bug_rep,
+        ..
+    } = input_bug_out
+    else {
+        panic!("expected executed sweep");
+    };
+    assert!(
+        !input_bug_rep.passed
+            && input_bug_rep
+                .visual_findings
+                .iter()
+                .any(|f| f.contains("ui_overlap:")),
+        "button colliding into unpadded input typing area must still FAIL with ui_overlap: {input_bug_rep:#?}"
     );
 
     // 9. Persist BrowserAuditReport and verify both JSON and Markdown render waterfall + visual findings cleanly!
