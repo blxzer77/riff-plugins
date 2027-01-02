@@ -989,3 +989,377 @@ test('official @kettuai/plugin-api/testing loadPlugin passes when built package 
   assert.equal(health.title, 'riff 0.5.3')
   assert.equal(health.badges[0].tone, 'success')
 })
+
+test('buildCrossRepoHandoffPacket builds structured packet, scrubs secrets/tokens, and handles missing fields', () => {
+  const harness = createSandboxHarness()
+  const buildPacket = harness.exports.buildCrossRepoHandoffPacket
+  assert.equal(typeof buildPacket, 'function')
+
+  // 1. Clean structured packet preserves git SHA and ws-sha256 receipt digest untouched
+  const clean = buildPacket({
+    sourceRepo: 'blxzer77/riff-plugins',
+    sourceBranch: 'feat/p4-kettu-dispatch',
+    sourceSha: '5992801abcdef',
+    targetRepo: 'blxzer77/downstream-app',
+    goal: 'Adopt riff v0.9.0 auto-merge gate and verify downstream canary',
+    contractOrEvidence: 'ws-sha256:45ce4cc61bb89900; canary: riff verify canary --all',
+    acceptanceCriteria: [
+      'riff verify run --tier full passes with 0 failures',
+      'riff verify gate --auto-merge-eligible reports AUTO_MERGE_ELIGIBLE',
+    ],
+    nonGoals: ['Do not edit billing or auth routes'],
+  })
+  assert.equal(clean.schemaVersion, 1)
+  assert.equal(clean.valid, true)
+  assert.deepEqual(Array.from(clean.missingFields), [])
+  assert.equal(clean.redactedCount, 0)
+  assert.equal(clean.sourceRepo, 'blxzer77/riff-plugins')
+  assert.equal(clean.sourceBranch, 'feat/p4-kettu-dispatch')
+  assert.equal(clean.sourceSha, '5992801abcdef')
+  assert.equal(clean.targetRepo, 'blxzer77/downstream-app')
+  assert.equal(clean.contractOrEvidence, 'ws-sha256:45ce4cc61bb89900; canary: riff verify canary --all')
+  assert.equal(clean.acceptanceCriteria.length, 2)
+  assert.equal(clean.nonGoals.length, 1)
+  assert.ok(clean.markdown.includes('blxzer77/riff-plugins'))
+  assert.ok(clean.markdown.includes('blxzer77/downstream-app'))
+  assert.ok(clean.markdown.includes('5992801abcdef'))
+  assert.ok(clean.handoffPrompt.includes('Cross-repo handoff dispatched from blxzer77/riff-plugins'))
+  assert.ok(clean.handoffPrompt.includes('ws-sha256:45ce4cc61bb89900'))
+  assert.ok(clean.handoffPrompt.includes('Do not edit billing or auth routes'))
+
+  // 2. Scrubs tokens, API keys, JWTs, credentialed URLs, env vars, and private keys
+  const rawSecrets = [
+    'ghp_1234567890abcdef1234567890abcdef1234',
+    'sk-proj-abc1234567890XYZ987654321',
+    'xoxb-1234567890-1234567890-abcdef123456',
+    'AKIAIOSFODNN7EXAMPLE',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345678',
+    'supersecretpass',
+    'tok_secret_999',
+    'my-db-secret-pass',
+    'MIIE_FAKE_PRIVATE_KEY_BODY',
+  ]
+  const leaky = buildPacket({
+    source_repo: 'org/upstream',
+    source_branch: 'main',
+    source_sha: '5992801',
+    target_repo: 'org/downstream',
+    goal: `Sync with https://alice:${rawSecrets[5]}@git.example.com/org/repo.git?token=${rawSecrets[6]} using ${rawSecrets[0]}`,
+    contract_or_evidence: `Authorization: Bearer ${rawSecrets[4]}; OPENAI_API_KEY=${rawSecrets[1]}; DATABASE_URL=postgres://admin:${rawSecrets[7]}@db.internal:5432/prod; ws-sha256:45ce4cc61bb89900`,
+    acceptance_criteria: [
+      `Verify Slack webhook ${rawSecrets[2]} and AWS ${rawSecrets[3]} are never logged`,
+      `-----BEGIN RSA PRIVATE KEY-----\n${rawSecrets[8]}\n-----END RSA PRIVATE KEY-----`,
+    ],
+    non_goals: '- Never rotate api_key: "inline-secret-value-42"\n- Leave migrations untouched',
+  })
+  assert.equal(leaky.valid, true)
+  assert.ok(leaky.redactedCount >= 8, `expected >= 8 redactions, got ${leaky.redactedCount}`)
+  const serialized = JSON.stringify(leaky)
+  for (const secret of rawSecrets) {
+    assert.ok(!serialized.includes(secret), `raw secret leaked into packet: ${secret}`)
+  }
+  assert.ok(!serialized.includes('inline-secret-value-42'))
+  // Preserves legitimate non-secrets
+  assert.equal(leaky.sourceSha, '5992801')
+  assert.ok(leaky.contractOrEvidence.includes('ws-sha256:45ce4cc61bb89900'))
+  assert.ok(leaky.contractOrEvidence.includes('Authorization: Bearer [REDACTED]'))
+  assert.ok(leaky.markdown.includes('Redacted'))
+  assert.deepEqual(Array.from(leaky.nonGoals), ['Never rotate api_key: [REDACTED]', 'Leave migrations untouched'])
+
+  // 3. Missing / null / malformed input fails gracefully without throwing
+  const empty = buildPacket(null)
+  assert.equal(empty.valid, false)
+  assert.deepEqual(Array.from(empty.missingFields), ['sourceRepo', 'targetRepo', 'goal'])
+  assert.deepEqual(Array.from(empty.acceptanceCriteria), [])
+  assert.deepEqual(Array.from(empty.nonGoals), [])
+  assert.ok(empty.handoffPrompt.includes('(unspecified)'))
+})
+
+test('summarizePolicyApprovals parses activeApprovals, activeLeases, killSwitch, and renders read-only guidance', () => {
+  const harness = createSandboxHarness()
+  const summarize = harness.exports.summarizePolicyApprovals
+  assert.equal(typeof summarize, 'function')
+
+  const nowSecs = 1_800_000_000
+  const policyJson = JSON.stringify({
+    policyPath: '/root/.riff/policy.toml',
+    policyPresent: true,
+    valid: true,
+    killSwitch: true,
+    ruleCount: 3,
+    denyRuleCount: 1,
+    requireApprovalRuleCount: 2,
+    ruleIds: ['block-prod-delete', 'approve-deploy', 'approve-release'],
+    activeApprovals: [
+      {
+        workspaceHash: 'ws-aabb1122',
+        digest: 'deadbeef1234',
+        createdAt: nowSecs - 60,
+        expiresAt: nowSecs + 240,
+        note: 'human verified staging push',
+      },
+    ],
+    activeLeases: [
+      {
+        id: 'lease-01',
+        workspaceHash: 'ws-aabb1122',
+        ruleId: 'approve-deploy',
+        commandPrefix: 'terraform plan',
+        createdAt: nowSecs - 300,
+        expiresAt: nowSecs + 1500,
+        useCount: 3,
+        note: 'release window',
+      },
+      {
+        id: 'lease-02',
+        workspaceHash: 'ws-ccdd3344',
+        ruleId: 'approve-release',
+        commandPrefix: null,
+        createdAt: nowSecs - 100,
+        expiresAt: nowSecs + 5400,
+        useCount: 0,
+      },
+    ],
+  })
+
+  const en = summarize(policyJson, 'en', nowSecs)
+  assert.equal(en.available, true)
+  assert.equal(en.parseError, null)
+  assert.equal(en.killSwitch, true)
+  assert.equal(en.activeApprovals.length, 1)
+  assert.equal(en.activeLeases.length, 2)
+  assert.ok(en.badges.some((b) => b.text === 'Kill Switch ACTIVE' && b.tone === 'danger'))
+  assert.ok(en.badges.some((b) => b.text === 'Active Leases ×2' && b.tone === 'info'))
+  assert.ok(en.badges.some((b) => b.text === 'Single-Use Approvals ×1' && b.tone === 'info'))
+  assert.ok(en.markdown.includes('Async Approval & Lease Status'))
+  assert.ok(en.markdown.includes('KILL SWITCH ACTIVE'))
+  assert.ok(en.markdown.includes('`deadbeef1234`'))
+  assert.ok(en.markdown.includes('TTL `4m`'))
+  assert.ok(en.markdown.includes('`lease-01` · rule `approve-deploy` · prefix `terraform plan`'))
+  assert.ok(en.markdown.includes('TTL `25m` · uses `3`'))
+  assert.ok(en.markdown.includes('`lease-02` · rule `approve-release`'))
+  assert.ok(en.markdown.includes('TTL `1h 30m` · uses `0`'))
+  assert.ok(en.markdown.includes('riff approve <digest> --cwd <workspace>'))
+  assert.ok(en.markdown.includes('riff approve --lease --rule <rule_id>'))
+  assert.ok(en.markdown.includes('Read-only inspector (never self-approves)'))
+
+  // zh-CN parity + snake_case input support
+  const zh = summarize(
+    {
+      policy_present: true,
+      valid: true,
+      kill_switch: false,
+      rule_count: 1,
+      deny_rule_count: 0,
+      require_approval_rule_count: 1,
+      rule_ids: ['approve-deploy'],
+      active_approvals: [],
+      active_leases: [
+        {
+          id: 'lease-zh',
+          workspace_hash: 'ws-9988',
+          rule_id: 'approve-deploy',
+          command_prefix: 'helm upgrade',
+          expires_at: nowSecs + 90,
+          use_count: 2,
+        },
+      ],
+    },
+    'zh-CN',
+    nowSecs,
+  )
+  assert.equal(zh.available, true)
+  assert.ok(zh.badges.some((b) => b.text === '能力租约 ×1' && b.tone === 'info'))
+  assert.ok(zh.markdown.includes('异步审批与能力租约状态'))
+  assert.ok(zh.markdown.includes('绝不自动审批'))
+  assert.ok(zh.markdown.includes('riff approve --lease --rule approve-deploy'))
+  assert.ok(zh.markdown.includes('TTL `1m 30s` · uses `2`'))
+
+  // Malformed JSON and null inputs degrade cleanly without throwing
+  const bad = summarize('{not json', 'en', nowSecs)
+  assert.equal(bad.available, false)
+  assert.ok(typeof bad.parseError === 'string' && bad.parseError.length > 0)
+  assert.equal(summarize(null, 'en', nowSecs).available, false)
+})
+
+test('health page and verify pane surface policy status approvals/leases and auto-merge.json eligibility badges', async () => {
+  const nowSecs = 1_800_000_000
+  const latest = {
+    verdict: 'PASS',
+    runId: '20270101T120000Z-aaaa1111',
+    durationMs: 250,
+    workspaceDigest: 'ws-sha256:0011223344556677',
+    probes: [{ id: 'unit', kind: 'command', passed: true, summary: 'all pass' }],
+  }
+  const policyStatus = {
+    policyPath: '/root/.riff/policy.toml',
+    policyPresent: true,
+    valid: true,
+    killSwitch: false,
+    ruleCount: 2,
+    denyRuleCount: 1,
+    requireApprovalRuleCount: 1,
+    ruleIds: ['deny-rm', 'approve-deploy'],
+    activeApprovals: [
+      {
+        workspaceHash: 'ws-1122',
+        digest: 'a1b2c3d4e5f6',
+        createdAt: nowSecs - 30,
+        expiresAt: nowSecs + 270,
+      },
+    ],
+    activeLeases: [
+      {
+        id: 'lease-abc',
+        workspaceHash: 'ws-1122',
+        ruleId: 'approve-deploy',
+        commandPrefix: 'deploy --staging',
+        createdAt: nowSecs - 60,
+        expiresAt: nowSecs + 1740,
+        useCount: 1,
+      },
+    ],
+  }
+
+  const harness = createSandboxHarness({
+    sessionFiles: {
+      'sess-auto-ok': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/auto-merge.json': JSON.stringify({
+          eligible: true,
+          decision: 'AUTO_MERGE_ELIGIBLE',
+          workspaceDigest: 'ws-sha256:0011223344556677',
+          riskTier: 'low',
+          changedFiles: ['src/format.ts', 'tests/format.test.ts'],
+          diffLines: 48,
+          maxDiffLines: 400,
+          highRiskFindings: 0,
+          removedGuardFindings: 0,
+          reasons: [],
+        }),
+      },
+      'sess-auto-human': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/auto-merge.json': JSON.stringify({
+          eligible: false,
+          decision: 'HUMAN_REVIEW_REQUIRED',
+          risk_tier: 'high',
+          changed_files: ['.github/workflows/ci.yml', 'src/auth/jwt.rs'],
+          diff_lines: 460,
+          max_diff_lines: 400,
+          high_risk_findings: 1,
+          removed_guard_findings: 1,
+          reasons: [
+            'touches sensitive path .github/workflows/ci.yml',
+            'diff size 460 exceeds max_diff_lines 400',
+          ],
+        }),
+      },
+      'sess-auto-corrupt': {
+        '.riff/verify.toml': 'version = 1\n',
+        '.riff/evidence/latest.json': JSON.stringify(latest),
+        '.riff/evidence/auto-merge.json': '{bad json',
+      },
+    },
+    gitStatus: { branch: 'feat/p4-ux', detached: false, changes: { files: 0 } },
+    processRun: ({ args }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.9.0\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'doctor') {
+        return { exitCode: 0, stdout: 'riff 0.9.0 (/root/.riff)\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'policy' && args?.[1] === 'status') {
+        return { exitCode: 0, stdout: JSON.stringify(policyStatus), stderr: '', timedOut: false }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unsupported', timedOut: false }
+    },
+  })
+
+  // 1. Health page renders policy approvals/leases + Auto-Merge Eligible badge
+  const healthEn = await harness.hook('view.data', {
+    view: 'health',
+    params: { nowSecs },
+    locale: 'en',
+    context: { session: { id: 'sess-auto-ok', projectName: 'demo' } },
+  })
+  assert.equal(healthEn.badges[0].tone, 'success')
+  assert.ok(healthEn.badges.some((b) => b.text === 'Active Leases ×1' && b.tone === 'info'))
+  assert.ok(healthEn.badges.some((b) => b.text === 'Single-Use Approvals ×1' && b.tone === 'info'))
+  assert.ok(healthEn.badges.some((b) => b.text === 'Auto-Merge Eligible' && b.tone === 'success'))
+  assert.ok(healthEn.fields.some((f) => f.label === 'Policy & Approvals' && f.value.includes('1 lease(s)')))
+  assert.ok(healthEn.fields.some((f) => f.label === 'Auto-Merge' && f.value.includes('AUTO_MERGE_ELIGIBLE')))
+  assert.ok(healthEn.body.includes('Async Approval & Lease Status'))
+  assert.ok(healthEn.body.includes('`lease-abc` · rule `approve-deploy` · prefix `deploy --staging`'))
+  assert.ok(healthEn.body.includes('`a1b2c3d4e5f6`'))
+
+  // 2. Verify pane renders AUTO_MERGE_ELIGIBLE (en & zh-CN) while keeping verdict at badges[0]
+  const verifyOk = await harness.hook('view.data', {
+    view: 'verify',
+    params: { policyStatus, nowSecs },
+    locale: 'en',
+    context: { session: { id: 'sess-auto-ok', projectName: 'demo' } },
+  })
+  assert.equal(verifyOk.badges[0].text, 'PASS')
+  assert.ok(verifyOk.badges.some((b) => b.text === 'Auto-Merge Eligible' && b.tone === 'success'))
+  assert.ok(verifyOk.badges.some((b) => b.text === 'Active Leases ×1' && b.tone === 'info'))
+  assert.ok(verifyOk.fields.some((f) => f.label === 'Auto-Merge' && f.value.includes('48/400 LOC')))
+  assert.ok(verifyOk.body.includes('Auto-Merge Eligibility'))
+  assert.ok(verifyOk.body.includes('Async Approval & Lease Status'))
+
+  const verifyOkZh = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'zh-CN',
+    context: { session: { id: 'sess-auto-ok', projectName: 'demo' } },
+  })
+  assert.ok(verifyOkZh.badges.some((b) => b.text === '可自动合并 (AUTO_MERGE)' && b.tone === 'success'))
+
+  // 3. Verify pane renders HUMAN_REVIEW_REQUIRED with reasons and snake_case fields
+  const verifyHuman = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-auto-human', projectName: 'demo' } },
+  })
+  assert.equal(verifyHuman.badges[0].text, 'PASS')
+  assert.ok(verifyHuman.badges.some((b) => b.text === 'Human Review Required' && b.tone === 'warning'))
+  assert.ok(verifyHuman.body.includes('touches sensitive path .github/workflows/ci.yml'))
+  assert.ok(verifyHuman.body.includes('diff size 460 exceeds max_diff_lines 400'))
+  assert.ok(verifyHuman.body.includes('removed_guard=1'))
+
+  // 4. Corrupt auto-merge.json degrades gracefully without breaking main verify probes
+  const verifyCorrupt = await harness.hook('view.data', {
+    view: 'verify',
+    params: {},
+    locale: 'en',
+    context: { session: { id: 'sess-auto-corrupt', projectName: 'demo' } },
+  })
+  assert.equal(verifyCorrupt.badges[0].text, 'PASS')
+  assert.ok(verifyCorrupt.badges.some((b) => b.text === 'Auto-Merge JSON error' && b.tone === 'warning'))
+  assert.ok(verifyCorrupt.body.includes('**PASS** `unit`'))
+  assert.ok(verifyCorrupt.body.includes('Could not parse `.riff/evidence/auto-merge.json`'))
+
+  // 5. Missing/non-zero policy status command degrades cleanly in Health page
+  const noPolicyHarness = createSandboxHarness({
+    processRun: ({ args }) => {
+      if (args?.[0] === '--version') {
+        return { exitCode: 0, stdout: 'riff 0.7.0\n', stderr: '', timedOut: false }
+      }
+      if (args?.[0] === 'doctor') {
+        return { exitCode: 0, stdout: 'riff 0.7.0 (/root/.riff)\n', stderr: '', timedOut: false }
+      }
+      return { exitCode: 2, stdout: '', stderr: 'unknown subcommand policy', timedOut: false }
+    },
+  })
+  const fallbackHealth = await noPolicyHarness.hook('view.data', {
+    view: 'health',
+    params: {},
+    locale: 'en',
+  })
+  assert.equal(fallbackHealth.title, 'riff 0.7.0')
+  assert.equal(fallbackHealth.badges[0].tone, 'success')
+  assert.ok(!fallbackHealth.body.includes('Async Approval & Lease Status'))
+})

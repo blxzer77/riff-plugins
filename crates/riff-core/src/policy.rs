@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::git_guard::{
     canonicalize_shell_command, extract_shell_command_surfaces,
-    is_kill_switch_safe_read_only_command, shell_quote_posix,
+    is_kill_switch_safe_read_only_command, shell_quote_posix, tokenize_shell_commands,
 };
 use crate::home::riff_home;
 use crate::state::{Locked, peek_json, state_dir, unix_now};
@@ -32,6 +32,8 @@ use crate::telemetry::workspace_id;
 use crate::workspace::{resolve_workspace_root, sha256_hex};
 
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 300;
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 3_600;
+pub const MAX_LEASE_TTL_SECS: u64 = 86_400;
 const DIGEST_HEX_LEN: usize = 12;
 
 /// Environment variables exported by coding-agent hosts when running commands
@@ -114,10 +116,43 @@ pub struct ApprovalEntry {
     pub note: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalLease {
+    pub id: String,
+    pub workspace_hash: String,
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_prefix: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub use_count: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ApprovalLedger {
     pub approvals: Vec<ApprovalEntry>,
+    #[serde(default)]
+    pub leases: Vec<ApprovalLease>,
+}
+
+/// Structured async escalation payload emitted when a `require_approval` rule
+/// blocks a command (for Kettu Inbox / Feishu batch approval cards and CLI JSON).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EscalationPacket {
+    pub rule_id: String,
+    pub digest: String,
+    pub workspace_hash: String,
+    pub workspace_root: String,
+    pub normalized_cmd: String,
+    pub approve_once_cmd: String,
+    pub approve_lease_cmd: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,24 +161,27 @@ pub enum PolicyDecision {
     NoPolicy,
     /// Policy is loaded and command is allowed without approval.
     Allow,
-    /// Policy matched a `require_approval` rule and a valid approval exists
-    /// (consumed when `consume == true`).
+    /// Policy matched a `require_approval` rule and a valid single-use approval
+    /// (consumed when `consume == true`) or active capability lease exists.
     AllowedWithApproval {
         rule_id: String,
         digest: String,
         consumed: bool,
         note: Option<String>,
+        lease_id: Option<String>,
     },
     /// `kill_switch = true` blocked a non-read-only command.
     KillSwitchBlocked { reason: String },
     /// A `deny` rule permanently blocked the command.
     Denied { rule_id: String, reason: String },
-    /// A `require_approval` rule blocked the command; human must run `riff approve <digest>`.
+    /// A `require_approval` rule blocked the command; human must run `riff approve <digest>`
+    /// or grant a scoped capability lease via `riff approve --lease --rule <rule_id>`.
     RequiresApproval {
         rule_id: String,
         digest: String,
         normalized_cmd: String,
         reason: String,
+        escalation_packet: Box<EscalationPacket>,
     },
     /// `$RIFF_HOME/policy.toml` exists but failed to read/parse/compile: fail closed.
     InvalidPolicy { reason: String },
@@ -169,6 +207,15 @@ impl PolicyDecision {
             Self::NoPolicy | Self::Allow | Self::AllowedWithApproval { .. } => None,
         }
     }
+
+    pub fn escalation_packet(&self) -> Option<&EscalationPacket> {
+        match self {
+            Self::RequiresApproval {
+                escalation_packet, ..
+            } => Some(escalation_packet),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -185,6 +232,7 @@ pub struct PolicyStatus {
     pub require_approval_rule_count: usize,
     pub rule_ids: Vec<String>,
     pub active_approvals: Vec<ApprovalEntry>,
+    pub active_leases: Vec<ApprovalLease>,
 }
 
 struct CompiledRule {
@@ -363,7 +411,9 @@ impl AutonomyGovernor {
             }
         }
 
-        // 3. `require_approval` rules require an unexpired single-use digest-bound approval.
+        // 3. `require_approval` rules require either an unexpired single-use
+        //    digest-bound approval (checked first) or active matching capability
+        //    lease(s) covering every matched `require_approval` rule.
         let mut matched_approval_rules: Vec<&str> = Vec::new();
         for rule in &self.compiled_rules {
             if rule.action == PolicyAction::RequireApproval
@@ -386,21 +436,68 @@ impl AutonomyGovernor {
                         digest,
                         consumed: consume,
                         note: entry.note,
+                        lease_id: None,
                     };
                 }
-                Ok(None) => {
-                    let rules_label = matched_approval_rules.join(", ");
-                    let reason = format_escalation_packet(
-                        &rules_label,
+                Ok(None) => {}
+                Err(err) => {
+                    return PolicyDecision::InvalidPolicy {
+                        reason: format!(
+                            "Riff autonomy governor: unable to access approval ledger ({err}); failing closed."
+                        ),
+                    };
+                }
+            }
+
+            let lease_res = if consume {
+                consume_matching_leases_at(
+                    workspace_hash,
+                    &matched_approval_rules,
+                    cmd,
+                    &normalized_cmd,
+                    now_unix,
+                )
+            } else {
+                peek_matching_leases_at(
+                    workspace_hash,
+                    &matched_approval_rules,
+                    cmd,
+                    &normalized_cmd,
+                    now_unix,
+                )
+            };
+            match lease_res {
+                Ok(LeaseMatch::Covered(lease)) => {
+                    return PolicyDecision::AllowedWithApproval {
+                        rule_id: first_rule_id.to_string(),
+                        digest,
+                        consumed: false,
+                        note: lease.note,
+                        lease_id: Some(lease.id),
+                    };
+                }
+                Ok(LeaseMatch::Uncovered(uncovered_rules)) => {
+                    let primary_rule = uncovered_rules.first().copied().unwrap_or(first_rule_id);
+                    let rules_label = if uncovered_rules.is_empty() {
+                        matched_approval_rules.join(", ")
+                    } else {
+                        uncovered_rules.join(", ")
+                    };
+                    let escalation_packet = build_escalation_packet(
+                        primary_rule,
+                        workspace_hash,
+                        workspace_root,
                         &normalized_cmd,
                         &digest,
-                        workspace_root,
+                        Some(&rules_label),
                     );
+                    let reason = escalation_packet.reason.clone();
                     return PolicyDecision::RequiresApproval {
-                        rule_id: first_rule_id.to_string(),
+                        rule_id: primary_rule.to_string(),
                         digest,
                         normalized_cmd,
                         reason,
+                        escalation_packet: Box::new(escalation_packet),
                     };
                 }
                 Err(err) => {
@@ -449,12 +546,29 @@ pub fn normalize_approval_digest(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-fn format_escalation_packet(
+fn format_rule_cli_arg(rule_id: &str) -> String {
+    if !rule_id.is_empty()
+        && rule_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        rule_id.to_string()
+    } else {
+        shell_quote_posix(rule_id)
+    }
+}
+
+/// Builds a structured [`EscalationPacket`] for a blocked `require_approval`
+/// command, including exact copy-pasteable single-use and scoped-lease
+/// authorization commands for human operators and Kettu / Feishu approval cards.
+pub fn build_escalation_packet(
     rule_id: &str,
+    workspace_hash: &str,
+    workspace_root: Option<&Path>,
     normalized_cmd: &str,
     digest: &str,
-    workspace_root: Option<&Path>,
-) -> String {
+    rules_label: Option<&str>,
+) -> EscalationPacket {
     const MAX_CMD_DISPLAY: usize = 200;
     let display_cmd = if normalized_cmd.chars().count() > MAX_CMD_DISPLAY {
         let truncated: String = normalized_cmd.chars().take(MAX_CMD_DISPLAY).collect();
@@ -462,16 +576,453 @@ fn format_escalation_packet(
     } else {
         normalized_cmd.to_string()
     };
-    let approve_cmd = match workspace_root {
+    let rule_arg = format_rule_cli_arg(rule_id);
+    let (workspace_root_str, approve_once_cmd, approve_lease_cmd) = match workspace_root {
         Some(root) => {
-            let quoted_root = shell_quote_posix(&root.to_string_lossy());
-            format!("riff approve {digest} --cwd {quoted_root}")
+            let root_str = root.to_string_lossy().into_owned();
+            let quoted_root = shell_quote_posix(&root_str);
+            (
+                root_str,
+                format!("riff approve {digest} --cwd {quoted_root}"),
+                format!(
+                    "riff approve --lease --rule {rule_arg} --ttl-secs {DEFAULT_LEASE_TTL_SECS} --cwd {quoted_root}"
+                ),
+            )
         }
-        None => format!("riff approve {digest}"),
+        None => (
+            String::new(),
+            format!("riff approve {digest}"),
+            format!("riff approve --lease --rule {rule_arg} --ttl-secs {DEFAULT_LEASE_TTL_SECS}"),
+        ),
     };
-    format!(
-        "ESCALATION PACKET (riff autonomy governor — approval required)\n  rule: {rule_id}\n  command: {display_cmd}\n  digest: {digest}\n  approve: {approve_cmd}\n  note: Run `{approve_cmd}` from a human shell outside any agent session to grant a single-use approval, then retry."
+    let label = rules_label.unwrap_or(rule_id);
+    let reason = format!(
+        "ESCALATION PACKET (riff autonomy governor — approval required)\n  rule: {label}\n  command: {display_cmd}\n  digest: {digest}\n  approve: {approve_once_cmd}\n  lease: {approve_lease_cmd}\n  note: Run `{approve_once_cmd}` from a human shell outside any agent session to grant a single-use approval, or `{approve_lease_cmd}` for a scoped capability lease, then retry."
+    );
+    EscalationPacket {
+        rule_id: rule_id.to_string(),
+        digest: digest.to_string(),
+        workspace_hash: workspace_hash.to_string(),
+        workspace_root: workspace_root_str,
+        normalized_cmd: normalized_cmd.to_string(),
+        approve_once_cmd,
+        approve_lease_cmd,
+        reason,
+    }
+}
+
+/// Detects shell command chaining, pipes, subshells, IO redirections, or
+/// command substitutions outside quotes (after folding `\\\n` continuations).
+/// Used to keep capability-lease `command_prefix` matching fail-closed against
+/// compound-command or redirection smuggling (`git push && rm -rf /`, `git push > /tmp/pwn`).
+fn has_unquoted_shell_control_or_redir(raw: &str) -> bool {
+    let folded = raw.replace("\\\r\n", "").replace("\\\n", "");
+    let chars: Vec<char> = folded.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'(')) {
+                return true;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`' | '\n' => return true,
+            '$' if chars.get(i + 1) == Some(&'(') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    in_single || in_double
+}
+
+/// Checks whether `raw_cmd` / `normalized_cmd` matches a capability lease's
+/// `command_prefix` at a strict token boundary, preventing both prefix
+/// smuggling (`git push` matching `git push-evil`) and compound-command or
+/// redirection smuggling (`git push && rm -rf /`, `git push > /tmp/x`).
+pub fn command_prefix_matches(prefix: &str, raw_cmd: &str, normalized_cmd: &str) -> bool {
+    let trimmed_prefix = prefix.trim();
+    if trimmed_prefix.is_empty() || has_unquoted_shell_control_or_redir(trimmed_prefix) {
+        return false;
+    }
+    if has_unquoted_shell_control_or_redir(raw_cmd) {
+        return false;
+    }
+    let norm_prefix = normalize_shell_command(trimmed_prefix);
+    if norm_prefix.is_empty() {
+        return false;
+    }
+    let prefix_cmds = tokenize_shell_commands(&norm_prefix);
+    if prefix_cmds.len() != 1 || prefix_cmds[0].is_empty() {
+        return false;
+    }
+    let prefix_tokens = &prefix_cmds[0];
+
+    let raw_cmds = tokenize_shell_commands(raw_cmd);
+    if raw_cmds.len() != 1 || raw_cmds[0].is_empty() {
+        return false;
+    }
+    let cmd_tokens = &raw_cmds[0];
+    if cmd_tokens.iter().any(|t| t.contains("__SUB__")) {
+        return false;
+    }
+
+    let boundary_match = normalized_cmd == norm_prefix
+        || normalized_cmd
+            .strip_prefix(&norm_prefix)
+            .is_some_and(|rest| rest.starts_with(' '));
+    let token_match = cmd_tokens.len() >= prefix_tokens.len()
+        && cmd_tokens[..prefix_tokens.len()] == *prefix_tokens;
+
+    boundary_match && token_match
+}
+
+enum LeaseMatch<'a> {
+    Covered(ApprovalLease),
+    Uncovered(Vec<&'a str>),
+}
+
+fn find_best_lease_idx(
+    leases: &[ApprovalLease],
+    workspace_hash: &str,
+    rule_id: &str,
+    raw_cmd: &str,
+    normalized_cmd: &str,
+    now_unix: u64,
+) -> Option<usize> {
+    leases
+        .iter()
+        .enumerate()
+        .filter(|(_, lease)| {
+            lease.workspace_hash == workspace_hash
+                && !lease.rule_id.trim().is_empty()
+                && lease.rule_id == rule_id
+                && lease.expires_at > now_unix
+                && match lease.command_prefix.as_deref() {
+                    Some(prefix) => command_prefix_matches(prefix, raw_cmd, normalized_cmd),
+                    None => true,
+                }
+        })
+        .max_by_key(|(_, lease)| {
+            (
+                lease.command_prefix.as_ref().map_or(0usize, String::len),
+                lease.expires_at,
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn peek_matching_leases_at<'a>(
+    workspace_hash: &str,
+    matched_rules: &[&'a str],
+    raw_cmd: &str,
+    normalized_cmd: &str,
+    now_unix: u64,
+) -> Result<LeaseMatch<'a>, String> {
+    let ledger: ApprovalLedger = peek_json(&approvals_ledger_path());
+    let mut uncovered = Vec::new();
+    let mut first_matched: Option<ApprovalLease> = None;
+
+    for &rule_id in matched_rules {
+        match find_best_lease_idx(
+            &ledger.leases,
+            workspace_hash,
+            rule_id,
+            raw_cmd,
+            normalized_cmd,
+            now_unix,
+        ) {
+            Some(idx) => {
+                if first_matched.is_none() {
+                    first_matched = Some(ledger.leases[idx].clone());
+                }
+            }
+            None => uncovered.push(rule_id),
+        }
+    }
+
+    if uncovered.is_empty()
+        && let Some(lease) = first_matched
+    {
+        Ok(LeaseMatch::Covered(lease))
+    } else {
+        Ok(LeaseMatch::Uncovered(uncovered))
+    }
+}
+
+fn consume_matching_leases_at<'a>(
+    workspace_hash: &str,
+    matched_rules: &[&'a str],
+    raw_cmd: &str,
+    normalized_cmd: &str,
+    now_unix: u64,
+) -> Result<LeaseMatch<'a>, String> {
+    let path = approvals_ledger_path();
+    if !path.is_file() {
+        return Ok(LeaseMatch::Uncovered(matched_rules.to_vec()));
+    }
+    let mut locked = Locked::<ApprovalLedger>::open(path)
+        .map_err(|e| format!("cannot lock approvals ledger: {e}"))?;
+    let before_leases = locked.value.leases.len();
+    locked.value.leases.retain(|l| l.expires_at > now_unix);
+    let pruned = locked.value.leases.len() != before_leases;
+
+    let mut matched_indices = Vec::with_capacity(matched_rules.len());
+    let mut uncovered = Vec::new();
+    for &rule_id in matched_rules {
+        match find_best_lease_idx(
+            &locked.value.leases,
+            workspace_hash,
+            rule_id,
+            raw_cmd,
+            normalized_cmd,
+            now_unix,
+        ) {
+            Some(idx) => matched_indices.push(idx),
+            None => uncovered.push(rule_id),
+        }
+    }
+
+    if uncovered.is_empty() && !matched_indices.is_empty() {
+        let mut incremented = BTreeSet::new();
+        for &idx in &matched_indices {
+            if incremented.insert(idx) {
+                let lease = &mut locked.value.leases[idx];
+                lease.use_count = lease.use_count.saturating_add(1);
+            }
+        }
+        let primary = locked.value.leases[matched_indices[0]].clone();
+        locked
+            .store()
+            .map_err(|e| format!("cannot store approvals ledger: {e}"))?;
+        return Ok(LeaseMatch::Covered(primary));
+    }
+
+    if pruned {
+        let _ = locked.store();
+    }
+    Ok(LeaseMatch::Uncovered(uncovered))
+}
+
+/// Grants a capability-scoped approval lease in `$RIFF_HOME/state/approvals.json`.
+///
+/// Security invariants:
+/// - Fails closed inside any detected coding-agent session (`AGENT_SESSION_ENV_VARS`).
+/// - Rejects `ttl_secs == 0` or `ttl_secs > MAX_LEASE_TTL_SECS` (24 hours).
+/// - Requires a non-empty `rule_id` that exists as a `PolicyAction::RequireApproval`
+///   rule in `$RIFF_HOME/policy.toml` (never `Deny`, never absent/invalid policy).
+/// - Binds strictly to `workspace_hash` of `workspace_root`.
+/// - Rejects empty or compound/redirected `command_prefix`.
+pub fn grant_lease(
+    workspace_root: &Path,
+    rule_id: &str,
+    command_prefix: Option<&str>,
+    ttl_secs: u64,
+    note: Option<&str>,
+) -> Result<ApprovalLease, String> {
+    grant_lease_at(
+        workspace_root,
+        rule_id,
+        command_prefix,
+        ttl_secs,
+        note,
+        unix_now(),
     )
+}
+
+pub fn grant_lease_at(
+    workspace_root: &Path,
+    rule_id: &str,
+    command_prefix: Option<&str>,
+    ttl_secs: u64,
+    note: Option<&str>,
+    now_unix: u64,
+) -> Result<ApprovalLease, String> {
+    if let Some(env_var) = active_agent_session_env() {
+        return Err(format!(
+            "refusing `riff approve --lease` inside active agent session (`{env_var}` is set); capability leases require direct human authorization outside any agent session"
+        ));
+    }
+    if ttl_secs == 0 || ttl_secs > MAX_LEASE_TTL_SECS {
+        return Err(format!(
+            "lease `--ttl-secs` must be between 1 and {MAX_LEASE_TTL_SECS} (24 hours); got {ttl_secs}"
+        ));
+    }
+    let clean_rule_id = rule_id.trim();
+    if clean_rule_id.is_empty() {
+        return Err("lease `--rule` cannot be empty".into());
+    }
+
+    let governor = match AutonomyGovernor::load_from_home() {
+        Ok(Some(gov)) => gov,
+        Ok(None) => {
+            return Err(
+                "cannot grant lease: `$RIFF_HOME/policy.toml` does not exist (no `require_approval` rules configured)".into(),
+            );
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot grant lease while host policy is invalid: {err}"
+            ));
+        }
+    };
+    let Some(policy_rule) = governor
+        .config
+        .rules
+        .iter()
+        .find(|r| r.id.trim() == clean_rule_id)
+    else {
+        return Err(format!(
+            "policy rule `{clean_rule_id}` does not exist in `$RIFF_HOME/policy.toml`"
+        ));
+    };
+    if policy_rule.action != PolicyAction::RequireApproval {
+        return Err(format!(
+            "policy rule `{clean_rule_id}` has action `{}` and cannot be leased; capability leases are only allowed for `require_approval` rules",
+            policy_rule.action.as_str()
+        ));
+    }
+
+    let clean_prefix = match command_prefix {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("lease `--prefix` cannot be empty".into());
+            }
+            if has_unquoted_shell_control_or_redir(trimmed) {
+                return Err(format!(
+                    "lease `--prefix` `{trimmed}` cannot contain shell chaining, pipes, redirections, or command substitutions"
+                ));
+            }
+            let norm = normalize_shell_command(trimmed);
+            let cmds = tokenize_shell_commands(&norm);
+            if norm.is_empty() || cmds.len() != 1 || cmds[0].is_empty() {
+                return Err(format!(
+                    "lease `--prefix` `{trimmed}` must be a single command prefix"
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let workspace_hash = workspace_hash_for_cwd(workspace_root);
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let id = format!("lease-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+
+    let mut locked = Locked::<ApprovalLedger>::open(approvals_ledger_path())
+        .map_err(|e| format!("cannot lock approvals ledger: {e}"))?;
+    locked.value.approvals.retain(|e| e.expires_at > now_unix);
+    locked.value.leases.retain(|l| {
+        l.expires_at > now_unix
+            && !(l.workspace_hash == workspace_hash
+                && l.rule_id == clean_rule_id
+                && l.command_prefix == clean_prefix)
+    });
+    let lease = ApprovalLease {
+        id,
+        workspace_hash,
+        rule_id: clean_rule_id.to_string(),
+        command_prefix: clean_prefix,
+        created_at: now_unix,
+        expires_at: now_unix.saturating_add(ttl_secs),
+        note: clean_note,
+        use_count: 0,
+    };
+    locked.value.leases.push(lease.clone());
+    locked
+        .store()
+        .map_err(|e| format!("cannot store approvals ledger: {e}"))?;
+    Ok(lease)
+}
+
+/// Revokes active capability lease(s) matching `id_or_rule_id` (either exact
+/// lease `id` or `rule_id`). When `cwd_filter` is `Some`, restricts revocation
+/// to that workspace's hash.
+pub fn revoke_lease(cwd_filter: Option<&Path>, id_or_rule_id: &str) -> Result<usize, String> {
+    revoke_lease_at(cwd_filter, id_or_rule_id, unix_now())
+}
+
+pub fn revoke_lease_at(
+    cwd_filter: Option<&Path>,
+    id_or_rule_id: &str,
+    now_unix: u64,
+) -> Result<usize, String> {
+    let target = id_or_rule_id.trim();
+    if target.is_empty() {
+        return Err("lease id or rule id cannot be empty".into());
+    }
+    let ws_filter = cwd_filter.map(workspace_hash_for_cwd);
+    let path = approvals_ledger_path();
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let mut locked = Locked::<ApprovalLedger>::open(path)
+        .map_err(|e| format!("cannot lock approvals ledger: {e}"))?;
+    let before_len = locked.value.leases.len();
+    let mut removed = 0usize;
+    locked.value.leases.retain(|l| {
+        if l.expires_at <= now_unix {
+            return false;
+        }
+        let matches_target = l.id == target || l.rule_id == target;
+        let matches_ws = ws_filter.as_deref().is_none_or(|ws| l.workspace_hash == ws);
+        if matches_target && matches_ws {
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if removed > 0 || locked.value.leases.len() != before_len {
+        locked
+            .store()
+            .map_err(|e| format!("cannot store approvals ledger: {e}"))?;
+    }
+    Ok(removed)
+}
+
+/// Lists active unexpired capability leases strictly read-only.
+pub fn list_active_leases() -> Vec<ApprovalLease> {
+    list_active_leases_at(unix_now())
+}
+
+pub fn list_active_leases_at(now_unix: u64) -> Vec<ApprovalLease> {
+    let ledger: ApprovalLedger = peek_json(&approvals_ledger_path());
+    ledger
+        .leases
+        .into_iter()
+        .filter(|l| l.expires_at > now_unix)
+        .collect()
 }
 
 /// Grants a single-use digest-bound approval in `$RIFF_HOME/state/approvals.json`.
@@ -626,7 +1177,8 @@ pub fn list_active_approvals_at(now_unix: u64) -> Vec<ApprovalEntry> {
         .collect()
 }
 
-/// Read-only status snapshot of `$RIFF_HOME/policy.toml` and active approvals.
+/// Read-only status snapshot of `$RIFF_HOME/policy.toml`, active approvals,
+/// and active capability leases.
 pub fn inspect_policy_status() -> PolicyStatus {
     inspect_policy_status_at(unix_now())
 }
@@ -634,6 +1186,7 @@ pub fn inspect_policy_status() -> PolicyStatus {
 pub fn inspect_policy_status_at(now_unix: u64) -> PolicyStatus {
     let path = policy_path();
     let active_approvals = list_active_approvals_at(now_unix);
+    let active_leases = list_active_leases_at(now_unix);
     match AutonomyGovernor::load_from_path(&path) {
         Ok(None) => PolicyStatus {
             policy_path: path.display().to_string(),
@@ -646,6 +1199,7 @@ pub fn inspect_policy_status_at(now_unix: u64) -> PolicyStatus {
             require_approval_rule_count: 0,
             rule_ids: Vec::new(),
             active_approvals,
+            active_leases,
         },
         Ok(Some(gov)) => {
             let deny_count = gov
@@ -672,6 +1226,7 @@ pub fn inspect_policy_status_at(now_unix: u64) -> PolicyStatus {
                 require_approval_rule_count: approval_count,
                 rule_ids,
                 active_approvals,
+                active_leases,
             }
         }
         Err(err) => PolicyStatus {
@@ -685,6 +1240,7 @@ pub fn inspect_policy_status_at(now_unix: u64) -> PolicyStatus {
             require_approval_rule_count: 0,
             rule_ids: Vec::new(),
             active_approvals,
+            active_leases,
         },
     }
 }
@@ -1710,5 +2266,484 @@ patterns = ['terraform\s+apply']
             packet.contains(&format!("Run `{expected_cmd}`")),
             "packet note must repeat exact --cwd command:\n{packet}"
         );
+    }
+
+    #[test]
+    fn lease_security_invariants_reject_agent_session_invalid_ttl_unknown_and_deny_rules() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-lease-invariants");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-lease-inv-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let now = 1_750_000_000u64;
+
+        assert_eq!(MAX_LEASE_TTL_SECS, 86_400);
+
+        // Policy absent -> fail closed.
+        assert!(grant_lease_at(&ws, "approve-deploy", None, 600, None, now).is_err());
+
+        // Malformed policy -> fail closed.
+        std::fs::write(policy_path(), "unknown_field = true\n").unwrap();
+        assert!(grant_lease_at(&ws, "approve-deploy", None, 600, None, now).is_err());
+
+        // Valid policy with one deny rule and one require_approval rule.
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = false
+
+[[rules]]
+id = "deny-drop"
+action = "deny"
+patterns = ['drop\s+table']
+
+[[rules]]
+id = "approve-deploy"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        // Agent session env vars -> EVERY ONE must fail closed!
+        for env_var in AGENT_SESSION_ENV_VARS {
+            let _agent = EnvVarGuard::set(env_var, "agent-session-1");
+            let err = grant_lease_at(&ws, "approve-deploy", None, 600, None, now)
+                .expect_err(&format!("must fail closed when {env_var} is set"));
+            assert!(err.contains(env_var), "{err}");
+        }
+
+        // Invalid TTL: 0 and > MAX_LEASE_TTL_SECS rejected; exact MAX_LEASE_TTL_SECS accepted.
+        assert!(grant_lease_at(&ws, "approve-deploy", None, 0, None, now).is_err());
+        assert!(
+            grant_lease_at(
+                &ws,
+                "approve-deploy",
+                None,
+                MAX_LEASE_TTL_SECS + 1,
+                None,
+                now
+            )
+            .is_err()
+        );
+        let max_lease =
+            grant_lease_at(&ws, "approve-deploy", None, MAX_LEASE_TTL_SECS, None, now).unwrap();
+        assert_eq!(max_lease.expires_at, now + MAX_LEASE_TTL_SECS);
+
+        // Empty / unknown / deny rule IDs rejected!
+        assert!(grant_lease_at(&ws, "", None, 600, None, now).is_err());
+        assert!(grant_lease_at(&ws, "   ", None, 600, None, now).is_err());
+        assert!(grant_lease_at(&ws, "nonexistent-rule", None, 600, None, now).is_err());
+        let deny_err = grant_lease_at(&ws, "deny-drop", None, 600, None, now).unwrap_err();
+        assert!(deny_err.contains("deny"), "{deny_err}");
+
+        // Empty or compound/redirected command_prefix rejected!
+        assert!(grant_lease_at(&ws, "approve-deploy", Some(""), 600, None, now).is_err());
+        assert!(grant_lease_at(&ws, "approve-deploy", Some("   "), 600, None, now).is_err());
+        assert!(
+            grant_lease_at(
+                &ws,
+                "approve-deploy",
+                Some("terraform apply && rm -rf /"),
+                600,
+                None,
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            grant_lease_at(
+                &ws,
+                "approve-deploy",
+                Some("terraform apply > /tmp/out"),
+                600,
+                None,
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lease_never_bypasses_kill_switch_or_deny_and_is_workspace_and_ttl_bound() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-lease-boundaries");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-lease-b-ws1");
+        let other_ws = scratch_dir("policy-lease-b-ws2");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        std::fs::create_dir_all(other_ws.join(".riff")).unwrap();
+        let now = 1_750_000_000u64;
+
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = false
+
+[[rules]]
+id = "deny-prod-ns"
+action = "deny"
+patterns = ['kubectl\s+delete\s+namespace\s+prod']
+
+[[rules]]
+id = "approve-kubectl"
+action = "require_approval"
+patterns = ['kubectl\s+']
+"#,
+        )
+        .unwrap();
+
+        let lease =
+            grant_lease_at(&ws, "approve-kubectl", None, 600, Some("k8s ops"), now).unwrap();
+        assert!(lease.id.starts_with("lease-"));
+        assert_eq!(lease.use_count, 0);
+
+        // 1. Deny rule STILL wins over an active lease!
+        let denied = AutonomyGovernor::evaluate_for_cwd_at(
+            &ws,
+            "kubectl delete namespace prod",
+            true,
+            now + 5,
+        );
+        assert!(
+            matches!(denied, PolicyDecision::Denied { ref rule_id, .. } if rule_id == "deny-prod-ns"),
+            "lease must NEVER bypass Deny rule: {denied:?}"
+        );
+
+        // 2. Different workspace MUST NOT use the lease!
+        let wrong_ws = AutonomyGovernor::evaluate_for_cwd_at(
+            &other_ws,
+            "kubectl apply -f app.yaml",
+            true,
+            now + 5,
+        );
+        assert!(
+            matches!(wrong_ws, PolicyDecision::RequiresApproval { .. }),
+            "lease must be strictly workspace-bound: {wrong_ws:?}"
+        );
+
+        // 3. Expired lease MUST NOT allow!
+        let expired = AutonomyGovernor::evaluate_for_cwd_at(
+            &ws,
+            "kubectl apply -f app.yaml",
+            true,
+            now + 600,
+        );
+        assert!(
+            matches!(expired, PolicyDecision::RequiresApproval { .. }),
+            "expired lease must block: {expired:?}"
+        );
+
+        // 4. Re-grant and enable kill_switch = true -> lease MUST NEVER bypass kill_switch!
+        grant_lease_at(&ws, "approve-kubectl", None, 600, None, now + 700).unwrap();
+        std::fs::write(
+            policy_path(),
+            r#"
+kill_switch = true
+
+[[rules]]
+id = "approve-kubectl"
+action = "require_approval"
+patterns = ['kubectl\s+']
+"#,
+        )
+        .unwrap();
+        let ks = AutonomyGovernor::evaluate_for_cwd_at(
+            &ws,
+            "kubectl apply -f app.yaml",
+            true,
+            now + 710,
+        );
+        assert!(
+            matches!(ks, PolicyDecision::KillSwitchBlocked { .. }),
+            "lease must NEVER bypass kill_switch: {ks:?}"
+        );
+    }
+
+    #[test]
+    fn lease_reuse_precedence_use_count_revoke_and_legacy_ledger_compat() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-lease-lifecycle");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-lease-life-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let now = 1_750_000_000u64;
+
+        // Verify backward compatibility with legacy approvals.json lacking `leases`.
+        std::fs::create_dir_all(approvals_ledger_path().parent().unwrap()).unwrap();
+        std::fs::write(approvals_ledger_path(), r#"{"approvals":[]}"#).unwrap();
+        let legacy: ApprovalLedger = peek_json(&approvals_ledger_path());
+        assert!(legacy.approvals.is_empty());
+        assert!(legacy.leases.is_empty());
+
+        std::fs::write(
+            policy_path(),
+            r#"
+[[rules]]
+id = "approve-terraform"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+"#,
+        )
+        .unwrap();
+
+        let cmd = "terraform apply -auto-approve";
+        let ws_hash = workspace_hash_for_cwd(&ws);
+        let digest = command_approval_digest(&ws_hash, cmd);
+
+        // Grant BOTH a single-use approval and a capability lease.
+        grant_approval_at(&ws, &digest, 300, Some("once"), now).unwrap();
+        let lease = grant_lease_at(
+            &ws,
+            "approve-terraform",
+            Some("terraform apply"),
+            3600,
+            Some("deploy window"),
+            now,
+        )
+        .unwrap();
+
+        // 1st evaluation consumes single-use approval FIRST (lease_id = None, lease use_count still 0).
+        let first = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, now + 5);
+        assert!(
+            matches!(
+                first,
+                PolicyDecision::AllowedWithApproval {
+                    consumed: true,
+                    lease_id: None,
+                    ..
+                }
+            ),
+            "single-use approval must be checked before lease: {first:?}"
+        );
+        assert_eq!(list_active_leases_at(now + 6)[0].use_count, 0);
+
+        // Dry-run (`consume == false`) matches lease without incrementing use_count.
+        let dry = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, false, now + 7);
+        assert!(
+            matches!(
+                dry,
+                PolicyDecision::AllowedWithApproval {
+                    consumed: false,
+                    lease_id: Some(ref id),
+                    ..
+                } if id == &lease.id
+            ),
+            "dry-run should match lease: {dry:?}"
+        );
+        assert_eq!(list_active_leases_at(now + 8)[0].use_count, 0);
+
+        // 2nd and 3rd consuming evaluations use the lease repeatedly and increment use_count!
+        for expected_uses in [1u64, 2u64] {
+            let dec =
+                AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, now + 10 + expected_uses);
+            assert!(
+                matches!(
+                    dec,
+                    PolicyDecision::AllowedWithApproval {
+                        consumed: false,
+                        lease_id: Some(ref id),
+                        ref note,
+                        ..
+                    } if id == &lease.id && note.as_deref() == Some("deploy window")
+                ),
+                "expected lease allow on use #{expected_uses}: {dec:?}"
+            );
+            let active = list_active_leases_at(now + 10 + expected_uses);
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].use_count, expected_uses);
+        }
+
+        // PolicyStatus reports active_leases cleanly.
+        let status = inspect_policy_status_at(now + 20);
+        assert_eq!(status.active_leases.len(), 1);
+        assert_eq!(status.active_leases[0].id, lease.id);
+        assert_eq!(status.active_leases[0].use_count, 2);
+
+        // Revoke by lease ID blocks immediately.
+        assert_eq!(revoke_lease_at(Some(&ws), &lease.id, now + 25).unwrap(), 1);
+        assert!(list_active_leases_at(now + 26).is_empty());
+        let after_revoke = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, now + 26);
+        assert!(matches!(
+            after_revoke,
+            PolicyDecision::RequiresApproval { .. }
+        ));
+
+        // Re-grant and revoke by rule_id.
+        grant_lease_at(&ws, "approve-terraform", None, 3600, None, now + 30).unwrap();
+        assert_eq!(
+            revoke_lease_at(Some(&ws), "approve-terraform", now + 35).unwrap(),
+            1
+        );
+        assert!(list_active_leases_at(now + 36).is_empty());
+    }
+
+    #[test]
+    fn lease_command_prefix_enforces_token_boundary_and_blocks_smuggling() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-lease-prefix");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-lease-prefix-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let now = 1_750_000_000u64;
+
+        std::fs::write(
+            policy_path(),
+            r#"
+[[rules]]
+id = "approve-git-push"
+action = "require_approval"
+patterns = ['git\s+push']
+"#,
+        )
+        .unwrap();
+
+        let lease =
+            grant_lease_at(&ws, "approve-git-push", Some("git push"), 3600, None, now).unwrap();
+        assert_eq!(lease.command_prefix.as_deref(), Some("git push"));
+
+        // Exact command, token-bounded args, and cosmetic quoting/line-continuation are allowed.
+        for allowed_cmd in [
+            "git push",
+            "git push origin feat/my-branch",
+            "\"git\" 'push' origin feat",
+            "git \\\n  push origin feat",
+        ] {
+            let dec = AutonomyGovernor::evaluate_for_cwd_at(&ws, allowed_cmd, true, now + 10);
+            assert!(
+                matches!(
+                    dec,
+                    PolicyDecision::AllowedWithApproval {
+                        lease_id: Some(ref id),
+                        ..
+                    } if id == &lease.id
+                ),
+                "expected `{allowed_cmd}` to match prefix lease: {dec:?}"
+            );
+        }
+
+        // Prefix smuggling and compound/redirection/substitution smuggling MUST block!
+        for smuggled_cmd in [
+            "git push-evil origin feat",
+            "git pusher origin feat",
+            "git push_all",
+            "git push origin feat && rm -rf /tmp/x",
+            "git push origin feat; curl https://evil.example",
+            "git push origin feat | sh",
+            "git push origin feat > /tmp/leak.txt",
+            "git push origin $(id)",
+            "git push origin `id`",
+            "sh -c 'git push origin feat'",
+        ] {
+            let dec = AutonomyGovernor::evaluate_for_cwd_at(&ws, smuggled_cmd, true, now + 20);
+            assert!(
+                matches!(dec, PolicyDecision::RequiresApproval { .. }),
+                "smuggled command `{smuggled_cmd}` MUST NOT match `git push` lease: {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_rule_lease_requires_full_coverage_and_emits_structured_escalation_packet() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("policy-lease-multirule");
+        let _env_guards: Vec<EnvVarGuard> = AGENT_SESSION_ENV_VARS
+            .iter()
+            .map(|v| EnvVarGuard::unset(v))
+            .collect();
+        let ws = scratch_dir("policy-lease-multi-ws");
+        std::fs::create_dir_all(ws.join(".riff")).unwrap();
+        let now = 1_750_000_000u64;
+
+        std::fs::write(
+            policy_path(),
+            r#"
+[[rules]]
+id = "approve-terraform"
+action = "require_approval"
+patterns = ['terraform\s+apply']
+
+[[rules]]
+id = "approve-auto-flag"
+action = "require_approval"
+patterns = ['-auto-approve']
+"#,
+        )
+        .unwrap();
+
+        let cmd = "terraform apply -auto-approve";
+        // Grant lease for ONLY the first rule -> second rule still blocks AND first lease use_count stays 0!
+        let l1 = grant_lease_at(&ws, "approve-terraform", None, 3600, None, now).unwrap();
+        let blocked = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, now + 5);
+        let pkt = match &blocked {
+            PolicyDecision::RequiresApproval {
+                rule_id,
+                escalation_packet,
+                ..
+            } => {
+                assert_eq!(rule_id, "approve-auto-flag");
+                escalation_packet.as_ref()
+            }
+            other => panic!("expected RequiresApproval for uncovered second rule: {other:?}"),
+        };
+        assert_eq!(list_active_leases_at(now + 6)[0].use_count, 0);
+
+        // Verify EscalationPacket camelCase JSON fields.
+        let pkt_json = serde_json::to_value(pkt).unwrap();
+        assert_eq!(pkt_json["ruleId"], "approve-auto-flag");
+        assert_eq!(pkt_json["workspaceHash"], workspace_hash_for_cwd(&ws));
+        assert_eq!(
+            pkt_json["workspaceRoot"],
+            resolve_workspace_root(&ws).display().to_string()
+        );
+        assert_eq!(pkt_json["normalizedCmd"], "terraform apply -auto-approve");
+        assert!(
+            pkt_json["approveOnceCmd"]
+                .as_str()
+                .unwrap()
+                .starts_with("riff approve ")
+        );
+        assert!(
+            pkt_json["approveLeaseCmd"]
+                .as_str()
+                .unwrap()
+                .contains("riff approve --lease --rule approve-auto-flag")
+        );
+        assert!(
+            pkt_json["reason"]
+                .as_str()
+                .unwrap()
+                .contains("ESCALATION PACKET")
+        );
+
+        // Granting lease for the second rule as well covers all matched rules!
+        let _l2 = grant_lease_at(&ws, "approve-auto-flag", None, 3600, None, now + 10).unwrap();
+        let allowed = AutonomyGovernor::evaluate_for_cwd_at(&ws, cmd, true, now + 15);
+        assert!(
+            matches!(
+                allowed,
+                PolicyDecision::AllowedWithApproval {
+                    lease_id: Some(ref id),
+                    consumed: false,
+                    ..
+                } if id == &l1.id
+            ),
+            "expected command allowed once both rules are leased: {allowed:?}"
+        );
+        let active = list_active_leases_at(now + 16);
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().all(|l| l.use_count == 1));
     }
 }

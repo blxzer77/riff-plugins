@@ -23,8 +23,9 @@ use crate::evidence::{
 };
 use crate::feedback::render_cli_summary;
 use crate::gate::{
-    GateDecision, GateOptions, GateStage, evaluate_continuity_nudge,
-    evaluate_gate_with_attribution, install_git_pre_commit_hook,
+    AutoMergeOptions, DEFAULT_AUTO_MERGE_MAX_DIFF_LINES, GateDecision, GateOptions, GateStage,
+    evaluate_auto_merge_eligibility, evaluate_continuity_nudge, evaluate_gate_with_attribution,
+    install_git_pre_commit_hook, render_auto_merge_report,
 };
 use crate::harness::{
     HarnessSource, ProbeTier, VAULT_HELPERS_DIRNAME, VAULT_VERIFY_FILENAME, VERIFY_REL_PATH,
@@ -67,7 +68,7 @@ Subcommands:
   status             Show current workspace digest vs latest verification receipt
   review             Run risk-gated deterministic checklist & optional external reviewer
   bundle             Render compact proof-of-work summary (receipt, contract, review, artifacts)
-  gate               Check delivery gate (`--stage stop|pre-commit|ci`)
+  gate               Check delivery gate (`--stage stop|pre-commit|ci` or `--auto-merge-eligible`)
   init               Generate a starter `.riff/verify.toml` (`--trust`, `--force`, `--with-fitness`)
   trust              Trust the current `.riff/verify.toml` content hash in $RIFF_HOME
   vault              Manage host-side harness vault (`sync`, `status`, `path`)
@@ -91,6 +92,9 @@ Options:
   --verbose          Include full probe details & changed paths in `status` output
   --with-fitness     Append stack-appropriate architecture-fitness probes on `init`
   --stage <stage>    Gate stage: `stop` (default), `pre-commit`, or `ci`
+  --auto-merge-eligible Evaluate risk-stratified auto-merge eligibility on `gate`
+  --base <ref>       Git base ref for `gate --auto-merge-eligible` (default: `HEAD`)
+  --max-lines <N>    Max added+deleted diff lines for `gate --auto-merge-eligible` (default: 400)
   --require-harness     Require `.riff/verify.toml` in `gate` even outside `--stage ci`
   --skip-staging-check  Skip Git index staging checks in `--stage pre-commit` (for PreToolUse hooks)
   --continuity-nudge    Opt-in once-per-digest nudge on `gate --stage stop` when task criteria remain unmet
@@ -1628,6 +1632,43 @@ fn cmd_verify_bundle(cwd: &Path, as_json: bool) -> i32 {
 }
 
 fn cmd_verify_gate(cwd: &Path, flags: &CommonFlags) -> i32 {
+    if flags.auto_merge_eligible {
+        if flags.stage.is_some()
+            || flags.continuity_nudge
+            || flags.read_only
+            || flags.skip_staging_check
+        {
+            eprintln!(
+                "riff verify gate: `--auto-merge-eligible` cannot be combined with `--stage`, `--continuity-nudge`, `--read-only`, or `--skip-staging-check`"
+            );
+            return 2;
+        }
+        let opts = AutoMergeOptions {
+            base_ref: flags.base_ref.clone(),
+            max_diff_lines: flags.max_lines.unwrap_or(DEFAULT_AUTO_MERGE_MAX_DIFF_LINES),
+        };
+        let report = evaluate_auto_merge_eligibility(cwd, &opts);
+        let root = resolve_workspace_root(cwd);
+        if (report.receipt_id.is_some() || root.join(".riff/evidence").is_dir())
+            && let Ok(auto_merge_path) =
+                ensure_no_symlink_components(&root, Path::new(".riff/evidence/auto-merge.json"))
+            && let Ok(json_bytes) = serde_json::to_vec_pretty(&report)
+        {
+            let _ = write_private_file_atomic(&auto_merge_path, &json_bytes);
+        }
+        if flags.json {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        } else {
+            print!("{}", render_auto_merge_report(&report));
+        }
+        return if report.eligible { 0 } else { 1 };
+    }
+
+    if flags.base_ref.is_some() || flags.max_lines.is_some() {
+        eprintln!("riff verify gate: `--base` and `--max-lines` require `--auto-merge-eligible`");
+        return 2;
+    }
+
     let stage = match flags.stage.as_deref() {
         Some(raw) => match GateStage::parse(raw) {
             Ok(s) => s,
@@ -2574,6 +2615,8 @@ struct CommonFlags {
     cdp_url: Option<String>,
     browser_mode: Option<riff_core::settings::BrowserMode>,
     stage: Option<String>,
+    base_ref: Option<String>,
+    max_lines: Option<usize>,
     cwd: Option<PathBuf>,
     session: Option<String>,
     host: Option<String>,
@@ -2588,6 +2631,7 @@ struct CommonFlags {
     headless: bool,
     verbose: bool,
     with_fitness: bool,
+    auto_merge_eligible: bool,
     trust: bool,
     lock: bool,
     approve_retirement: bool,
@@ -2630,6 +2674,7 @@ impl CommonFlags {
                 "--headless" => self.headless = true,
                 "--verbose" => self.verbose = true,
                 "--with-fitness" => self.with_fitness = true,
+                "--auto-merge-eligible" => self.auto_merge_eligible = true,
                 "--trust" => self.trust = true,
                 "--lock" => self.lock = true,
                 "--approve-retirement" => self.approve_retirement = true,
@@ -2707,6 +2752,29 @@ impl CommonFlags {
                             .clone(),
                     );
                 }
+                "--base" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "`--base` requires a Git ref".to_string())?;
+                    if raw.trim().is_empty() {
+                        return Err("`--base` cannot be empty".to_string());
+                    }
+                    self.base_ref = Some(raw.clone());
+                }
+                "--max-lines" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "`--max-lines` requires a positive integer".to_string())?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid `--max-lines` value `{raw}`"))?;
+                    if parsed == 0 {
+                        return Err("`--max-lines` must be >= 1".to_string());
+                    }
+                    self.max_lines = Some(parsed);
+                }
                 "--cwd" => {
                     i += 1;
                     self.cwd =
@@ -2783,6 +2851,23 @@ impl CommonFlags {
                 }
                 other if other.starts_with("--stage=") => {
                     self.stage = Some(other["--stage=".len()..].to_string());
+                }
+                other if other.starts_with("--base=") => {
+                    let raw = &other["--base=".len()..];
+                    if raw.trim().is_empty() {
+                        return Err("`--base` cannot be empty".to_string());
+                    }
+                    self.base_ref = Some(raw.to_string());
+                }
+                other if other.starts_with("--max-lines=") => {
+                    let raw = &other["--max-lines=".len()..];
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid `--max-lines` value `{raw}`"))?;
+                    if parsed == 0 {
+                        return Err("`--max-lines` must be >= 1".to_string());
+                    }
+                    self.max_lines = Some(parsed);
                 }
                 other if other.starts_with("--cwd=") => {
                     self.cwd = Some(PathBuf::from(&other["--cwd=".len()..]));

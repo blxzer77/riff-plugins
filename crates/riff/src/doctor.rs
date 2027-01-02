@@ -1,15 +1,18 @@
-//! Unified platform diagnostics (`riff doctor [--json]`).
+//! Unified platform diagnostics (`riff doctor [--trust-plane] [--hygiene] [--json]`).
 //!
 //! Checks `$RIFF_HOME/config.json`, web search/fetch capability, verification
 //! probe runtimes (`git`, `sqlite3`/Python `sqlite3`, Headless Chrome, TLA+/TLC),
-//! global prompt shadowing, duplicate-skill double-loading, and detected coding-agent
-//! hosts (`claude`, `codex`, `pi`, `agy`) strictly read-only without mutating disk.
+//! global prompt shadowing, duplicate-skill double-loading, detected coding-agent
+//! hosts (`claude`, `codex`, `pi`, `agy`), and optional `--trust-plane` /
+//! `--hygiene` audits strictly read-only without mutating disk.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 use regex::Regex;
 use serde::Serialize;
@@ -18,12 +21,65 @@ use serde_json::Value;
 use riff_core::home::ConfigError;
 
 pub const HELP: &str = "\
-Usage: riff doctor [--json]
+Usage: riff doctor [--trust-plane] [--hygiene] [--json]
 
 Inspects riff configuration, web search/fetch readiness, verification probe
 toolchains (Git, SQLite, Headless Chrome CDP, TLA+/TLC), and detected host
 agents (Claude Code, Codex, pi, Antigravity). Read-only: modifies nothing.
+
+Options:
+  --trust-plane  Inspect process UID, $RIFF_HOME permission/owner isolation,
+                 and host policy.toml Autonomy Governor status
+  --hygiene      Read-only audit of dormant skills (vs telemetry), stale
+                 metadata.verified-on (>180d), and orphaned vault/session state
+  --json         Emit machine-readable JSON
+  -h, --help     Show this help
 ";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoctorOptions {
+    pub trust_plane: bool,
+    pub hygiene: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedDoctorArgs {
+    Help,
+    Run { as_json: bool, opts: DoctorOptions },
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<ParsedDoctorArgs, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(ParsedDoctorArgs::Help);
+    }
+    let mut as_json = false;
+    let mut opts = DoctorOptions::default();
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--trust-plane" => opts.trust_plane = true,
+            "--hygiene" => opts.hygiene = true,
+            other => return Err(format!("riff doctor: unexpected argument `{other}`")),
+        }
+    }
+    Ok(ParsedDoctorArgs::Run { as_json, opts })
+}
+
+fn render_check_mark(c: &DoctorCheck) -> &'static str {
+    if c.ok {
+        "ok  "
+    } else if c.required {
+        "FAIL"
+    } else if c.name == "provider_health"
+        || c.name == "skill_supply_chain"
+        || c.category == "trust_plane"
+        || c.category == "hygiene"
+    {
+        "WARN"
+    } else {
+        "opt "
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,36 +101,26 @@ pub struct DoctorReport {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{HELP}");
-        return 0;
-    }
-    let mut as_json = false;
-    for a in args {
-        if a == "--json" {
-            as_json = true;
-        } else {
-            eprintln!("riff doctor: unexpected argument `{a}`\n\n{HELP}");
+    let (as_json, opts) = match parse_doctor_args(args) {
+        Ok(ParsedDoctorArgs::Help) => {
+            print!("{HELP}");
+            return 0;
+        }
+        Ok(ParsedDoctorArgs::Run { as_json, opts }) => (as_json, opts),
+        Err(msg) => {
+            eprintln!("{msg}\n\n{HELP}");
             return 2;
         }
-    }
+    };
 
-    let report = collect_report();
+    let report = collect_report_with_options(opts);
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
         println!("riff {} ({})", report.version, report.riff_home);
         for c in &report.checks {
-            let mark = if c.ok {
-                "ok  "
-            } else if c.required {
-                "FAIL"
-            } else if c.name == "provider_health" || c.name == "skill_supply_chain" {
-                "WARN"
-            } else {
-                "opt "
-            };
+            let mark = render_check_mark(c);
             println!("  [{mark}] {:<10} {:<18} {}", c.category, c.name, c.detail);
         }
     }
@@ -83,6 +129,10 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 pub fn collect_report() -> DoctorReport {
+    collect_report_with_options(DoctorOptions::default())
+}
+
+pub fn collect_report_with_options(opts: DoctorOptions) -> DoctorReport {
     let mut checks = Vec::new();
     let home = riff_core::home::riff_home();
     let cfg_path = riff_core::home::config_path();
@@ -293,6 +343,19 @@ pub fn collect_report() -> DoctorReport {
     }
 
     checks.extend(collect_global_wiring_checks(&host_env, &detected_bins));
+
+    if opts.trust_plane {
+        checks.extend(collect_trust_plane_checks(&home));
+    }
+
+    if opts.hygiene {
+        checks.extend(collect_hygiene_checks(
+            &home,
+            &host_env,
+            cwd.as_deref(),
+            riff_core::state::unix_now(),
+        ));
+    }
 
     let healthy = checks.iter().all(|c| !c.required || c.ok);
     DoctorReport {
@@ -733,6 +796,8 @@ struct HostSkillCollector {
     seen_roots: BTreeSet<PathBuf>,
     // skill_name -> source_label -> desc_chars
     skills: BTreeMap<String, BTreeMap<String, usize>>,
+    // skill_name -> canonical SKILL.md paths across scanned roots
+    skill_mds: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 impl HostSkillCollector {
@@ -764,6 +829,11 @@ impl HostSkillCollector {
                     .or_default()
                     .entry(source_label.to_string())
                     .or_insert(desc_chars);
+                let canon_md = std::fs::canonicalize(&skill_md).unwrap_or(skill_md);
+                self.skill_mds
+                    .entry(fname.to_string())
+                    .or_default()
+                    .insert(canon_md);
             }
         }
     }
@@ -786,6 +856,11 @@ impl HostSkillCollector {
                 .or_default()
                 .entry(source_label.to_string())
                 .or_insert(desc_chars);
+            let canon_md = std::fs::canonicalize(&skill_md).unwrap_or(skill_md);
+            self.skill_mds
+                .entry(fname.to_string())
+                .or_default()
+                .insert(canon_md);
         } else {
             self.record_skills_dir(path, source_label);
         }
@@ -855,11 +930,11 @@ fn detect_duplicate_skills_by_host(
     results
 }
 
-fn scan_antigravity_duplicates(
+fn collect_antigravity_skills(
     env: &crate::setup::HostEnv,
     cwd: Option<&Path>,
-) -> Option<HostSkillDuplicates> {
-    let mut col = HostSkillCollector::default();
+    col: &mut HostSkillCollector,
+) {
     if let Some(home) = env.home.as_deref() {
         col.record_skills_dir(&home.join(".agents/skills"), "~/.agents/skills");
     }
@@ -887,17 +962,25 @@ fn scan_antigravity_duplicates(
             }
         }
     }
-    col.into_host_duplicates("antigravity")
 }
 
-fn scan_claude_duplicates(
+fn scan_antigravity_duplicates(
     env: &crate::setup::HostEnv,
     cwd: Option<&Path>,
 ) -> Option<HostSkillDuplicates> {
     let mut col = HostSkillCollector::default();
+    collect_antigravity_skills(env, cwd, &mut col);
+    col.into_host_duplicates("antigravity")
+}
+
+fn collect_claude_skills(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+    col: &mut HostSkillCollector,
+) {
     if let Some(claude_dir) = env.claude_dir() {
         col.record_skills_dir(&claude_dir.join("skills"), "~/.claude/skills");
-        scan_claude_enabled_plugins(&claude_dir, cwd, &mut col);
+        scan_claude_enabled_plugins(&claude_dir, cwd, col);
     }
     if let Some(cwd) = cwd
         && !path_has_evals_component(cwd)
@@ -907,6 +990,14 @@ fn scan_claude_duplicates(
     if let Some(home) = env.home.as_deref() {
         col.record_skills_dir(&home.join(".agents/skills"), "~/.agents/skills");
     }
+}
+
+fn scan_claude_duplicates(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    collect_claude_skills(env, cwd, &mut col);
     col.into_host_duplicates("claude-code")
 }
 
@@ -1015,11 +1106,11 @@ fn scan_claude_enabled_plugins(
     }
 }
 
-fn scan_codex_duplicates(
+fn collect_codex_skills(
     env: &crate::setup::HostEnv,
     cwd: Option<&Path>,
-) -> Option<HostSkillDuplicates> {
-    let mut col = HostSkillCollector::default();
+    col: &mut HostSkillCollector,
+) {
     if let Some(codex_dir) = env.codex_dir() {
         let label = if env.codex_home.is_some() {
             "$CODEX_HOME/skills"
@@ -1036,12 +1127,21 @@ fn scan_codex_duplicates(
     {
         col.record_skills_dir(&cwd.join(".agents/skills"), ".agents/skills");
     }
+}
+
+fn scan_codex_duplicates(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    collect_codex_skills(env, cwd, &mut col);
     col.into_host_duplicates("codex")
 }
 
-fn scan_pi_duplicates(env: &crate::setup::HostEnv) -> Option<HostSkillDuplicates> {
-    let mut col = HostSkillCollector::default();
-    let pi_dir = env.pi_dir()?;
+fn collect_pi_skills(env: &crate::setup::HostEnv, col: &mut HostSkillCollector) {
+    let Some(pi_dir) = env.pi_dir() else {
+        return;
+    };
     let skills_label = if env.pi_agent_dir.is_some() {
         "$PI_CODING_AGENT_DIR/skills"
     } else {
@@ -1098,8 +1198,27 @@ fn scan_pi_duplicates(env: &crate::setup::HostEnv) -> Option<HostSkillDuplicates
             }
         }
     }
+}
 
+fn scan_pi_duplicates(env: &crate::setup::HostEnv) -> Option<HostSkillDuplicates> {
+    let mut col = HostSkillCollector::default();
+    collect_pi_skills(env, &mut col);
     col.into_host_duplicates("pi")
+}
+
+fn discover_installed_skills(
+    env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut col = HostSkillCollector::default();
+    collect_antigravity_skills(env, cwd, &mut col);
+    collect_claude_skills(env, cwd, &mut col);
+    collect_codex_skills(env, cwd, &mut col);
+    collect_pi_skills(env, &mut col);
+    col.skill_mds
+        .into_iter()
+        .map(|(name, paths)| (name, paths.into_iter().collect()))
+        .collect()
 }
 
 fn format_duplicate_skills_detail(host_dupes: &[HostSkillDuplicates]) -> String {
@@ -1651,6 +1770,1009 @@ fn collect_skill_supply_chain_checks(
             ),
         })
         .collect()
+}
+
+// ============================================================================
+// `--trust-plane`: Process UID, $RIFF_HOME isolation, and policy.toml checks
+// ============================================================================
+
+fn parse_proc_status_effective_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let real = fields.next()?;
+        let effective = fields.next().unwrap_or(real);
+        return effective.parse::<u32>().ok();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(uid) = parse_proc_status_effective_uid(&status)
+    {
+        return Some(uid);
+    }
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
+}
+
+#[cfg(not(unix))]
+fn current_effective_uid() -> Option<u32> {
+    None
+}
+
+fn build_process_uid_check(euid: Option<u32>) -> DoctorCheck {
+    match euid {
+        Some(0) => DoctorCheck {
+            category: "trust_plane",
+            name: "process_uid".into(),
+            ok: false,
+            required: false,
+            detail: "running as uid=0 (root): coding agents inherit root privileges and can directly edit $RIFF_HOME/state/trusted_harnesses.json, approvals.json, policy.toml, or harnesses/, collapsing the $RIFF_HOME trust boundary (see docs/trust-plane-sandbox.md)".into(),
+        },
+        Some(uid) => DoctorCheck {
+            category: "trust_plane",
+            name: "process_uid".into(),
+            ok: true,
+            required: false,
+            detail: format!("running as non-root uid={uid}"),
+        },
+        None => DoctorCheck {
+            category: "trust_plane",
+            name: "process_uid".into(),
+            ok: cfg!(not(unix)),
+            required: false,
+            detail: if cfg!(unix) {
+                "unable to determine effective Unix UID via /proc/self/status or `id -u`".into()
+            } else {
+                "non-Unix host (Unix root UID check not applicable)".into()
+            },
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnixPathPerm {
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn read_unix_path_perm(path: &Path) -> Option<UnixPathPerm> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(UnixPathPerm {
+        uid: meta.uid(),
+        mode: meta.mode() & 0o777,
+    })
+}
+
+#[cfg(not(unix))]
+fn read_unix_path_perm(_path: &Path) -> Option<UnixPathPerm> {
+    None
+}
+
+fn format_perm_summary(
+    home: UnixPathPerm,
+    state: Option<UnixPathPerm>,
+    policy: Option<UnixPathPerm>,
+) -> String {
+    let mut parts = vec![format!("$RIFF_HOME uid={} mode=0{:o}", home.uid, home.mode)];
+    if let Some(s) = state {
+        parts.push(format!("state uid={} mode=0{:o}", s.uid, s.mode));
+    }
+    if let Some(p) = policy {
+        parts.push(format!("policy.toml uid={} mode=0{:o}", p.uid, p.mode));
+    }
+    parts.join(", ")
+}
+
+fn evaluate_riff_home_isolation(
+    euid: Option<u32>,
+    home_display: &str,
+    home: Option<UnixPathPerm>,
+    state: Option<UnixPathPerm>,
+    policy: Option<UnixPathPerm>,
+) -> DoctorCheck {
+    let Some(agent_uid) = euid else {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: cfg!(not(unix)),
+            required: false,
+            detail: if cfg!(unix) {
+                "unable to verify $RIFF_HOME ownership without effective UID".into()
+            } else {
+                "Unix permission/UID isolation check not applicable on this platform".into()
+            },
+        };
+    };
+
+    let Some(home_perm) = home else {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: false,
+            required: false,
+            detail: format!(
+                "$RIFF_HOME ({home_display}) does not exist yet (run `riff init` or follow docs/trust-plane-sandbox.md)"
+            ),
+        };
+    };
+
+    let mut writable_issues = Vec::new();
+    if home_perm.mode & 0o022 != 0 {
+        writable_issues.push(format!(
+            "$RIFF_HOME (uid={}, mode=0{:o})",
+            home_perm.uid, home_perm.mode
+        ));
+    }
+    if let Some(s) = state
+        && s.mode & 0o022 != 0
+    {
+        writable_issues.push(format!(
+            "$RIFF_HOME/state (uid={}, mode=0{:o})",
+            s.uid, s.mode
+        ));
+    }
+    if let Some(p) = policy
+        && p.mode & 0o022 != 0
+    {
+        writable_issues.push(format!(
+            "$RIFF_HOME/policy.toml (uid={}, mode=0{:o})",
+            p.uid, p.mode
+        ));
+    }
+    if !writable_issues.is_empty() {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: false,
+            required: false,
+            detail: format!(
+                "group/world-writable trust-plane path(s): {} (tighten to 0700/0750/0600; see docs/trust-plane-sandbox.md)",
+                writable_issues.join(", ")
+            ),
+        };
+    }
+
+    let summary = format_perm_summary(home_perm, state, policy);
+    if agent_uid == 0 {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: false,
+            required: false,
+            detail: format!(
+                "running as uid=0 (root) makes $RIFF_HOME writable by agent processes ({summary}); use a dedicated non-root user with human-owned $RIFF_HOME (docs/trust-plane-sandbox.md)"
+            ),
+        };
+    }
+
+    let all_owner_separated = home_perm.uid != agent_uid
+        && state.is_none_or(|s| s.uid != agent_uid)
+        && policy.is_none_or(|p| p.uid != agent_uid);
+    if all_owner_separated {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: true,
+            required: false,
+            detail: format!(
+                "owner-separated non-root trust plane (agent uid={agent_uid}; {summary})"
+            ),
+        };
+    }
+
+    let owned_paths_private = (home_perm.uid != agent_uid || home_perm.mode & 0o077 == 0)
+        && state.is_none_or(|s| s.uid != agent_uid || s.mode & 0o077 == 0)
+        && policy.is_none_or(|p| p.uid != agent_uid || p.mode & 0o077 == 0);
+    if owned_paths_private {
+        let note = if home_perm.uid != agent_uid {
+            "partially owner-separated with strict 0700 agent-owned paths; move state/approvals.json and trusted_harnesses.json to human ownership for full OS isolation (docs/trust-plane-sandbox.md)"
+        } else {
+            "strict 0700 non-root isolation; note: same-UID agents can still edit $RIFF_HOME — for OS-enforced separation see docs/trust-plane-sandbox.md"
+        };
+        DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: true,
+            required: false,
+            detail: format!("{note} ({summary})"),
+        }
+    } else {
+        DoctorCheck {
+            category: "trust_plane",
+            name: "riff_home_isolation".into(),
+            ok: false,
+            required: false,
+            detail: format!(
+                "same-UID non-root $RIFF_HOME is not strictly 0700 ({summary}); run `chmod 0700` or set up owner-separated $RIFF_HOME (docs/trust-plane-sandbox.md)"
+            ),
+        }
+    }
+}
+
+fn inspect_riff_home_isolation(home: &Path, euid: Option<u32>) -> DoctorCheck {
+    let home_perm = read_unix_path_perm(home);
+    let state_perm = read_unix_path_perm(&home.join("state"));
+    let policy_perm = read_unix_path_perm(&home.join("policy.toml"));
+    evaluate_riff_home_isolation(
+        euid,
+        &home.display().to_string(),
+        home_perm,
+        state_perm,
+        policy_perm,
+    )
+}
+
+fn build_policy_governor_check(status: &riff_core::policy::PolicyStatus) -> DoctorCheck {
+    if !status.policy_present {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "policy_governor".into(),
+            ok: false,
+            required: false,
+            detail: format!(
+                "{} absent (recommended host-only policy.toml for unattended autonomous sessions; see `riff policy --help` and docs/trust-plane-sandbox.md)",
+                status.policy_path
+            ),
+        };
+    }
+    if !status.valid {
+        return DoctorCheck {
+            category: "trust_plane",
+            name: "policy_governor".into(),
+            ok: false,
+            required: true,
+            detail: format!(
+                "malformed {}: {} (governor fails closed until fixed)",
+                status.policy_path,
+                status
+                    .error
+                    .as_deref()
+                    .unwrap_or("invalid policy.toml syntax or schema")
+            ),
+        };
+    }
+    DoctorCheck {
+        category: "trust_plane",
+        name: "policy_governor".into(),
+        ok: true,
+        required: false,
+        detail: format!(
+            "valid ({}; {} rule(s): {} deny, {} require_approval; kill_switch={}; {} active approval(s), {} active lease(s))",
+            status.policy_path,
+            status.rule_count,
+            status.deny_rule_count,
+            status.require_approval_rule_count,
+            status.kill_switch,
+            status.active_approvals.len(),
+            status.active_leases.len()
+        ),
+    }
+}
+
+fn collect_trust_plane_checks(home: &Path) -> Vec<DoctorCheck> {
+    let euid = current_effective_uid();
+    let policy_status = riff_core::policy::inspect_policy_status();
+    vec![
+        build_process_uid_check(euid),
+        inspect_riff_home_isolation(home, euid),
+        build_policy_governor_check(&policy_status),
+    ]
+}
+
+// ============================================================================
+// `--hygiene`: Strictly read-only skill usage, freshness, and state/vault audits
+// ============================================================================
+
+const MAX_HYGIENE_TELEMETRY_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_TELEMETRY_SAMPLES_FOR_DORMANCY: usize = 10;
+const MAX_HYGIENE_SAMPLE_NAMES: usize = 8;
+const STALE_SKILL_MAX_AGE_DAYS: i64 = 180;
+const MAX_SKILL_FRONTMATTER_READ_BYTES: u64 = 128 * 1024;
+
+#[derive(Clone, Debug, Default)]
+struct TelemetrySkillUsage {
+    total_events: usize,
+    distinct_sessions: usize,
+    skill_counts: BTreeMap<String, usize>,
+}
+
+fn collect_telemetry_jsonl_paths(riff_home: &Path) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for dir in [
+        riff_home.join("state").join("telemetry"),
+        riff_home.join("telemetry"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(OsStr::to_str) != Some("jsonl") {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(canon) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn read_telemetry_skill_usage(riff_home: &Path) -> TelemetrySkillUsage {
+    let mut usage = TelemetrySkillUsage::default();
+    let mut sessions = BTreeSet::new();
+    let mut remaining_bytes = MAX_HYGIENE_TELEMETRY_BYTES;
+
+    for path in collect_telemetry_jsonl_paths(riff_home) {
+        if remaining_bytes == 0 {
+            break;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let skip_first_partial = if file_len > remaining_bytes {
+            let offset = file_len - remaining_bytes;
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            true
+        } else {
+            false
+        };
+        let budget = file_len.min(remaining_bytes);
+        remaining_bytes = remaining_bytes.saturating_sub(budget);
+
+        let reader = BufReader::new(file.take(budget));
+        let mut lines = reader.lines();
+        if skip_first_partial {
+            let _ = lines.next();
+        }
+        for line in lines.map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            usage.total_events += 1;
+            if let Some(sid) = obj
+                .get("sessionId")
+                .or_else(|| obj.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sessions.insert(sid.to_string());
+            }
+            if let Some(skills) = obj.get("skills").and_then(Value::as_array) {
+                for raw in skills.iter().filter_map(Value::as_str) {
+                    let clean = raw.trim();
+                    if !clean.is_empty() {
+                        *usage.skill_counts.entry(clean.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+            if let Some(skill) = obj
+                .get("skill")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *usage.skill_counts.entry(skill.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    usage.distinct_sessions = sessions.len();
+    usage
+}
+
+fn check_skill_usage_hygiene(
+    installed: &BTreeMap<String, Vec<PathBuf>>,
+    riff_home: &Path,
+) -> DoctorCheck {
+    let total_installed = installed.len();
+    if total_installed == 0 {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_usage_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: "no installed skills found across detected host skill roots".into(),
+        };
+    }
+
+    let usage = read_telemetry_skill_usage(riff_home);
+    if usage.total_events == 0 {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_usage_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: format!("{total_installed} installed skill(s); no telemetry history yet"),
+        };
+    }
+
+    let mut active_count = 0usize;
+    let mut dormant: Vec<&str> = Vec::new();
+    for name in installed.keys() {
+        if usage.skill_counts.get(name).copied().unwrap_or(0) > 0 {
+            active_count += 1;
+        } else {
+            dormant.push(name.as_str());
+        }
+    }
+
+    if usage.total_events < MIN_TELEMETRY_SAMPLES_FOR_DORMANCY
+        && usage.distinct_sessions < MIN_TELEMETRY_SAMPLES_FOR_DORMANCY
+    {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_usage_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: format!(
+                "{total_installed} installed skill(s) ({active_count} active, {} uninvoked across {} event(s) / {} session(s); need >=10 telemetry events/sessions to flag dormant skills)",
+                dormant.len(),
+                usage.total_events,
+                usage.distinct_sessions
+            ),
+        };
+    }
+
+    if dormant.is_empty() {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_usage_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: format!(
+                "{total_installed} installed skill(s), all {active_count} active across {} telemetry event(s) ({} session(s))",
+                usage.total_events, usage.distinct_sessions
+            ),
+        };
+    }
+
+    let sample = dormant
+        .iter()
+        .take(MAX_HYGIENE_SAMPLE_NAMES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if dormant.len() > MAX_HYGIENE_SAMPLE_NAMES {
+        format!(" (+{} more)", dormant.len() - MAX_HYGIENE_SAMPLE_NAMES)
+    } else {
+        String::new()
+    };
+    DoctorCheck {
+        category: "hygiene",
+        name: "skill_usage_hygiene".into(),
+        ok: false,
+        required: false,
+        detail: format!(
+            "{total_installed} installed skill(s): {active_count} active, {} dormant (0 invocations across {} events / {} sessions): {sample}{more} (review or prune unused skills manually; read-only)",
+            dormant.len(),
+            usage.total_events,
+            usage.distinct_sessions
+        ),
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a Gregorian UTC civil date (`YYYY-MM-DD`) to days since 1970-01-01
+/// using Howard Hinnant's civil calendar algorithm.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_iso_date_days(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = trimmed[0..4].parse().ok()?;
+    let month: u32 = trimmed[5..7].parse().ok()?;
+    let day: u32 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn strip_inline_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn extract_skill_verified_on_from_text(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    let fm = &rest[..end];
+    let lines: Vec<&str> = fm.lines().collect();
+
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(after_meta) = line.strip_prefix("metadata:") {
+            let inline = after_meta.trim();
+            if inline.starts_with('{') && inline.ends_with('}') {
+                let inner = &inline[1..inline.len() - 1];
+                for pair in inner.split(',') {
+                    if let Some((k, v)) = pair.split_once(':')
+                        && k.trim().trim_matches(['"', '\'']) == "verified-on"
+                    {
+                        let cleaned = strip_yaml_quotes(strip_inline_yaml_comment(v.trim()));
+                        let trimmed = cleaned.trim().to_string();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed);
+                        }
+                    }
+                }
+            }
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.trim().is_empty() || next.trim_start().starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                if !next.starts_with(' ') && !next.starts_with('\t') {
+                    break;
+                }
+                let trimmed = next.trim_start();
+                if let Some(after_key) = trimmed.strip_prefix("verified-on:") {
+                    let cleaned = strip_yaml_quotes(strip_inline_yaml_comment(after_key.trim()));
+                    let val = cleaned.trim().to_string();
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_skill_verified_on(skill_md: &Path) -> Option<String> {
+    let file = std::fs::File::open(skill_md).ok()?;
+    let mut text = String::new();
+    file.take(MAX_SKILL_FRONTMATTER_READ_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    extract_skill_verified_on_from_text(&text)
+}
+
+fn check_skill_freshness_at(
+    installed: &BTreeMap<String, Vec<PathBuf>>,
+    now_unix: u64,
+) -> DoctorCheck {
+    let total_installed = installed.len();
+    if total_installed == 0 {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_freshness".into(),
+            ok: true,
+            required: false,
+            detail: "no installed skills found across detected host skill roots".into(),
+        };
+    }
+
+    let today_days = (now_unix / 86_400) as i64;
+    let mut with_date = 0usize;
+    let mut stale: Vec<(String, String, i64)> = Vec::new();
+
+    for (name, paths) in installed {
+        // When multiple copies of the same skill exist, prefer the freshest valid verified-on.
+        let mut best: Option<(i64, String)> = None;
+        for path in paths {
+            if let Some(raw_date) = extract_skill_verified_on(path)
+                && let Some(days) = parse_iso_date_days(&raw_date)
+                && best.as_ref().is_none_or(|(prev, _)| days > *prev)
+            {
+                best = Some((days, raw_date));
+            }
+        }
+        if let Some((verified_days, raw_date)) = best {
+            with_date += 1;
+            let age_days = today_days - verified_days;
+            if age_days > STALE_SKILL_MAX_AGE_DAYS {
+                stale.push((name.clone(), raw_date, age_days));
+            }
+        }
+    }
+
+    if stale.is_empty() {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "skill_freshness".into(),
+            ok: true,
+            required: false,
+            detail: format!(
+                "0 stale skill(s) (>180d) across {total_installed} installed ({with_date} with metadata.verified-on)"
+            ),
+        };
+    }
+
+    stale.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let sample = stale
+        .iter()
+        .take(MAX_HYGIENE_SAMPLE_NAMES)
+        .map(|(name, date, age)| format!("{name} ({date}, {age}d)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if stale.len() > MAX_HYGIENE_SAMPLE_NAMES {
+        format!(" (+{} more)", stale.len() - MAX_HYGIENE_SAMPLE_NAMES)
+    } else {
+        String::new()
+    };
+    DoctorCheck {
+        category: "hygiene",
+        name: "skill_freshness".into(),
+        ok: false,
+        required: false,
+        detail: format!(
+            "{} stale skill(s) (>180d) across {total_installed} installed: {sample}{more} (refresh against primary sources or prune unused skills; read-only)",
+            stale.len()
+        ),
+    }
+}
+
+fn sanitize_vault_label_for_hygiene(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
+fn vault_key_from_ledger_entry(
+    ws_path: &str,
+    git_common_dir: Option<&str>,
+    workspace_rel_path: Option<&str>,
+) -> Option<String> {
+    if ws_path.is_empty() {
+        return None;
+    }
+    if let Some(common_str) = git_common_dir.filter(|s| !s.is_empty()) {
+        let common_dir = Path::new(common_str);
+        let rel_path = workspace_rel_path.unwrap_or("");
+        let repo_name = if common_dir.file_name() == Some(OsStr::new(".git")) {
+            common_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            let raw = common_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            raw.strip_suffix(".git").unwrap_or(&raw).to_string()
+        };
+        let label_raw = if rel_path.is_empty() {
+            repo_name
+        } else {
+            format!("{repo_name}-{}", rel_path.replace('/', "-"))
+        };
+        let prefix = sanitize_vault_label_for_hygiene(&label_raw);
+        let material = format!("git\0{common_str}\0{rel_path}");
+        let hash16 = &riff_core::workspace::sha256_hex(material.as_bytes())[..16];
+        return Some(if prefix.is_empty() {
+            hash16.to_string()
+        } else {
+            format!("{prefix}-{hash16}")
+        });
+    }
+    let name = Path::new(ws_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = sanitize_vault_label_for_hygiene(&name);
+    let material = format!("dir\0{ws_path}");
+    let hash16 = &riff_core::workspace::sha256_hex(material.as_bytes())[..16];
+    Some(if prefix.is_empty() {
+        hash16.to_string()
+    } else {
+        format!("{prefix}-{hash16}")
+    })
+}
+
+fn extract_vault_recorded_workspace(vault_dir: &Path) -> Option<String> {
+    for json_name in [
+        "meta.json",
+        "workspace.json",
+        "origin.json",
+        "manifest.json",
+    ] {
+        let candidate = vault_dir.join(json_name);
+        if let Some(val) = read_json_silent(&candidate)
+            && let Some(obj) = val.as_object()
+        {
+            for key in [
+                "workspacePath",
+                "workspace_path",
+                "workspaceRoot",
+                "workspace_root",
+                "workspace",
+                "path",
+            ] {
+                if let Some(p) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    let txt = vault_dir.join("workspace.txt");
+    if let Ok(raw) = std::fs::read_to_string(&txt)
+        && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+    {
+        return Some(line.to_string());
+    }
+    None
+}
+
+fn check_memory_and_doc_hygiene_at(riff_home: &Path, now_unix: u64) -> DoctorCheck {
+    let sessions_dir = riff_home.join("state").join("sessions");
+    let retention_secs = riff_core::state::SESSION_RETENTION.as_secs();
+    let mut total_sessions = 0usize;
+    let mut stale_sessions = 0usize;
+
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let is_lock = path.extension().is_some_and(|ext| ext == "lock");
+            if is_lock {
+                let paired = path.with_extension("");
+                if paired.exists() {
+                    continue;
+                }
+            }
+            total_sessions += 1;
+            let mtime_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(now_unix);
+            if now_unix.saturating_sub(mtime_unix) > retention_secs {
+                stale_sessions += 1;
+            }
+        }
+    }
+
+    let trust_path = riff_home.join("state").join("trusted_harnesses.json");
+    let ledger: riff_verify::trust::TrustLedger = riff_core::state::peek_json(&trust_path);
+    let mut active_vault_keys = BTreeSet::new();
+    let mut missing_vault_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (ws_path, entry) in &ledger.workspaces {
+        let exists = Path::new(ws_path).exists();
+        let mut keys = BTreeSet::new();
+        if exists && let Some(k) = riff_verify::harness::repo_vault_key(Path::new(ws_path)) {
+            keys.insert(k);
+        }
+        if let Some(k) = vault_key_from_ledger_entry(
+            ws_path,
+            entry.git_common_dir.as_deref(),
+            entry.workspace_rel_path.as_deref(),
+        ) {
+            keys.insert(k);
+        }
+        for key in keys {
+            if exists {
+                active_vault_keys.insert(key);
+            } else {
+                missing_vault_paths
+                    .entry(key)
+                    .or_default()
+                    .push(ws_path.clone());
+            }
+        }
+    }
+
+    let harnesses_dir = riff_home.join("harnesses");
+    let mut total_harnesses = 0usize;
+    let mut orphaned_harnesses: Vec<String> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(&harnesses_dir) {
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for dir in children {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(vault_name) = dir.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if vault_name.starts_with('.') {
+                continue;
+            }
+            total_harnesses += 1;
+
+            if let Some(recorded_ws) = extract_vault_recorded_workspace(&dir) {
+                if !Path::new(&recorded_ws).exists() {
+                    orphaned_harnesses.push(format!("{vault_name} (missing: {recorded_ws})"));
+                }
+            } else if active_vault_keys.contains(vault_name) {
+                // Active workspace recorded in trusted_harnesses.json still exists on disk.
+            } else if let Some(missing) = missing_vault_paths.get(vault_name) {
+                orphaned_harnesses.push(format!("{vault_name} (missing: {})", missing[0]));
+            } else {
+                orphaned_harnesses.push(format!(
+                    "{vault_name} (unreferenced by any active workspace)"
+                ));
+            }
+        }
+    }
+
+    if stale_sessions == 0 && orphaned_harnesses.is_empty() {
+        return DoctorCheck {
+            category: "hygiene",
+            name: "memory_and_doc_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: format!(
+                "clean ({total_sessions} session state file(s), 0 stale >7d; {total_harnesses} harness vault(s), 0 orphaned)"
+            ),
+        };
+    }
+
+    let mut findings = Vec::new();
+    let mut hints = Vec::new();
+    if stale_sessions > 0 {
+        findings.push(format!(
+            "{stale_sessions}/{total_sessions} stale session file(s) (>7d) in {}",
+            sessions_dir.display()
+        ));
+        hints.push(format!(
+            "inspect/prune old files in {}",
+            sessions_dir.display()
+        ));
+    }
+    if !orphaned_harnesses.is_empty() {
+        let sample = orphaned_harnesses
+            .iter()
+            .take(MAX_HYGIENE_SAMPLE_NAMES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if orphaned_harnesses.len() > MAX_HYGIENE_SAMPLE_NAMES {
+            format!(
+                " (+{} more)",
+                orphaned_harnesses.len() - MAX_HYGIENE_SAMPLE_NAMES
+            )
+        } else {
+            String::new()
+        };
+        findings.push(format!(
+            "{}/{total_harnesses} orphaned harness vault(s) in {}: {sample}{more}",
+            orphaned_harnesses.len(),
+            harnesses_dir.display()
+        ));
+        hints.push(format!(
+            "review and manually remove unused vault dirs in {}",
+            harnesses_dir.display()
+        ));
+    }
+
+    DoctorCheck {
+        category: "hygiene",
+        name: "memory_and_doc_hygiene".into(),
+        ok: false,
+        required: false,
+        detail: format!("{} (read-only; {})", findings.join("; "), hints.join("; ")),
+    }
+}
+
+fn collect_hygiene_checks(
+    riff_home: &Path,
+    host_env: &crate::setup::HostEnv,
+    cwd: Option<&Path>,
+    now_unix: u64,
+) -> Vec<DoctorCheck> {
+    let installed = discover_installed_skills(host_env, cwd);
+    vec![
+        check_skill_usage_hygiene(&installed, riff_home),
+        check_skill_freshness_at(&installed, now_unix),
+        check_memory_and_doc_hygiene_at(riff_home, now_unix),
+    ]
 }
 
 #[cfg(test)]
@@ -2231,6 +3353,757 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("evil-inject (SKILL.md:6) [prompt_injection]")),
             "missing exfiltrate secrets finding: {details:?}"
+        );
+    }
+
+    fn write_skill_with_verified_on(dir: &Path, name: &str, verified_on: Option<&str>) {
+        let p = dir.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        let meta = match verified_on {
+            Some(date) => format!("metadata:\n  verified-on: \"{date}\"\n"),
+            None => String::new(),
+        };
+        std::fs::write(
+            p.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: \"Skill {name}.\"\n{meta}---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+                if path.is_dir() {
+                    out.insert(rel, None);
+                    walk(base, &path, out);
+                } else if path.is_file() {
+                    out.insert(rel, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn doctor_cli_parses_trust_plane_hygiene_and_json_flags_and_renders_warn_marks() {
+        let s = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_doctor_args(&s(&[])).unwrap(),
+            ParsedDoctorArgs::Run {
+                as_json: false,
+                opts: DoctorOptions {
+                    trust_plane: false,
+                    hygiene: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse_doctor_args(&s(&["--trust-plane"])).unwrap(),
+            ParsedDoctorArgs::Run {
+                as_json: false,
+                opts: DoctorOptions {
+                    trust_plane: true,
+                    hygiene: false,
+                },
+            }
+        );
+        assert_eq!(
+            parse_doctor_args(&s(&["--hygiene", "--json", "--trust-plane"])).unwrap(),
+            ParsedDoctorArgs::Run {
+                as_json: true,
+                opts: DoctorOptions {
+                    trust_plane: true,
+                    hygiene: true,
+                },
+            }
+        );
+        assert_eq!(
+            parse_doctor_args(&s(&["--help"])).unwrap(),
+            ParsedDoctorArgs::Help
+        );
+        assert!(parse_doctor_args(&s(&["--bogus"])).is_err());
+        assert_eq!(run(&s(&["--bogus"])), 2);
+        assert_eq!(run(&s(&["--help"])), 0);
+
+        let tp_warn = DoctorCheck {
+            category: "trust_plane",
+            name: "process_uid".into(),
+            ok: false,
+            required: false,
+            detail: "root".into(),
+        };
+        let tp_fail = DoctorCheck {
+            category: "trust_plane",
+            name: "policy_governor".into(),
+            ok: false,
+            required: true,
+            detail: "malformed".into(),
+        };
+        let hy_warn = DoctorCheck {
+            category: "hygiene",
+            name: "skill_freshness".into(),
+            ok: false,
+            required: false,
+            detail: "stale".into(),
+        };
+        let hy_ok = DoctorCheck {
+            category: "hygiene",
+            name: "skill_usage_hygiene".into(),
+            ok: true,
+            required: false,
+            detail: "ok".into(),
+        };
+        let verify_opt = DoctorCheck {
+            category: "verify",
+            name: "tla_tlc".into(),
+            ok: false,
+            required: false,
+            detail: "missing".into(),
+        };
+        assert_eq!(render_check_mark(&tp_warn), "WARN");
+        assert_eq!(render_check_mark(&tp_fail), "FAIL");
+        assert_eq!(render_check_mark(&hy_warn), "WARN");
+        assert_eq!(render_check_mark(&hy_ok), "ok  ");
+        assert_eq!(render_check_mark(&verify_opt), "opt ");
+    }
+
+    #[test]
+    fn doctor_plain_collect_report_omits_trust_plane_and_hygiene_by_default() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = riff_core::test_env::TempHome::new("doctor-plain-compat");
+        let report = collect_report();
+        assert!(
+            !report
+                .checks
+                .iter()
+                .any(|c| c.category == "trust_plane" || c.category == "hygiene"),
+            "plain `riff doctor` must not emit trust_plane or hygiene checks: {:?}",
+            report.checks
+        );
+    }
+
+    #[test]
+    fn doctor_trust_plane_checks_uid_isolation_and_policy_governor_states() {
+        // 1. `/proc/self/status` effective UID parsing.
+        assert_eq!(
+            parse_proc_status_effective_uid("Name:\triff\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_status_effective_uid("Uid:\t0\t1001\t1001\t1001\n"),
+            Some(1001)
+        );
+        assert_eq!(parse_proc_status_effective_uid("Name:\triff\n"), None);
+
+        // 2. `process_uid` advisory warning for root vs pass for non-root.
+        let root_uid = build_process_uid_check(Some(0));
+        assert_eq!(root_uid.category, "trust_plane");
+        assert_eq!(root_uid.name, "process_uid");
+        assert!(!root_uid.ok);
+        assert!(!root_uid.required);
+        assert!(root_uid.detail.contains("uid=0 (root)"));
+        assert!(root_uid.detail.contains("docs/trust-plane-sandbox.md"));
+
+        let user_uid = build_process_uid_check(Some(1000));
+        assert!(user_uid.ok);
+        assert!(!user_uid.required);
+        assert!(user_uid.detail.contains("uid=1000"));
+
+        // 3. `riff_home_isolation` permission & owner-separation matrix.
+        let root_iso = evaluate_riff_home_isolation(
+            Some(0),
+            "/root/.riff",
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o700,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o700,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o600,
+            }),
+        );
+        assert!(!root_iso.ok && !root_iso.required, "{root_iso:?}");
+        assert!(root_iso.detail.contains("uid=0 (root)"), "{root_iso:?}");
+
+        let group_writable = evaluate_riff_home_isolation(
+            Some(1000),
+            "/var/lib/riff",
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o775,
+            }),
+            None,
+            None,
+        );
+        assert!(
+            !group_writable.ok && !group_writable.required,
+            "{group_writable:?}"
+        );
+        assert!(group_writable.detail.contains("0775"), "{group_writable:?}");
+
+        let world_writable_state = evaluate_riff_home_isolation(
+            Some(1000),
+            "/home/agent/.riff",
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o700,
+            }),
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o777,
+            }),
+            None,
+        );
+        assert!(
+            !world_writable_state.ok && !world_writable_state.required,
+            "{world_writable_state:?}"
+        );
+        assert!(
+            world_writable_state.detail.contains("$RIFF_HOME/state"),
+            "{world_writable_state:?}"
+        );
+
+        let writable_policy = evaluate_riff_home_isolation(
+            Some(1000),
+            "/var/lib/riff",
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o750,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o750,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o664,
+            }),
+        );
+        assert!(
+            !writable_policy.ok && !writable_policy.required,
+            "{writable_policy:?}"
+        );
+        assert!(
+            writable_policy.detail.contains("policy.toml"),
+            "{writable_policy:?}"
+        );
+
+        let owner_separated = evaluate_riff_home_isolation(
+            Some(1000),
+            "/var/lib/riff",
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o750,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o750,
+            }),
+            Some(UnixPathPerm {
+                uid: 0,
+                mode: 0o640,
+            }),
+        );
+        assert!(
+            owner_separated.ok && !owner_separated.required,
+            "{owner_separated:?}"
+        );
+        assert!(
+            owner_separated.detail.contains("owner-separated"),
+            "{owner_separated:?}"
+        );
+
+        let strict_non_root = evaluate_riff_home_isolation(
+            Some(1000),
+            "/home/agent/.riff",
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o700,
+            }),
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o700,
+            }),
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o600,
+            }),
+        );
+        assert!(
+            strict_non_root.ok && !strict_non_root.required,
+            "{strict_non_root:?}"
+        );
+        assert!(
+            strict_non_root.detail.contains("0700"),
+            "{strict_non_root:?}"
+        );
+
+        let loose_same_uid = evaluate_riff_home_isolation(
+            Some(1000),
+            "/home/agent/.riff",
+            Some(UnixPathPerm {
+                uid: 1000,
+                mode: 0o755,
+            }),
+            None,
+            None,
+        );
+        assert!(
+            !loose_same_uid.ok && !loose_same_uid.required,
+            "{loose_same_uid:?}"
+        );
+
+        // 4. End-to-end `collect_report_with_options(trust_plane: true)` against temp $RIFF_HOME
+        //    covering missing, valid, and malformed `policy.toml` + live filesystem permissions.
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_home = riff_core::test_env::TempHome::new("doctor-trust-plane");
+        std::fs::write(temp_home.path.join("config.json"), "{}\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp_home.path, std::fs::Permissions::from_mode(0o775))
+                .unwrap();
+            let live_iso = inspect_riff_home_isolation(&temp_home.path, Some(1000));
+            assert!(
+                !live_iso.ok && live_iso.detail.contains("0775"),
+                "{live_iso:?}"
+            );
+            std::fs::set_permissions(&temp_home.path, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+
+        // Absent policy.toml -> advisory WARN (not required).
+        let rep_missing = collect_report_with_options(DoctorOptions {
+            trust_plane: true,
+            hygiene: false,
+        });
+        let tp_names: Vec<&str> = rep_missing
+            .checks
+            .iter()
+            .filter(|c| c.category == "trust_plane")
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            tp_names,
+            vec!["process_uid", "riff_home_isolation", "policy_governor"]
+        );
+        let pg_missing = rep_missing
+            .checks
+            .iter()
+            .find(|c| c.name == "policy_governor")
+            .unwrap();
+        assert!(!pg_missing.ok && !pg_missing.required, "{pg_missing:?}");
+        assert!(pg_missing.detail.contains("absent"), "{pg_missing:?}");
+
+        // Valid policy.toml -> ok, reports rule count and kill_switch state.
+        std::fs::write(
+            temp_home.path.join("policy.toml"),
+            r#"
+kill_switch = true
+
+[[rules]]
+id = "block_force_push"
+action = "deny"
+patterns = ["git\\s+push\\s+--force"]
+
+[[rules]]
+id = "approve_deploy"
+action = "require_approval"
+patterns = ["kubectl\\s+apply"]
+"#,
+        )
+        .unwrap();
+        let rep_valid = collect_report_with_options(DoctorOptions {
+            trust_plane: true,
+            hygiene: false,
+        });
+        let pg_valid = rep_valid
+            .checks
+            .iter()
+            .find(|c| c.name == "policy_governor")
+            .unwrap();
+        assert!(pg_valid.ok && !pg_valid.required, "{pg_valid:?}");
+        assert!(pg_valid.detail.contains("2 rule(s)"), "{pg_valid:?}");
+        assert!(pg_valid.detail.contains("kill_switch=true"), "{pg_valid:?}");
+
+        // Malformed policy.toml -> required FAIL (`report.healthy == false`).
+        std::fs::write(
+            temp_home.path.join("policy.toml"),
+            "unknown_bogus_key = true\n",
+        )
+        .unwrap();
+        let rep_bad = collect_report_with_options(DoctorOptions {
+            trust_plane: true,
+            hygiene: false,
+        });
+        let pg_bad = rep_bad
+            .checks
+            .iter()
+            .find(|c| c.name == "policy_governor")
+            .unwrap();
+        assert!(!pg_bad.ok && pg_bad.required, "{pg_bad:?}");
+        assert!(pg_bad.detail.contains("malformed"), "{pg_bad:?}");
+        assert!(!rep_bad.healthy, "malformed policy.toml must fail health");
+    }
+
+    #[test]
+    fn doctor_hygiene_detects_dormant_skills_from_telemetry_and_handles_empty_history() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = scratch_dir("doctor-hygiene-usage");
+        let _cleanup = Cleanup(root.clone());
+        let fake_home = root.join("home");
+        let fake_riff = root.join("riff-home");
+        std::fs::create_dir_all(&fake_riff).unwrap();
+
+        write_skill_with_verified_on(
+            &fake_home.join(".agents/skills"),
+            "active-alpha",
+            Some("2026-12-30"),
+        );
+        write_skill_with_verified_on(
+            &fake_home.join(".codex/skills"),
+            "active-beta",
+            Some("2026-12-30"),
+        );
+        for idx in 1..=10 {
+            write_skill_with_verified_on(
+                &fake_home.join(".agents/skills"),
+                &format!("dormant-{idx:02}"),
+                Some("2026-12-30"),
+            );
+        }
+
+        let env = crate::setup::HostEnv {
+            home: Some(fake_home.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let installed = discover_installed_skills(&env, None);
+        assert_eq!(installed.len(), 12, "{installed:?}");
+
+        // 1. Missing telemetry -> ok: true with "no telemetry history yet".
+        let empty = check_skill_usage_hygiene(&installed, &fake_riff);
+        assert!(empty.ok && !empty.required, "{empty:?}");
+        assert!(
+            empty.detail.contains("no telemetry history yet"),
+            "{empty:?}"
+        );
+
+        // 2. Small sample (<10 events) -> ok: true (no premature dormancy warning).
+        let state_tel_dir = fake_riff.join("state/telemetry");
+        std::fs::create_dir_all(&state_tel_dir).unwrap();
+        std::fs::write(
+            state_tel_dir.join("events.jsonl"),
+            (0..5)
+                .map(|i| {
+                    format!(
+                        r#"{{"timestampUnix":179000000{i},"kind":"skill_read","sessionId":"s-{i}","skills":["active-alpha"]}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let small = check_skill_usage_hygiene(&installed, &fake_riff);
+        assert!(small.ok && !small.required, "{small:?}");
+        assert!(small.detail.contains(">=10"), "{small:?}");
+
+        // 3. >=10 telemetry events across both `$RIFF_HOME/state/telemetry/*.jsonl`
+        //    and `$RIFF_HOME/telemetry/*.jsonl` (plus a malformed line) -> flags 10 dormant skills,
+        //    capped to 8 examples + "(+2 more)".
+        let top_tel_dir = fake_riff.join("telemetry");
+        std::fs::create_dir_all(&top_tel_dir).unwrap();
+        let mut extra_lines = vec!["{not-valid-json".to_string()];
+        for i in 5..12 {
+            extra_lines.push(format!(
+                r#"{{"timestampUnix":17900000{i:02},"kind":"skill_read","session_id":"s-{i}","skill":"active-beta"}}"#
+            ));
+        }
+        std::fs::write(
+            top_tel_dir.join("session.jsonl"),
+            extra_lines.join("\n") + "\n",
+        )
+        .unwrap();
+
+        let flagged = check_skill_usage_hygiene(&installed, &fake_riff);
+        assert_eq!(flagged.category, "hygiene");
+        assert_eq!(flagged.name, "skill_usage_hygiene");
+        assert!(!flagged.ok && !flagged.required, "{flagged:?}");
+        assert!(
+            flagged
+                .detail
+                .contains("12 installed skill(s): 2 active, 10 dormant"),
+            "{flagged:?}"
+        );
+        assert!(flagged.detail.contains("dormant-01"), "{flagged:?}");
+        assert!(flagged.detail.contains("dormant-08"), "{flagged:?}");
+        assert!(!flagged.detail.contains("dormant-09"), "{flagged:?}");
+        assert!(flagged.detail.contains("(+2 more)"), "{flagged:?}");
+        assert!(!flagged.detail.contains("active-alpha"), "{flagged:?}");
+        assert!(!flagged.detail.contains("active-beta"), "{flagged:?}");
+    }
+
+    #[test]
+    fn doctor_hygiene_detects_stale_verified_on_skills_at_180_day_boundary() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        assert_eq!(parse_iso_date_days("1970-01-01"), Some(0));
+        assert_eq!(parse_iso_date_days("2024-02-29"), Some(19_782));
+        assert_eq!(parse_iso_date_days("2025-02-29"), None);
+        assert_eq!(parse_iso_date_days("2026-13-01"), None);
+        assert_eq!(parse_iso_date_days("not-a-date"), None);
+
+        let root = scratch_dir("doctor-hygiene-freshness");
+        let _cleanup = Cleanup(root.clone());
+        let skills_root = root.join(".agents/skills");
+
+        // Reference UTC date: 2027-01-01T00:00:00Z.
+        // 2026-07-05 is exactly 180 days before 2027-01-01 -> fresh.
+        // 2026-07-04 is 181 days before 2027-01-01 -> stale!
+        write_skill_with_verified_on(&skills_root, "fresh-180d", Some("2026-07-05"));
+        write_skill_with_verified_on(&skills_root, "stale-181d", Some("2026-07-04"));
+        write_skill_with_verified_on(&skills_root, "undated-skill", None);
+
+        // Inline YAML metadata mapping + single quotes.
+        let ancient_dir = skills_root.join("stale-ancient");
+        std::fs::create_dir_all(&ancient_dir).unwrap();
+        std::fs::write(
+            ancient_dir.join("SKILL.md"),
+            "---\nname: stale-ancient\ndescription: Old.\nmetadata: { author: riff, verified-on: '2025-01-01' }\n---\n# Old\n",
+        )
+        .unwrap();
+
+        // Multi-key metadata block with trailing comment.
+        let multi_dir = skills_root.join("fresh-comment");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        std::fs::write(
+            multi_dir.join("SKILL.md"),
+            "---\nname: fresh-comment\ndescription: Fresh.\nmetadata:\n  author: riff\n  verified-on: 2026-12-30 # verified\n---\n# Fresh\n",
+        )
+        .unwrap();
+
+        let env = crate::setup::HostEnv {
+            home: Some(root.clone()),
+            claude_config_dir: None,
+            codex_home: None,
+            pi_agent_dir: None,
+        };
+        let installed = discover_installed_skills(&env, None);
+        assert_eq!(installed.len(), 5, "{installed:?}");
+
+        let now_2027_01_01 = (days_from_civil(2027, 1, 1) as u64) * 86_400;
+        let check = check_skill_freshness_at(&installed, now_2027_01_01);
+        assert_eq!(check.category, "hygiene");
+        assert_eq!(check.name, "skill_freshness");
+        assert!(!check.ok && !check.required, "{check:?}");
+        assert!(
+            check
+                .detail
+                .contains("2 stale skill(s) (>180d) across 5 installed"),
+            "{check:?}"
+        );
+        assert!(
+            check.detail.contains("stale-ancient (2025-01-01, 730d)"),
+            "{check:?}"
+        );
+        assert!(
+            check.detail.contains("stale-181d (2026-07-04, 181d)"),
+            "{check:?}"
+        );
+        assert!(!check.detail.contains("fresh-180d"), "{check:?}");
+        assert!(!check.detail.contains("fresh-comment"), "{check:?}");
+        assert!(!check.detail.contains("undated-skill"), "{check:?}");
+    }
+
+    #[test]
+    fn doctor_hygiene_detects_orphaned_vaults_and_stale_sessions_without_mutating_disk() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_home = riff_core::test_env::TempHome::new("doctor-hygiene-readonly");
+        let work_root = scratch_dir("doctor-hygiene-workspaces");
+        let _cleanup = Cleanup(work_root.clone());
+
+        std::fs::write(temp_home.path.join("config.json"), "{}\n").unwrap();
+
+        // 1. Sessions: 1 fresh (+ paired lock), 1 stale >7d (+ paired old lock), 1 stale orphaned lock.
+        let sessions_dir = temp_home.path.join("state/sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let now_time = std::time::SystemTime::now();
+        let old_time = now_time - std::time::Duration::from_secs(14 * 86_400);
+
+        std::fs::write(sessions_dir.join("fresh.json"), r#"{"calls":1}"#).unwrap();
+        std::fs::write(sessions_dir.join("fresh.json.lock"), "").unwrap();
+
+        let old_json = sessions_dir.join("old-session.json");
+        std::fs::write(&old_json, r#"{"calls":2}"#).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old_json)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let old_paired_lock = sessions_dir.join("old-session.json.lock");
+        std::fs::write(&old_paired_lock, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old_paired_lock)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let orphan_lock = sessions_dir.join("orphan-lock.json.lock");
+        std::fs::write(&orphan_lock, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan_lock)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // 2. Harnesses: 2 active + 3 orphaned (meta.json missing path, ledger missing path, dangling).
+        let harnesses_dir = temp_home.path.join("harnesses");
+        std::fs::create_dir_all(&harnesses_dir).unwrap();
+
+        let live_ws_ledger = work_root.join("live-ledger-repo");
+        std::fs::create_dir_all(&live_ws_ledger).unwrap();
+        let live_ledger_key = riff_verify::harness::repo_vault_key(&live_ws_ledger).unwrap();
+        std::fs::create_dir_all(harnesses_dir.join(&live_ledger_key)).unwrap();
+        std::fs::write(
+            harnesses_dir.join(&live_ledger_key).join("verify.toml"),
+            "version = 1\n",
+        )
+        .unwrap();
+
+        let live_ws_meta = work_root.join("live-meta-repo");
+        std::fs::create_dir_all(&live_ws_meta).unwrap();
+        let live_meta_vault = harnesses_dir.join("live-meta-vault");
+        std::fs::create_dir_all(&live_meta_vault).unwrap();
+        std::fs::write(
+            live_meta_vault.join("meta.json"),
+            serde_json::json!({ "workspacePath": live_ws_meta }).to_string(),
+        )
+        .unwrap();
+
+        let missing_meta_path = work_root.join("deleted-meta-repo");
+        let orphan_meta_vault = harnesses_dir.join("orphan-meta-vault");
+        std::fs::create_dir_all(&orphan_meta_vault).unwrap();
+        std::fs::write(
+            orphan_meta_vault.join("meta.json"),
+            serde_json::json!({ "workspacePath": missing_meta_path }).to_string(),
+        )
+        .unwrap();
+
+        let missing_ledger_path = work_root.join("deleted-ledger-repo");
+        let orphan_ledger_key =
+            vault_key_from_ledger_entry(&missing_ledger_path.to_string_lossy(), None, None)
+                .unwrap();
+        std::fs::create_dir_all(harnesses_dir.join(&orphan_ledger_key)).unwrap();
+        std::fs::write(
+            harnesses_dir.join(&orphan_ledger_key).join("verify.toml"),
+            "version = 1\n",
+        )
+        .unwrap();
+
+        let dangling_vault = harnesses_dir.join("dangling-unreferenced-vault");
+        std::fs::create_dir_all(&dangling_vault).unwrap();
+        std::fs::write(dangling_vault.join("verify.toml"), "version = 1\n").unwrap();
+
+        let mut ledger = riff_verify::trust::TrustLedger::default();
+        ledger.workspaces.insert(
+            std::fs::canonicalize(&live_ws_ledger)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            riff_verify::trust::WorkspaceTrust::default(),
+        );
+        ledger.workspaces.insert(
+            missing_ledger_path.to_string_lossy().into_owned(),
+            riff_verify::trust::WorkspaceTrust::default(),
+        );
+        std::fs::write(
+            temp_home.path.join("state/trusted_harnesses.json"),
+            serde_json::to_string_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+
+        // Snapshot entire temp $RIFF_HOME before running doctor.
+        let before = snapshot_tree(&temp_home.path);
+
+        let report = collect_report_with_options(DoctorOptions {
+            trust_plane: true,
+            hygiene: true,
+        });
+        let hy_names: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|c| c.category == "hygiene")
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            hy_names,
+            vec![
+                "skill_usage_hygiene",
+                "skill_freshness",
+                "memory_and_doc_hygiene",
+            ]
+        );
+
+        let mem = report
+            .checks
+            .iter()
+            .find(|c| c.name == "memory_and_doc_hygiene")
+            .unwrap();
+        assert!(!mem.ok && !mem.required, "{mem:?}");
+        assert!(mem.detail.contains("2/3 stale session file(s)"), "{mem:?}");
+        assert!(
+            mem.detail.contains("3/5 orphaned harness vault(s)"),
+            "{mem:?}"
+        );
+        assert!(mem.detail.contains("orphan-meta-vault"), "{mem:?}");
+        assert!(mem.detail.contains(&orphan_ledger_key), "{mem:?}");
+        assert!(
+            mem.detail.contains("dangling-unreferenced-vault"),
+            "{mem:?}"
+        );
+        assert!(!mem.detail.contains(&live_ledger_key), "{mem:?}");
+        assert!(!mem.detail.contains("live-meta-vault"), "{mem:?}");
+        assert!(mem.detail.contains("read-only"), "{mem:?}");
+
+        // Snapshot after running doctor: MUST be byte-for-byte identical (zero deletions/mutations).
+        let after = snapshot_tree(&temp_home.path);
+        assert_eq!(
+            before, after,
+            "riff doctor --trust-plane --hygiene MUST NEVER create, mutate, or delete any file"
         );
     }
 }

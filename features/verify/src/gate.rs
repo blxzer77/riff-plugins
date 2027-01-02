@@ -32,8 +32,8 @@ use crate::harness::{
 };
 use crate::overlay::task_contract_locked_or_present;
 use crate::review::{
-    ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt, load_verified_review_receipt,
-    scan_high_risk_diff,
+    FindingSeverity, ReviewReceipt, ReviewVerdict, VerifiedReviewReceipt,
+    load_verified_review_receipt, scan_high_risk_diff,
 };
 use crate::session_mutations::{
     read_session_telemetry_context, record_gate_outcome_in_session, resolve_telemetry_context,
@@ -1609,6 +1609,655 @@ pub fn install_git_pre_commit_hook(workspace_root: &Path, force: bool) -> Result
     Ok(hook_path)
 }
 
+// ════════════════════════════════════════════════════════════
+// Risk-Stratified Auto-Merge Eligibility Evaluator
+// ════════════════════════════════════════════════════════════
+
+/// Default maximum total diff lines (`added + deleted`) eligible for auto-merge.
+pub const DEFAULT_AUTO_MERGE_MAX_DIFF_LINES: usize = 400;
+
+const REMOVED_GUARD_CATEGORIES: &[&str] = &[
+    "removed_auth_guard",
+    "removed_tenant_isolation",
+    "removed_security_guard",
+    "removed_error_or_timeout_guard",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AutoMergeDecision {
+    AutoMergeEligible,
+    HumanReviewRequired,
+}
+
+impl AutoMergeDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoMergeEligible => "AUTO_MERGE_ELIGIBLE",
+            Self::HumanReviewRequired => "HUMAN_REVIEW_REQUIRED",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoMergeOptions {
+    pub base_ref: Option<String>,
+    pub max_diff_lines: usize,
+}
+
+impl Default for AutoMergeOptions {
+    fn default() -> Self {
+        Self {
+            base_ref: None,
+            max_diff_lines: DEFAULT_AUTO_MERGE_MAX_DIFF_LINES,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMergeReport {
+    pub eligible: bool,
+    pub decision: AutoMergeDecision,
+    pub workspace_digest: String,
+    pub risk_tier: RiskTier,
+    pub changed_files: Vec<String>,
+    pub diff_lines: usize,
+    pub max_diff_lines: usize,
+    pub high_risk_findings: usize,
+    pub removed_guard_findings: usize,
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+}
+
+/// Evaluates whether the current workspace diff qualifies for risk-stratified
+/// automated / merge-queue merging (`AUTO_MERGE_ELIGIBLE`) or requires focused
+/// human review (`HUMAN_REVIEW_REQUIRED`).
+///
+/// Strictly **fail-closed**: every eligibility condition must hold simultaneously:
+/// 1. Trusted verification harness exists (`Local`, `Vault`, or `SiblingMain`).
+/// 2. Verified latest receipt exists, matches current canonical `compute_digest`
+///    and harness hash, has `Verdict::Pass`, is a full non-incremental run
+///    (never `--tier fast`, never incremental/skipped probes, never external target),
+///    and has zero failed or blocked probes.
+/// 3. Effective acceptance contract (baseline + task overlay, if present/locked)
+///    passes with zero violations and zero unmet criteria.
+/// 4. Deterministic `scan_high_risk_diff` produces 0 `High` findings and 0
+///    removed-guard findings (`removed_auth_guard`, `removed_tenant_isolation`,
+///    `removed_security_guard`, `removed_error_or_timeout_guard`), and
+///    `scan_diff_for_test_weakening` produces 0 findings.
+/// 5. `classify_risk_tier_with_diff` is low-risk (`TrivialDocs` or `StandardCode`)
+///    AND no changed file touches sensitive governance, CI, schema/migration, or
+///    auth/security/crypto/policy paths.
+/// 6. Non-empty, non-binary Git diff against `opts.base_ref` (default `"HEAD"`)
+///    with total `added + deleted` lines `<= opts.max_diff_lines`.
+pub fn evaluate_auto_merge_eligibility(
+    workspace_root: &Path,
+    opts: &AutoMergeOptions,
+) -> AutoMergeReport {
+    let workspace_root = resolve_workspace_root(workspace_root);
+    let snapshot = match compute_digest(&workspace_root) {
+        Ok(s) => s,
+        Err(err) => {
+            return AutoMergeReport {
+                eligible: false,
+                decision: AutoMergeDecision::HumanReviewRequired,
+                workspace_digest: String::new(),
+                risk_tier: RiskTier::SecurityOrConcurrency,
+                changed_files: Vec::new(),
+                diff_lines: 0,
+                max_diff_lines: opts.max_diff_lines,
+                high_risk_findings: 0,
+                removed_guard_findings: 0,
+                reasons: vec![format!("cannot compute workspace digest: {err}")],
+                receipt_id: None,
+            };
+        }
+    };
+
+    let mut reasons = Vec::new();
+
+    // 1. Harness exists (Local / Vault / SiblingMain) AND passes trust verification.
+    let local_verify_symlink_err =
+        ensure_no_symlink_components(&workspace_root, Path::new(VERIFY_REL_PATH)).err();
+    let resolved_verify = if local_verify_symlink_err.is_none() {
+        resolve_verify_toml(&workspace_root)
+    } else {
+        None
+    };
+    let expected_harness_sha = if let Some(err) = local_verify_symlink_err {
+        reasons.push(err);
+        None
+    } else {
+        match resolved_verify {
+            None => {
+                reasons.push(
+                    "no verification harness found (`.riff/verify.toml` missing locally, in host vault, and in sibling main worktree)".into(),
+                );
+                None
+            }
+            Some(resolved) => {
+                let source_suffix = if resolved.source != HarnessSource::Local {
+                    format!(" (source: {})", resolved.source.as_str())
+                } else {
+                    String::new()
+                };
+                match read_resolved_file(&workspace_root, VERIFY_REL_PATH, &resolved) {
+                    Err(err) => {
+                        reasons.push(err);
+                        None
+                    }
+                    Ok(bytes) => match check_verify_trust(&workspace_root, &bytes) {
+                        Ok(sha) => Some(sha),
+                        Err(err) => {
+                            reasons.push(format!("{err}{source_suffix}"));
+                            None
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    // 2. Verified latest receipt exists, matches canonical digest & trusted harness,
+    //    Verdict::Pass, full tier (never fast-only or incremental/skipped), zero failed/blocked probes.
+    let verified_receipt = load_verified_latest_receipt(&workspace_root);
+    let (receipt_opt, receipt_tamper_err) = match &verified_receipt {
+        VerifiedReceipt::Valid(r) => (Some(r.as_ref()), None),
+        VerifiedReceipt::Missing => (None, None),
+        VerifiedReceipt::Tampered(err) => (None, Some(err.as_str())),
+    };
+    let mut receipt_id: Option<String> = None;
+    let mut reported_missing_receipt = false;
+    let mut reported_tampered_receipt = false;
+    let mut reported_stale_receipt = false;
+    let mut reported_failed_verdict = false;
+
+    match &verified_receipt {
+        VerifiedReceipt::Missing => {
+            reported_missing_receipt = true;
+            reasons.push(
+                "no verified receipt at `.riff/evidence/latest.json`; run `riff verify --tier full`".into(),
+            );
+        }
+        VerifiedReceipt::Tampered(err) => {
+            reported_tampered_receipt = true;
+            reasons.push(err.clone());
+        }
+        VerifiedReceipt::Valid(rec) => {
+            receipt_id = Some(rec.run_id.clone());
+            if let Some(ref exp_sha) = expected_harness_sha
+                && rec.harness_sha256 != *exp_sha
+            {
+                reported_stale_receipt = true;
+                reasons.push(
+                    "verification receipt was produced for a different `.riff/verify.toml`; re-run `riff verify --tier full`".into(),
+                );
+            }
+            if rec.workspace_digest != snapshot.digest {
+                reported_stale_receipt = true;
+                reasons.push(format!(
+                    "verification receipt is stale for current workspace edits (receipt={}, current={}); re-run `riff verify --tier full`",
+                    short_digest(&rec.workspace_digest),
+                    short_digest(&snapshot.digest)
+                ));
+            }
+            if rec.verdict != Verdict::Pass {
+                reported_failed_verdict = true;
+                reasons.push(format!(
+                    "latest verification verdict is `{}` (must be `PASS`)",
+                    rec.verdict.as_str()
+                ));
+            }
+            if rec.tier == Some(ProbeTier::Fast) {
+                reasons.push(
+                    "fast-tier verification receipt (`--tier fast`) cannot satisfy auto-merge; run `riff verify --tier full`".into(),
+                );
+            } else if rec.incremental {
+                reasons.push(
+                    "incremental/partial verification receipt cannot satisfy auto-merge; run `riff verify --tier full`".into(),
+                );
+            } else if rec.probes.iter().any(|p| p.skipped) {
+                reasons.push(
+                    "verification receipt skipped one or more probes; run `riff verify --tier full`"
+                        .into(),
+                );
+            }
+            if rec.external_target {
+                reasons.push(
+                    "external-target verification receipt cannot satisfy auto-merge; run `riff verify --tier full` locally".into(),
+                );
+            }
+            if rec.probes.is_empty() {
+                reasons.push("verification receipt executed zero probes".into());
+            } else {
+                let failed_or_blocked: Vec<&str> = rec
+                    .probes
+                    .iter()
+                    .filter(|p| !p.skipped && (!p.passed || p.blocked))
+                    .map(|p| p.id.as_str())
+                    .collect();
+                if !failed_or_blocked.is_empty() {
+                    reasons.push(format!(
+                        "verification receipt contains failed or blocked probe(s): {}",
+                        format_path_list(&failed_or_blocked, MAX_REASON_PATHS)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Effective acceptance contract (baseline + task overlay, if present/locked) passes
+    //    with zero violations and zero unmet criteria.
+    let local_contract_symlink =
+        ensure_no_symlink_components(&workspace_root, Path::new(CONTRACT_REL_PATH)).is_err();
+    let resolved_contract = if !local_contract_symlink {
+        resolve_contract_toml(&workspace_root)
+    } else {
+        None
+    };
+    let contract_bytes = resolved_contract
+        .as_ref()
+        .and_then(|r| read_resolved_file(&workspace_root, CONTRACT_REL_PATH, r).ok());
+    let contract_locked_or_present = local_contract_symlink
+        || contract_bytes.is_some()
+        || check_contract_lock(&workspace_root, None).is_err()
+        || (snapshot
+            .changed_paths
+            .iter()
+            .any(|p| p == CONTRACT_REL_PATH)
+            && sibling_locked_contract_sha256(&workspace_root).is_some())
+        || task_contract_locked_or_present(&workspace_root);
+
+    if contract_locked_or_present {
+        let report = evaluate_contract_with_policy(
+            &snapshot,
+            receipt_opt,
+            receipt_tamper_err,
+            true,
+            InlineCmdPolicy::Full,
+        );
+        if !report.passed || !report.violations.is_empty() || !report.unmet_criteria.is_empty() {
+            let deduped_violations = compact_contract_violations(
+                report.violations,
+                reported_missing_receipt,
+                reported_tampered_receipt,
+                reported_stale_receipt,
+                reported_failed_verdict,
+                receipt_tamper_err,
+            );
+            let deduped_unmet =
+                compact_unmet_criteria(report.unmet_criteria, reported_failed_verdict);
+            let added_before = reasons.len();
+            reasons.extend(deduped_violations);
+            reasons.extend(deduped_unmet);
+            if reasons.len() == added_before && !report.passed {
+                reasons.push("effective acceptance contract did not pass".into());
+            }
+        }
+    }
+
+    // 4-6. Resolve diff against base ref, enforce non-empty & max_diff_lines cap,
+    //      run deterministic high-risk / removed-guard / test-weakening scanners,
+    //      and enforce low risk tier + sensitive-path denylist.
+    let (changed_files, diff_text) = if !snapshot.is_git {
+        reasons.push(
+            "workspace is not a Git repository; auto-merge eligibility requires a Git diff against a base ref".into(),
+        );
+        (snapshot.changed_paths.clone(), String::new())
+    } else {
+        let base_ref = opts.base_ref.as_deref().unwrap_or("HEAD");
+        match diff_against_base(&workspace_root, base_ref) {
+            Err(err) => {
+                reasons.push(format!("cannot compute diff against `{base_ref}`: {err}"));
+                (snapshot.changed_paths.clone(), String::new())
+            }
+            Ok((files, mut diff)) => {
+                if !snapshot.untracked_paths.is_empty() {
+                    let uninspectable = find_uninspectable_untracked_paths(
+                        &workspace_root,
+                        &snapshot.untracked_paths,
+                    );
+                    if !uninspectable.is_empty() {
+                        reasons.push(format!(
+                            "untracked file(s) {} are binary, symlinked, or exceed static diff inspection cap; human review required",
+                            format_path_list(&uninspectable, MAX_REASON_PATHS)
+                        ));
+                    }
+                    crate::review::append_untracked_synthetic_diffs(
+                        &workspace_root,
+                        &snapshot.untracked_paths,
+                        &mut diff,
+                    );
+                }
+                if files.is_empty() {
+                    reasons.push(format!(
+                        "no changed files relative to `{base_ref}` (empty diff requires human review)"
+                    ));
+                }
+                (files, diff)
+            }
+        }
+    };
+
+    let has_binary = diff_has_binary_changes(&diff_text);
+    if has_binary {
+        reasons.push("binary file diff detected; binary changes require human review".into());
+    }
+
+    let diff_lines = count_unified_diff_lines(&diff_text);
+    if !changed_files.is_empty() && diff_lines == 0 && !has_binary && snapshot.is_git {
+        reasons.push(
+            "diff contains zero inspectable text line changes (e.g. mode-only, empty, or uninspectable file); human review required".into(),
+        );
+    }
+    if diff_lines > opts.max_diff_lines {
+        reasons.push(format!(
+            "diff size ({diff_lines} added+deleted lines) exceeds auto-merge cap ({} lines)",
+            opts.max_diff_lines
+        ));
+    }
+
+    let review_findings = scan_high_risk_diff(&diff_text);
+    let removed_guard_findings = review_findings
+        .iter()
+        .filter(|f| REMOVED_GUARD_CATEGORIES.contains(&f.category.as_str()))
+        .count();
+    let high_risk_findings = review_findings
+        .iter()
+        .filter(|f| f.severity == FindingSeverity::High)
+        .count();
+
+    if removed_guard_findings > 0
+        && let Some(first) = review_findings
+            .iter()
+            .find(|f| REMOVED_GUARD_CATEGORIES.contains(&f.category.as_str()))
+    {
+        reasons.push(format!(
+            "detected {removed_guard_findings} removed-guard finding(s) (e.g. `{}` [{}]: {})",
+            first.file, first.category, first.message
+        ));
+    }
+    if high_risk_findings > 0
+        && let Some(first) = review_findings
+            .iter()
+            .find(|f| {
+                f.severity == FindingSeverity::High
+                    && !REMOVED_GUARD_CATEGORIES.contains(&f.category.as_str())
+            })
+            .or_else(|| {
+                review_findings
+                    .iter()
+                    .find(|f| f.severity == FindingSeverity::High)
+            })
+    {
+        reasons.push(format!(
+            "detected {high_risk_findings} high-risk diff finding(s) (e.g. `{}` [{}]: {})",
+            first.file, first.category, first.message
+        ));
+    }
+
+    let weakening_findings = scan_diff_for_test_weakening(&diff_text);
+    if !weakening_findings.is_empty() {
+        let first = &weakening_findings[0];
+        reasons.push(format!(
+            "detected {} test-weakening finding(s) (e.g. `{}` [{}]: {})",
+            weakening_findings.len(),
+            first.file,
+            first.kind,
+            first.detail
+        ));
+    }
+
+    let risk_tier = classify_risk_tier_with_diff(&changed_files, &diff_text);
+    if !matches!(risk_tier, RiskTier::TrivialDocs | RiskTier::StandardCode) {
+        reasons.push(format!(
+            "risk tier is `{}` (auto-merge requires low-risk `trivial_docs` or `standard_code`)",
+            risk_tier.as_str()
+        ));
+    }
+
+    let sensitive_paths: Vec<String> = changed_files
+        .iter()
+        .filter_map(|p| auto_merge_sensitive_path_category(p).map(|cat| format!("{p} ({cat})")))
+        .collect();
+    if !sensitive_paths.is_empty() {
+        reasons.push(format!(
+            "changed files touch sensitive governance/infra/schema/security path(s): {}",
+            format_path_list(&sensitive_paths, MAX_REASON_PATHS)
+        ));
+    }
+
+    let reasons = dedup_and_shorten_reasons(reasons);
+    let eligible = reasons.is_empty();
+    let decision = if eligible {
+        AutoMergeDecision::AutoMergeEligible
+    } else {
+        AutoMergeDecision::HumanReviewRequired
+    };
+
+    AutoMergeReport {
+        eligible,
+        decision,
+        workspace_digest: snapshot.digest,
+        risk_tier,
+        changed_files,
+        diff_lines,
+        max_diff_lines: opts.max_diff_lines,
+        high_risk_findings,
+        removed_guard_findings,
+        reasons,
+        receipt_id,
+    }
+}
+
+/// Renders a crisp, human- and PR-readable summary of an [`AutoMergeReport`].
+pub fn render_auto_merge_report(report: &AutoMergeReport) -> String {
+    let mut out = format!(
+        "Auto-Merge Eligibility: {}\n  workspace_digest: {}\n  risk_tier:        {}\n  changed_files:    {} ({})\n  diff_lines:       {} / {}\n  findings:         {} high-risk, {} removed-guard\n",
+        report.decision.as_str(),
+        if report.workspace_digest.is_empty() {
+            "none".to_string()
+        } else {
+            short_digest(&report.workspace_digest)
+        },
+        report.risk_tier.as_str(),
+        report.changed_files.len(),
+        format_path_list(&report.changed_files, MAX_REASON_PATHS),
+        report.diff_lines,
+        report.max_diff_lines,
+        report.high_risk_findings,
+        report.removed_guard_findings,
+    );
+    if let Some(ref rec_id) = report.receipt_id {
+        out.push_str(&format!("  receipt_id:       {rec_id}\n"));
+    }
+    if !report.reasons.is_empty() {
+        out.push_str("  reasons:\n");
+        for reason in &report.reasons {
+            out.push_str(&format!("    - {reason}\n"));
+        }
+    }
+    out
+}
+
+fn diff_has_binary_changes(diff_text: &str) -> bool {
+    diff_text.lines().any(|line| {
+        (line.starts_with("Binary files ") && line.ends_with(" differ"))
+            || line == "GIT binary patch"
+    })
+}
+
+fn find_uninspectable_untracked_paths(
+    workspace_root: &Path,
+    untracked_paths: &[String],
+) -> Vec<String> {
+    const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_UNTRACKED_TOTAL_BYTES: usize = 512 * 1024;
+    let mut remaining_budget = MAX_UNTRACKED_TOTAL_BYTES;
+    let mut uninspectable = Vec::new();
+
+    for rel in untracked_paths {
+        if remaining_budget == 0 {
+            uninspectable.push(rel.clone());
+            continue;
+        }
+        let Ok(full) = ensure_no_symlink_components(workspace_root, Path::new(rel)) else {
+            uninspectable.push(rel.clone());
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            uninspectable.push(rel.clone());
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_UNTRACKED_FILE_BYTES {
+            uninspectable.push(rel.clone());
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            uninspectable.push(rel.clone());
+            continue;
+        };
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+            uninspectable.push(rel.clone());
+            continue;
+        }
+        remaining_budget = remaining_budget.saturating_sub(bytes.len());
+    }
+    uninspectable
+}
+
+fn parse_hunk_line_counts(header: &str) -> Option<(usize, usize)> {
+    static HUNK_COUNTS_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HUNK_COUNTS_RE.get_or_init(|| {
+        Regex::new(r"^@@\s+-\d+(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s+@@").expect("hunk counts regex")
+    });
+    let caps = re.captures(header)?;
+    let old_count = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+        .unwrap_or(1);
+    let new_count = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+        .unwrap_or(1);
+    Some((old_count, new_count))
+}
+
+fn count_unified_diff_lines(diff_text: &str) -> usize {
+    let mut total = 0usize;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+
+    for line in diff_text.lines() {
+        if old_rem == 0 && new_rem == 0 {
+            if let Some((old_c, new_c)) = parse_hunk_line_counts(line) {
+                old_rem = old_c;
+                new_rem = new_c;
+            }
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        if line.starts_with('+') && new_rem > 0 {
+            total += 1;
+            new_rem -= 1;
+        } else if line.starts_with('-') && old_rem > 0 {
+            total += 1;
+            old_rem -= 1;
+        } else if line.starts_with(' ') {
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
+        } else if let Some((old_c, new_c)) = parse_hunk_line_counts(line) {
+            old_rem = old_c;
+            new_rem = new_c;
+        } else {
+            old_rem = 0;
+            new_rem = 0;
+        }
+    }
+    total
+}
+
+/// Returns a sensitive-path category when `path` touches governance, CI,
+/// database migration/schema, or auth/security/crypto/policy paths that must
+/// always require human review rather than automated merge.
+fn auto_merge_sensitive_path_category(path: &str) -> Option<&'static str> {
+    let norm = path
+        .trim_start_matches("./")
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    // 1. Riff governance, harness, contract, and policy files (`.riff/**`).
+    if norm == ".riff" || norm.starts_with(".riff/") || norm.contains("/.riff/") {
+        return Some("riff_governance");
+    }
+
+    // 2. GitHub / CI workflows, actions, and repository CODEOWNERS.
+    if norm == ".github"
+        || norm.starts_with(".github/")
+        || norm.contains("/.github/")
+        || norm == ".gitlab-ci.yml"
+        || norm == "codeowners"
+        || norm.ends_with("/codeowners")
+    {
+        return Some("ci_or_repo_governance");
+    }
+
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let file_name = segments.last().copied().unwrap_or("");
+    let file_stem = file_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file_name);
+    let stem_words: Vec<&str> = file_stem
+        .split(['_', '-', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    // 3. Database migrations and schema definitions.
+    if norm.ends_with(".sql")
+        || segments
+            .iter()
+            .any(|seg| matches!(*seg, "migrations" | "migration" | "migrate"))
+        || file_stem == "schema"
+        || stem_words.first().copied() == Some("schema")
+        || file_name.contains(".schema.")
+    {
+        return Some("database_migration_or_schema");
+    }
+
+    // 4. Auth, security, crypto, and policy paths (segment or token-delimited word).
+    const SENSITIVE_KEYWORDS: &[&str] = &[
+        "auth",
+        "authn",
+        "authz",
+        "oauth",
+        "security",
+        "crypto",
+        "policy",
+        "policies",
+        "rbac",
+        "iam",
+        "secrets",
+        "credentials",
+    ];
+    if segments
+        .iter()
+        .take(segments.len().saturating_sub(1))
+        .any(|seg| SENSITIVE_KEYWORDS.contains(seg))
+        || stem_words
+            .iter()
+            .any(|word| SENSITIVE_KEYWORDS.contains(word))
+    {
+        return Some("auth_security_or_policy");
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3156,6 +3805,482 @@ cmd = "sleep 5; false"
             reason.contains("exceeded hook budget")
                 && reasons.iter().any(|r| r.contains("exceeded hook budget")),
             "reason={reason:?} reasons={reasons:?}"
+        );
+    }
+
+    #[test]
+    fn auto_merge_eligible_for_low_risk_fully_verified_diff_and_fails_closed_on_empty_or_stale() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("auto-merge-eligible-happy");
+        let ws = scratch_dir("auto-merge-eligible-ws");
+        init_repo(&ws);
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // 1. Clean repo (empty diff vs HEAD) must fail closed even with a passing receipt.
+        let clean_rec = run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(clean_rec.verdict, Verdict::Pass);
+        let empty_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!empty_report.eligible);
+        assert_eq!(
+            empty_report.decision,
+            AutoMergeDecision::HumanReviewRequired
+        );
+        assert!(
+            empty_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("no changed files")),
+            "expected empty diff reason: {:?}",
+            empty_report.reasons
+        );
+
+        // 2. Make a small, low-risk edit and run full verification -> AUTO_MERGE_ELIGIBLE!
+        std::fs::write(
+            ws.join("app.rs"),
+            "pub fn add() -> i32 { 2 + 1 }\npub fn double(x: i32) -> i32 { x * 2 }\n",
+        )
+        .unwrap();
+        let full_rec = run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full_rec.verdict, Verdict::Pass);
+
+        let report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(report.eligible, "expected eligible, got: {report:?}");
+        assert_eq!(report.decision, AutoMergeDecision::AutoMergeEligible);
+        assert_eq!(report.risk_tier, RiskTier::StandardCode);
+        assert_eq!(report.changed_files, vec!["app.rs".to_string()]);
+        assert_eq!(report.diff_lines, 3);
+        assert_eq!(report.max_diff_lines, DEFAULT_AUTO_MERGE_MAX_DIFF_LINES);
+        assert_eq!(report.high_risk_findings, 0);
+        assert_eq!(report.removed_guard_findings, 0);
+        assert!(report.reasons.is_empty());
+        assert_eq!(report.receipt_id.as_deref(), Some(full_rec.run_id.as_str()));
+
+        // Verify SCREAMING_SNAKE_CASE decision serialization and human rendering.
+        let report_json = serde_json::to_value(&report).unwrap();
+        assert_eq!(report_json["decision"], "AUTO_MERGE_ELIGIBLE");
+        assert_eq!(report_json["eligible"], true);
+        let rendered = render_auto_merge_report(&report);
+        assert!(rendered.contains("AUTO_MERGE_ELIGIBLE"), "{rendered}");
+        assert!(rendered.contains("standard_code"), "{rendered}");
+
+        // 3. Commit the change and evaluate with explicit `base_ref = Some("HEAD~1")` -> still eligible!
+        for git_args in [vec!["add", "app.rs"], vec!["commit", "-q", "-m", "feat"]] {
+            assert!(
+                Command::new("git")
+                    .args(&git_args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let committed_report = evaluate_auto_merge_eligibility(
+            &ws,
+            &AutoMergeOptions {
+                base_ref: Some("HEAD~1".into()),
+                max_diff_lines: DEFAULT_AUTO_MERGE_MAX_DIFF_LINES,
+            },
+        );
+        assert!(
+            committed_report.eligible,
+            "committed diff with matching digest must be eligible: {committed_report:?}"
+        );
+
+        // 4. Edit file after verify (stale digest) -> HUMAN_REVIEW_REQUIRED!
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 999 }\n").unwrap();
+        let stale_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!stale_report.eligible);
+        assert_eq!(
+            stale_report.decision,
+            AutoMergeDecision::HumanReviewRequired
+        );
+        assert!(
+            stale_report.reasons.iter().any(|r| r.contains("stale")),
+            "expected stale receipt reason: {:?}",
+            stale_report.reasons
+        );
+        let stale_json = serde_json::to_value(&stale_report).unwrap();
+        assert_eq!(stale_json["decision"], "HUMAN_REVIEW_REQUIRED");
+        let stale_rendered = render_auto_merge_report(&stale_report);
+        assert!(
+            stale_rendered.contains("HUMAN_REVIEW_REQUIRED"),
+            "{stale_rendered}"
+        );
+        assert!(stale_rendered.contains("reasons:"), "{stale_rendered}");
+    }
+
+    #[test]
+    fn auto_merge_rejects_fast_only_receipt_unmet_contract_and_test_weakening() {
+        use crate::evidence::{EvidenceReceipt, ProbeReceipt, write_receipt};
+
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("auto-merge-fast-contract");
+        let ws = scratch_dir("auto-merge-fast-ws");
+        init_repo(&ws);
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(
+            ws.join("tests/test_math.py"),
+            "def test_ok():\n    assert 1 + 1 == 2\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", "tests/test_math.py"],
+            vec!["commit", "-q", "-m", "add test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&git_args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        let sha = trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // Low-risk edit with a fast-only receipt -> HUMAN_REVIEW_REQUIRED!
+        std::fs::write(ws.join("app.rs"), "pub fn add() -> i32 { 4 }\n").unwrap();
+        let snap = compute_digest(&ws).unwrap();
+        let fast_rec = EvidenceReceipt {
+            schema_version: 1,
+            run_id: "fast-only-run".into(),
+            timestamp_utc: "2027-01-01T00:00:00Z".into(),
+            timestamp_unix: unix_now(),
+            workspace_root: ws.display().to_string(),
+            git_head: snap.git_head.clone(),
+            git_tree: snap.git_tree.clone(),
+            workspace_digest: snap.digest.clone(),
+            harness_sha256: sha,
+            contract_sha256: None,
+            risk_tier: RiskTier::StandardCode,
+            verdict: Verdict::Pass,
+            incremental: false,
+            tier: Some(ProbeTier::Fast),
+            external_target: false,
+            target_url_hint: None,
+            skipped_services: Vec::new(),
+            duration_ms: 5,
+            probes: vec![ProbeReceipt {
+                id: "check".into(),
+                kind: "file".into(),
+                passed: true,
+                blocked: false,
+                skipped: false,
+                skip_reason: None,
+                duration_ms: 5,
+                summary: "ok".into(),
+                stderr_excerpt: None,
+                artifacts: Vec::new(),
+                remediation: None,
+                max_duration_ms: None,
+                latency_budget_exceeded: false,
+            }],
+            service_logs_tail: BTreeMap::new(),
+            weakening_findings: Vec::new(),
+            contract_violations: Vec::new(),
+            unmet_criteria: Vec::new(),
+        };
+        write_receipt(&ws, &fast_rec).unwrap();
+
+        let fast_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!fast_report.eligible);
+        assert_eq!(fast_report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(
+            fast_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("--tier fast")),
+            "expected fast-tier rejection reason: {:?}",
+            fast_report.reasons
+        );
+
+        // Add a failing task contract criterion alongside a passing full receipt -> HUMAN_REVIEW_REQUIRED!
+        let task_toml = r#"version = 1
+goal = "Must satisfy inline criterion"
+[[criteria]]
+id = "C1"
+requirement = "always fails"
+cmd = "false"
+"#;
+        std::fs::write(ws.join(".riff/task-contract.toml"), task_toml).unwrap();
+        crate::trust::lock_task_contract(&ws, task_toml.as_bytes()).unwrap();
+        let mut full_pass = fast_rec.clone();
+        full_pass.run_id = "full-run-with-unmet-contract".into();
+        full_pass.tier = Some(ProbeTier::Full);
+        write_receipt(&ws, &full_pass).unwrap();
+
+        let unmet_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!unmet_report.eligible);
+        assert_eq!(
+            unmet_report.decision,
+            AutoMergeDecision::HumanReviewRequired
+        );
+        assert!(
+            unmet_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("C1") || r.contains("contract")),
+            "expected unmet contract criterion reason: {:?}",
+            unmet_report.reasons
+        );
+        crate::overlay::clear_task_contract(&ws).unwrap();
+
+        // Test weakening (added pytest.mark.skip) -> HUMAN_REVIEW_REQUIRED!
+        std::fs::write(
+            ws.join("tests/test_math.py"),
+            "import pytest\n@pytest.mark.skip(reason=\"flaky\")\ndef test_ok():\n    assert 1 + 1 == 2\n",
+        )
+        .unwrap();
+        let snap2 = compute_digest(&ws).unwrap();
+        let mut weak_rec = full_pass;
+        weak_rec.run_id = "weak-run".into();
+        weak_rec.workspace_digest = snap2.digest;
+        write_receipt(&ws, &weak_rec).unwrap();
+
+        let weak_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!weak_report.eligible);
+        assert_eq!(weak_report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(
+            weak_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("test-weakening")),
+            "expected test-weakening reason: {:?}",
+            weak_report.reasons
+        );
+    }
+
+    #[test]
+    fn auto_merge_rejects_removed_auth_guard_and_removed_timeout_guard() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("auto-merge-removed-guard");
+        let ws = scratch_dir("auto-merge-guard-ws");
+        init_repo(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/service.rs"),
+            "pub fn handle(req: &str) {\n    require_auth(req);\n    run_query(req);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/client.rs"),
+            "pub fn fetch(url: &str) {\n    with_timeout(5, || call_api(url));\n}\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", "src/service.rs", "src/client.rs"],
+            vec!["commit", "-q", "-m", "add service and client"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&git_args)
+                    .current_dir(&ws)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // 1. Remove `require_auth(req)` -> HUMAN_REVIEW_REQUIRED with removed_guard_findings >= 1!
+        std::fs::write(
+            ws.join("src/service.rs"),
+            "pub fn handle(req: &str) {\n    run_query(req);\n}\n",
+        )
+        .unwrap();
+        let rec = run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec.verdict, Verdict::Pass);
+
+        let report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!report.eligible);
+        assert_eq!(report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(
+            report.removed_guard_findings >= 1,
+            "expected removed_guard_findings >= 1: {report:?}"
+        );
+        assert!(
+            report.high_risk_findings >= 1,
+            "expected high_risk_findings >= 1: {report:?}"
+        );
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|r| r.contains("removed_auth_guard")),
+            "expected removed_auth_guard reason: {:?}",
+            report.reasons
+        );
+
+        // 2. Restore service.rs and remove Medium-severity timeout guard in client.rs -> STILL HUMAN_REVIEW_REQUIRED!
+        Command::new("git")
+            .args(["checkout", "--", "src/service.rs"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        std::fs::write(
+            ws.join("src/client.rs"),
+            "pub fn fetch(url: &str) {\n    call_api(url);\n}\n",
+        )
+        .unwrap();
+        let rec2 = run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec2.verdict, Verdict::Pass);
+
+        let timeout_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!timeout_report.eligible);
+        assert_eq!(
+            timeout_report.decision,
+            AutoMergeDecision::HumanReviewRequired
+        );
+        assert!(
+            timeout_report.removed_guard_findings >= 1,
+            "removed timeout guard must count in removed_guard_findings: {timeout_report:?}"
+        );
+        assert!(
+            timeout_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("removed_error_or_timeout_guard")),
+            "expected removed_error_or_timeout_guard reason: {:?}",
+            timeout_report.reasons
+        );
+    }
+
+    #[test]
+    fn auto_merge_rejects_sensitive_paths_and_oversized_diffs() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TempHome::new("auto-merge-sensitive-and-size");
+        let ws = scratch_dir("auto-merge-sens-ws");
+        init_repo(&ws);
+        let verify_bytes = std::fs::read(ws.join(".riff/verify.toml")).unwrap();
+        trust_verify_toml(&ws, &verify_bytes).unwrap();
+
+        // 1. `.github/workflows/ci.yml` edit -> HUMAN_REVIEW_REQUIRED!
+        std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        std::fs::write(
+            ws.join(".github/workflows/ci.yml"),
+            "name: ci\non: [push]\n",
+        )
+        .unwrap();
+        run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        let gh_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!gh_report.eligible);
+        assert_eq!(gh_report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(
+            gh_report
+                .reasons
+                .iter()
+                .any(|r| r.contains(".github/workflows/ci.yml")),
+            "expected .github/workflows reason: {:?}",
+            gh_report.reasons
+        );
+        std::fs::remove_dir_all(ws.join(".github")).unwrap();
+
+        // 2. `.riff/` helper edit -> HUMAN_REVIEW_REQUIRED!
+        std::fs::write(ws.join(".riff/helper.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        let riff_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!riff_report.eligible);
+        assert_eq!(riff_report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(
+            riff_report
+                .reasons
+                .iter()
+                .any(|r| r.contains(".riff/helper.sh")),
+            "expected .riff/ sensitive path reason: {:?}",
+            riff_report.reasons
+        );
+        std::fs::remove_file(ws.join(".riff/helper.sh")).unwrap();
+
+        // 3. Oversized diff (> 400 added+deleted lines) -> HUMAN_REVIEW_REQUIRED!
+        let mut big = String::from("pub fn add() -> i32 { 2 }\n");
+        for n in 0..405 {
+            big.push_str(&format!("pub const N_{n}: i32 = {n};\n"));
+        }
+        std::fs::write(ws.join("app.rs"), big).unwrap();
+        run_verification(
+            &ws,
+            &RunOptions {
+                force_full: true,
+                tier: Some(ProbeTier::Full),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        let big_report = evaluate_auto_merge_eligibility(&ws, &AutoMergeOptions::default());
+        assert!(!big_report.eligible);
+        assert_eq!(big_report.decision, AutoMergeDecision::HumanReviewRequired);
+        assert!(big_report.diff_lines > DEFAULT_AUTO_MERGE_MAX_DIFF_LINES);
+        assert!(
+            big_report
+                .reasons
+                .iter()
+                .any(|r| r.contains("exceeds auto-merge cap")),
+            "expected oversized diff reason: {:?}",
+            big_report.reasons
+        );
+
+        // Raising max_diff_lines above diff_lines makes the same low-risk verified diff eligible!
+        let custom_cap = evaluate_auto_merge_eligibility(
+            &ws,
+            &AutoMergeOptions {
+                base_ref: None,
+                max_diff_lines: 500,
+            },
+        );
+        assert!(
+            custom_cap.eligible,
+            "raising max_diff_lines should make low-risk diff eligible: {custom_cap:?}"
         );
     }
 }

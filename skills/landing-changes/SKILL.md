@@ -3,7 +3,7 @@ name: landing-changes
 description: Triages incoming PR feedback, heals CI, rebases, and lands clean branches. Use when addressing review comments, fixing PR CI, rebasing, retiring features, or merging. Not for reviewing-code.
 license: Apache-2.0
 metadata:
-  verified-on: "2026-12-30"
+  verified-on: "2027-01-01"
 ---
 
 # Landing changes
@@ -62,7 +62,34 @@ trajectory freedom high while holding hard finish-line safety and hygiene walls.
   confirm frozen UI/UX or sibling-owned paths on collaborative PRs remain
   untouched.
 
-## 4. Clean landing and retirement hygiene
+## 4. Risk-stratified auto-merge and merge queue
+
+Route PRs by deterministic risk instead of blocking every low-risk change on a
+manual review window or letting high-risk diffs slip into automated merges:
+
+- **Evaluate merge risk deterministically first.** Run
+  `riff verify gate --auto-merge-eligible` when `riff` is available (or check
+  the equivalent criteria against the rebased head commit):
+  - **`AUTO_MERGE_ELIGIBLE`:** low-risk diff within the size cap (default
+    `<= 400` changed lines), fresh full-tier `riff verify run --tier full` and
+    `riff contract check` PASS matching the current canonical workspace digest,
+    zero high-risk or removed-guard findings, zero test-weakening findings, and
+    zero edits under `.riff/**`, CI/workflow pipelines, auth/security/policy, or
+    schema/migration paths. Eligible for automated merge or merge-queue entry
+    without waiting for a human batch-review window.
+  - **`HUMAN_REVIEW_REQUIRED`:** any high-risk path, removed security/auth/tenant/error
+    guard, schema migration, `.riff/**` harness or CI pipeline edit, oversized
+    diff, stale or fast-only receipt, or incomplete verification. Route to
+    focused human review with a crisp 5-line decision packet (`Decision`,
+    `Risk / Reasons`, `Evidence / Receipt`, `Reversible? (Y/N)`,
+    `Resume Command`) rather than queueing for auto-merge.
+- **Keep merge queues and batches strictly verified.** Rebase and re-verify
+  full checks whenever the target base branch advances—pre-rebase receipts and
+  auto-merge eligibility go stale as soon as base moves. Honor required status
+  checks and queue ordering; never bypass branch protection or force-merge over
+  red or stale checks.
+
+## 5. Clean landing and retirement hygiene
 
 - **Zero stray agent meta-files in product repos.** Before final push or merge,
   verify `git status` and the PR diff contain no untracked or accidental
